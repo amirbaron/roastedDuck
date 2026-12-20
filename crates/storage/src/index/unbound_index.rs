@@ -80,6 +80,7 @@ pub(crate) struct BufferedIndexChunk {
 /// An index whose key expressions are not bound yet.
 #[derive(Debug)]
 pub struct UnboundIndex {
+    pub(super) id: super::IndexId,
     name: ByteString,
     index_type: ByteString,
     constraint: IndexConstraintType,
@@ -101,6 +102,7 @@ impl UnboundIndex {
         storage: UnboundIndexStorage,
     ) -> Self {
         Self {
+            id: super::IndexId::internal(),
             name: name.into(),
             index_type: index_type.into(),
             constraint,
@@ -109,6 +111,12 @@ impl UnboundIndex {
             storage: Mutex::new(storage),
             replays: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Retain the catalog identity through deferred expression binding.
+    pub fn with_catalog_oid(mut self, oid: u64) -> Self {
+        self.id = super::IndexId::Catalog(oid);
+        self
     }
 
     /// `GetIndexName`.

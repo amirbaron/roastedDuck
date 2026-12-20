@@ -50,7 +50,9 @@ pub(crate) fn execute_compact(context: &ClientContext, parameters: &[Value]) -> 
         return Err(Error::internal("VSS index belongs to a non-table"));
     };
     if let Some(storage) = &table.storage
-        && let Some(entry) = storage.indexes().find(found.entry.name())
+        && let Some(entry) = storage
+            .indexes()
+            .find_id(roastedduck_storage::index::IndexId::Catalog(found.entry.oid))
     {
         let mut state = entry.lock();
         if let Some(index) = state.index.as_secondary_mut()
@@ -104,7 +106,7 @@ fn info_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 let index = table
                     .storage
                     .as_ref()
-                    .and_then(|storage| storage.indexes().find(entry.name()))
+                    .and_then(|storage| storage.indexes().find_id(roastedduck_storage::index::IndexId::Catalog(entry.oid)))
                     .ok_or_else(|| Error::binder(byte_format!("Index {} not found", entry.name())))?;
                 let state = index.lock();
                 let graph = state

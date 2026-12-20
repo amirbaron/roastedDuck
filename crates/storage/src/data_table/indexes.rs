@@ -15,7 +15,7 @@ use crate::index::conflict_manager::ConflictManager;
 use crate::index::table_index_list::ForeignKeyType;
 use crate::index::unbound_index::BufferedIndexReplay as Replay;
 use crate::index::{
-    Art, BoundIndex, BufferLoader, BufferPointer, IndexAppendMode, IndexConstraintType, IndexKeyExpressions,
+    Art, BoundIndex, BufferLoader, BufferPointer, IndexAppendMode, IndexConstraintType, IndexId, IndexKeyExpressions,
     IndexRemovalType, TableIndexList, VerifyExistenceType,
 };
 use crate::table::{
@@ -147,7 +147,7 @@ impl TableIndexList {
             .find_foreign_key_index(keys, fk_type)
             .ok_or_else(|| Error::internal("no index enforces the foreign key"))?;
         let state = entry.lock();
-        let delete_entry = storage.and_then(|s| s.delete_indexes.find(entry.name()));
+        let delete_entry = storage.and_then(|s| s.delete_indexes.find_id(entry.id()));
         let delete_guard = delete_entry.as_ref().map(|e| e.lock());
         let delete_arts: Vec<&Art> = delete_guard.iter().filter_map(|g| g.index.as_art()).collect();
         state
@@ -374,8 +374,12 @@ impl DataTable {
 
     /// Adds a built index to the table (`DataTable::AddIndex`).
     pub fn add_index(&self, index: impl Into<BoundIndex>) -> Result<()> {
+        self.add_index_with_id(IndexId::internal(), index)
+    }
+
+    pub fn add_index_with_id(&self, id: IndexId, index: impl Into<BoundIndex>) -> Result<()> {
         self.check_main_table("add an index to")?;
-        self.indexes().add(index);
+        self.indexes().add_with_id(id, index);
         Ok(())
     }
 
@@ -419,11 +423,31 @@ impl DataTable {
         index: impl Into<BoundIndex>,
         check_unique_name: bool,
     ) -> Result<()> {
+        self.build_and_add_index(transaction, index.into(), IndexId::internal(), check_unique_name)
+    }
+
+    /// SQL checks names against the visible catalog, independently of
+    /// constraint names and storage that is pending removal on commit.
+    pub fn create_catalog_index(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        index: BoundIndex,
+        oid: u64,
+    ) -> Result<()> {
+        self.build_and_add_index(transaction, index, IndexId::Catalog(oid), false)
+    }
+
+    fn build_and_add_index(
+        &self,
+        transaction: &Transaction,
+        mut index: BoundIndex,
+        id: IndexId,
+        check_unique_name: bool,
+    ) -> Result<()> {
         // A commit appends rows and updates the published indexes under this lock.
         // Keep it until publication so no append can escape both the build scan
         // and the normal maintenance of the new index.
         let _append_lock = self.append_lock();
-        let mut index = index.into();
         self.build_bound_index(transaction, &mut index, false)?;
         self.check_main_table_for_index_creation()?;
         if check_unique_name && self.indexes().contains(index.name()) {
@@ -433,7 +457,7 @@ impl DataTable {
                     .into_bytes(),
             ));
         }
-        self.indexes().add(index);
+        self.indexes().add_with_id(id, index);
         Ok(())
     }
 
@@ -755,7 +779,7 @@ impl DataTable {
             let result = {
                 let mut state = entry.lock();
                 let delete_entry = if state.index.is_unique() {
-                    delete_indexes.and_then(|list| list.find(entry.name()))
+                    delete_indexes.and_then(|list| list.find_id(entry.id()))
                 } else {
                     None
                 };
@@ -827,7 +851,7 @@ impl DataTable {
                 continue;
             }
             let state = entry.lock();
-            let delete_entry = storage.and_then(|s| s.delete_indexes.find(entry.name()));
+            let delete_entry = storage.and_then(|s| s.delete_indexes.find_id(entry.id()));
             let delete_guard = delete_entry.as_ref().map(|e| e.lock());
             let delete_arts: Vec<&Art> = delete_guard.iter().filter_map(|g| g.index.as_art()).collect();
             state
@@ -880,7 +904,9 @@ impl DataTable {
                     manager.add_index(entry.name());
                 }
                 let state = entry.lock();
-                let delete_entry = storage.as_ref().and_then(|s| s.delete_indexes.find(entry.name()));
+                let delete_entry = storage
+                    .as_ref()
+                    .and_then(|s| s.delete_indexes.find_id(entry.id()));
                 let delete_guard = delete_entry.as_ref().map(|e| e.lock());
                 let delete_arts: Vec<&Art> = delete_guard.iter().filter_map(|g| g.index.as_art()).collect();
                 state

@@ -1,0 +1,69 @@
+# name: conformance/regressions/cross/index_identity.read.test
+# description: A checkpoint and an explicit DROP INDEX must preserve both independent constraints.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/index_identity.db' AS db;
+
+statement ok
+USE db;
+
+statement error
+INSERT INTO t VALUES (1, 2, 13, 14, 15);
+----
+violates unique constraint
+
+statement error
+INSERT INTO t VALUES (11, 12, 3, 4, 15);
+----
+violates unique constraint
+
+statement error
+INSERT INTO t VALUES (11, 12, 13, 14, 5);
+----
+violates unique constraint
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/index_identity.db' AS db;
+
+statement ok
+USE db;
+
+statement error
+INSERT INTO t VALUES (11, 12, 13, 14, 5);
+----
+violates unique constraint
+
+statement ok
+DROP INDEX UNIQUE_t_a_b_c;
+
+statement ok
+INSERT INTO t VALUES (11, 12, 13, 14, 5);
+
+statement error
+INSERT INTO t VALUES (1, 2, 23, 24, 25);
+----
+violates unique constraint
+
+statement error
+INSERT INTO t VALUES (21, 22, 3, 4, 25);
+----
+violates unique constraint
+
+query II
+SELECT count(*), count(DISTINCT extra) FROM t;
+----
+3	2

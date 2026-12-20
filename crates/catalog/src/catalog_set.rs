@@ -521,7 +521,10 @@ impl CatalogSet {
         }
         let hook = match &entry.kind {
             crate::EntryKind::Index(index) => index.storage.as_ref().map_or(StorageHook::None, |info| {
-                StorageHook::CreatedIndex(Arc::clone(info), entry.name().to_owned())
+                StorageHook::CreatedIndex(
+                    Arc::clone(info),
+                    roastedduck_storage::index::IndexId::Catalog(entry.oid),
+                )
             }),
             _ => StorageHook::None,
         };
@@ -853,7 +856,10 @@ impl CatalogSet {
                 }
                 crate::EntryKind::Index(index) => {
                     if let Some(info) = &index.storage {
-                        hook = StorageHook::DroppedIndex(Arc::clone(info), entry.name().to_owned());
+                        hook = StorageHook::DroppedIndex(
+                            Arc::clone(info),
+                            roastedduck_storage::index::IndexId::Catalog(entry.oid),
+                        );
                     }
                 }
                 _ => {}

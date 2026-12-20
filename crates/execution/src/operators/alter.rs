@@ -8,7 +8,7 @@ use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, StorageHook, TableEn
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_planner::Expression;
 use roastedduck_planner::operator::AlterAction;
-use roastedduck_storage::index::IndexConstraintType;
+use roastedduck_storage::index::{IndexConstraintType, IndexId, IndexSlot};
 use roastedduck_storage::index::art::IndexKeyExpressions;
 use roastedduck_storage::{ColumnDefinition, DataTable, StorageIndex, Transaction};
 use roastedduck_types::{DataChunk, Vector};
@@ -80,11 +80,9 @@ impl AlterEntryAction {
                 "unique constraint WAL entry without native allocator metadata",
             ));
         }
-        self.execute_internal(transaction, true)?;
-        Ok((
-            Arc::clone(storage.info()),
-            roastedduck_storage::index::IndexSlot::from_bound(art),
-        ))
+        let slot = IndexSlot::from_bound(art);
+        self.execute_internal(transaction, Some(slot.id()))?;
+        Ok((Arc::clone(storage.info()), slot))
     }
 
     /// `DependencyManager::AlterObject`: a table with indexes can only get new columns
@@ -208,7 +206,7 @@ impl AlterEntryAction {
 
 impl DdlAction for AlterEntryAction {
     fn execute(&self, transaction: &Transaction) -> Result<()> {
-        self.execute_internal(transaction, false)
+        self.execute_internal(transaction, None)
     }
 }
 
@@ -268,7 +266,7 @@ fn unique_constraint_art(
 }
 
 impl AlterEntryAction {
-    fn execute_internal(&self, transaction: &Transaction, replayed_unique: bool) -> Result<()> {
+    fn execute_internal(&self, transaction: &Transaction, replayed_unique: Option<IndexId>) -> Result<()> {
         let Some(entry) = &self.entry else {
             return Ok(());
         };
@@ -431,7 +429,7 @@ impl AlterEntryAction {
                 existing,
             } => {
                 let storage = storage.ok_or_else(|| Error::internal("ALTER of a table without storage"))?;
-                let art = if replayed_unique {
+                let art = if replayed_unique.is_some() {
                     None
                 } else {
                     let mut art = unique_constraint_art(&storage, definition, keys, index_name, *is_primary)?;
@@ -457,11 +455,6 @@ impl AlterEntryAction {
                 {
                     return Err(dependency_error(entry));
                 }
-                if storage.indexes().contains(index_name) {
-                    return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "an index with that name already exists for this table: {index_name}"
-                    )));
-                }
                 self.check_dependents(transaction, entry)?;
                 // `DuckTableEntry::AddConstraint`: a new version of the storage, sharing
                 // the indexes, to which the key's index is added.
@@ -471,14 +464,15 @@ impl AlterEntryAction {
                     .map(|(_, _, col)| col.name.clone())
                     .collect();
                 let new_storage = storage.add_constraint(transaction, required, &names)?;
+                let id = replayed_unique.unwrap_or_else(IndexId::internal);
                 if let Some(art) = art {
-                    new_storage.add_index(art)?;
+                    new_storage.add_index_with_id(id, art)?;
                 }
-                let hook = StorageHook::AddedUniqueConstraint(Arc::clone(&storage), index_name.clone());
+                let hook = StorageHook::AddedUniqueConstraint(Arc::clone(&storage), id);
                 let result = self.replace(transaction, entry, definition.clone(), Some(new_storage), hook);
                 if result.is_err() {
                     storage.set_as_main_table();
-                    storage.remove_index(index_name);
+                    storage.indexes().remove_id(id);
                 }
                 result
             }

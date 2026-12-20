@@ -1033,13 +1033,20 @@ impl Replayer {
                 schema,
                 name,
             } => {
+                let dropped_index = if catalog_type == AstCatalogType::IndexEntry {
+                    self.catalog
+                        .get_entry(&transaction, CatalogType::Index, &schema, &name)
+                        .map(|entry| roastedduck_storage::index::IndexId::Catalog(entry.oid))
+                } else {
+                    None
+                };
                 self.pending_indexes.retain(|pending| {
                     if !pending.schema.eq_ignore_ascii_case(&schema) {
                         return true;
                     }
                     match catalog_type {
                         AstCatalogType::TableEntry => !pending.table_name.eq_ignore_ascii_case(&name),
-                        AstCatalogType::IndexEntry => !pending.index.name().eq_ignore_ascii_case(&name),
+                        AstCatalogType::IndexEntry => Some(pending.index.id()) != dropped_index,
                         _ => true,
                     }
                 });

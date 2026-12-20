@@ -28,7 +28,7 @@ use roastedduck_storage::checkpoint::table_writer::{
 };
 use roastedduck_storage::checkpoint_lock::ExclusiveCheckpointGuard;
 use roastedduck_storage::index::art::ArtStorageInfo;
-use roastedduck_storage::index::{IndexConstraintType, IndexSlot, UnboundIndex, UnboundIndexStorage};
+use roastedduck_storage::index::{IndexConstraintType, IndexId, IndexSlot, UnboundIndex, UnboundIndexStorage};
 use roastedduck_storage::metadata::{MetaBlockPointer, MetadataReader, MetadataWriter};
 use roastedduck_storage::storage_info::{DatabaseHeader, STANDARD_VECTOR_SIZE};
 use roastedduck_storage::storage_manager::{CheckpointAbort, InMemoryStorageManager, StorageManager};
@@ -1598,14 +1598,10 @@ fn restore_constraint_index(
     index: usize,
     stored: &mut Vec<ArtStorageInfo>,
 ) -> Result<()> {
-    let name = roastedduck_common::byte_format!("{}_{}_{index}", kind.name(), table.name());
-    let position = stored
-        .iter()
-        .position(|info| info.name.eq_ignore_ascii_case(&name))
-        .or_else(|| stored.iter().position(|info| info.name.is_empty()))
-        .or_else(|| (!stored.is_empty()).then_some(0));
-    if let Some(position) = position {
-        let info = stored.remove(position);
+    // The first entries are constraint trees in definition order.
+    // A later explicit index can have exactly the same generated name.
+    if !stored.is_empty() {
+        let info = stored.remove(0);
         if table.restore_constraint_index(kind, columns, index, &info)? {
             return Ok(());
         }
@@ -1622,7 +1618,7 @@ fn load_index(
 ) -> Result<()> {
     let (mut entry, storage) = build_index_entry(catalog, transaction, info, stored)?;
     // `ReadIndex` adds an `UnboundIndex`, which DuckDB binds when a statement uses it.
-    storage.indexes().mark_stored(entry.name());
+    storage.indexes().mark_stored(IndexId::Catalog(entry.oid));
     entry.comment.clone_from(&info.comment);
     catalog.create_entry_committed(&info.schema, entry)
 }
@@ -1682,6 +1678,15 @@ fn build_index_entry(
         AstIndexConstraintType::Foreign => IndexConstraintType::Foreign,
         AstIndexConstraintType::None => IndexConstraintType::None,
     };
+    let mut entry = catalog.new_entry(
+        index.name.clone(),
+        EntryKind::Index(IndexEntry {
+            info: (**index).clone(),
+            schema: info.schema.clone(),
+            storage: Some(Arc::clone(storage.info())),
+            sql: info.sql.clone(),
+        }),
+    );
     match plain_columns {
         Some(columns)
             if !columns.is_empty()
@@ -1699,7 +1704,7 @@ fn build_index_entry(
             if !restored {
                 storage.build_index(transaction, &mut art, false)?;
             }
-            storage.add_index(art)?;
+            storage.add_index_with_id(IndexId::Catalog(entry.oid), art)?;
         }
         _ => {
             let column_ids = index
@@ -1721,18 +1726,9 @@ fn build_index_entry(
                 column_ids,
                 Arc::new(info.clone()),
                 stored,
-            ))?;
+            ).with_catalog_oid(entry.oid))?;
         }
     }
-    let mut entry = catalog.new_entry(
-        index.name.clone(),
-        EntryKind::Index(IndexEntry {
-            info: (**index).clone(),
-            schema: info.schema.clone(),
-            storage: Some(Arc::clone(storage.info())),
-            sql: info.sql.clone(),
-        }),
-    );
     entry.temporary = info.temporary;
     entry.logical_dependencies = crate::dependencies::created_index_dependencies(
         &info.dependencies.set,
@@ -1757,10 +1753,9 @@ pub fn replay_create_index(
     stored: UnboundIndexStorage,
 ) -> Result<(Arc<roastedduck_storage::DataTableInfo>, IndexSlot)> {
     let (entry, storage) = build_index_entry(catalog, transaction, info, stored)?;
-    let name = entry.name().to_owned();
     let index = storage
         .indexes()
-        .take_for_replay(&name)
+        .take_for_replay(IndexId::Catalog(entry.oid))
         .ok_or_else(|| Error::internal("replayed index missing from table"))?;
     catalog.create_entry(
         transaction,

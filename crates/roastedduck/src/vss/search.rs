@@ -15,7 +15,7 @@ use roastedduck_types::{DataChunk, LogicalType, Value};
 pub(super) fn current_index(table: &DataTable, index: &Arc<IndexEntry>) -> bool {
     table
         .indexes()
-        .find(index.name())
+        .find_id(index.id())
         .is_some_and(|current| Arc::ptr_eq(&current, index))
 }
 

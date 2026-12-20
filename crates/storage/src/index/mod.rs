@@ -17,7 +17,7 @@ pub use fixed_size_allocator::{
 };
 pub use hnsw::{HnswIndex, HnswIndexType};
 pub use secondary::{BoundIndex, IndexType, IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec};
-pub use table_index_list::{IndexEntry, IndexSlot, TableIndexList};
+pub use table_index_list::{IndexEntry, IndexId, IndexSlot, TableIndexList};
 pub use unbound_index::{UnboundIndex, UnboundIndexStorage};
 
 /// The constraint an index enforces (DuckDB's `IndexConstraintType`).

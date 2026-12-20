@@ -5,9 +5,10 @@
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    AlterInfo, AlterInfoKind, AlterTableInfo, Constraint, CreateInfo, ParseInfo, QualifiedName, SchemaKey,
+    AlterInfo, CreateInfo, ParseInfo, QualifiedName, SchemaKey,
 };
-use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
+use roastedduck_storage::index::IndexId;
+use roastedduck_common::{ CaseInsensitiveMap, Error, Result};
 use roastedduck_serde::{SerializeObject, Serializer};
 use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
 use roastedduck_storage::index::art::ArtStorageInfo;
@@ -50,18 +51,17 @@ fn index_options(batch: &WalBatch) -> CaseInsensitiveMap<Value> {
     options
 }
 
-/// The index `name` of `table`, serialized for the WAL (`SerializeIndex`): its
+/// The index `id` of `table`, serialized for the WAL (`SerializeIndex`): its
 /// description and the bytes of its buffers per allocator.
 fn serialize_index(
     batch: &WalBatch,
     table: Option<&Arc<roastedduck_storage::DataTableInfo>>,
-    name: impl AsRef<[u8]>,
+    id: IndexId,
 ) -> Result<(ArtStorageInfo, Vec<Vec<Vec<u8>>>)> {
     let options = index_options(batch);
-    let Some(entry) = table.and_then(|table| table.indexes().find(name.as_ref())) else {
+    let Some(entry) = table.and_then(|table| table.indexes().find_id(id)) else {
         // The index is already gone from storage: log it empty.
         let info = ArtStorageInfo {
-            name: name.as_ref().into(),
             options,
             ..ArtStorageInfo::default()
         };
@@ -153,7 +153,7 @@ pub(crate) fn write_create(
         }
         EntryKind::Index(index) => {
             let info = index_create_info(catalog, entry, index);
-            let storage = serialize_index(batch, index.storage.as_ref(), entry.name())?;
+            let storage = serialize_index(batch, index.storage.as_ref(), IndexId::Catalog(entry.oid))?;
             batch.entry(WalType::CreateIndex, |s| {
                 write_create_info(s, 101, "index_catalog_entry", &info)?;
                 write_index_storage(s, &storage)
@@ -226,45 +226,17 @@ pub(crate) fn write_drop(batch: &mut WalBatch, schema: &SchemaKey, entry: &Catal
     }
 }
 
-/// The name of the index an `ADD PRIMARY KEY or ADD UNIQUE` creates (`UniqueConstraint::GetName`).
-fn unique_index_name(info: &AlterInfo) -> Option<ByteString> {
-    let AlterInfoKind::AlterTable(AlterTableInfo::AddConstraint(add)) = &info.kind else {
-        return None;
-    };
-    let Constraint::Unique(unique) = add.constraint.as_ref() else {
-        return None;
-    };
-    let kind = if unique.is_primary_key {
-        "PRIMARY"
-    } else {
-        "UNIQUE"
-    };
-    let mut name = roastedduck_common::byte_format!("{kind}_{}", info.name);
-    for column in &unique.columns {
-        name.push(b'_');
-        name.push_bytes(column);
-    }
-    Some(name)
-}
-
-/// Logs an `ALTER` (`WriteAlter`); `ADD PRIMARY KEY or ADD UNIQUE` also logs the new index of the
-/// altered entry `altered`.
+/// Log the exact constraint tree added by this ALTER. Multiple ALTERs
+/// can share the same table storage and the same generated index name.
 pub(crate) fn write_alter(
     batch: &mut WalBatch,
     info: &AlterInfo,
-    altered: Option<&CatalogEntry>,
+    added: Option<(&Arc<roastedduck_storage::DataTableInfo>, IndexId)>,
 ) -> Result<()> {
     let parse_info = ParseInfo::Alter(Box::new(info.clone()));
-    let index = match unique_index_name(info) {
-        Some(name) => {
-            let table = altered.and_then(|entry| match &entry.kind {
-                EntryKind::Table(table) => table.storage.as_ref().map(|storage| Arc::clone(storage.info())),
-                _ => None,
-            });
-            Some(serialize_index(batch, table.as_ref(), &name)?)
-        }
-        None => None,
-    };
+    let index = added
+        .map(|(table, id)| serialize_index(batch, Some(table), id))
+        .transpose()?;
     batch.entry(WalType::AlterInfo, |s| {
         s.on_property_begin(101, "info");
         s.on_nullable_begin(true);

@@ -33,18 +33,18 @@ pub enum StorageHook {
     /// A created index, removed from its table on rollback (`DuckIndexEntry::Rollback`).
     CreatedIndex(
         Arc<roastedduck_storage::DataTableInfo>,
-        roastedduck_common::ByteString,
+        roastedduck_storage::index::IndexId,
     ),
     /// The previous storage of a table given a unique constraint and the key's index: the
     /// storage is made the main table again and the index removed on rollback.
     AddedUniqueConstraint(
         Arc<roastedduck_storage::DataTable>,
-        roastedduck_common::ByteString,
+        roastedduck_storage::index::IndexId,
     ),
     /// A dropped index, removed from its table on commit (`DuckIndexEntry::CommitDrop`).
     DroppedIndex(
         Arc<roastedduck_storage::DataTableInfo>,
-        roastedduck_common::ByteString,
+        roastedduck_storage::index::IndexId,
     ),
 }
 
@@ -62,8 +62,8 @@ impl CatalogUndo for CatalogChange {
     fn commit(&self, commit_id: u64) {
         self.version.commit(commit_id);
         match &self.hook {
-            StorageHook::DroppedIndex(info, name) => {
-                info.indexes().remove(name);
+            StorageHook::DroppedIndex(info, id) => {
+                info.indexes().remove_id(*id);
             }
             // `CatalogSet::CommitDrop` (`DuckTableEntry::OnDrop`): writes of other
             // transactions to the table now fail to commit.
@@ -84,12 +84,12 @@ impl CatalogUndo for CatalogChange {
         match &self.hook {
             StorageHook::DroppedTable(table) | StorageHook::AlteredTable(table) => table.set_as_main_table(),
             StorageHook::RenamedTable(info, name) => info.set_table_name(name.clone()),
-            StorageHook::CreatedIndex(info, name) => {
-                info.indexes().remove(name);
+            StorageHook::CreatedIndex(info, id) => {
+                info.indexes().remove_id(*id);
             }
-            StorageHook::AddedUniqueConstraint(table, name) => {
+            StorageHook::AddedUniqueConstraint(table, id) => {
                 table.set_as_main_table();
-                table.info().indexes().remove(name);
+                table.info().indexes().remove_id(*id);
             }
             StorageHook::None | StorageHook::DroppedIndex(..) => {}
         }
@@ -105,9 +105,9 @@ impl CatalogUndo for CatalogChange {
 
     fn estimated_size(&self) -> u64 {
         match &self.hook {
-            StorageHook::CreatedIndex(info, name) => info
+            StorageHook::CreatedIndex(info, id) => info
                 .indexes()
-                .find(name)
+                .find_id(*id)
                 .map_or(0, |entry| entry.lock().index.in_memory_size() as u64),
             _ => 0,
         }
@@ -139,7 +139,11 @@ impl CatalogChange {
                 if temporary {
                     return Ok(());
                 }
-                crate::wal::write_alter(batch, info, self.version.entry().map(AsRef::as_ref))
+                let added = match &self.hook {
+                    StorageHook::AddedUniqueConstraint(table, id) => Some((table.info(), *id)),
+                    _ => None,
+                };
+                crate::wal::write_alter(batch, info, added)
             }
             WalRecord::None => Ok(()),
         }

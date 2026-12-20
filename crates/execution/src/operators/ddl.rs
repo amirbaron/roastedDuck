@@ -1002,11 +1002,6 @@ impl DdlAction for CreateIndexAction {
         } else {
             index_art(&storage, index, &self.expressions)?.into()
         };
-        storage.create_index(
-            transaction,
-            bound,
-            self.info.on_conflict != OnCreateConflict::IgnoreOnConflict,
-        )?;
         let mut entry = self.catalog.new_entry(
             index.name.clone(),
             EntryKind::Index(IndexEntry {
@@ -1030,13 +1025,17 @@ impl DdlAction for CreateIndexAction {
             AstCatalogType::IndexEntry,
             &entry.logical_dependencies,
         );
-        if let Err(error) = self
+        let oid = entry.oid;
+        storage.create_catalog_index(transaction, bound, oid)?;
+        let result = self
             .catalog
-            .create_entry(transaction, schema, entry, self.info.on_conflict)
-        {
-            storage.remove_index(&index.name);
-            return Err(error);
+            .create_entry(transaction, schema, entry, self.info.on_conflict);
+        if !matches!(result, Ok(true)) {
+            storage
+                .indexes()
+                .remove_id(roastedduck_storage::index::IndexId::Catalog(oid));
         }
+        result?;
         Ok(())
     }
 }

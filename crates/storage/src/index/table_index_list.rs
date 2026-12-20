@@ -1,7 +1,7 @@
 //! The indexes of a table (DuckDB's `TableIndexList` and `IndexEntry`).
 
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_common::{ByteString, Result};
@@ -29,9 +29,26 @@ pub struct IndexEntryState {
     pub deleted_rows_in_use: Option<Art>,
 }
 
+/// Stable within a database lifetime. Catalog indexes take the entry OID.
+/// Constraint indexes have no independent catalog entry. Their IDs occupy
+/// a separate namespace and, like catalog OIDs, are rebuilt on recovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IndexId {
+    Catalog(u64),
+    Internal(u64),
+}
+
+impl IndexId {
+    pub fn internal() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self::Internal(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 /// One index of a table.
 #[derive(Debug)]
 pub struct IndexEntry {
+    id: IndexId,
     name: ByteString,
     column_ids: Vec<usize>,
     is_unique: bool,
@@ -55,9 +72,10 @@ const BIND_STORED: u8 = 1;
 const BIND_REPLAYED: u8 = 2;
 
 impl IndexEntry {
-    fn new(index: impl Into<BoundIndex>) -> Self {
+    fn new(id: IndexId, index: impl Into<BoundIndex>) -> Self {
         let index = index.into();
         Self {
+            id,
             name: index.name().to_owned(),
             column_ids: index.column_ids().to_vec(),
             is_unique: index.is_unique(),
@@ -74,6 +92,10 @@ impl IndexEntry {
     /// Whether DuckDB has the index bound (`IndexBindState::BOUND`).
     pub fn is_bound_in_duckdb(&self) -> bool {
         self.bind_state.load(Ordering::Acquire) == BIND_BOUND
+    }
+
+    pub fn id(&self) -> IndexId {
+        self.id
     }
 
     pub fn name(&self) -> &ByteString {
@@ -124,7 +146,14 @@ pub enum IndexSlot {
 impl IndexSlot {
     /// A bound index staged outside the active list during WAL replay.
     pub fn from_bound(index: impl Into<BoundIndex>) -> Self {
-        Self::Bound(Arc::new(IndexEntry::new(index)))
+        Self::Bound(Arc::new(IndexEntry::new(IndexId::internal(), index)))
+    }
+
+    pub fn id(&self) -> IndexId {
+        match self {
+            Self::Bound(entry) => entry.id(),
+            Self::Unbound(index) => index.id,
+        }
     }
 
     pub fn name(&self) -> &ByteString {
@@ -183,7 +212,11 @@ impl TableIndexList {
 
     /// Adds an index (`AddIndex`).
     pub fn add(&self, index: impl Into<BoundIndex>) -> Arc<IndexEntry> {
-        let entry = Arc::new(IndexEntry::new(index));
+        self.add_with_id(IndexId::internal(), index)
+    }
+
+    pub fn add_with_id(&self, id: IndexId, index: impl Into<BoundIndex>) -> Arc<IndexEntry> {
+        let entry = Arc::new(IndexEntry::new(id, index));
         self.write().push(IndexSlot::Bound(Arc::clone(&entry)));
         entry
     }
@@ -195,11 +228,11 @@ impl TableIndexList {
 
     /// Takes ownership without resetting buffers, to stage a WAL-created index
     /// until its creating transaction has committed.
-    pub fn take_for_replay(&self, name: impl AsRef<[u8]>) -> Option<IndexSlot> {
+    pub fn take_for_replay(&self, id: IndexId) -> Option<IndexSlot> {
         let mut entries = self.write();
         let position = entries
             .iter()
-            .position(|entry| entry.name().as_bytes() == name.as_ref())?;
+            .position(|entry| entry.id() == id)?;
         Some(entries.remove(position))
     }
 
@@ -214,8 +247,17 @@ impl TableIndexList {
 
     /// Removes the index named `name` and frees its memory (`RemoveIndex`).
     pub fn remove(&self, name: impl AsRef<[u8]>) -> bool {
+        self.remove_matching(|slot| slot.name().as_bytes() == name.as_ref())
+    }
+
+    /// A dropped and a newly created index can share a name until commit.
+    pub fn remove_id(&self, id: IndexId) -> bool {
+        self.remove_matching(|slot| slot.id() == id)
+    }
+
+    fn remove_matching(&self, matches: impl Fn(&IndexSlot) -> bool) -> bool {
         let mut entries = self.write();
-        let Some(pos) = entries.iter().position(|e| e.name().as_bytes() == name.as_ref()) else {
+        let Some(pos) = entries.iter().position(matches) else {
             return false;
         };
         let entry = entries.remove(pos);
@@ -252,8 +294,8 @@ impl TableIndexList {
     /// Marks the index `name` as read from storage: DuckDB keeps a stored `CREATE INDEX`
     /// unbound until a statement binds it (`UnboundIndex`); constraint indexes are bound
     /// ARTs from the start.
-    pub fn mark_stored(&self, name: impl AsRef<[u8]>) {
-        if let Some(entry) = self.find(name) {
+    pub fn mark_stored(&self, id: IndexId) {
+        if let Some(entry) = self.find_id(id) {
             entry.bind_state.store(BIND_STORED, Ordering::Release);
         }
     }
@@ -301,6 +343,14 @@ impl TableIndexList {
     /// Whether any index enforces uniqueness.
     pub fn has_unique(&self) -> bool {
         self.read().iter().any(IndexSlot::is_unique)
+    }
+
+    /// Finds the bound copy of this index, including in a transaction-local list.
+    pub fn find_id(&self, id: IndexId) -> Option<Arc<IndexEntry>> {
+        self.read().iter().find_map(|slot| match slot {
+            IndexSlot::Bound(entry) if entry.id() == id => Some(Arc::clone(entry)),
+            _ => None,
+        })
     }
 
     /// The bound index named `name` (`Find`).
@@ -386,7 +436,7 @@ impl TableIndexList {
             if art.constraint_type() == super::IndexConstraintType::None {
                 continue;
             }
-            list.add(art.delta(false)?);
+            list.add_with_id(entry.id(), art.delta(false)?);
         }
         Ok(list)
     }
@@ -440,7 +490,7 @@ impl TableIndexList {
                 .iter_mut()
                 .find(|slot| matches!(slot, IndexSlot::Unbound(other) if Arc::ptr_eq(other, &unbound)))
             {
-                *slot = IndexSlot::Bound(Arc::new(IndexEntry::new(index)));
+                *slot = IndexSlot::Bound(Arc::new(IndexEntry::new(unbound.id, index)));
             }
         }
     }
