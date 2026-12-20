@@ -53,3 +53,19 @@ SELECT list_cosine_similarity([1e308,1e308], [1e-320,1e-320]) > 0.99,
        isnan(list_cosine_similarity([0.0,0.0], [1.0,1.0]))
 ----
 true	true
+
+# GROUP BY ALL must advance this sequence exactly once per input row.
+statement ok
+CREATE SEQUENCE edges_seq
+
+query TI
+SELECT ((nextval('edges_seq') % 2) + i * 0)::VARCHAR COLLATE NOCASE AS k, count(*)
+FROM range(3) v(i) GROUP BY ALL ORDER BY k
+----
+0	1
+1	2
+
+query I
+SELECT currval('edges_seq')
+----
+3

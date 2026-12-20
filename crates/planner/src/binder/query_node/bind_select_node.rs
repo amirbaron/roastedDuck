@@ -322,6 +322,12 @@ pub fn bind_select_node(
             0,
         );
         let group = std::mem::replace(&mut result.select_list[index], group_ref);
+        // Collation plus FIRST would evaluate a volatile expression twice.
+        // Use the single materialized group value, including for volatile subqueries.
+        if group.is_volatile() {
+            result.groups.group_expressions.push(group);
+            continue;
+        }
         let context = scope.binder.context.clone();
         let original = (!group.has_subquery()).then(|| group.clone());
         let (group, collated) = push_collation_with(&context, group, &ty, CollationType::AllCollations)?;
