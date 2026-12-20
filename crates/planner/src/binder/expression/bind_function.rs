@@ -138,15 +138,28 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     {
         return bind_comparison_call(&context, comparison_type, children, location);
     }
-    let result =
-        FunctionBinder::new(&context).bind_scalar_function(functions, children, function.is_operator)?;
+    let resolve_names = !function.is_legacy_function_call
+        && function
+            .arguments
+            .iter()
+            .any(roastedduck_ast::FunctionArgument::has_name)
+        && functions
+            .functions
+            .iter()
+            .any(|overload| !overload.parameter_names.is_empty());
+    let resolver = FunctionBinder::new(&context);
+    let result = if resolve_names {
+        resolver.bind_named_scalar(functions, &function.arguments, children, function.is_operator)?
+    } else {
+        resolver.bind_scalar_function(functions, children, function.is_operator)?
+    };
     let mut bound = result.map_err(|error| {
         error
             .error
             .with_source_range(location, expr.query_location_length)
     })?;
     if let crate::expression::ExpressionKind::Function(bound_function) = &mut bound.kind {
-        if !bound_function.function.named_varargs {
+        if !resolve_names && !bound_function.function.named_varargs {
             bound_function.named_arguments = function
                 .arguments
                 .iter()

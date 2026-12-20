@@ -62,6 +62,8 @@ impl CteRows {
 /// table for the current iteration.
 #[derive(Debug, Default)]
 pub struct CteData {
+    /// A definition or reader containing recursion needs a completed table.
+    allow_exchange: bool,
     lookup: Option<Arc<RecurringLookup>>,
     /// Recursive working tables have no materialized definition.
     order: Option<OrderPreservationType>,
@@ -91,8 +93,9 @@ impl CteData {
         }
     }
 
-    pub(crate) fn materialized(order: OrderPreservationType, batches: bool) -> Self {
+    pub(crate) fn materialized(order: OrderPreservationType, batches: bool, allow_exchange: bool) -> Self {
         Self {
+            allow_exchange,
             order: Some(order),
             batches,
             ..Self::default()
@@ -183,6 +186,9 @@ impl PhysicalOperator for PhysicalCte {
     }
     fn is_cte(&self) -> bool {
         true
+    }
+    fn cte_allows_exchange(&self) -> bool {
+        self.data.allow_exchange && !self.body_has_side_effects
     }
     fn cte_body_has_side_effects(&self) -> bool {
         self.body_has_side_effects
@@ -1225,7 +1231,8 @@ impl Source for PhysicalRecursiveCte {
         (): &mut (),
     ) -> Result<SourceResult> {
         let mut guard = state.iteration.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
+        let mut anchor = guard.is_none();
+        if anchor {
             let (groups, aggregates) = match &self.key_columns {
                 Some(plan) => (vec![LogicalType::UBIGINT], plan.aggregates.as_slice()),
                 None => (self.types.clone(), &[][..]),
@@ -1306,7 +1313,9 @@ impl Source for PhysicalRecursiveCte {
                 state.progress.store(1.0_f64.to_bits(), Ordering::Relaxed);
                 return Ok(SourceResult::Finished);
             }
-            if iteration.chunks.is_empty() {
+            // Even an empty anchor can seed a recursive aggregate such as
+            // count(*). Only an empty result of the recursive term ends it.
+            if !anchor && iteration.chunks.is_empty() {
                 iteration.finished = true;
                 if let Some(plan) = &self.key_columns {
                     let start = iteration.execution.timer();
@@ -1337,6 +1346,7 @@ impl Source for PhysicalRecursiveCte {
                     recurring.set(iteration.keyed.chunks(&self.types)?);
                 }
             }
+            anchor = false;
             iteration.execution.begin(&iteration.chunks);
             self.working_table.set(std::mem::take(&mut iteration.chunks));
             let mut run = || Self::run(&self.parts[1], ctx, Some(&mut iteration.execution));

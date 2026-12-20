@@ -694,7 +694,7 @@ impl StatisticsPropagator<'_> {
                 stats = binding_info.stats.as_ref().or(stats);
                 if binding_info.compression == Compression::Cast {
                     expression =
-                        add_cast_to_type(self.optimizer.context(), expression, &binding_info.ty, false)?;
+                        materialization_cast(self.optimizer.context(), expression, &binding_info.ty)?;
                 } else if binding_info.compression == Compression::Function {
                     let input_stats = stats.ok_or_else(|| {
                         Error::internal("compressed materialization: decompression without statistics")
@@ -864,7 +864,7 @@ impl StatisticsPropagator<'_> {
             // There are no non-NULL bounds to propagate. A cast preserves
             // validity and can use the preferred signedness directly.
             return Ok(Some(CompressExpression {
-                expression: add_cast_to_type(self.optimizer.context(), input, candidates[0], false)?,
+                expression: materialization_cast(self.optimizer.context(), input, candidates[0])?,
                 stats: Some(empty_stats_like(candidates[0], stats)),
             }));
         }
@@ -878,7 +878,7 @@ impl StatisticsPropagator<'_> {
             if stats.numeric_min() == restored.numeric_min() && stats.numeric_max() == restored.numeric_max()
             {
                 return Ok(Some(CompressExpression {
-                    expression: add_cast_to_type(self.optimizer.context(), input, target, false)?,
+                    expression: materialization_cast(self.optimizer.context(), input, target)?,
                     stats: Some(narrow),
                 }));
             }
@@ -1003,4 +1003,23 @@ impl StatisticsPropagator<'_> {
             ))
         }
     }
+}
+
+/// Mark only the cast created here, never an existing user expression.
+fn materialization_cast(
+    context: &roastedduck_planner::context::ClientContext,
+    input: Expression,
+    ty: &LogicalType,
+) -> Result<Expression> {
+    if input.return_type == *ty {
+        return Ok(input);
+    }
+    let mut result = add_cast_to_type(context, input, ty, false)?;
+    if let ExpressionKind::Cast(cast) = &mut result.kind {
+        cast.bound_cast = roastedduck_function::cast::CastFunctionSet::new()
+            .get_cast_function(&cast.child.return_type, ty)?;
+        cast.materialization = true;
+        cast.default_cast = true;
+    }
+    Ok(result)
 }

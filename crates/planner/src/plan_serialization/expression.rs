@@ -192,6 +192,8 @@ impl PlanReader<'_> {
             ty,
             target,
             ExpressionKind::Cast(Box::new(BoundCastExpression {
+                materialization: false,
+                default_cast: default,
                 child,
                 try_cast,
                 bound_cast,
@@ -203,18 +205,22 @@ impl PlanReader<'_> {
         let target = d.read_property(200, "return_type")?;
         let children = self.expressions(d, 201, "children")?;
         let call = FunctionHeader::read(d)?;
-        if !call.has_data || !call.names.is_empty() || call.name.path.len() != 1 {
+        let materialization = call.name.name() == "__internal_compressed_materialization_cast"
+            && call.name.catalog() == "system"
+            && call.name.schema_key() == roastedduck_ast::SchemaKey::main();
+        if !call.has_data || !call.names.is_empty() || (call.name.path.len() != 1 && !materialization) {
             return self.catalog_function(d, call, children, target);
         }
         let op = call.name.name().as_bytes();
-        if !matches!(op, b"__cast" | b"__between")
+        if !materialization
+            && !matches!(op, b"__cast" | b"__between")
             && op != roastedduck_ast::expression_type_to_operator(ty).as_bytes()
         {
             return self.catalog_function(d, call, children, target);
         }
         let name = call.name;
         let expr = match name.name().as_bytes() {
-            b"__cast" => {
+            b"__cast" | b"__internal_compressed_materialization_cast" => {
                 let [child] = children
                     .try_into()
                     .map_err(|_| Error::serialization("Expected one cast argument"))?;
@@ -224,7 +230,18 @@ impl PlanReader<'_> {
                         d.read_property_with_default(101, "is_default_cast")?,
                     ))
                 })?;
-                self.cast(ty, child, target, try_cast, default)?
+                let mut cast = self.cast(ty, child, target, try_cast, default)?;
+                if materialization && let ExpressionKind::Cast(data) = &mut cast.kind {
+                    if !default
+                        || try_cast
+                        || !data.child.return_type.is_integral()
+                        || !cast.return_type.is_integral()
+                    {
+                        return Err(Error::serialization("Invalid compressed materialization cast"));
+                    }
+                    data.materialization = true;
+                }
+                cast
             }
             b"__between" => {
                 let [input, lower, upper] = children

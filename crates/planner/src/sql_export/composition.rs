@@ -13,19 +13,16 @@ use super::{BindingContext, ExportContext, ExportedChild, ExpressionExporter, fi
 use crate::{ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator};
 
 /// Compression and decompression are implementation details of materialization.
-fn semantic(mut expr: &Expression) -> &Expression {
-    while let ExpressionKind::Function(call) = &expr.kind
-        && (call.function.name.as_bytes().starts_with(b"__internal_compress_")
-            || call
-                .function
-                .name
-                .as_bytes()
-                .starts_with(b"__internal_decompress_"))
-        && let Some(input) = call.children.first()
-    {
-        expr = input;
+pub(super) fn semantic(mut expr: &Expression) -> &Expression {
+    loop {
+        expr = match &expr.kind {
+            ExpressionKind::Cast(cast) if cast.materialization => &cast.child,
+            ExpressionKind::Function(call) if (call.function.name.as_bytes().starts_with(b"__internal_compress_")
+                || call.function.name.as_bytes().starts_with(b"__internal_decompress_"))
+                && !call.children.is_empty() => &call.children[0],
+            _ => return expr,
+        };
     }
-    expr
 }
 
 fn barrier(expr: &Expression) -> bool {

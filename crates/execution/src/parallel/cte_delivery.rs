@@ -279,7 +279,7 @@ pub(super) fn select_cte_consumers(
         else {
             continue;
         };
-        if !sink.is_cte() || sink.cte_body_has_side_effects() {
+        if !sink.cte_allows_exchange() {
             continue;
         }
         let producers = &definitions[&operator_key(sink)];
@@ -346,8 +346,7 @@ pub(super) fn select_cte_consumers(
             let upstream = parent.source.source_dependencies();
             parent.dependencies.iter().copied().find(|&dep| {
                 let definition = &pipelines[dep].sink;
-                definition.is_cte()
-                    && !definition.cte_body_has_side_effects()
+                definition.cte_allows_exchange()
                     && upstream.iter().any(|op| Arc::ptr_eq(op, definition))
             })
         } else {

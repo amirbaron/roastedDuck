@@ -171,6 +171,10 @@ pub struct BoundCaseExpression {
 /// A cast to the expression's return type (DuckDB's `BoundCastExpression`).
 #[derive(Clone, Debug)]
 pub struct BoundCastExpression {
+    /// A value-preserving change of physical width inserted by compressed
+    /// materialization. SQL export must preserve user casts on either side.
+    pub materialization: bool,
+    pub default_cast: bool,
     pub child: Expression,
     pub try_cast: bool,
     pub bound_cast: BoundCastInfo,

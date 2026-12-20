@@ -74,6 +74,8 @@ pub fn add_cast_to_type(
         ExpressionType::OperatorCast,
         target.clone(),
         ExpressionKind::Cast(Box::new(BoundCastExpression {
+            materialization: false,
+            default_cast: false,
             child: expression,
             try_cast,
             bound_cast,
@@ -682,12 +684,76 @@ impl<'a> FunctionBinder<'a> {
             Ok(index) => index,
             Err(error) => return Ok(Err(error.into())),
         };
-        let function = functions.functions[index].clone();
-        if function.named_varargs && children.iter().any(|child| child.alias.is_empty()) {
+        if functions.functions[index].named_varargs && children.iter().any(|child| child.alias.is_empty()) {
             return Ok(Err(Self::no_matching_function(
                 functions.name.as_bytes(), &functions.functions, &types,
             ).into()));
         }
+        self.bind_scalar_candidate(functions.functions[index].clone(), children, is_operator)
+    }
+
+    /// Resolve keyword positions before calculating overload costs. Names
+    /// belong to the parsed arguments, not aliases assigned during binding.
+    pub(crate) fn bind_named_scalar(
+        &self,
+        functions: &ScalarFunctionSet,
+        arguments: &[roastedduck_ast::FunctionArgument],
+        children: Vec<Expression>,
+        is_operator: bool,
+    ) -> Result<std::result::Result<Expression, BindError>> {
+        let types = Self::argument_types(&children);
+        let layout = |function: &ScalarFunction| -> Option<Vec<usize>> {
+            if function.parameter_names.len() != arguments.len() {
+                return None;
+            }
+            let mut order = vec![usize::MAX; arguments.len()];
+            let mut named = false;
+            for (i, arg) in arguments.iter().enumerate() {
+                let slot = if arg.name.is_empty() {
+                    if named {
+                        return None;
+                    }
+                    i
+                } else {
+                    named = true;
+                    function
+                        .parameter_names
+                        .iter()
+                        .position(|name| name.as_bytes().eq_ignore_ascii_case(arg.name.as_bytes()))?
+                };
+                if order[slot] != usize::MAX {
+                    return None;
+                }
+                order[slot] = i;
+            }
+            Some(order)
+        };
+        let choice = Self::select_overload(
+            functions.name.as_bytes(),
+            &functions.functions,
+            &types,
+            |candidate| {
+                let ordered: Vec<_> = layout(candidate)?.into_iter().map(|i| types[i].clone()).collect();
+                self.function_cost(candidate, &ordered)
+            },
+        )?;
+        let index = match choice {
+            Ok(index) => index,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        let function = functions.functions[index].clone();
+        let order = layout(&function).ok_or_else(|| Error::internal("Missing keyword layout"))?;
+        let mut children: Vec<_> = children.into_iter().map(Some).collect();
+        let ordered = order.into_iter().map(|i| children[i].take().ok_or_else(|| Error::internal("Duplicate scalar argument"))).collect::<Result<_>>()?;
+        self.bind_scalar_candidate(function, ordered, is_operator)
+    }
+
+    fn bind_scalar_candidate(
+        &self,
+        function: ScalarFunction,
+        children: Vec<Expression>,
+        is_operator: bool,
+    ) -> Result<std::result::Result<Expression, BindError>> {
         if function.null_handling == NullHandling::Default {
             // DuckDB's `NullReturnType`: the return type if it is complete (`IsComplete`: a
             // DECIMAL without width and scale, a template or ANY is not), else SQLNULL.
@@ -862,6 +928,31 @@ impl<'a> FunctionBinder<'a> {
                     lambda: self.lambda.as_ref(),
                 },
             )?;
+            if let Some(unary) = function
+                .rewrite_expression
+                .as_deref()
+                .and_then(|rewrite| rewrite.downcast_ref::<roastedduck_function::UnarySpecialization>())
+            {
+                if unary.argument >= children.len() || children.len() < 2 {
+                    return Err(Error::internal("Invalid unary specialization"));
+                }
+                let lookup = self
+                    .context
+                    .get_entry(
+                        "system",
+                        &roastedduck_ast::SchemaKey::main(),
+                        roastedduck_catalog::CatalogType::ScalarFunction,
+                        unary.name,
+                        false,
+                    )?
+                    .ok_or_else(|| Error::internal("Missing unary specialization"))?;
+                let roastedduck_catalog::EntryKind::ScalarFunction(set) = &lookup.entry.kind else {
+                    return Err(Error::binder(format!("{} is not a scalar function", unary.name)));
+                };
+                return self
+                    .bind_scalar_function(set, vec![children.remove(unary.argument)], false)?
+                    .map_err(|error| error.error);
+            }
             for (index, target) in std::mem::take(&mut function.argument_casts) {
                 let child = children.remove(index);
                 children.insert(index, add_cast_to_type(self.context, child, &target, false)?);

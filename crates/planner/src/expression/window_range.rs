@@ -37,7 +37,7 @@ impl RangeCast {
                 source: cast.child.return_type.clone(),
                 target: expr.return_type.clone(),
                 try_cast: cast.try_cast,
-                default_cast: false,
+                default_cast: cast.default_cast,
             },
             &cast.child,
         ))

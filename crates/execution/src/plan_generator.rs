@@ -1391,6 +1391,11 @@ impl PlanGenerator {
                 let estimate = definition.estimate_cardinality();
                 definition.estimated_cardinality = Some(estimate);
                 let body_has_side_effects = definition.has_side_effects();
+                // A downstream LIMIT can cancel a streaming producer. Recursive
+                // CTEs that were not inlined must finish before the first read.
+                let allow_exchange = self.external.is_empty()
+                    && !definition.contains_operator(LogicalOperatorType::LogicalRecursiveCte)
+                    && !query.contains_operator(LogicalOperatorType::LogicalRecursiveCte);
                 let definition = self.plan(definition)?;
                 // Plan the definition first. The consumers use its ordering
                 // and batch capabilities when choosing LIMIT and insert sinks.
@@ -1404,7 +1409,7 @@ impl PlanGenerator {
                     crate::operator::OrderPreservationType::NoOrder
                 };
                 let batches = ordered && order_preservation::use_batch_index(definition.as_ref(), threads);
-                let data = Arc::new(CteData::materialized(order, batches));
+                let data = Arc::new(CteData::materialized(order, batches, allow_exchange));
                 self.materialized
                     .insert(table_index, (Arc::clone(&data), self.external.len()));
                 let query = self.plan(query)?;

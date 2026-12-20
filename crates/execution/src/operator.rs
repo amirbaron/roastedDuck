@@ -239,6 +239,10 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn is_cte(&self) -> bool {
         false
     }
+    /// Whether a materialized CTE may pass chunks directly to its consumers.
+    fn cte_allows_exchange(&self) -> bool {
+        false
+    }
     /// Whether this materialised CTE's definition writes (a data-modifying CTE).
     fn cte_body_has_side_effects(&self) -> bool {
         false

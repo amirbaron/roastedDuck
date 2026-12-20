@@ -58,7 +58,7 @@ pub use scalar::{
     AggregateResolver, AliasName, BindInput, BindLambda, BoundAggregateFunction, CollationHandling,
     DecimalArithmeticBindData, ExpressionWriter, FunctionData, FunctionErrors, FunctionState, LambdaExecutor,
     InvokeBindData, LambdaInput, ListLambdaBindData, Monotonicity, NullHandling, ScalarBind, ScalarFunction,
-    ScalarFunctionSet, ScalarKernel, ScalarSerialize, Stability, StatsBindData, StructExtractBindData,
+    ScalarFunctionSet, ScalarKernel, ScalarSerialize, Stability, StatsBindData, StructExtractBindData, UnarySpecialization,
 };
 pub use table::{
     FileFilterPushdown, InOutResult, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan,

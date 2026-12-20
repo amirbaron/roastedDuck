@@ -343,6 +343,8 @@ pub struct ScalarFunction {
     pub varargs: Option<LogicalType>,
     /// A variadic named signature captures aliases as argument names.
     pub named_varargs: bool,
+    /// Declared keyword parameters of a fixed-arity overload, in call order.
+    pub parameter_names: &'static [&'static str],
     pub return_type: LogicalType,
     pub kernel: ScalarKernel,
     pub null_handling: NullHandling,
@@ -435,6 +437,7 @@ impl ScalarFunction {
             arguments,
             varargs: None,
             named_varargs: false,
+            parameter_names: &[],
             return_type,
             kernel: Arc::new(kernel),
             null_handling: NullHandling::Default,
@@ -459,6 +462,18 @@ impl ScalarFunction {
             resolves_types: false,
             derived_lambda: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_parameter_names(mut self, names: &'static [&'static str]) -> Self {
+        self.parameter_names = names;
+        self
+    }
+
+    /// Request the corresponding unary catalog function after resolving
+    /// the selector. A fresh bind keeps its signature and serialization.
+    pub fn specialize_unary(&mut self, name: &'static str, argument: usize) {
+        self.rewrite_expression = Some(Arc::new(UnarySpecialization { name, argument }));
     }
 
     /// Marks the overload as able to raise a runtime error (DuckDB's `SetFallible`).
@@ -670,4 +685,11 @@ impl FunctionData for AliasName {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// A scalar bind that replaces the call with a concrete unary overload.
+#[derive(Debug)]
+pub struct UnarySpecialization {
+    pub name: &'static str,
+    pub argument: usize,
 }

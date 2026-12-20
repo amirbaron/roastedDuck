@@ -34,7 +34,7 @@ use roastedduck_ast::{
 use roastedduck_ast::{BaseTableRef, JoinType};
 use roastedduck_common::ByteString;
 use roastedduck_storage::TableFilter;
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 pub(crate) use self::expression::{BindingContext, ExpressionExporter, ResolvedColumn};
 use self::expression::{
@@ -292,6 +292,7 @@ fn propagate_semantic_types(fields: &mut [ExportField], children: &[&ExportedChi
 
 /// `SemanticExpressionType`: the SQL type of an expression over the binding context.
 fn semantic_expression_type(expression: &Expression, context: &BindingContext) -> LogicalType {
+    let expression = composition::semantic(expression);
     if let ExpressionKind::ColumnRef(column) = &expression.kind
         && let Some(resolved) = context.resolve(column.binding)
     {
@@ -302,13 +303,6 @@ fn semantic_expression_type(expression: &Expression, context: &BindingContext) -
         if resolved.ty == expression.return_type || matches_optimizer_type {
             return resolved.ty.clone();
         }
-    }
-    if let ExpressionKind::Function(function) = &expression.kind
-        && (function.function.name.as_bytes().starts_with(b"__internal_compress_")
-            || function.function.name.as_bytes().starts_with(b"__internal_decompress_"))
-        && let Some(child) = function.children.first()
-    {
-        return semantic_expression_type(child, context);
     }
     expression.return_type.clone()
 }
@@ -731,9 +725,45 @@ impl<'a> ExportContext<'a> {
         {
             return Err(unsupported_source(&function_name, "projection_expression"));
         }
-        if !op.children.is_empty() {
-            return Err(unsupported_source(&function_name, "input_child"));
-        }
+        let mut table_argument = match op.children.as_slice() {
+            [] => None,
+            [input]
+                if get.function.in_out_function.is_some()
+                    && get
+                        .function
+                        .arguments
+                        .iter()
+                        .any(|ty| ty.id() == LogicalTypeId::Table)
+                    && !get.input_table_types.is_empty()
+                    && get.input_table_types.len() == get.input_table_names.len()
+                    && get.projected_input.is_empty() =>
+            {
+                let child = self.export_child(input)?;
+                if child.relation.fields.len() < get.input_table_types.len() {
+                    return Err(unsupported_source(&function_name, "input_columns"));
+                }
+                let mut query = empty_select();
+                for (i, name) in get.input_table_names.iter().enumerate() {
+                    query
+                        .select_list
+                        .push(child_column(&child, i, false).with_alias(name.clone()));
+                }
+                query.from_table = Box::new(create_subquery(child));
+                Some(ParsedExpression::new(
+                    ExpressionType::Subquery,
+                    ParsedExpressionKind::Subquery(roastedduck_ast::SubqueryExpression {
+                        subquery_type: roastedduck_ast::SubqueryType::Scalar,
+                        subquery: Box::new(SelectStatement {
+                            node: Box::new(select_query(query)),
+                            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
+                        }),
+                        child: None,
+                        comparison_type: ExpressionType::Invalid,
+                    }),
+                ))
+            }
+            _ => return Err(unsupported_source(&function_name, "input_child")),
+        };
         if (!get.file_filters.filters.is_empty() || get.file_filters.total_files.is_some())
             && get.file_filters.expressions.is_none()
         {
@@ -774,10 +804,24 @@ impl<'a> ExportContext<'a> {
                 return Err(unsupported_source(&function_name, "ordinality"));
             }
             let mut arguments = Vec::with_capacity(get.parameters.len() + get.named_parameters.len());
-            for parameter in &get.parameters {
-                arguments.push(FunctionArgument::from_child(
-                    export_constant(parameter.logical_type(), parameter).map_err(|_| unsupported_source(&function_name, "positional_parameter_expression"))?,
-                ));
+            for (i, parameter) in get.parameters.iter().enumerate() {
+                let expression = if get
+                    .function
+                    .arguments
+                    .get(i)
+                    .is_some_and(|ty| ty.id() == LogicalTypeId::Table)
+                {
+                    table_argument
+                        .take()
+                        .ok_or_else(|| unsupported_source(&function_name, "table_parameter"))?
+                } else {
+                    export_constant(parameter.logical_type(), parameter)
+                        .map_err(|_| unsupported_source(&function_name, "positional_parameter_expression"))?
+                };
+                arguments.push(FunctionArgument::from_child(expression));
+            }
+            if table_argument.is_some() {
+                return Err(unsupported_source(&function_name, "unused_input"));
             }
             for (name, value) in &get.named_parameters {
                 let value =

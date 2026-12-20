@@ -408,40 +408,19 @@ fn binary_timestamp_function(args: &DataChunk, state: &mut FunctionState, result
     })
 }
 
-/// The value column alone, for kernels that ignore a bound constant first argument.
-fn second_column(args: &DataChunk) -> DataChunk {
-    DataChunk::new(vec![args.column(1).clone()], args.len())
-}
-
-/// A constant part uses the typed unary kernel. A dynamic part keeps the
-/// DOUBLE result so epoch and Julian day fractions are never truncated.
+/// Bind the registered unary implementation so the timezone adapter,
+/// stability and argument count survive a serialized round trip.
 fn bind_binary_date_part(
     function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let part_value = input.constants.first().cloned().flatten();
-    let is_parameter = input.argument_types[0].id() == LogicalTypeId::Unknown;
-    if let Some(part_value) = part_value.filter(|value| !value.is_null() && !is_parameter) {
-        let part_name = part_value.to_varchar()?;
-        let part = Part::parse(&part_name)?;
-        let (adapter, kernel): (Adapter, ScalarKernel) = if part.is_bigint() {
-            function.return_type = LogicalType::BIGINT;
-            (Adapter::Bigint(part_code_bigint_factory(part)?), unary_bigint)
-        } else {
-            (Adapter::Double(part_code_double_factory(part)?), unary_double)
-        };
-        let nanos = input.argument_types[1].id() == LogicalTypeId::TimestampTzNs;
-        function.kernel = Arc::new(move |args, state, result| {
-            let mut args = second_column(args);
-            if nanos {
-                args = icu_datefunc::trunc_ns_args(&args, &[0])?;
-            }
-            kernel(&args, state, result)
-        });
-        return Ok(Some(Arc::new(BindAdapterData {
-            data: part_calendar(input, &[part]),
-            adapter: Some(adapter),
-        })));
+    if let Some(Some(value)) = input.constants.first()
+        && !value.is_null()
+        && input.argument_types[0].id() != LogicalTypeId::Unknown
+    {
+        let part = Part::parse(&value.to_varchar()?)?;
+        function.specialize_unary(part.unary_name(), 1);
+        return Ok(None);
     }
     Ok(Some(Arc::new(BindAdapterData {
         data: BindData::from_client(input.client),
@@ -686,6 +665,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::DOUBLE,
             binary_timestamp_function,
         )
+        .with_parameter_names(&["part", "ts"])
         .with_bind(bind_binary_date_part),
     );
     set.add(
@@ -695,6 +675,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::struct_type(Vec::new()),
             struct_function,
         )
+        .with_parameter_names(&["part_list", "ts"])
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );
@@ -705,6 +686,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::DOUBLE,
             binary_timestamp_function_ns,
         )
+        .with_parameter_names(&["part", "ts"])
         .with_bind(bind_binary_date_part),
     );
     set.add(
@@ -717,6 +699,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::struct_type(Vec::new()),
             struct_function_ns,
         )
+        .with_parameter_names(&["part_list", "ts"])
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );

@@ -148,7 +148,11 @@ fn serialize_operator_function(expression: &Expression, serializer: &mut dyn Ser
     use roastedduck_types::LogicalType;
     let (name, children, arguments, is_operator) = match &expression.kind {
         ExpressionKind::Cast(cast) => (
-            "__cast",
+            if cast.materialization {
+                "__internal_compressed_materialization_cast"
+            } else {
+                "__cast"
+            },
             vec![&cast.child],
             vec![cast.child.return_type.clone()],
             true,
@@ -172,7 +176,7 @@ fn serialize_operator_function(expression: &Expression, serializer: &mut dyn Ser
     let data = |s: &mut dyn Serializer| match &expression.kind {
         ExpressionKind::Cast(cast) => {
             s.write_property(100, "try_cast", &cast.try_cast)?;
-            s.write_property(101, "is_default_cast", &false)
+            s.write_property(101, "is_default_cast", &cast.default_cast)
         }
         ExpressionKind::Between(between) => {
             s.write_property(100, "lower_inclusive", &between.lower_inclusive)?;
@@ -180,13 +184,14 @@ fn serialize_operator_function(expression: &Expression, serializer: &mut dyn Ser
         }
         _ => Ok(()),
     };
+    let materialization = matches!(&expression.kind, ExpressionKind::Cast(cast) if cast.materialization);
     crate::function_serialization::FunctionProperties {
         name: name.into(),
         arguments: &arguments,
         named_arguments: &[],
         original_arguments: &[],
-        catalog_name: &[],
-        schema_name: &[],
+        catalog_name: if materialization { b"system" } else { &[] },
+        schema_name: if materialization { b"main" } else { &[] },
     }
     .serialize(serializer, Some(&data))?;
     serializer.write_property(202, "is_operator", &is_operator)

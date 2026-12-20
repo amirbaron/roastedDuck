@@ -102,7 +102,11 @@ impl Expression {
                     && l.else_expr.equals(&r.else_expr)
             }
             (ExpressionKind::Cast(l), ExpressionKind::Cast(r)) => {
-                self.return_type == other.return_type && l.try_cast == r.try_cast && l.child.equals(&r.child)
+                self.return_type == other.return_type
+                    && l.try_cast == r.try_cast
+                    && l.materialization == r.materialization
+                    && l.default_cast == r.default_cast
+                    && l.child.equals(&r.child)
             }
             (ExpressionKind::ColumnRef(l), ExpressionKind::ColumnRef(r)) => l == r,
             (ExpressionKind::Comparison(l), ExpressionKind::Comparison(r)) => {

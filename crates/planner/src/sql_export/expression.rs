@@ -295,6 +295,7 @@ impl<'a> ExpressionExporter<'a> {
                 Ok(found.clone())
             }
             ExpressionKind::Function(function) => self.export_scalar_function(expression, function),
+            ExpressionKind::Cast(cast) if cast.materialization && self.context.discard_optimizer_metadata => self.export(&cast.child),
             ExpressionKind::Cast(cast) => self.export_cast(expression, &cast.child, cast.try_cast),
             ExpressionKind::Comparison(comparison) => {
                 let left_type = &comparison.left.return_type;
