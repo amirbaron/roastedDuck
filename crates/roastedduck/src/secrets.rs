@@ -346,7 +346,7 @@ fn create_huggingface_secret(input: &CreateSecretInput) -> Result<KeyValueSecret
             .default_cast_as(&LogicalType::VARCHAR)
             .map_err(|error| {
                 Error::binder(format!(
-                    "Failed to cast option 'token' to type 'VARCHAR': '{}'",
+                    "Failed to cast option \"token\" to type 'VARCHAR': '{}'",
                     error.raw_message()
                 ))
             })?
@@ -631,7 +631,7 @@ fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             let message = error.raw_message();
             let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
             Error::binder(format!(
-                "Failed to cast option '{lower}' to type '{ty}': '{message}'"
+                "Failed to cast option \"{lower}\" to type '{ty}': '{message}'"
             ))
         })?;
         refresh_fields.push((native, cast.clone()));
@@ -779,49 +779,151 @@ impl roastedduck_httpfs::ResolveHttpSecret for HttpSecretLookup {
     }
 }
 
+/// DuckDB 2.0.1's LocalFileSecretStorage escapes bytes, not characters.
+/// Escaping '%' itself keeps literal escape sequences distinct.
+const SECRET_ESCAPES: &[(u8, &[u8; 3])] = &[
+    (b'%', b"%25"),
+    (b'/', b"%2F"),
+    (b'\\', b"%5C"),
+    (b':', b"%3A"),
+    (0, b"%00"),
+    (b'.', b"%2E"),
+];
+
+fn secret_file_stem(name: &[u8]) -> ByteString {
+    let mut result = ByteString::new();
+    for (index, &byte) in name.iter().enumerate() {
+        if (byte != b'.' || index == 0)
+            && let Some((_, escape)) = SECRET_ESCAPES.iter().find(|(c, _)| *c == byte)
+        {
+            result.push_bytes(escape);
+        } else {
+            result.push(byte);
+        }
+    }
+    result
+}
+
+fn secret_name_from_stem(mut stem: &[u8]) -> ByteString {
+    let mut name = ByteString::new();
+    while let Some(&byte) = stem.first() {
+        if byte == b'%'
+            && let Some((c, _)) = SECRET_ESCAPES
+                .iter()
+                .find(|(_, escape)| stem.starts_with(*escape))
+        {
+            name.push(*c);
+            stem = &stem[3..];
+        } else {
+            name.push(byte);
+            stem = &stem[1..];
+        }
+    }
+    name
+}
+
+/// An older file can have a literal '%' sequence in its name. Both wire
+/// formats start with the same three fields. Leave the data lazy.
+fn stored_secret_name(path: &std::path::Path) -> Option<ByteString> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    // Only a prefix is needed to disambiguate a filesystem component.
+    std::fs::File::open(path)
+        .ok()?
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut reader = BinaryDeserializer::new(&bytes);
+    reader.begin().ok()?;
+    let fields = &mut reader as &mut dyn Deserializer;
+    let _: ByteString = fields.read_property(100, "type").ok()?;
+    let _: ByteString = fields.read_property(101, "provider").ok()?;
+    fields.read_property(102, "name").ok()
+}
+
+#[derive(Debug)]
+struct SecretFile {
+    path: ByteString,
+    loaded: Option<KeyValueSecret>,
+}
+
 /// The `local_file` storage: one file per secret, read when first needed
 /// (`LocalFileSecretStorage` with its `DefaultSecretGenerator`).
 #[derive(Debug)]
 struct LocalFileStorage {
     path: String,
-    /// Secrets by lower-cased name; `None` until the file was read.
-    secrets: BTreeMap<ByteString, Option<KeyValueSecret>>,
+    /// The actual on-disk spelling survives case changes and replacement.
+    files: BTreeMap<ByteString, SecretFile>,
     catalog: Arc<SecretCatalog>,
 }
 
 impl LocalFileStorage {
     fn new(path: &str) -> Self {
-        let mut secrets = BTreeMap::new();
-        if let Ok(files) = std::fs::read_dir(path) {
-            for file in files.flatten() {
+        let mut files = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for file in entries.flatten() {
                 let file_name = file.file_name();
                 let file_name = ByteString::from(file_name.as_encoded_bytes());
-                if let Some(name) = file_name.strip_suffix(SECRET_FILE_EXTENSION.as_bytes()) {
-                    secrets.insert(ByteString::from(name.to_ascii_lowercase()), None);
+                let Some(stem) = file_name.strip_suffix(SECRET_FILE_EXTENSION.as_bytes()) else {
+                    continue;
+                };
+                if !file.file_type().is_ok_and(|ty| ty.is_file()) {
+                    continue;
                 }
+                let mut name = secret_name_from_stem(stem);
+                if name.as_bytes() != stem
+                    && let Some(original) = stored_secret_name(&file.path())
+                {
+                    name = original;
+                }
+                files.insert(
+                    name.to_ascii_lowercase(),
+                    SecretFile {
+                        path: byte_format!("{path}/{file_name}"),
+                        loaded: None,
+                    },
+                );
             }
         }
         Self {
             path: path.to_owned(),
-            secrets,
+            files,
             catalog: Arc::default(),
         }
     }
 
-    fn file_path(&self, name: &[u8]) -> ByteString {
-        byte_format!("{}/{name}{SECRET_FILE_EXTENSION}", self.path)
+    fn file_path(&self, name: &[u8]) -> Result<ByteString> {
+        let key = ByteString::from(name.to_ascii_lowercase());
+        if let Some(file) = self.files.get(&key) {
+            return Ok(file.path.clone());
+        }
+        let stem = secret_file_stem(name);
+        let path = byte_format!("{}/{stem}{SECRET_FILE_EXTENSION}", self.path);
+        if let Some((other, _)) = self
+            .files
+            .iter()
+            .find(|(_, file)| file.path.eq_ignore_ascii_case(&path))
+        {
+            return Err(Error::new_bytes(
+                ErrorKind::Io,
+                byte_format!(
+                    "Failed to write the file '{path}' of the secret \"{name}\": the file belongs to the secret \"{other}\""
+                ),
+            ));
+        }
+        Ok(path)
     }
 
     /// The secret `name`, read from its file if needed.
     fn get(&mut self, name: &[u8]) -> Result<Option<KeyValueSecret>> {
         let key = ByteString::from(name.to_ascii_lowercase());
-        let Some(slot) = self.secrets.get(&key) else {
+        let Some(file) = self.files.get_mut(&key) else {
             return Ok(None);
         };
-        if let Some(secret) = slot {
+        if let Some(secret) = &file.loaded {
             return Ok(Some(secret.clone()));
         }
-        let path = self.file_path(&key);
+        let path = file.path.clone();
         // `BufferedFileReader`: one read of the whole file.
         let logger = FileSystemLogger::open(&path);
         let bytes = std::fs::read(native_path(&path)?);
@@ -865,7 +967,7 @@ impl LocalFileStorage {
                 ),
             )
         })?;
-        self.secrets.insert(key, Some(secret.clone()));
+        file.loaded = Some(secret.clone());
         Ok(Some(secret))
     }
 
@@ -883,7 +985,7 @@ impl LocalFileStorage {
     }
 
     fn all(&mut self) -> Result<Vec<KeyValueSecret>> {
-        let names: Vec<ByteString> = self.secrets.keys().cloned().collect();
+        let names: Vec<ByteString> = self.files.keys().cloned().collect();
         let mut result = Vec::with_capacity(names.len());
         for name in names {
             result.extend(self.get(&name)?);
@@ -903,7 +1005,7 @@ impl LocalFileStorage {
             )
         })?;
         let key = secret.name.to_ascii_lowercase();
-        let path = self.file_path(&key);
+        let path = self.file_path(&secret.name)?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
@@ -915,10 +1017,14 @@ impl LocalFileStorage {
                 byte_format!("Could not write file \"{path}\": {error}"),
             )
         };
-        let _ = std::fs::remove_file(native_path(&path)?);
+        let temporary = native_path(&temp_path)?;
+        let destination = native_path(&path)?;
         // `BufferedFileWriter`: one write when flushed.
         let logger = FileSystemLogger::open(&temp_path);
-        let written = write_private_file(&native_path(&temp_path)?, &bytes);
+        let written = replace_private_file(&temporary, &destination, |file| {
+            use std::io::Write as _;
+            file.write_all(&bytes)
+        });
         if let Some(logger) = &logger {
             if written.is_ok() {
                 logger.write(bytes.len() as u64, 0);
@@ -926,14 +1032,13 @@ impl LocalFileStorage {
             logger.close();
         }
         written.map_err(io_error)?;
-        std::fs::rename(native_path(&temp_path)?, native_path(&path)?).map_err(io_error)?;
+        self.files.insert(key, SecretFile { path, loaded: Some(secret.clone()) });
         Ok(())
     }
 
     fn remove(&mut self, name: &[u8]) -> Result<()> {
         let key = ByteString::from(name.to_ascii_lowercase());
-        self.secrets.remove(&key);
-        let file = self.file_path(&key);
+        let file = self.file_path(name)?;
         std::fs::remove_file(native_path(&file)?).map_err(|error| {
             Error::new_bytes(
                 ErrorKind::Io,
@@ -942,13 +1047,19 @@ impl LocalFileStorage {
                      instance. (original error: '{error}')"
                 ),
             )
-        })
+        })?;
+        self.files.remove(&key);
+        Ok(())
     }
 }
 
-/// Writes `bytes` to a new file only the owner can read (`FILE_FLAGS_PRIVATE`).
-fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// Publish only after the private file is complete and synced. An open
+/// failure must not clean up a temporary file created by someone else.
+fn replace_private_file(
+    temporary: &std::path::Path,
+    destination: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -956,9 +1067,14 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    let mut file = options.open(temporary)?;
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(temporary, destination));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
 }
 
 /// The secret manager's settings (DuckDB's `SecretManagerConfig`).
@@ -1426,7 +1542,7 @@ impl SecretManager {
                 let message = error.raw_message();
                 let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
                 Error::binder(format!(
-                    "Failed to cast option '{lower}' to type '{ty}': '{message}'"
+                    "Failed to cast option \"{lower}\" to type '{ty}': '{message}'"
                 ))
             })?;
             options.insert(lower.to_owned(), cast);
@@ -1910,6 +2026,52 @@ mod tests {
             .collect(),
             redact_keys: ["bearer_token".to_owned()].into_iter().collect(),
         }
+    }
+
+    #[test]
+    fn filenames_round_trip_arbitrary_bytes_without_separators() {
+        let bytes: Vec<_> = (0_u8..=255).collect();
+        let stem = secret_file_stem(&bytes);
+        assert!(!stem.iter().any(|c| matches!(c, b'/' | b'\\' | 0 | b':')));
+        assert_eq!(secret_name_from_stem(&stem).as_bytes(), bytes);
+        assert_eq!(secret_file_stem(b"..\\a/b.c:%2F"), "%2E.%5Ca%2Fb.c%3A%252F");
+    }
+
+    #[test]
+    fn legacy_filename_collision_and_failed_replacement_preserve_previous_file() {
+        use std::io::Write as _;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("secret-files-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("lit%2Fname.duckdb_secret");
+        let temp = directory.join("staging");
+        let mut legacy = secret(&[]);
+        legacy.name = "lit%2Fname".into();
+        let bytes = BinarySerializer::serialize(&legacy, SerializationOptions::default()).unwrap();
+        replace_private_file(&temp, &path, |file| file.write_all(&bytes)).unwrap();
+
+        let mut storage = LocalFileStorage::new(directory.to_str().unwrap());
+        let mut collision = secret(&[]);
+        collision.name = "lit/name".into();
+        assert_eq!(storage.write(&collision).unwrap_err().kind(), ErrorKind::Io);
+        assert!(storage.get(b"lit/name").unwrap().is_none());
+        assert_eq!(storage.get(b"LIT%2FNAME").unwrap().unwrap().name, legacy.name);
+        let failed = replace_private_file(&temp, &path, |file| {
+            file.write_all(b"incomplete")?;
+            Err(std::io::Error::other("injected write error"))
+        });
+        assert!(failed.is_err());
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        legacy.scope = vec!["https://example.invalid".to_owned()];
+        storage.write(&legacy).unwrap();
+        let mut reopened = LocalFileStorage::new(directory.to_str().unwrap());
+        assert_eq!(reopened.get(b"lit%2Fname").unwrap().unwrap().scope, legacy.scope);
+        reopened.remove(b"LIT%2FNAME").unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
