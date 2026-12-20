@@ -1235,8 +1235,7 @@ impl DatabaseManager {
         path: &[u8],
         options: &AttachOptions,
         on_conflict: OnCreateConflict,
-        buffer_manager: &roastedduck_buffer::BufferManager,
-        instance_validity: &Arc<ValidChecker>,
+        database: &crate::Database,
     ) -> Result<Option<Arc<AttachedDatabase>>> {
         loop {
             match self.attach_once(
@@ -1244,8 +1243,7 @@ impl DatabaseManager {
                 path,
                 options,
                 on_conflict,
-                buffer_manager,
-                instance_validity,
+                database,
             )? {
                 AttachStep::Done(database) => return Ok(database),
                 AttachStep::Loading(existing) => existing.wait_loaded(),
@@ -1259,8 +1257,7 @@ impl DatabaseManager {
         path: &[u8],
         options: &AttachOptions,
         on_conflict: OnCreateConflict,
-        buffer_manager: &roastedduck_buffer::BufferManager,
-        instance_validity: &Arc<ValidChecker>,
+        database: &crate::Database,
     ) -> Result<AttachStep> {
         // `storage.waiting_to_attach_latency`: the time a file attach waits until no other
         // attach or detach is under way (DuckDB's ATTACH-delay step around
@@ -1413,6 +1410,7 @@ impl DatabaseManager {
             name.clone(),
             Arc::clone(&self.oid_allocator),
         )?);
+        let buffer_manager = &database.instance().env.buffer_manager;
         let storage = if path.is_empty() {
             let storage = Arc::new(InMemoryStorageManager::new(
                 buffer_manager.clone(),
@@ -1425,6 +1423,16 @@ impl DatabaseManager {
                 return Err(Error::invalid_input(
                     "COMPRESS can only be set for in-memory databases",
                 ));
+            }
+            // Resolve provider availability only once a file really needs
+            // opening, after all no-op and conflicting ATTACH checks.
+            if options.encryption_key.is_some() {
+                database.check_encrypted_attach(options.read_only())?;
+                if options.file_io.mode == roastedduck_storage::database_io::FileIoMode::Mmap {
+                    self.log_manager.warn_global(byte_format!(
+                        "MMAP IO_MODE is incompatible with encryption; falling back to BUFFERED_IO for \"{path}\""
+                    ))?;
+                }
             }
             let storage = open_storage(&path, options, buffer_manager.clone(), &catalog)?;
             catalog.set_io(Arc::clone(storage.io()))?;
@@ -1477,7 +1485,7 @@ impl DatabaseManager {
             read_only: options.read_only(),
             is_initial: std::sync::atomic::AtomicBool::new(false),
             validity: ValidChecker::default(),
-            instance_validity: Arc::clone(instance_validity),
+            instance_validity: Arc::clone(&database.instance().validity),
             closing: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
             close_lock: Arc::default(),

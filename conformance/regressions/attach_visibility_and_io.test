@@ -1,0 +1,116 @@
+# name: conformance/regressions/attach_visibility_and_io.test
+# description: Hidden catalog visibility, search path components and encrypted mapping warnings
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH ':memory:' AS private_db (HIDDEN)
+
+statement ok
+CREATE TABLE private_db.not_listed(i INTEGER)
+
+query I
+SELECT count(*) FROM pragma_database_size() WHERE database_name = 'private_db'
+----
+0
+
+statement error
+FROM not_listed
+----
+<!REGEX>:.*private_db.*
+
+query I
+SELECT count(*) FROM private_db.not_listed
+----
+0
+
+statement ok
+SET search_path = ''
+
+statement error
+SET schema = ''
+----
+Unexpected dot - empty CatalogSearchEntry
+
+statement error
+SET search_path = 'main,,main'
+----
+Unexpected dot - empty CatalogSearchEntry
+
+statement error
+SET search_path = 'private_db..main'
+----
+Unexpected dot - empty CatalogSearchEntry
+
+statement ok
+CREATE SCHEMA "with.,comma"
+
+statement ok
+SET search_path = '"with.,comma",'
+
+query I
+SELECT current_schema()
+----
+with.,comma
+
+statement ok
+RESET search_path
+
+statement ok
+SET autoload_known_extensions = false
+
+statement ok
+SET autoinstall_known_extensions = false
+
+statement ok
+COPY (SELECT content FROM read_blob('data/attach_test/encrypted_gcm_key=abcde.db'))
+TO '{TEST_DIR}/encrypted_attach.db' (FORMAT BLOB)
+
+statement ok
+SET enable_logging = true
+
+statement ok
+ATTACH '{TEST_DIR}/encrypted_attach.db' AS enc (ENCRYPTION_KEY 'abcde', READ_ONLY, IO_MODE 'MMAP')
+
+query I
+SELECT sum(value) FROM enc.test
+----
+10
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level='WARNING' AND contains(message, 'MMAP IO_MODE is incompatible with encryption')
+----
+1
+
+statement ok
+ATTACH IF NOT EXISTS '{TEST_DIR}/encrypted_attach.db' AS enc (ENCRYPTION_KEY 'abcde', READ_ONLY, IO_MODE 'MMAP')
+
+query I
+SELECT count(*) FROM duckdb_logs WHERE log_level='WARNING' AND contains(message, 'MMAP IO_MODE is incompatible with encryption')
+----
+1
+
+statement ok
+DETACH enc
+
+statement ok
+SET warnings_as_errors = true
+
+statement error
+ATTACH '{TEST_DIR}/encrypted_attach.db' AS enc (ENCRYPTION_KEY 'abcde', READ_ONLY, IO_MODE 'MMAP')
+----
+MMAP IO_MODE is incompatible with encryption
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name='enc'
+----
+0
+
+statement ok
+ATTACH '{TEST_DIR}/encrypted_attach.db' AS enc (ENCRYPTION_KEY 'abcde', READ_ONLY)
+
+query I
+SELECT sum(value) FROM enc.test
+----
+10

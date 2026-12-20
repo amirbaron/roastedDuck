@@ -1071,6 +1071,15 @@ impl LogManager {
         }
     }
 
+    /// Unlike background logging, a statement warning can be promoted
+    /// to an error by `warnings_as_errors`.
+    pub(crate) fn warn_global(&self, message: impl AsRef<[u8]>) -> Result<()> {
+        if self.global_should_log("", LogLevel::Warning) {
+            self.write_entry(self.global_context(), "", LogLevel::Warning, message.as_ref())?;
+        }
+        Ok(())
+    }
+
     /// `LogManager::Flush`.
     pub(crate) fn flush(&self) -> Result<()> {
         self.lock().storage.flush_all()

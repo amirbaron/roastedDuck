@@ -2567,8 +2567,7 @@ impl Database {
             path,
             options,
             on_conflict,
-            &self.instance.env.buffer_manager,
-            &self.instance.validity,
+            self,
         )?
         else {
             return Ok(None);
@@ -2655,8 +2654,7 @@ impl Database {
             b"",
             options,
             on_conflict,
-            &self.instance.env.buffer_manager,
-            &self.instance.validity,
+            self,
         )?
         else {
             return Ok(None);
@@ -2927,6 +2925,75 @@ impl Database {
             .ok_or_else(|| Error::internal(format!("Missing extension option {name}")))?;
         let value = value.default_cast_as(&option.input_type)?;
         self.instance.set_extension_global(&option, Some(value));
+        Ok(())
+    }
+
+    /// Resolve the effective database-wide flag even while the initial
+    /// database is being opened, when there is no connection yet.
+    fn global_flag(&self, name: &str, default: bool) -> Result<bool> {
+        let globals = self
+            .instance
+            .global_settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let value = match globals.values.iter().find(|(option, _)| *option == name) {
+            Some((_, value)) => value.as_ref(), // RESET overrides the startup option.
+            None => self
+                .instance
+                .config
+                .options
+                .iter()
+                .rev()
+                .find(|(key, _)| crate::settings::canonical_option(key) == Some(name))
+                .map(|(_, value)| value),
+        };
+        match value {
+            Some(value) => Ok(value
+                .default_cast_as(&LogicalType::BOOLEAN)?
+                .as_bool()
+                .unwrap_or(default)),
+            None => Ok(default),
+        }
+    }
+
+    /// HTTPFS is bundled, so this can load an available provider without
+    /// installing anything, including for a read-only database.
+    fn try_load_httpfs(&self) -> Result<bool> {
+        Ok(self.httpfs_loaded()
+            || (self.global_flag("autoload_known_extensions", true)?
+                && self.register_http_file_system().is_ok()))
+    }
+
+    /// Mirror DuckDB's provider availability rules. Both compatibility
+    /// modes keep the existing Rust encryption implementation.
+    pub(crate) fn check_encrypted_attach(&self, read_only: bool) -> Result<()> {
+        if self.global_flag("debug_force_mbedtls_unsafe", false)? || self.try_load_httpfs()? || read_only {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::InvalidConfiguration,
+            " DuckDB currently has a read-only crypto module loaded. Please ensure httpfs is loaded using `LOAD httpfs`, \
+             or for DuckDB database files consider READONLY mode.",
+        ))
+    }
+
+    fn check_provider_switch(&self, name: &str, value: Option<&Value>) -> Result<()> {
+        if name == "debug_force_mbedtls_unsafe"
+            && !value.and_then(Value::as_bool).unwrap_or(false)
+            && self.instance.databases.all().iter().any(|db| {
+                !db.read_only
+                    && db
+                        .storage
+                        .file()
+                        .is_some_and(|file| file.block_manager().encryption().is_some())
+            })
+            && !self.try_load_httpfs()?
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidConfiguration,
+                "Failed to autoload HTTPFS. Cannot disable MbedTLS, HTTPFS extension is required to write encrypted databases.",
+            ));
+        }
         Ok(())
     }
 
@@ -6482,6 +6549,7 @@ impl Connection {
                 // `PhysicalSet::SetVariable`: the value is cast to the option's type before
                 // any callback sees it.
                 let value = &crate::settings::cast_input(name, value)?;
+                self.database.check_provider_switch(name, Some(value))?;
                 if is_secret_setting(name) {
                     self.database.instance().secrets.set_option(name, Some(value))?;
                 }
@@ -6577,6 +6645,7 @@ impl Connection {
                 let native_name = name;
                 let name = self.settings.resolve_option(native_name)?;
                 self.check_extension_repository_directory(name)?;
+                self.database.check_provider_switch(name, None)?;
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
                     let policy = self
                         .resolve_invalidation_policy(roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy);
