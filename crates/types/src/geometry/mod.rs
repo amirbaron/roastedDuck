@@ -899,8 +899,7 @@ pub fn to_text(wkb: &[u8], out: &mut Vec<u8>) -> Result<()> {
 struct BinaryHeader {
     kind: u32,
     little: bool,
-    z: bool,
-    m: bool,
+    vertex: VertexType,
     srid: bool,
     extended: bool,
 }
@@ -909,16 +908,21 @@ fn read_any_header(reader: &mut BlobReader<'_>) -> Result<BinaryHeader> {
     let little = reader.u8()? == 1;
     let meta = reader.u32(little)?;
     let flag = (meta & 0xFFFF) / 1000;
-    if flag > 3 {
-        return Err(Error::invalid_input(format!(
-            "Unsupported geometry flag {flag} in WKB"
-        )));
-    }
+    let base = VertexType::from_flag(flag)
+        .ok_or_else(|| Error::invalid_input(format!("Unsupported geometry flag {flag} in WKB")))?;
+    let vertex = match (
+        base.has_z() || meta & 0x8000_0000 != 0,
+        base.has_m() || meta & 0x4000_0000 != 0,
+    ) {
+        (false, false) => VertexType::Xy,
+        (true, false) => VertexType::Xyz,
+        (false, true) => VertexType::Xym,
+        (true, true) => VertexType::Xyzm,
+    };
     Ok(BinaryHeader {
         kind: (meta & 0xFFFF) % 1000,
         little,
-        z: flag & 1 != 0 || meta & 0x8000_0000 != 0,
-        m: flag & 2 != 0 || meta & 0x4000_0000 != 0,
+        vertex,
         srid: meta & 0x2000_0000 != 0,
         extended: meta & 0xE000_0000 != 0,
     })
@@ -933,10 +937,10 @@ pub fn type_from_bounds(min: &[u8], max: &[u8], shortest: u32) -> Option<(Geomet
     }
     let header = read_any_header(&mut BlobReader::new(min)).ok()?;
     let kind = GeometryType::from_id(header.kind)?;
-    let vertex = VertexType::from_flag(u32::from(header.z) | (u32::from(header.m) << 1))?;
+    let vertex = header.vertex;
     let body = match kind {
         GeometryType::Invalid => return None,
-        GeometryType::Point => (2 + u32::from(header.z) + u32::from(header.m)) * 8,
+        GeometryType::Point => u32::try_from(vertex.width() * 8).ok()?,
         _ => 4,
     };
     (shortest >= 5 + 4 * u32::from(header.srid) + body).then_some((kind, vertex))
@@ -969,7 +973,7 @@ fn needs_conversion(wkb: &[u8]) -> Result<bool> {
             None => 0,
         };
         let header = read_any_header(&mut reader)?;
-        if *dimensions.get_or_insert((header.z, header.m)) != (header.z, header.m) {
+        if *dimensions.get_or_insert(header.vertex) != header.vertex {
             return Err(Error::invalid_input(format!(
                 "Geometry has inconsistent Z/M dimensions, starting at position {}",
                 reader.pos
@@ -987,7 +991,7 @@ fn needs_conversion(wkb: &[u8]) -> Result<bool> {
             reader.skip(4)?;
         }
         convert |= header.extended || !header.little;
-        let width = (2 + usize::from(header.z) + usize::from(header.m)) * 8;
+        let width = header.vertex.width() * 8;
         match header.kind {
             1 => reader.skip(width)?,
             2 | 3 => {
@@ -1025,17 +1029,16 @@ fn convert(wkb: &[u8]) -> Result<Vec<u8>> {
         let BinaryHeader {
             little: le,
             kind: type_id,
-            z: has_z,
-            m: has_m,
+            vertex,
             srid,
             ..
         } = read_any_header(&mut reader)?;
         if srid {
             reader.skip(4)?;
         }
-        let width = 2 + usize::from(has_z) + usize::from(has_m);
+        let width = vertex.width();
         writer.u8(1);
-        writer.u32(type_id + 1000 * u32::from(has_z) + 2000 * u32::from(has_m));
+        writer.u32(type_id + vertex.wkb_offset());
         let copy_vertices =
             |reader: &mut BlobReader<'_>, writer: &mut BlobWriter, count: usize| -> Result<()> {
                 for _ in 0..count * width {
