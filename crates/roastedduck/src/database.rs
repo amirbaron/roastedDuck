@@ -4680,6 +4680,12 @@ impl Connection {
     fn copy_database(&mut self, stmt: &roastedduck_ast::CopyDatabaseStatement) -> Result<MaterializedResult> {
         let instance = self.database.instance();
         let source = instance.database(&stmt.from_database)?;
+        if stmt
+            .to_database
+            .eq_ignore_ascii_case(instance.system_catalog.name())
+        {
+            return Err(Error::binder("Cannot copy to the system catalog"));
+        }
         let target = instance.database(&stmt.to_database)?;
         if Arc::ptr_eq(&source.catalog, &target.catalog) {
             return Err(Error::binder(roastedduck_common::byte_format!(
@@ -4696,7 +4702,7 @@ impl Connection {
             (Arc::new(instance.transactions.begin()), true)
         };
         // The statements to run; `queries` are SQL texts to run before `statements[i]`.
-        let mut statements: Vec<SqlStatement> = Vec::new();
+        let mut statements: Vec<roastedduck_ast::CreateInfo> = Vec::new();
         let mut queries: Vec<(usize, roastedduck_common::ByteString)> = Vec::new();
         let prepared = (|| -> Result<()> {
             if stmt.copy_type == roastedduck_ast::CopyDatabaseType::CopySchema {
@@ -4706,22 +4712,26 @@ impl Connection {
                     &self.function_client,
                 )? {
                     info.catalog.clone_from(&target_name);
+                    for dependency in &mut info.dependencies.set {
+                        dependency.catalog.clone_from(&target_name);
+                    }
                     info.on_conflict = if matches!(info.kind, roastedduck_ast::CreateInfoKind::Schema(_)) {
                         roastedduck_ast::OnCreateConflict::IgnoreOnConflict
                     } else {
                         roastedduck_ast::OnCreateConflict::ErrorOnConflict
                     };
-                    // Keep schemas, sequence usage and fully resolved type definitions
-                    // in their infos instead of round-tripping them through SQL.
+                    // Preserve bound definitions and legacy argument metadata.
+                    // Reprinting a legacy call would give it modern naming rules.
                     if matches!(
                         info.kind,
                         roastedduck_ast::CreateInfoKind::Schema(_)
                             | roastedduck_ast::CreateInfoKind::Sequence(_)
                             | roastedduck_ast::CreateInfoKind::Type(_)
+                            | roastedduck_ast::CreateInfoKind::Macro(_)
+                            | roastedduck_ast::CreateInfoKind::TableMacro(_)
+                            | roastedduck_ast::CreateInfoKind::View(_)
                     ) {
-                        statements.push(SqlStatement::new(roastedduck_ast::SqlStatementKind::Create(
-                            Box::new(info),
-                        )));
+                        statements.push(info);
                     } else {
                         // Rendering grows the stack itself; dropping the copied trees
                         // recurses along them.
@@ -4786,11 +4796,38 @@ impl Connection {
                     self.run_statement(parsed)?;
                 }
             }
-            if let Some(statement) = statement {
-                self.run_statement(statement)?;
+            if let Some(mut info) = statement {
+                let depth = roastedduck_ast::visit::create_info_depth(&mut info);
+                roastedduck_common::stack::grow_to(depth.stack_size(), || self.copy_definition(info))?;
             }
         }
         Ok(MaterializedResult::default())
+    }
+
+    /// Install a copied macro or view from its catalog definition. Binding
+    /// the body here would look up unqualified names in the caller's catalog
+    /// instead of the target database. The regular DDL executor still checks
+    /// permissions, dependencies and transaction ownership.
+    fn copy_definition(&mut self, info: roastedduck_ast::CreateInfo) -> Result<()> {
+        use roastedduck_ast::CreateInfoKind;
+        use roastedduck_planner::LogicalOperatorType;
+        let operator_type = match &info.kind {
+            CreateInfoKind::Macro(_) | CreateInfoKind::TableMacro(_) => LogicalOperatorType::LogicalCreateMacro,
+            CreateInfoKind::View(view) if view.security_type != roastedduck_ast::ViewSecurityType::SecureView => {
+                LogicalOperatorType::LogicalCreateView
+            }
+            // In particular keep the storage-version check on secure views.
+            _ => {
+                self.run_statement(SqlStatement::new(roastedduck_ast::SqlStatementKind::Create(
+                    Box::new(info),
+                )))?;
+                return Ok(());
+            }
+        };
+        let plan = LogicalOperator::new(LogicalKind::Create { operator_type, info: Box::new(info) });
+        self.register_modifications(&plan, &[], roastedduck_ast::StatementType::CopyDatabaseStatement)?;
+        self.run_plan(plan, vec!["Count".into()], vec![LogicalType::BIGINT])?;
+        Ok(())
     }
 
     /// `LOAD` / `INSTALL` (`PhysicalLoad`).

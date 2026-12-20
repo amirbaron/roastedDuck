@@ -373,7 +373,9 @@ fn reorder_tables(tables: Vec<Arc<CatalogEntry>>) -> Vec<Arc<CatalogEntry>> {
 }
 
 /// `ReorderTableEntries`: tables referenced by foreign keys first.
-pub fn reorder_table_entries<T>(tables: Vec<(T, Arc<CatalogEntry>)>) -> Vec<(T, Arc<CatalogEntry>)> {
+pub fn reorder_table_entries<T: PartialEq>(
+    tables: Vec<(T, Arc<CatalogEntry>)>,
+) -> Vec<(T, Arc<CatalogEntry>)> {
     let references = |entry: &CatalogEntry| -> Vec<roastedduck_common::ByteString> {
         let EntryKind::Table(table) = &entry.kind else {
             return Vec::new();
@@ -401,9 +403,11 @@ pub fn reorder_table_entries<T>(tables: Vec<(T, Arc<CatalogEntry>)>) -> Vec<(T, 
                 refs.is_empty()
             } else {
                 refs.iter().all(|table| {
-                    ordered
-                        .iter()
-                        .any(|(_, done)| done.name().eq_ignore_ascii_case(table))
+                    // An identically named table in another schema does
+                    // not satisfy this table's foreign key.
+                    ordered.iter().any(|(parent, done)| {
+                        parent == &schema && done.name().eq_ignore_ascii_case(table)
+                    })
                 })
             };
             if movable {
