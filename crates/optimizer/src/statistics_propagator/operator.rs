@@ -746,6 +746,11 @@ impl StatisticsPropagator<'_> {
     /// DuckDB's `PropagateStatistics(LogicalOrder)`.
     fn propagate_order(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
         self.node_stats = self.propagate_child(node, 0)?;
+        // Sorting preserves its input cardinality. Cache that estimate
+        // before compression can put another projection above this order.
+        if node.estimated_cardinality.is_none() {
+            node.estimate_cardinality();
+        }
         if let LogicalKind::Order { orders, .. } = &mut node.kind {
             for order in orders {
                 self.propagate_expression(&mut order.expression)?;

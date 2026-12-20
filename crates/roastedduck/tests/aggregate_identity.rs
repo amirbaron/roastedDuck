@@ -8,15 +8,12 @@
 use roastedduck::{Database, Result};
 
 /// Remaining differences from C++ DuckDB 2.0.1. The DISTINCT branches
-/// use different generated CTE indexes. The grouped and window plans
-/// differ in ORDER BY names and estimates. The bitstring calls still
+/// use different generated CTE indexes. The bitstring calls still
 /// bind their bounds instead of projecting them. Keep exact checks for
 /// all other plans, including decimal AVG and reservoir quantiles.
 const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
     "distinct_alias",
     "distinct_diff",
-    "grouped_alias",
-    "window_alias",
     "bitstring_duplicate",
     "bitstring_bounds_diff",
 ];
