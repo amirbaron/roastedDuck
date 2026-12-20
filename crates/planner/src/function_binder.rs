@@ -45,6 +45,13 @@ pub fn add_cast_to_type(
         } else if data.return_type.id() == LogicalTypeId::Unknown {
             data.return_type = target.clone();
         } else if &data.return_type != target {
+            if expression.return_type == data.return_type {
+                // The inner cast pinned this occurrence. Preserve its type and
+                // apply the outer conversion as a separate expression.
+                drop(data);
+                return wrap_cast(context, expression, target, try_cast);
+            }
+            // A different occurrence requested a conflicting parameter type.
             data.return_type = LogicalType::INVALID;
         }
         drop(data);
@@ -67,6 +74,15 @@ pub fn add_cast_to_type(
     {
         return Ok(expression);
     }
+    wrap_cast(context, expression, target, try_cast)
+}
+
+fn wrap_cast(
+    context: &ClientContext,
+    expression: Expression,
+    target: &LogicalType,
+    try_cast: bool,
+) -> Result<Expression> {
     let bound_cast = context.casts.get_cast_function(&expression.return_type, target)?;
     let location = expression.query_location;
     let length = expression.query_location_length;
