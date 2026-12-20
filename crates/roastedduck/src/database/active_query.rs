@@ -6,11 +6,11 @@
 //! statement and leaves its physical plan to the caller: [`Connection::execute_task`] works
 //! on it a task at a time, [`Connection::execute_pending`] runs it to completion and returns
 //! its result, which may be a [`StreamQueryResult`] whose rows are produced as
-//! [`Connection::fetch`] asks for them. Starting another query closes the active one; its
-//! pending or streaming result then reports that it was closed.
+//! [`Connection::fetch`] asks for them. An open result holds the connection until it
+//! is finished or explicitly closed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use roastedduck_ast::{SqlStatement, StatementType};
 use roastedduck_common::{Error, Result};
@@ -461,9 +461,12 @@ impl ClientHandle {
 }
 
 /// A started query whose result is not fetched yet (DuckDB's `PendingQueryResult`). It
-/// refers to the connection's active query; once another query starts, it is closed.
+/// holds the connection until execution completes or the caller closes the query.
 #[derive(Clone, Debug)]
 pub struct PendingQuery {
+    /// Stepping can end a statement before the caller asks for its result.
+    /// The result must remain accessible after the connection is reused.
+    completed: Arc<OnceLock<MaterializedResult>>,
     id: u64,
     names: Vec<roastedduck_common::ByteString>,
     types: Vec<LogicalType>,
@@ -485,7 +488,7 @@ impl PendingQuery {
 }
 
 /// A result whose rows are produced while they are fetched (DuckDB's `StreamQueryResult`).
-/// It refers to the connection's active query; once another query starts, it is closed.
+/// Drain the stream or close its query before reusing the connection.
 #[derive(Clone, Debug)]
 pub struct StreamQueryResult {
     id: u64,
@@ -527,7 +530,7 @@ pub(crate) struct ActiveQuery {
     id: u64,
     query: roastedduck_common::ByteString,
     statement_type: StatementType,
-    state: ActiveState,
+    run: Box<PlanExecution>,
     /// Whether the progress of the query is tracked (`enable_progress_bar`).
     progress_bar: bool,
     /// The bar starts unknown even while the public client reports restarted at0.
@@ -536,15 +539,6 @@ pub(crate) struct ActiveQuery {
     /// Read-only catalog/transaction view for callbacks. It outlives planning and
     /// is dropped with the active query, including cancellation and stream close.
     pub(super) callback_context: Option<Arc<roastedduck_planner::ClientContext>>,
-}
-
-#[derive(Debug)]
-enum ActiveState {
-    /// The plan runs; the query has not ended yet.
-    Running(Box<PlanExecution>),
-    /// The query ended with this outcome (statements that completed when they started,
-    /// and queries that failed).
-    Ended(Result<MaterializedResult>),
 }
 
 /// "Attempting to execute an unsuccessful or closed pending query result".
@@ -570,15 +564,26 @@ impl Connection {
         Arc::clone(&self.function_client)
     }
 
-    /// Closes the active query, if any, and clears the interrupt flag; every query starts
-    /// with this (`ClientContext::InitialCleanup`).
-    pub(crate) fn initial_cleanup(&mut self) {
-        self.cleanup_active_query();
+    /// Refusing a second statement must leave the first statement's transaction
+    /// and interrupt state untouched (`ClientContext::VerifyNoOpenResult`).
+    pub(crate) fn verify_no_open_result(&self) -> Result<()> {
+        if self.active_query.is_some() {
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::ResourceInUse,
+                "connection has an open result; drain or destroy it before starting a new query",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn initial_cleanup(&mut self) -> Result<()> {
+        self.verify_no_open_result()?;
         self.client.set_progress(QueryProgress::NONE);
         // An internal connection's flag is its client's, which only that client clears.
         if !self.shares_interrupt {
             self.client.interrupted.store(false, Ordering::Release);
         }
+        Ok(())
     }
 
     /// Abandons the active query, if one is running: its results are closed and nothing it
@@ -589,14 +594,11 @@ impl Connection {
         let Some(active) = self.active_query.take() else {
             return;
         };
-        if let ActiveState::Running(run) = active.state {
-            // The executor is cancelled before the query ends, unsuccessfully, in its
-            // transaction (`CleanupInternal` without a result).
-            let may_write = run.writes;
-            drop(run);
-            let closed = Err(Error::invalid_input("query result was closed"));
-            let _ = self.end_query_internal(&active.query, closed, may_write);
-        }
+        // Cancel the executor before ending its transaction.
+        let may_write = active.run.writes;
+        drop(active.run);
+        let closed = Err(Error::invalid_input("query result was closed"));
+        let _ = self.end_query_internal(&active.query, closed, may_write);
         self.client.set_progress(QueryProgress::NONE);
     }
 
@@ -623,7 +625,7 @@ impl Connection {
         memory_type: QueryResultMemoryType,
     ) -> Result<PendingQuery> {
         let query = query.as_ref();
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         let mut statement = statement;
         self.verify_statement(&mut statement, true)?;
         let statement_type = statement.statement_type();
@@ -644,39 +646,37 @@ impl Connection {
         started: Result<StatementRun>,
     ) -> Result<PendingQuery> {
         let query = query.as_ref();
-        let (state, names, types) = match started {
+        self.next_query_id += 1;
+        let completed = Arc::new(OnceLock::new());
+        let (names, types) = match started {
             Ok(StatementRun::Executing(run)) => {
-                let (names, types) = (run.names.clone(), run.types.clone());
-                (ActiveState::Running(run), names, types)
+                let schema = (run.names.clone(), run.types.clone());
+                let progress_bar = self.settings.enable_progress_bar();
+                if progress_bar {
+                    self.client.set_progress(QueryProgress::STARTED);
+                }
+                let transaction = self.transactions.current();
+                self.active_query = Some(ActiveQuery {
+                    id: self.next_query_id,
+                    query: query.into(),
+                    statement_type,
+                    run,
+                    progress_bar,
+                    progress: QueryProgress::NONE,
+                    callback_context: Some(self.client_context(transaction)),
+                });
+                schema
             }
             Ok(StatementRun::Done(result)) => {
                 let result = self.end_query(query, Ok(result.with_statement_type(statement_type)))?;
-                let (names, types) = (result.names().to_vec(), result.types().to_vec());
-                (ActiveState::Ended(Ok(result)), names, types)
+                let schema = (result.names().to_vec(), result.types().to_vec());
+                let _ = completed.set(result);
+                schema
             }
             Err(error) => return self.end_query(query, Err(error)).map(|_| unreachable!()),
         };
-        self.next_query_id += 1;
-        let progress_bar = matches!(state, ActiveState::Running(_)) && self.settings.enable_progress_bar();
-        if progress_bar {
-            self.client.set_progress(QueryProgress::STARTED);
-        }
-        let callback_context = if matches!(state, ActiveState::Running(_)) {
-            let transaction = self.transactions.current();
-            Some(self.client_context(transaction))
-        } else {
-            None
-        };
-        self.active_query = Some(ActiveQuery {
-            id: self.next_query_id,
-            query: query.into(),
-            statement_type,
-            state,
-            progress_bar,
-            progress: QueryProgress::NONE,
-            callback_context,
-        });
         Ok(PendingQuery {
+            completed,
             id: self.next_query_id,
             names,
             types,
@@ -695,7 +695,7 @@ impl Connection {
         let Some(active) = self.active_query.take() else {
             return error;
         };
-        drop(active.state);
+        drop(active.run);
         let error = match self.end_query(&active.query, Err(error)) {
             Ok(_) => Error::internal("a failed query ended successfully"),
             Err(error) => error,
@@ -706,50 +706,83 @@ impl Connection {
 
     /// Works on the pending query for a while (DuckDB's `PendingQueryResult::ExecuteTask`).
     pub fn execute_task(&mut self, pending: &PendingQuery) -> Result<PendingExecutionResult> {
+        self.step_pending(pending, false)
+    }
+
+    fn step_pending(&mut self, pending: &PendingQuery, poll: bool) -> Result<PendingExecutionResult> {
+        if pending.completed.get().is_some() {
+            return Ok(PendingExecutionResult::ExecutionFinished);
+        }
         let scope = self.query_scope();
         let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
         let progress_bar = active.progress_bar;
-        let run = match &mut active.state {
-            ActiveState::Ended(Ok(_)) => return Ok(PendingExecutionResult::ResultReady),
-            ActiveState::Ended(Err(error)) => return Err(error.clone()),
-            ActiveState::Running(run) => run,
+        let step = if poll {
+            active.run.execution_mut().poll()
+        } else {
+            active.run.execute_step().and_then(|step| {
+                self.apply_checkpoint_requests()?;
+                Ok(step)
+            })
         };
-        if run.finished {
-            return Ok(PendingExecutionResult::ResultReady);
-        }
-        let step = run.execute_step().and_then(|step| {
-            self.apply_checkpoint_requests()?;
-            Ok(step)
-        });
         drop(scope);
-        match step {
-            Ok(step) => {
-                if progress_bar {
-                    self.update_progress(matches!(
-                        step,
-                        ExecutionStep::Finished | ExecutionStep::ResultReady
-                    ));
-                }
-                Ok(match step {
-                    ExecutionStep::Finished | ExecutionStep::ResultReady => {
-                        PendingExecutionResult::ResultReady
-                    }
-                    ExecutionStep::NotReady => PendingExecutionResult::ResultNotReady,
-                    ExecutionStep::NoTasksAvailable => PendingExecutionResult::NoTasksAvailable,
-                    ExecutionStep::Blocked => PendingExecutionResult::Blocked,
-                })
-            }
-            Err(error) => Err(self.fail_active_query(error)),
+        let step = step.map_err(|error| self.fail_active_query(error))?;
+        if progress_bar {
+            self.update_progress(matches!(
+                step,
+                ExecutionStep::Finished | ExecutionStep::ResultReady
+            ));
         }
+        match step {
+            // Poll observes completion but does not collect the result or commit.
+            ExecutionStep::Finished if poll => Ok(PendingExecutionResult::ExecutionFinished),
+            ExecutionStep::Finished => {
+                self.finish_stepped(pending)?;
+                Ok(PendingExecutionResult::ResultReady)
+            }
+            ExecutionStep::ResultReady => Ok(PendingExecutionResult::ResultReady),
+            ExecutionStep::NotReady => Ok(PendingExecutionResult::ResultNotReady),
+            ExecutionStep::NoTasksAvailable => Ok(PendingExecutionResult::NoTasksAvailable),
+            ExecutionStep::Blocked => Ok(PendingExecutionResult::Blocked),
+        }
+    }
+
+    /// `QueryResult::EndFinishedInternal`. A streaming producer normally parks
+    /// on its first row. An empty stream can finish without a single fetch.
+    fn finish_stepped(&mut self, pending: &PendingQuery) -> Result<()> {
+        let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
+        if active.run.streaming {
+            let buffer = active
+                .run
+                .buffered_data()
+                .map_err(|e| self.fail_active_query(e))?;
+            if buffer.is_some_and(|data| !data.is_empty()) {
+                return Ok(());
+            }
+        }
+        let active = self.active_query.take().ok_or_else(closed_pending_error)?;
+        let run = *active.run;
+        let outcome = self.in_query_scope(|connection| {
+            if run.streaming {
+                let result = MaterializedResult::new(run.names.clone(), run.types.clone(), vec![])
+                    .with_return_type(run.return_type);
+                connection.finish_stream(run).map(|_| result)
+            } else {
+                connection.finish_execution(run)
+            }
+        });
+        self.client.set_progress(QueryProgress::NONE);
+        let result = self
+            .end_query(&active.query, outcome)?
+            .with_statement_type(active.statement_type);
+        let _ = pending.completed.set(result);
+        Ok(())
     }
 
     /// Waits for a task of the pending query to be rescheduled after
     /// [`PendingExecutionResult::Blocked`] (`PendingQueryResult::WaitForTask`).
     pub fn wait_for_task(&mut self, pending: &PendingQuery) -> Result<()> {
         let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
-        if let ActiveState::Running(run) = &active.state {
-            run.execution().wait_for_blocked_task();
-        }
+        active.run.execution().wait_for_blocked_task();
         Ok(())
     }
 
@@ -758,22 +791,12 @@ impl Connection {
     pub fn execution_is_finished(&self) -> bool {
         self.active_query
             .as_ref()
-            .is_some_and(|active| match &active.state {
-                ActiveState::Ended(_) => true,
-                ActiveState::Running(run) => run.finished || run.execution().execution_is_finished(),
-            })
+            .is_some_and(|active| active.run.finished || active.run.execution().execution_is_finished())
     }
 
-    /// The state of the pending query without working on it (DuckDB's
-    /// `PendingQueryResult::CheckPulse`): the caller's tasks wait to be run.
+    /// Observe worker progress without taking a task or committing the statement.
     pub fn check_pending(&mut self, pending: &PendingQuery) -> Result<PendingExecutionResult> {
-        let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
-        match &active.state {
-            ActiveState::Ended(Ok(_)) => Ok(PendingExecutionResult::ExecutionFinished),
-            ActiveState::Ended(Err(error)) => Err(error.clone()),
-            ActiveState::Running(run) if run.finished => Ok(PendingExecutionResult::ExecutionFinished),
-            ActiveState::Running(_) => Ok(PendingExecutionResult::NoTasksAvailable),
-        }
+        self.step_pending(pending, true)
     }
 
     /// Return a stream as soon as its schema is known, as in DuckDB 2.0's
@@ -791,30 +814,26 @@ impl Connection {
     }
 
     fn start_pending_result(&mut self, pending: &PendingQuery, prefetch: bool) -> Result<QueryResult> {
-        let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
-        if let ActiveState::Ended(outcome) = &active.state {
-            let outcome = outcome.clone();
-            self.active_query = None;
-            return outcome.map(QueryResult::Materialized);
+        if let Some(result) = pending.completed.get() {
+            return Ok(QueryResult::Materialized(result.clone()));
         }
-        let streaming = matches!(&active.state, ActiveState::Running(run) if run.streaming);
+        let streaming = self
+            .active(pending.id)
+            .ok_or_else(closed_pending_error)?
+            .run
+            .streaming;
         if streaming {
             if prefetch {
                 let scope = self.query_scope();
                 let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
-                let ActiveState::Running(run) = &mut active.state else {
-                    unreachable!("checked to be running above")
-                };
-                let filled = run.execute_until_ready();
+                let filled = active.run.execute_until_ready();
                 drop(scope);
                 if let Err(error) = filled {
                     return Err(self.fail_active_query(error));
                 }
             }
             let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
-            let ActiveState::Running(run) = &active.state else {
-                unreachable!("checked to be running above")
-            };
+            let run = &active.run;
             return Ok(QueryResult::Stream(StreamQueryResult {
                 id: pending.id,
                 names: run.names.clone(),
@@ -826,9 +845,7 @@ impl Connection {
         let Some(active) = self.active_query.take() else {
             return Err(closed_pending_error());
         };
-        let ActiveState::Running(run) = active.state else {
-            unreachable!("checked to be running above")
-        };
+        let run = active.run;
         let outcome = self.in_query_scope(|connection| connection.finish_execution(*run));
         self.client.set_progress(QueryProgress::NONE);
         self.end_query(&active.query, outcome)
@@ -848,9 +865,7 @@ impl Connection {
         let interrupted = self.client.is_interrupted();
         let scope = self.query_scope();
         let active = self.active(stream.id).ok_or_else(closed_stream_error)?;
-        let ActiveState::Running(run) = &mut active.state else {
-            return Err(closed_stream_error());
-        };
+        let run = &mut active.run;
         let fetched = run.next_chunk(interrupted);
         if active.progress_bar && matches!(fetched, Ok(Some(_))) {
             self.update_progress(true);
@@ -863,9 +878,7 @@ impl Connection {
                 let Some(active) = self.active_query.take() else {
                     return Ok(None);
                 };
-                let ActiveState::Running(run) = active.state else {
-                    return Err(closed_stream_error());
-                };
+                let run = active.run;
                 let outcome = self.in_query_scope(|connection| connection.finish_stream(*run));
                 self.client.set_progress(QueryProgress::NONE);
                 self.end_query(&active.query, outcome)?;
@@ -902,9 +915,7 @@ impl Connection {
         let Some(active) = &mut self.active_query else {
             return;
         };
-        let ActiveState::Running(run) = &active.state else {
-            return;
-        };
+        let run = &active.run;
         if run.finished && !run.streaming {
             self.client.set_progress(QueryProgress::NONE);
             return;

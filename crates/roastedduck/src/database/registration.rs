@@ -19,11 +19,9 @@ use roastedduck_types::LogicalType;
 use super::Connection;
 
 impl Connection {
-    /// Cancels a streaming query and its transaction before a client registers a UDF
-    /// (`ClientContext::CancelTransaction`).
+    /// Registration must leave a live result and its transaction untouched.
     pub fn cancel_registration_transaction(&mut self) -> Result<()> {
-        self.initial_cleanup();
-        Ok(())
+        self.initial_cleanup()
     }
 
     /// Removes a client-created scalar function, including its internal catalog entry.

@@ -823,15 +823,11 @@ pub unsafe extern "C" fn duckdb_result_statement_type(result: DuckdbResult) -> D
 }
 
 /// `duckdb_data_chunk duckdb_stream_fetch_chunk(duckdb_result result)` (capi/stream-c.cpp):
-/// only for streaming results.
+/// a statement submitted for streaming can also return a collected result.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn duckdb_stream_fetch_chunk(result: DuckdbResult) -> DuckdbDataChunk {
-    // SAFETY: `result` was filled in by this library (or zeroed).
-    match unsafe { result_data(&raw const result) } {
-        // SAFETY: forwarded.
-        Some(data) if data.is_streaming() => unsafe { duckdb_fetch_chunk(result) },
-        _ => std::ptr::null_mut(),
-    }
+    // SAFETY: both readers take the same result handle.
+    unsafe { duckdb_fetch_chunk(result) }
 }
 
 /// `duckdb_data_chunk duckdb_fetch_chunk(duckdb_result result)` (capi/stream-c.cpp): the

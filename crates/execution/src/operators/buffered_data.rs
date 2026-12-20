@@ -313,6 +313,14 @@ impl BufferedData {
         true
     }
 
+    /// After the pipelines finish, an empty stream can complete without a fetch.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Simple(data) => lock(&data.state).chunks.is_empty(),
+            Self::Batched(data) => data.buffer_is_empty(),
+        }
+    }
+
     pub fn decide_draining(&self) {
         let decision = self.decision();
         if !decision.draining.swap(true, Ordering::AcqRel) {

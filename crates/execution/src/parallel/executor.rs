@@ -238,11 +238,29 @@ impl QueryExecution {
         self.current.get_mut().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Works on one task of the query for a while (`Executor::ExecuteTask`). A failure of
-    /// any of the query's tasks cancels the others and is returned.
-    pub fn execute_task(&mut self) -> Result<ExecutionStep> {
-        if self.done {
+    /// Check for completion, including tasks finished on workers. Polling
+    /// runs no task and leaves collection and commit to the caller.
+    pub fn poll(&mut self) -> Result<ExecutionStep> {
+        if self.check_completion()? {
             return Ok(ExecutionStep::Finished);
+        }
+        Ok(self.idle_state())
+    }
+
+    fn idle_state(&self) -> ExecutionStep {
+        let blocked = lock(&self.shared.blocked);
+        if blocked.tasks.is_empty() {
+            ExecutionStep::NoTasksAvailable
+        } else if self.shared.result_collector_is_blocked(&blocked) {
+            ExecutionStep::ResultReady
+        } else {
+            ExecutionStep::Blocked
+        }
+    }
+
+    fn check_completion(&mut self) -> Result<bool> {
+        if self.done {
+            return Ok(true);
         }
         if let Some(error) = self.shared.take_error() {
             return Err(self.fail(error));
@@ -254,6 +272,15 @@ impl QueryExecution {
                 return Err(self.fail(error));
             }
             self.done = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Works on one task of the query for a while (`Executor::ExecuteTask`). A failure of
+    /// any of the query's tasks cancels the others and is returned.
+    pub fn execute_task(&mut self) -> Result<ExecutionStep> {
+        if self.check_completion()? {
             return Ok(ExecutionStep::Finished);
         }
         let shared = Arc::clone(&self.shared);
@@ -265,15 +292,7 @@ impl QueryExecution {
             if let Some(error) = self.shared.take_error() {
                 return Err(self.fail(error));
             }
-            // No task to run: the others run elsewhere or are blocked.
-            let blocked = lock(&self.shared.blocked);
-            if blocked.tasks.is_empty() {
-                return Ok(ExecutionStep::NoTasksAvailable);
-            }
-            if self.shared.result_collector_is_blocked(&blocked) {
-                return Ok(ExecutionStep::ResultReady);
-            }
-            return Ok(ExecutionStep::Blocked);
+            return Ok(self.idle_state());
         };
         let stack = shared.producer.stack();
         match super::task_scheduler::on_task_stack(stack, || task.execute(TaskExecutionMode::ProcessPartial))

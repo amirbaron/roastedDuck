@@ -94,7 +94,7 @@ fn a_returning_body_streams_and_closing_early_rolls_it_back() -> Result<()> {
 }
 
 #[test]
-fn a_new_query_abandons_an_open_writing_stream() -> Result<()> {
+fn a_new_query_leaves_an_open_writing_stream_intact() -> Result<()> {
     let mut connection = connection()?;
     let result = start(
         &mut connection,
@@ -105,9 +105,13 @@ fn a_new_query_abandons_an_open_writing_stream() -> Result<()> {
         return Err(Error::internal("expected a stream"));
     };
     assert!(connection.fetch(&stream)?.is_some());
-    // Starting another query closes the open result first.
-    assert_eq!(count_and_sum(&mut connection)?, state(3, 6));
+    let error = count_and_sum(&mut connection).expect_err("open stream must hold the connection");
+    assert_eq!(error.kind(), roastedduck::ErrorKind::ResourceInUse);
+    assert!(connection.stream_is_open(&stream));
+    assert!(connection.fetch(&stream)?.is_some());
+    connection.close_query(stream.id());
     assert!(!connection.stream_is_open(&stream));
+    assert_eq!(count_and_sum(&mut connection)?, state(3, 6));
     Ok(())
 }
 
@@ -203,5 +207,30 @@ fn statement_triggers_follow_their_statement() -> Result<()> {
         .query("SELECT string_agg(i::VARCHAR, ',' ORDER BY i), (SELECT count(*) FROM lg) FROM tt")?;
     assert_eq!(result.value(0, 0), Value::varchar("5,6"));
     assert_eq!(result.value(1, 0), Value::bigint(2));
+    Ok(())
+}
+
+
+#[test]
+fn completed_pending_writes_survive_connection_reuse() -> Result<()> {
+    use roastedduck::PendingExecutionResult;
+    let mut connection = connection()?;
+    connection.query("SET threads=1")?;
+    let sql = "INSERT INTO u VALUES (7) RETURNING i";
+    let statement = connection.parse_statements(sql)?.remove(0);
+    let pending = connection.pending_query(sql, statement, Streaming::Off)?;
+    for _ in 0..1000 {
+        if matches!(
+            connection.execute_task(&pending)?,
+            PendingExecutionResult::ExecutionFinished | PendingExecutionResult::ResultReady
+        ) {
+            break;
+        }
+    }
+    assert_eq!(count_and_sum(&mut connection)?, state(4, 13));
+    let QueryResult::Materialized(result) = connection.execute_pending(&pending)? else {
+        return Err(Error::internal("expected collected rows"));
+    };
+    assert_eq!(result.value(0, 0), Value::integer(7));
     Ok(())
 }

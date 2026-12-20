@@ -219,7 +219,7 @@ impl Connection {
     /// Prepares the single statement in `query` (DuckDB's `ClientContext::Prepare`).
     pub fn prepare(&mut self, query: impl AsRef<[u8]>) -> Result<PreparedStatement> {
         let query = query.as_ref();
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         let mut statements = self.parse_statements_to_run(query)?;
         // These errors go through `ErrorResult` too, which applies the invalidation policy.
         let statement = match statements.len() {
@@ -270,7 +270,7 @@ impl Connection {
     /// in the current transaction, or in one of its own outside a transaction
     /// (`RunFunctionInTransactionInternal`).
     pub fn prepare_statement(&mut self, statement: SqlStatement) -> Result<PreparedStatement> {
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         self.sync_global_settings();
         let query = statement.query.clone();
         self.function_client.set_query(&query);
@@ -354,11 +354,11 @@ impl Connection {
         if let Err(error) =
             roastedduck_planner::verify_parameters(values, &prepared.data.unbound_statement.named_param_map)
         {
-            self.initial_cleanup();
+            self.initial_cleanup()?;
             self.apply_invalidation_policy(&error);
             return Err(error);
         }
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         let query = prepared.query.clone();
         self.begin_query(&query, &prepared.data.unbound_statement)?;
         let started = self.in_query_scope(|connection| {

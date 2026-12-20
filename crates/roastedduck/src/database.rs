@@ -3634,6 +3634,7 @@ impl Connection {
     /// `ClientContext::IterateStatements` for callers that execute as they go.
     /// Errors retain raw source ranges so callers can choose JSON or text rendering.
     pub fn iterate_statements<'a>(&mut self, sql: &'a [u8]) -> Result<StatementIterator<'a>> {
+        self.verify_no_open_result()?;
         let source = self.parse_source(sql)
             .inspect_err(|error| self.apply_invalidation_policy(error))?;
         Ok(StatementIterator {
@@ -3800,7 +3801,7 @@ impl Connection {
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         let mut statement = statement;
         self.verify_statement(&mut statement, true)?;
         let statement_type = statement.statement_type();

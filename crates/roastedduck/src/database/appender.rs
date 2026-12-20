@@ -61,7 +61,7 @@ impl Connection {
         table: impl AsRef<[u8]>,
     ) -> Result<Option<TableDescription>> {
         let (database, schema, table) = (database.as_ref(), schema.as_ref(), table.as_ref());
-        self.initial_cleanup();
+        self.initial_cleanup()?;
         let transaction = self.transactions.current();
         let context = self.client_context(transaction);
         let found = (|| {

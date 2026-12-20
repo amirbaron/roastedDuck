@@ -133,7 +133,30 @@ static void test_abandoned_pending(void) {
     close_db();
 }
 
+static void test_open_writing_stream(void) {
+    open_fresh();
+    duckdb_prepared_statement stmt;
+    duckdb_result stream, refused;
+    const char *sql = "WITH x AS (INSERT INTO u VALUES (7) RETURNING *) SELECT * FROM range(100000)";
+    assert(duckdb_prepare(connection, sql, &stmt) == DuckDBSuccess);
+    assert(duckdb_execute_prepared_streaming(stmt, &stream) == DuckDBSuccess);
+    duckdb_data_chunk chunk = duckdb_fetch_chunk(stream);
+    assert(chunk);
+    duckdb_destroy_data_chunk(&chunk);
+    assert(duckdb_query(connection, "SELECT count(*) FROM u", &refused) == DuckDBError);
+    assert(duckdb_result_error_type(&refused) == DUCKDB_ERROR_RESOURCE_IN_USE);
+    duckdb_destroy_result(&refused);
+    chunk = duckdb_fetch_chunk(stream);
+    assert(chunk);
+    duckdb_destroy_data_chunk(&chunk);
+    duckdb_destroy_result(&stream);
+    duckdb_destroy_prepare(&stmt);
+    assert(state() == 3006);
+    close_db();
+}
+
 int main(void) {
+    test_open_writing_stream();
     test_bodies_without_returning();
     test_returning_bodies();
     test_explicit_transaction();
