@@ -17,6 +17,7 @@
 //! recursive CTEs, RANGE frames with offsets and lambdas: these are refused.
 
 mod expression;
+mod limit;
 
 use std::collections::HashSet;
 
@@ -41,7 +42,7 @@ use crate::context::ClientContext;
 use crate::expression::{BoundOrderByNode, Expression, ExpressionKind};
 use crate::generated::enums::LogicalOperatorType;
 use crate::logical_plan_verifier::{VerificationConstruct, VerificationIssue, VerificationIssueCode};
-use crate::operator::{BoundLimitNode, LogicalGet, LogicalKind, LogicalOperator};
+use crate::operator::{LogicalGet, LogicalKind, LogicalOperator};
 
 /// A result of the exporter: its value, or the issues that keep it from SQL
 /// (`LogicalPlanVerificationResult`).
@@ -365,6 +366,8 @@ struct ExportContext<'a> {
     next_ordinal: u64,
     aliases: HashSet<Vec<u8>>,
     named: Vec<NamedRelation>,
+    /// Scalar producers shared by the current LIMIT and its child query.
+    limit_sources: Vec<(u64, ExportedChild)>,
 }
 
 impl<'a> ExportContext<'a> {
@@ -374,6 +377,7 @@ impl<'a> ExportContext<'a> {
             next_ordinal: 0,
             aliases: HashSet::new(),
             named: Vec::new(),
+            limit_sources: Vec::new(),
         }
     }
 
@@ -403,7 +407,19 @@ impl<'a> ExportContext<'a> {
 
     /// `Export` with `EnsureSQLProjection`.
     fn export(&mut self, op: &LogicalOperator) -> ExportResult<ExportRelation> {
-        let mut result = roastedduck_common::stack::grow(|| self.export_operator(op))?;
+        let mut result = if let Some((_, child)) = self
+            .limit_sources
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == op.node_id())
+        {
+            let fields = child.relation.fields.clone();
+            let alias = child.alias.clone();
+            let select = self.create_named_source(&alias, &fields, false);
+            ExportRelation { query: select_query(select), fields }
+        } else {
+            roastedduck_common::stack::grow(|| self.export_operator(op))?
+        };
         if result.fields.is_empty()
             && let QueryNodeKind::Select(select) = &mut result.query.kind
             && select.select_list.is_empty()
@@ -1109,68 +1125,6 @@ impl<'a> ExportContext<'a> {
                 .modifiers
                 .push(ResultModifier::Order(OrderModifier { orders: order_nodes }));
         }
-        Ok(ExportRelation { query, fields })
-    }
-
-    /// `LogicalLimit::ToSQL` with constant and scalar limits.
-    fn export_limit(
-        &mut self,
-        op: &LogicalOperator,
-        limit: &BoundLimitNode,
-        offset: &BoundLimitNode,
-    ) -> ExportResult<ExportRelation> {
-        let mut fields = Self::create_fields(op)?;
-        let mut modifier = LimitModifier {
-            limit: None,
-            offset: None,
-            limit_type: LimitValueType::RowCount,
-        };
-        for (value, is_limit) in [(limit, true), (offset, false)] {
-            let target = match value {
-                BoundLimitNode::Unset => None,
-                BoundLimitNode::ConstantValue(constant) => {
-                    Some(ParsedExpression::constant(Value::bigint(*constant as i64)))
-                }
-                BoundLimitNode::ConstantPercentage(percentage) => {
-                    modifier.limit_type = LimitValueType::Percentage;
-                    Some(ParsedExpression::constant(Value::double(*percentage)))
-                }
-                BoundLimitNode::ExpressionValue(expression) | BoundLimitNode::ExpressionPercentage(expression) => {
-                    if !expression.is_scalar() {
-                        return Err(unsupported_feature(
-                            "SQL LIMIT requires an independent, single-row scalar input",
-                        ));
-                    }
-                    if matches!(value, BoundLimitNode::ExpressionPercentage(_)) {
-                        modifier.limit_type = LimitValueType::Percentage;
-                    }
-                    let context = BindingContext::default();
-                    Some(ExpressionExporter::new(&context).with_client(self.client).export(expression)?)
-                }
-            };
-            if is_limit {
-                modifier.limit = target.map(Box::new);
-            } else {
-                modifier.offset = target.map(Box::new);
-            }
-        }
-        let child = self.export_child(&op.children[0])?;
-        propagate_semantic_types(&mut fields, &[&child]);
-        // Keep the ordering and its LIMIT consumer in the same query scope.
-        let has_limit = child
-            .relation
-            .query
-            .modifiers
-            .iter()
-            .any(|existing| matches!(existing, ResultModifier::Limit(_)));
-        let mut query = if has_limit || !matches!(child.relation.query.kind, QueryNodeKind::Select(_)) && false {
-            let mut select = Self::forward_fields(&child, &fields, false);
-            select.from_table = Box::new(create_subquery(child));
-            select_query(select)
-        } else {
-            child.relation.query
-        };
-        query.modifiers.push(ResultModifier::Limit(modifier));
         Ok(ExportRelation { query, fields })
     }
 
