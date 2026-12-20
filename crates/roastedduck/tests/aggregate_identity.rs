@@ -7,16 +7,8 @@
 )]
 use roastedduck::{Database, Result};
 
-/// Remaining differences from C++ DuckDB 2.0.1. The DISTINCT branches
-/// use different generated CTE indexes. The bitstring calls still
-/// bind their bounds instead of projecting them. Keep exact checks for
-/// all other plans, including decimal AVG and reservoir quantiles.
-const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
-    "distinct_alias",
-    "distinct_diff",
-    "bitstring_duplicate",
-    "bitstring_bounds_diff",
-];
+/// The remaining DISTINCT branches use different generated CTE indexes.
+const KNOWN_PLAN_DIFFERENCES: &[&str] = &["distinct_alias", "distinct_diff"];
 
 /// roastedDuck's own plans of the queries in [`KNOWN_PLAN_DIFFERENCES`], pinned until its
 /// plans are 2.0.1's (M6): with every plan known to differ from C++'s, a change in which

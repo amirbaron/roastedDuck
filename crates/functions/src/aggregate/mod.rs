@@ -22,7 +22,7 @@ use distributive::{
 use holistic::{approx_quantile, approx_top_k, lttb, mode, quantile, reservoir_quantile};
 use nested::{binned_histogram, list};
 
-/// BindDecimalArgument. A named call can select a DECIMAL overload with
+/// `BindDecimalArgument`. A named call can select a DECIMAL overload with
 /// an integral input. Give it the full decimal width of the input type.
 fn decimal_argument(
     name: &str,

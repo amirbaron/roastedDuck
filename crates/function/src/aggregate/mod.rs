@@ -252,11 +252,9 @@ pub trait AggregateOps: Send + Sync + 'static {
         unsafe { self.combine(source, target, input) }
     }
 
-    /// Whether the states charge their growth to a hash table's state memory. DuckDB 2.0.1
-    /// exports a hash table's arena-backed states into spillable storage when memory runs
-    /// short; the port does not spill states yet, so in a hash table only states that grow
-    /// within one call charge it: a repeated combine (`combine_aggr` with multiplicities),
-    /// which 2.0.1 cannot spill either.
+    /// Whether the states charge their growth to a hash table's state memory.
+    /// BIT buffers, t-digests and repeated combines opt in. Other states
+    /// still require spill support before enabling this across all aggregates.
     fn charges_hash_table_memory(&self) -> bool {
         false
     }
@@ -545,7 +543,7 @@ pub struct AggregateFunction {
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
     /// Parameters accepting names after the positional-only prefix. Display
-    /// names alone (DuckDB's SetName) do not make an argument nameable.
+    /// names alone (DuckDB's `SetName`) do not make an argument nameable.
     pub named_parameters: &'static [&'static str],
     /// Constants for the optional suffix of the declared signature.
     pub trailing_defaults: Vec<Value>,
@@ -656,6 +654,7 @@ impl AggregateFunction {
         self.set_catalog_entry(&empty, &empty);
     }
 
+    #[must_use]
     pub fn with_named_parameters(mut self, names: &'static [&'static str]) -> Self {
         self.named_parameters = names;
         self

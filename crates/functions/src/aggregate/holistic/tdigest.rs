@@ -45,8 +45,38 @@ pub(crate) struct TDigest {
     cumulative: Vec<f64>,
 }
 
+/// Grow geometrically up to the normal buffer limit and accommodate larger merges.
+fn grow<T>(buffer: &mut Vec<T>, needed: usize, limit: usize) {
+    if needed > buffer.capacity() {
+        let target = needed.max((buffer.capacity() * 2).min(limit));
+        buffer.reserve_exact(target - buffer.len());
+    }
+}
+
 impl TDigest {
+    /// Persistent storage owned by one aggregate state, including its box.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        size_of::<Self>()
+            + (self.processed.capacity() + self.unprocessed.capacity()) * size_of::<Centroid>()
+            + self.cumulative.capacity() * size_of::<f64>()
+    }
+
+    /// As in reserveForProcess, provision the three buffers as data arrives.
+    /// Small groups need only a handful of centroids.
+    fn reserve_for_process(&mut self, additional: usize) {
+        let total = self.processed.len() + self.unprocessed.len() + additional;
+        let merged = total.min(self.max_processed);
+        grow(
+            &mut self.unprocessed,
+            total,
+            self.max_unprocessed + self.max_processed + 1,
+        );
+        grow(&mut self.processed, merged, self.max_processed);
+        grow(&mut self.cumulative, merged + 1, self.max_processed + 1);
+    }
+
     pub(crate) fn new(compression: f64) -> Self {
+        const INITIAL_CAPACITY: usize = 8;
         let max_processed = (2.0 * compression.ceil()) as usize;
         let max_unprocessed = (8.0 * compression.ceil()) as usize;
         Self {
@@ -58,9 +88,9 @@ impl TDigest {
             max_unprocessed,
             processed_weight: 0.0,
             unprocessed_weight: 0.0,
-            processed: Vec::with_capacity(max_processed),
-            unprocessed: Vec::with_capacity(max_unprocessed + 1),
-            cumulative: Vec::new(),
+            processed: Vec::with_capacity(max_processed.min(INITIAL_CAPACITY)),
+            unprocessed: Vec::with_capacity((max_unprocessed + max_processed + 1).min(INITIAL_CAPACITY)),
+            cumulative: Vec::with_capacity((max_processed + 1).min(INITIAL_CAPACITY)),
         }
     }
 
@@ -77,6 +107,7 @@ impl TDigest {
             digest.min = digest.min.min(first.mean);
             digest.max = digest.max.max(last.mean);
         }
+        digest.reserve_for_process(0);
         digest.update_cumulative();
         digest
     }
@@ -111,6 +142,7 @@ impl TDigest {
         if value.is_nan() {
             return;
         }
+        self.reserve_for_process(1);
         self.unprocessed.push(Centroid::new(value, 1.0));
         self.unprocessed_weight += 1.0;
         if self.is_dirty() {
@@ -121,6 +153,7 @@ impl TDigest {
     /// `merge(other)` (`add` of one digest).
     pub(crate) fn merge(&mut self, other: &Self) {
         // A single digest is always one batch of DuckDB's `kHighWater` batching.
+        self.reserve_for_process(other.processed.len() + other.unprocessed.len());
         self.merge_processed(other);
         self.merge_unprocessed(other);
         if self.is_dirty() {
@@ -172,7 +205,8 @@ impl TDigest {
                 }
             }
         }
-        self.processed = sorted;
+        self.processed.clear();
+        self.processed.extend_from_slice(&sorted);
         if let (Some(first), Some(last)) = (self.processed.first(), self.processed.last()) {
             self.min = self.min.min(first.mean);
             self.max = self.max.max(last.mean);

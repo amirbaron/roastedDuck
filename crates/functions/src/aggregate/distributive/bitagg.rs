@@ -96,10 +96,11 @@ struct BitStringAgg {
 }
 
 impl BitStringAgg {
-    fn offer(&self, state: &mut Option<Vec<u8>>, value: &[u8]) -> Result<()> {
+    fn offer(&self, state: &mut Option<Vec<u8>>, value: &[u8], memory: AggregateInput<'_>) -> Result<()> {
         if let Some(current) = state {
             bitwise_in_place(self.op, current, value)
         } else {
+            memory.charge(value.len())?;
             *state = Some(value.to_vec());
             Ok(())
         }
@@ -108,6 +109,7 @@ impl BitStringAgg {
 
 impl Aggregate for BitStringAgg {
     type State = Option<Vec<u8>>;
+    const CHARGES_HASH_TABLE_MEMORY: bool = true;
 
     fn initialize(&self) -> Self::State {
         None
@@ -116,7 +118,7 @@ impl Aggregate for BitStringAgg {
     fn update(
         &self,
         inputs: &[Vector],
-        _: AggregateInput<'_>,
+        memory: AggregateInput<'_>,
         states: &mut States<'_, Self::State>,
         count: usize,
     ) -> Result<()> {
@@ -130,15 +132,20 @@ impl Aggregate for BitStringAgg {
         };
         for row in 0..rows {
             if let Some(value) = values.get(row) {
-                self.offer(states.get(row), input.string_value(&value))?;
+                self.offer(states.get(row), input.string_value(&value), memory)?;
             }
         }
         Ok(())
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, _: AggregateInput<'_>) -> Result<()> {
+    fn combine(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        memory: AggregateInput<'_>,
+    ) -> Result<()> {
         if let Some(value) = source {
-            self.offer(target, value)?;
+            self.offer(target, value, memory)?;
         }
         Ok(())
     }

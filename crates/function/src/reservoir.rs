@@ -1,4 +1,4 @@
-//! Weighted sampling shared by TABLESAMPLE and reservoir_quantile.
+//! Weighted sampling shared by TABLESAMPLE and `reservoir_quantile`.
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 

@@ -83,6 +83,9 @@ impl<'a, S> States<'a, S> {
 pub trait Aggregate: Send + Sync + 'static {
     type State: Send + 'static;
 
+    /// Whether dynamic allocations are charged to the owning hash table.
+    const CHARGES_HASH_TABLE_MEMORY: bool = false;
+
     /// An empty state.
     fn initialize(&self) -> Self::State;
 
@@ -204,6 +207,10 @@ impl<A> fmt::Debug for Typed<A> {
 }
 
 impl<A: Aggregate> AggregateOps for Typed<A> {
+    fn charges_hash_table_memory(&self) -> bool {
+        A::CHARGES_HASH_TABLE_MEMORY
+    }
+
     fn state_layout(&self) -> Layout {
         Layout::new::<A::State>()
     }

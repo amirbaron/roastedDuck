@@ -205,7 +205,7 @@ pub fn f64_to_i128(value: f64) -> Option<i128> {
     (minimum..-minimum).contains(&value).then_some(value as i128)
 }
 
-/// DuckDB's HUGEINT InterpolateOperator for fill, quantiles and MAD.
+/// DuckDB's HUGEINT `InterpolateOperator` for fill, quantiles and MAD.
 pub fn interpolate_i128(lo: i128, d: f64, hi: i128) -> roastedduck_common::Result<i128> {
     use roastedduck_common::Error;
     let convert = |value: f64| {

@@ -186,6 +186,21 @@ struct State {
     count: u64,
 }
 
+impl State {
+    /// Only charge the growth of retained buffers. Temporary merge scratch
+    /// is released before the next group, while the digest survives.
+    fn update_digest(&mut self, input: AggregateInput<'_>, update: impl FnOnce(&mut TDigest)) -> Result<()> {
+        let previous = self.digest.as_deref().map_or(0, TDigest::allocated_bytes);
+        let digest = self.digest.get_or_insert_with(|| Box::new(TDigest::new(100.0)));
+        update(digest);
+        let growth = digest.allocated_bytes().saturating_sub(previous);
+        if growth != 0 {
+            input.charge(growth)?;
+        }
+        Ok(())
+    }
+}
+
 struct ApproxQuantile<T> {
     list: bool,
     kind: DecodeKind,
@@ -194,6 +209,7 @@ struct ApproxQuantile<T> {
 
 impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
     type State = State;
+    const CHARGES_HASH_TABLE_MEMORY: bool = true;
 
     fn initialize(&self) -> State {
         State::default()
@@ -202,7 +218,7 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
     fn update(
         &self,
         inputs: &[Vector],
-        _: AggregateInput<'_>,
+        input: AggregateInput<'_>,
         states: &mut States<'_, State>,
         count: usize,
     ) -> Result<()> {
@@ -216,16 +232,13 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
                 continue;
             }
             let state = states.get(row);
-            state
-                .digest
-                .get_or_insert_with(|| Box::new(TDigest::new(100.0)))
-                .add(encoded);
+            state.update_digest(input, |digest| digest.add(encoded))?;
             state.count += 1;
         }
         Ok(())
     }
 
-    fn combine(&self, source: &State, target: &mut State, _: AggregateInput<'_>) -> Result<()> {
+    fn combine(&self, source: &State, target: &mut State, input: AggregateInput<'_>) -> Result<()> {
         if source.count == 0 {
             return Ok(());
         }
@@ -235,10 +248,7 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
             .checked_add(source.count)
             .ok_or_else(|| Error::out_of_range("Overflow in aggregate state combine"))?;
         if let Some(digest) = &source.digest {
-            target
-                .digest
-                .get_or_insert_with(|| Box::new(TDigest::new(100.0)))
-                .merge(digest);
+            target.update_digest(input, |target| target.merge(digest))?;
         }
         Ok(())
     }
@@ -303,7 +313,7 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
     }
 
     // `ApproxQuantileImportState`.
-    fn import_state(&self, state: &mut State, _: AggregateInput<'_>, value: &Value, _: &LogicalType) -> Result<()> {
+    fn import_state(&self, state: &mut State, input: AggregateInput<'_>, value: &Value, _: &LogicalType) -> Result<()> {
         let invalid = |message: &str| Error::invalid_input(format!("Invalid approx_quantile state - {message}"));
         *state = State::default();
         let children = value.children().unwrap_or_default();
@@ -344,6 +354,7 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
         let mut digest = TDigest::from_centroids(centroids, 100.0);
         digest.set_min_max(min, max);
         state.count = count;
+        input.charge(digest.allocated_bytes())?;
         state.digest = Some(Box::new(digest));
         Ok(())
     }
