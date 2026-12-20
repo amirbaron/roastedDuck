@@ -653,14 +653,12 @@ impl Value {
             (Payload::Type(ty), L::Type) => out.extend_from_slice(ty.to_bytes().as_bytes()),
             (Payload::Nested(items), L::List | L::Array) => {
                 let quoting = Self::child_quoting(self.list_element_type());
-                let raw_array = self.ty.id() == L::Array;
                 out.push(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         out.extend_from_slice(b", ");
                     }
-                    // ARRAY elements are never quoted (DuckDB's `ArrayToVarcharCast`).
-                    item.write_element(if raw_array { None } else { quoting }, out)?;
+                    item.write_element(quoting, out)?;
                 }
                 out.push(b']');
             }
@@ -902,7 +900,7 @@ mod tests {
             LogicalType::VARCHAR,
             vec![Value::varchar("x,y"), Value::varchar("")],
         );
-        assert_eq!(array.to_varchar().unwrap(), "[x,y, ]");
+        assert_eq!(array.to_varchar().unwrap(), "['x,y', '']");
         let row = Value::struct_value(vec![
             ("k y".into(), Value::varchar("v,w")),
             ("b".into(), Value::null(LogicalType::INTEGER)),

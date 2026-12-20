@@ -104,6 +104,7 @@ fn requires_type_witness(ty: &LogicalType) -> bool {
     ty.contains_type(|child| {
         child.is_aggregate_state()
             || child.id() == LogicalTypeId::Type
+            || matches!(child.info(), Some(TypeInfo::Geo(info)) if !info.crs.definition.is_empty())
             || (!outer_varchar && varchar_collation(child).is_some())
     })
 }
@@ -595,6 +596,30 @@ impl<'a> ExpressionExporter<'a> {
         if function.children.iter().any(|child| matches!(child.kind, ExpressionKind::Lambda(_))) {
             return Err(unsupported_feature("The bound lambda does not retain its SQL parameter binding"));
         }
+        // Only the empty-list sentinel represents an omitted slice bound.
+        // Rebuild the brackets so that an explicit bound is evaluated once.
+        if matches!(name, b"array_slice" | b"list_slice")
+            && matches!(function.children.len(), 3 | 4)
+            && function.bind_info.is_some()
+        {
+            let mut children = Vec::with_capacity(function.children.len());
+            for (i, child) in function.children.iter().enumerate() {
+                if matches!(i, 1 | 2) && child.return_type.id() == LogicalTypeId::List {
+                    let empty = child.as_constant().is_some_and(|value| {
+                        !value.is_null() && value.children().is_some_and(<[_]>::is_empty)
+                    }) || matches!(&child.kind, ExpressionKind::Function(f)
+                        if f.function.name == "list_value" && f.function.catalog_name.as_ref() == b"system"
+                            && f.function.schema_name.as_ref() == b"main" && f.children.is_empty());
+                    if !empty {
+                        return Err(unsupported_function("The slice bound is not an empty list"));
+                    }
+                    children.push(ParsedExpression::empty_slice_bound());
+                } else {
+                    children.push(self.export(child)?);
+                }
+            }
+            return Ok(ParsedExpression::operator(ExpressionType::ArraySlice, children));
+        }
         // `AliasUnbind`: the name `alias(x)` returns does not survive a rebinding (the
         // argument's name changes), so it becomes a constant, with `x` still evaluated.
         if name == b"alias" {
@@ -728,13 +753,23 @@ impl<'a> ExpressionExporter<'a> {
     ) -> ExportResult<ParsedExpression> {
         let call = self.export_aggregate_call(expression, aggregate)?;
         let result = ParsedExpression::new(ExpressionType::Function, ParsedExpressionKind::Function(Box::new(call)));
-        if aggregate.function.bind.is_some()
-            && self.has_specialized_result_type(
-                aggregate.function.name.as_bytes(),
-                &aggregate.function.arguments,
-                &expression.return_type,
-                true,
-            )
+        // Binding can replace an aggregate with a specialized kernel that
+        // no longer has the catalog definition's bind callback (e.g. DECIMAL sum).
+        let declaration = self.client.and_then(|client| {
+            let lookup = client.get_entry(
+                "system", &roastedduck_ast::SchemaKey::main(),
+                roastedduck_catalog::CatalogType::AggregateFunction, aggregate.function.name.as_bytes(), true,
+            ).ok()??;
+            let roastedduck_catalog::EntryKind::AggregateFunction(set) = &lookup.entry.kind else { return None };
+            let args = aggregate.function.signature_arguments();
+            let index = crate::function_binder::FunctionBinder::new(client)
+                .bind_function(set.name.as_bytes(), &set.functions, &args)
+                .ok()?
+                .ok()?;
+            let definition = &set.functions[index];
+            Some(definition.bind.is_some() && definition.return_type != expression.return_type)
+        });
+        if declaration.unwrap_or_else(|| aggregate.function.bind.is_some())
             && is_sql_representable(&expression.return_type)
             && !expression.return_type.is_aggregate_state()
         {

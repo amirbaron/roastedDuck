@@ -75,6 +75,32 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
     }
 }
 
+/// Syntax lowered to an operator must resolve to a scalar implementation.
+/// An identically named macro in the search path cannot replace it.
+pub(super) fn bind_operator_as_function<B: ExpressionBinder + ?Sized>(
+    binder: &mut B,
+    expr: &mut ParsedExpression,
+    depth: u64,
+) -> Result<BindResult> {
+    if binder.binder_ref().binding_mode().extracts_names() {
+        return Ok(Expression::constant(Value::null(LogicalType::SQLNULL)).into());
+    }
+    let location = expr.query_location;
+    let ParsedExpressionKind::Function(function) = &mut expr.kind else {
+        return Err(Error::internal("expected an operator function"));
+    };
+    let lookup = bind_and_qualify_function(&*binder, function, location, true)?
+        .ok_or_else(|| Error::internal("operator function lookup returned nothing"))?;
+    let EntryKind::ScalarFunction(functions) = &lookup.entry.kind else {
+        return Err(Error::binder(roastedduck_common::byte_format!(
+            "{} is not a scalar function",
+            function.function_name()
+        ))
+        .with_position(location));
+    };
+    bind_scalar_function(binder, expr, functions, depth, location)
+}
+
 /// DuckDB's `ExpressionBinder::BindFunction`.
 fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     binder: &mut B,

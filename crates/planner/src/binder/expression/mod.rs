@@ -749,7 +749,7 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
         let children = std::mem::take(&mut operator.children);
         let mut function = crate::expression_binder::function_call(name, children);
         function.query_location = location;
-        return binder.bind_expression(&mut function, depth, false);
+        return bind_function::bind_operator_as_function(binder, &mut function, depth);
     }
     let mut children = Vec::with_capacity(operator.children.len());
     for child in &mut operator.children {

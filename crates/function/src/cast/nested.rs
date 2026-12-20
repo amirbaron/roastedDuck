@@ -383,7 +383,7 @@ fn array_to_list(
     Ok(converted)
 }
 
-/// ARRAY -> VARCHAR: `[a, b]`; unlike LIST, elements are never quoted.
+/// ARRAY -> VARCHAR uses the same nested element quoting as LIST.
 fn array_to_varchar(
     child_cast: &BoundCastInfo,
     source: &Vector,
@@ -392,6 +392,10 @@ fn array_to_varchar(
     params: &mut CastParameters,
 ) -> Result<bool> {
     let size = source.logical_type().array_child().map_or(0, |(_, size)| size);
+    let quoting = source
+        .logical_type()
+        .array_child()
+        .and_then(|(ty, _)| child_quoting(ty));
     let mut text = Vector::flat(LogicalType::array(LogicalType::VARCHAR, size), count);
     array_to_array(child_cast, source, &mut text, count, params)?;
     let size = size as usize;
@@ -404,7 +408,7 @@ fn array_to_varchar(
             if i > 0 {
                 out.extend_from_slice(b", ");
             }
-            write_element(child, slot * size + i, None, out);
+            write_element(child, slot * size + i, quoting, out);
         }
         out.push(b']');
         Ok(())

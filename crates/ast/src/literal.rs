@@ -532,10 +532,15 @@ impl ParsedExpression {
                 "The nested value type has no SQL constructor",
             ));
         }
-        if matches!(
-            ty.id(),
-            LogicalTypeId::LegacyAggregateState | LogicalTypeId::Geometry
-        ) {
+        if ty.id() == LogicalTypeId::Geometry {
+            let geometry = geometry_expression(value)?;
+            return if ty.alias().is_some() {
+                cast_to(ty, geometry)
+            } else {
+                Ok(geometry)
+            };
+        }
+        if ty.id() == LogicalTypeId::LegacyAggregateState {
             return Err(Error::not_implemented(format!(
                 "The value type {ty} has no SQL constructor yet"
             )));
@@ -658,11 +663,56 @@ impl ParsedExpression {
     }
 }
 
+/// Rebuild from the WKB payload so coordinates keep all their bits. A
+/// typed NULL with a CRS needs a non-null type witness in the unused arm.
+fn geometry_expression(value: &Value) -> Result<ParsedExpression> {
+    let crs = match value.logical_type().info() {
+        Some(TypeInfo::Geo(info)) if !info.crs.definition.is_empty() => Some(&info.crs.definition),
+        _ => None,
+    };
+    let geometry = if value.is_null() {
+        let input = if crs.is_some() {
+            ParsedExpression::string_constant("GEOMETRYCOLLECTION EMPTY")
+        } else {
+            ParsedExpression::null_constant()
+        };
+        cast_to(&LogicalType::GEOMETRY, input)?
+    } else {
+        let bytes = value
+            .as_bytes()
+            .ok_or_else(|| Error::internal("Missing geometry bytes"))?;
+        value_function(
+            "st_geomfromwkb",
+            vec![ParsedExpression::from_value(&Value::blob(bytes))?],
+        )
+    };
+    let Some(crs) = crs else { return Ok(geometry) };
+    let result = value_function(
+        "st_setcrs",
+        vec![geometry, ParsedExpression::string_constant(crs.as_bytes())],
+    );
+    if !value.is_null() {
+        return Ok(result);
+    }
+    let check = CaseCheck {
+        when_expr: Box::new(ParsedExpression::boolean_constant(false)),
+        then_expr: Box::new(result),
+    };
+    Ok(ParsedExpression::new(
+        ExpressionType::CaseExpr,
+        ParsedExpressionKind::Case(CaseExpression::new(
+            vec![check],
+            ParsedExpression::null_constant(),
+        )),
+    ))
+}
+
 fn requires_nested_constructor(ty: &LogicalType) -> bool {
     ty.id() == LogicalTypeId::Tuple
         || (ty.is_nested()
             && ty.contains_type(|child| {
                 child.id() == LogicalTypeId::Type
+                    || matches!(child.info(), Some(TypeInfo::Geo(info)) if !info.crs.definition.is_empty())
                     || matches!(child.info(), Some(TypeInfo::String(info)) if !info.collation.is_empty())
             }))
 }
