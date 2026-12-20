@@ -121,7 +121,7 @@ impl ExportContext<'_> {
                     return Err(invalid_binding());
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) =
-                    context.scalars.entry(column.binding)
+                    context.substitutions.entry(column.binding)
                 {
                     let scalar =
                         roastedduck_common::stack::grow(|| self.limit_column(column.binding, input))?;

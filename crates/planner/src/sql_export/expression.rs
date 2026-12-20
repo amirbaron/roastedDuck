@@ -39,8 +39,8 @@ pub(crate) struct ResolvedColumn {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BindingContext {
     pub entries: HashMap<ColumnBinding, ResolvedColumn>,
-    /// Scalar subqueries substituted for columns supplying LIMIT and OFFSET.
-    pub scalars: HashMap<ColumnBinding, ParsedExpression>,
+    /// Expressions substituted when composing scopes or resolving a scalar LIMIT.
+    pub substitutions: HashMap<ColumnBinding, ParsedExpression>,
     pub discard_optimizer_metadata: bool,
 }
 
@@ -421,7 +421,7 @@ impl<'a> ExpressionExporter<'a> {
                 "Correlated column references require an owning query export context",
             ));
         }
-        if let Some(scalar) = self.context.scalars.get(&binding) {
+        if let Some(scalar) = self.context.substitutions.get(&binding) {
             return Ok(scalar.clone());
         }
         let Some(resolved) = self.context.resolve(binding) else {

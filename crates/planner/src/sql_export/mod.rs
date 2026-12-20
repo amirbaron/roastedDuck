@@ -16,6 +16,7 @@
 //! PIVOT, secure views, scalar LIMIT inputs read from other relations, USING KEY
 //! recursive CTEs, RANGE frames with offsets and lambdas: these are refused.
 
+mod composition;
 mod dml;
 mod expression;
 mod limit;
@@ -958,7 +959,8 @@ impl<'a> ExportContext<'a> {
                 plain = false;
             }
         }
-        let context = binding_context(&[(&child, plain)]);
+        let mut context = binding_context(&[(&child, plain)]);
+        let composed = !plain && composition::compose_input(op, &child, &mut context);
         let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
         let mut predicates = Vec::with_capacity(op.expressions.len());
         for expression in &op.expressions {
@@ -971,12 +973,17 @@ impl<'a> ExportContext<'a> {
             } else {
                 projection_map[index] as usize
             };
+            let output = if composed {
+                context.substitutions[&child.relation.fields[child_index].binding].clone()
+            } else {
+                child_column(&child, child_index, plain)
+            };
             select
                 .select_list
-                .push(child_column(&child, child_index, plain).with_alias(field_identifier(index)));
+                .push(output.with_alias(field_identifier(index)));
         }
         select.where_clause = conjoin(predicates).map(Box::new);
-        set_child_scope(&mut select, child, plain);
+        set_child_scope(&mut select, child, plain || composed);
         Ok(ExportRelation {
             query: select_query(select),
             fields,
@@ -990,7 +997,7 @@ impl<'a> ExportContext<'a> {
             return self.export_write(&op.children[0], Some(op));
         }
         let mut fromless = matches!(op.children[0].kind, LogicalKind::DummyScan { .. });
-        let child = self.export_child(&op.children[0])?;
+        let mut child = self.export_child(&op.children[0])?;
         if is_identity_projection(&op.expressions, &child.relation.fields) {
             return Ok(ExportRelation {
                 query: child.relation.query,
@@ -1006,6 +1013,9 @@ impl<'a> ExportContext<'a> {
             apply_semantic_type(&mut fields[index], expression, &context);
             let exported = exporter.export(expression)?;
             select.select_list.push(exported.with_alias(field_identifier(index)));
+        }
+        if !fromless && !plain && self.compose_projection(op, &mut child, &mut select, context) {
+            return Ok(ExportRelation { query: child.relation.query, fields });
         }
         if !fromless {
             set_child_scope(&mut select, child, plain);
@@ -1060,6 +1070,7 @@ impl<'a> ExportContext<'a> {
             plain = false;
             context = binding_context(&[(&child, false)]);
         }
+        let composed = !plain && !stage_groups && composition::compose_input(op, &child, &mut context);
         let mut select = empty_select();
         {
             let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
@@ -1097,7 +1108,7 @@ impl<'a> ExportContext<'a> {
                     .with_alias(field_identifier(ordinal)),
             );
         }
-        set_child_scope(&mut select, child, plain);
+        set_child_scope(&mut select, child, plain || composed);
         Ok(ExportRelation {
             query: select_query(select),
             fields,
@@ -1110,7 +1121,8 @@ impl<'a> ExportContext<'a> {
         let child = self.export_child(&op.children[0])?;
         propagate_semantic_types(&mut fields, &[&child]);
         let plain = plain_scope(&child.relation.query);
-        let context = binding_context(&[(&child, plain)]);
+        let mut context = binding_context(&[(&child, plain)]);
+        let composed = !plain && composition::compose_order(op, &child, &fields, orders, &mut context);
         let mut select = Self::forward_fields(&child, &fields, plain);
         let mut exporter = ExpressionExporter::new(&context).with_client(self.client);
         let mut order_nodes = Vec::with_capacity(orders.len());
@@ -1126,8 +1138,12 @@ impl<'a> ExportContext<'a> {
                 expression: Box::new(order_expression(&ty, exported)),
             });
         }
-        set_child_scope(&mut select, child, plain);
-        let mut query = select_query(select);
+        let mut query = if composed {
+            child.relation.query
+        } else {
+            set_child_scope(&mut select, child, plain);
+            select_query(select)
+        };
         if !order_nodes.is_empty() {
             query
                 .modifiers
