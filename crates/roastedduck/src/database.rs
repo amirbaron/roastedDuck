@@ -3569,6 +3569,11 @@ impl Connection {
         self.profiler.tree().cloned()
     }
 
+    /// The latest profile in DuckDB's typed result format, shared by JSON and C.
+    pub fn profiling_result(&self) -> Option<Arc<crate::ProfileResult>> {
+        self.profiler.result(&self.settings.profiler)
+    }
+
     /// The settings results are converted for clients with, such as their Arrow form
     /// (DuckDB's `ClientContext::GetClientProperties`).
     pub fn client_properties(&self) -> roastedduck_arrow::ClientProperties {

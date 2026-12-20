@@ -75,16 +75,13 @@ impl Connection {
             let EntryKind::Table(entry) = &lookup.entry.kind else {
                 return Ok(None);
             };
-            let catalog = if database.is_empty() {
-                self.default_catalog()
-            } else {
-                database.into()
-            };
+            // Keep the table's resolved identity even if the client changes
+            // the default catalog before the appender flushes.
             let readonly = self
                 .database
                 .instance()
                 .databases
-                .get(&catalog)
+                .get(&lookup.catalog)
                 .is_some_and(|attached| attached.read_only);
             let columns = entry
                 .columns
@@ -97,9 +94,9 @@ impl Connection {
                 })
                 .collect();
             Ok(Some(TableDescription {
-                database: database.into(),
-                schema: schema.into(),
-                table: table.into(),
+                database: lookup.catalog,
+                schema: lookup.schema.leaf(),
+                table: lookup.entry.name().clone(),
                 readonly,
                 columns,
             }))

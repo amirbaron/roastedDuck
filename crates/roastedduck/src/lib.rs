@@ -59,6 +59,7 @@ pub use database::{
 };
 pub use logging::LogStorage;
 pub use query_profiler::ProfilingTree;
+pub use roastedduck_serde::profile_result::{ProfileResult, ProfileValue};
 pub use result::{MaterializedResult, ResultChunks};
 pub use roastedduck_ast::{SqlStatement, StatementType};
 pub use roastedduck_common::{Error, ErrorKind, Result};

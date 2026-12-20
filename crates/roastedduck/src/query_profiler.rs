@@ -9,7 +9,7 @@
 //! in the configured format, to the configured file or the terminal.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use roastedduck_common::profiling::{MetricGroup, MetricType, QueryMetrics};
@@ -809,6 +809,8 @@ pub(crate) struct QueryProfiler {
     root: Option<ProfilingNode>,
     /// The finished profile of the latest query, as clients read it.
     tree: Option<Arc<ProfilingTree>>,
+    /// The typed profile exposed to C clients, cached until the next query.
+    result: OnceLock<Arc<crate::ProfileResult>>,
     /// HTTP state captured with this profile, independent of later queries.
     http_stats: roastedduck_function::client::HttpStats,
 }
@@ -833,10 +835,20 @@ impl QueryProfiler {
         self.tree.as_ref()
     }
 
+    pub fn result(&self, config: &ProfilerConfig) -> Option<Arc<crate::ProfileResult>> {
+        if !config.enable_profiler || self.tree.is_none() {
+            return None;
+        }
+        Some(Arc::clone(
+            self.result.get_or_init(|| Arc::new(self.result_tree(config))),
+        ))
+    }
+
     /// `QueryProfiler::Reset`: no profile, as after a statement that failed to prepare.
     pub fn reset(&mut self) {
         self.root = None;
         self.tree = None;
+        self.result.take();
         self.http_stats = roastedduck_function::client::HttpStats::default();
         self.phase_timings.clear();
         self.phase_stack.clear();
@@ -876,6 +888,7 @@ impl QueryProfiler {
         // `QueryProfiler::Start` after `Reset`.
         self.root = None;
         self.tree = None;
+        self.result.take();
         self.phase_timings.clear();
         self.phase_stack.clear();
         self.global_info.clear();
@@ -1417,19 +1430,23 @@ impl QueryProfiler {
     /// `QueryProfiler::ToJSON`: DuckDB 2.0.1's result tree (`ToResultTree`), or its
     /// legacy layout under `legacy_metrics_format`.
     fn to_json(&self, config: &ProfilerConfig) -> String {
+        self.result_tree(config).to_json()
+    }
+
+    fn result_tree(&self, config: &ProfilerConfig) -> crate::ProfileResult {
         use roastedduck_serde::profile_result::{ProfileResult, ProfileValue};
         let Some(root) = &self.root else {
             let mut result = ProfileResult::object();
             let text = if self.query_name.is_empty() { "empty" } else { "error" };
             result.add_value("result", ProfileValue::Text(text.into()));
-            return result.to_json();
+            return result;
         };
         let tracked = roastedduck_serde::profile_result::TrackedMetrics::new(&config.tracked_metrics);
         let gathered = gathered_metrics(root, &tracked);
         // The root node holds the query's metrics; as an operator it is the result
         // collector, which 2.0.1's operator tree starts with.
         let collector = collector_node(root);
-        let result = if config.legacy_metrics_format {
+        if config.legacy_metrics_format {
             let operator = operator_result(&collector, &tracked);
             roastedduck_serde::profile_result::legacy_result_tree(&gathered, Some(&operator))
         } else {
@@ -1441,8 +1458,7 @@ impl QueryProfiler {
                 result.add_list("operator", vec![operator_result(&collector, &tracked)]);
             }
             result
-        };
-        result.to_json()
+        }
     }
 
     /// `QueryProfiler::RenderQueryTree`: the registered states' information, a `Summary`

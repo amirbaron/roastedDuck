@@ -63,7 +63,7 @@ impl SharedConnection {
 pub struct ConnectionWrapper {
     pub(crate) context: Arc<SharedConnection>,
     /// The profile `duckdb_get_profiling_info` handed out last, which its pointers read.
-    pub(crate) profiling: Mutex<Option<Arc<roastedduck::ProfilingTree>>>,
+    pub(crate) profiling: Mutex<Option<Arc<roastedduck::ProfileResult>>>,
 }
 
 /// `duckdb_connection`
