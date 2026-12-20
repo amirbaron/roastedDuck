@@ -683,7 +683,7 @@ fn single_column_key(expression: &Expression) -> Option<Expression> {
 fn scan_compare_op(expression_type: roastedduck_planner::ExpressionType) -> Option<CompareOp> {
     use roastedduck_planner::ExpressionType as T;
     Some(match expression_type {
-        T::CompareEqual => CompareOp::Equal,
+        T::CompareEqual | T::CompareNotDistinctFrom => CompareOp::Equal,
         T::CompareLessthan => CompareOp::LessThan,
         T::CompareLessthanorequalto => CompareOp::LessThanOrEqual,
         T::CompareGreaterthan => CompareOp::GreaterThan,

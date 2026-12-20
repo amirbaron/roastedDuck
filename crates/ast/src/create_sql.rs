@@ -400,7 +400,14 @@ impl CreateInfo {
             let options: Vec<ByteString> = index
                 .options
                 .iter()
-                .map(|(name, value)| format!("{name} = {}", value.to_varchar().unwrap_or_default()))
+                .map(|(name, value)| {
+                    let name = write_optionally_quoted(name);
+                    if value.is_null() {
+                        name
+                    } else {
+                        format!("{name} = {}", value.to_sql_string())
+                    }
+                })
                 .collect();
             let _ = write!(result, " WITH ({} )", ByteString::join(&options, ", "));
         }

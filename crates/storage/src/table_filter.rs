@@ -39,6 +39,12 @@ pub trait ExpressionFilter: Send + Sync + fmt::Debug {
         None
     }
 
+    /// A root comparison equivalent on the non-NULL keys indexed by an ART.
+    /// A not-equal bound can narrow an IN list but cannot drive a scan alone.
+    fn index_comparison(&self) -> Option<(CompareOp, Value)> {
+        None
+    }
+
     /// Whether this is a join's bloom filter (`TableFilterType::BLOOM_FILTER`), which an
     /// index scan ignores.
     fn is_bloom_filter(&self) -> bool {

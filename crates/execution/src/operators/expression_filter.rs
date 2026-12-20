@@ -61,6 +61,10 @@ impl ExpressionFilter for ExecutableExpressionFilter {
         }
     }
 
+    fn index_comparison(&self) -> Option<(roastedduck_types::compare::CompareOp, roastedduck_types::Value)> {
+        self.filter.index_comparison()
+    }
+
     fn bound_predicate(&self) -> Option<&dyn std::any::Any> {
         Some(&self.filter.expression)
     }

@@ -1025,6 +1025,12 @@ impl IndexScanPredicate {
             );
         }
         match filter {
+            TableFilter::Expression(expression) => {
+                let (CompareOp::Equal, value) = expression.index_comparison()? else {
+                    return None;
+                };
+                Some(vec![Self::Single { op: CompareOp::Equal, value }])
+            }
             TableFilter::ConstantComparison { op, constant } if !constant.is_null() => match op {
                 CompareOp::Equal
                 | CompareOp::GreaterThan
@@ -1067,7 +1073,14 @@ fn extract_comparisons(
             extract_comparisons(&optional.child, comparisons, in_values)
         }
         // Bloom filters cannot find comparisons or IN filters, but do not prevent them.
-        TableFilter::Expression(expression) => expression.is_bloom_filter(),
+        TableFilter::Expression(expression) => {
+            if let Some(comparison) = expression.index_comparison() {
+                comparisons.push(comparison);
+                true
+            } else {
+                expression.is_bloom_filter()
+            }
+        }
         _ => false,
     }
 }

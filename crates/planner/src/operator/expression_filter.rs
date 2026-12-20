@@ -190,6 +190,24 @@ pub fn geometry_check_zonemap(stats: &BaseStatistics, expression: &Expression) -
 }
 
 impl ExpressionFilter for ExpressionTableFilter {
+    fn index_comparison(&self) -> Option<(roastedduck_types::compare::CompareOp, Value)> {
+        use roastedduck_types::compare::CompareOp;
+        let ExpressionKind::Comparison(comparison) = &self.expression.kind else {
+            return None;
+        };
+        let op = match self.expression.expression_type {
+            ExpressionType::CompareNotDistinctFrom => CompareOp::Equal,
+            ExpressionType::CompareDistinctFrom => CompareOp::NotEqual,
+            _ => return None,
+        };
+        let (column, constant) = match (&comparison.left.kind, &comparison.right.kind) {
+            (ExpressionKind::Reference(column), ExpressionKind::Constant(constant))
+            | (ExpressionKind::Constant(constant), ExpressionKind::Reference(column)) => (column, constant),
+            _ => return None,
+        };
+        (column.index == 0 && !constant.value.is_null()).then(|| (op, constant.value.clone()))
+    }
+
     fn select(&self, _: &Vector, _: usize, _: &mut Vec<u32>) -> Result<()> {
         Err(Error::internal(
             "expression table filter evaluated before physical planning",
