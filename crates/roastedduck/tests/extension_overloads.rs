@@ -35,8 +35,32 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // part 2 added parquet_page_index (two overloads).
         // The refreshed registry took the count to 3,157. The invoke and
         // index_key scalar functions each add one callable signature.
-        Value::bigint(3159)
+        // Since 9136b66c the two geometry helpers, two internal JSON copy
+        // functions and three GeoJSON signatures add seven. Twelve more
+        // overloads accept structured file inputs, three readers handle
+        // individual files, and duckdb_secret_type_parameters adds one.
+        Value::bigint(3182)
     );
+    // Pin the additions by group as well as the total, so replacing a
+    // missing signature with an unrelated one cannot satisfy both.
+    let inventory = connection.query(
+        "SELECT
+            count(*) FILTER (WHERE function_name IN (
+                '__internal_compress_geometry_point', '__internal_decompress_geometry_point',
+                '__internal_json_copy_to_geojson', '__internal_json_copy_to_json',
+                'st_asgeojson', 'st_geomfromgeojson')),
+            count(*) FILTER (WHERE function_name IN (
+                'glob', 'parquet_scan', 'read_csv', 'read_csv_auto', 'read_json', 'read_json_auto',
+                'read_json_objects', 'read_json_objects_auto', 'read_ndjson', 'read_ndjson_auto',
+                'read_ndjson_objects', 'read_parquet')),
+            count(*) FILTER (WHERE function_name IN (
+                'read_single_csv_file', 'read_single_json_file', 'read_single_parquet_file')),
+            count(*) FILTER (WHERE function_name = 'duckdb_secret_type_parameters')
+         FROM duckdb_functions()",
+    )?;
+    for (index, count) in [7, 36, 3, 1].into_iter().enumerate() {
+        assert_eq!(inventory.value(index, 0), Value::bigint(count));
+    }
     Ok(())
 }
 
@@ -93,7 +117,9 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
             // variant_comparator, bitstring_byte_comparable) 14.
             // The regenerated inventory adds six. Registering invoke as
             // a builtin adds two more before the main database opens.
-            Value::bigint(20696)
+            // The signed build at 191b850d had reached 20,702.
+            // duckdb_secret_type_parameters adds one builtin entry.
+            Value::bigint(20704)
         );
     }
     Ok(())
