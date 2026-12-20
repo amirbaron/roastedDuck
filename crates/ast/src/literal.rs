@@ -492,10 +492,69 @@ impl ParsedExpression {
         }
     }
 
+    /// `ExportAggregateFunction::StateToSQL`. The storage value alone does
+    /// not identify its aggregate, signature, constant parameters or sort order.
+    pub fn aggregate_state_sql(ty: &LogicalType, storage: Self) -> Result<Self> {
+        let unsupported = || Error::not_implemented("Aggregate state SQL parameters are not representable");
+        let info = ty.extension_info().ok_or_else(unsupported)?;
+        let name = info
+            .properties
+            .get("function_name")
+            .filter(|value| !value.is_null() && value.logical_type().id() == LogicalTypeId::Varchar)
+            .ok_or_else(unsupported)?;
+        let parameters = info
+            .properties
+            .get("parameters")
+            .filter(|value| !value.is_null() && value.logical_type().id() == LogicalTypeId::List)
+            .ok_or_else(unsupported)?;
+        let (types, constants) = parameters.aggregate_state_parameters()?;
+        // The canonical ANY marker has no ordinary SQL value type. In
+        // every other case TYPE values preserve nested collations.
+        let has_any = types.contains(&LogicalType::ANY);
+        let mut signature = Vec::with_capacity(types.len());
+        let mut args = Vec::with_capacity(types.len());
+        for (i, ty) in types.into_iter().enumerate() {
+            signature.push(if has_any {
+                if (ty != LogicalType::ANY && TypeExpression::from_logical_type(&ty).is_err())
+                    || ty.contains_type(|child| matches!(child.info(), Some(TypeInfo::String(info)) if !info.collation.is_empty()))
+                {
+                    return Err(unsupported());
+                }
+                Value::try_varchar(ty.to_bytes().as_bytes())?
+            } else {
+                Value::type_value(ty)
+            });
+            let constant = match constants.get(&i) {
+                Some(value) => Self::from_value(value)?,
+                None => Self::null_constant(),
+            };
+            args.push(cast_to(&LogicalType::variant(), constant)?);
+        }
+        let member = if has_any {
+            LogicalType::VARCHAR
+        } else {
+            LogicalType::simple(LogicalTypeId::Type)
+        };
+        let mut arguments = vec![
+            storage,
+            Self::from_value(name)?,
+            Self::from_value(&Value::list(member, signature))?,
+            value_function("list_value", args),
+        ];
+        if let Some(orders) = info.properties.get("order_bys") {
+            arguments.push(Self::from_value(orders)?);
+        }
+        Ok(value_function("to_aggregate_state", arguments))
+    }
+
     /// `ConstantExpression::FromValue`: a literal when it binds to the same value, the
     /// constructor call the parser produces for a nested value, or a cast otherwise.
     pub fn from_value(value: &Value) -> Result<Self> {
         let ty = value.logical_type();
+        if ty.is_aggregate_state() {
+            let storage = value.clone().reinterpret(ty.without_alias());
+            return Self::aggregate_state_sql(ty, Self::from_value(&storage)?);
+        }
         if let Some(TypeInfo::String(info)) = ty.info()
             && ty.id() == LogicalTypeId::Varchar
             && !info.collation.is_empty()
@@ -711,7 +770,8 @@ fn requires_nested_constructor(ty: &LogicalType) -> bool {
     ty.id() == LogicalTypeId::Tuple
         || (ty.is_nested()
             && ty.contains_type(|child| {
-                child.id() == LogicalTypeId::Type
+                child.is_aggregate_state()
+                    || child.id() == LogicalTypeId::Type
                     || matches!(child.info(), Some(TypeInfo::Geo(info)) if !info.crs.definition.is_empty())
                     || matches!(child.info(), Some(TypeInfo::String(info)) if !info.collation.is_empty())
             }))

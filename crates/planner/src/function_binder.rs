@@ -1729,7 +1729,7 @@ impl roastedduck_function::AggregateResolver for ClientContext {
         let signature_matches = bound_arguments.len() == argument_types.len()
             && bound_arguments.iter().zip(argument_types).all(|(bound, requested)| {
                 // An ANY argument of the signature matches any requested type.
-                bound.id() == LogicalTypeId::Any || (bound == requested && collation_of(bound) == collation_of(requested))
+                bound.id() == LogicalTypeId::Any || bound.equals_including_collation(requested)
             });
         if !signature_matches {
             let render = |types: &[LogicalType]| {

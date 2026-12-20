@@ -270,6 +270,11 @@ fn bind_typed(
     move |function, input| {
         let ty = input.argument_types[0].clone();
         function.arguments[0] = ty.clone();
+        // Keep the actual ordering key's collation in the exported state
+        // signature, without changing its physical implementation.
+        if function.arguments[1] == input.argument_types[1] {
+            function.arguments[1] = input.argument_types[1].clone();
+        }
         function.return_type = ty;
         Ok(Some(Arc::new(ArgMinMaxData { null_handling })))
     }

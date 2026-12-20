@@ -374,6 +374,11 @@ impl CastFunctionSet {
         })
     }
 
+    /// Includes registered binders that accept a type pattern.
+    pub fn can_override_default_cast(&self, source: &LogicalType, target: &LogicalType) -> bool {
+        self.registered_entry(source, target).is_some()
+    }
+
     /// Whether an extension registered the cast from `source` to `target` (e.g. ICU's
     /// VARCHAR to TIMESTAMPTZ, standing for `DatabaseInstance::ExtensionIsLoaded("icu")`).
     pub fn has_registered_cast(&self, source: &LogicalType, target: &LogicalType) -> bool {

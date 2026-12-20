@@ -473,10 +473,24 @@ impl<'a> ExpressionExporter<'a> {
             return Err(unsupported_feature("The cast type has no SQL type representation"));
         }
         let exported = self.export(child)?;
-        if expression.return_type.contains_type(LogicalType::is_aggregate_state) {
-            return Err(unsupported_feature(
-                "Aggregate state TRY_CAST or custom casts require a SQL representation",
-            ));
+        if expression.return_type.is_aggregate_state() {
+            let target = &expression.return_type;
+            let storage_type = target.without_alias();
+            if try_cast
+                || self.client.is_none_or(|client| {
+                    client.casts.can_override_default_cast(&child.return_type, target)
+                        || client
+                            .casts
+                            .can_override_default_cast(&child.return_type, &storage_type)
+                })
+            {
+                return Err(unsupported_feature(
+                    "Aggregate state TRY_CAST or custom casts require a SQL representation",
+                ));
+            }
+            let storage = restore_result_type(&storage_type, exported)?;
+            return ParsedExpression::aggregate_state_sql(target, storage)
+                .map_err(|error| unsupported_feature_message(error.raw_message().to_string()));
         }
         if has_nested_collation(&expression.return_type) {
             if try_cast || expression.return_type == child.return_type {
@@ -1000,13 +1014,6 @@ pub(crate) fn export_constant(return_type: &LogicalType, value: &Value) -> Expor
         return Err(issue(
             VerificationIssueCode::InternalInvariant,
             "Bound constant has an unexportable type",
-        ));
-    }
-    // An aggregate state value has no SQL spelling the binder reads back as that state
-    // (2.0.1 spells it through `ExportAggregateFunction::StateToSQL`, not ported).
-    if return_type.contains_type(LogicalType::is_aggregate_state) {
-        return Err(unsupported_feature_message(
-            "Aggregate state SQL parameters are not representable".to_owned(),
         ));
     }
     let result = ParsedExpression::from_value(value)

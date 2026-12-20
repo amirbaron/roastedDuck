@@ -53,42 +53,6 @@ impl ExportAggregateBindData {
     }
 }
 
-/// `ParseStateParameters`: the argument types of a state type's `parameters` property,
-/// and the constants of the arguments that were bound to one.
-fn parse_state_parameters(parameters: &Value) -> Result<(Vec<LogicalType>, BTreeMap<usize, Value>)> {
-    let mut argument_types = Vec::new();
-    let mut constants = BTreeMap::new();
-    for value in parameters.children().unwrap_or_default() {
-        let index = argument_types.len();
-        if let Some(ty) = value.as_type().filter(|_| !value.is_null()) {
-            argument_types.push(ty.clone());
-            continue;
-        }
-        if !value.is_null() && value.logical_type().id() == LogicalTypeId::Struct {
-            let children = value.children().unwrap_or_default();
-            let ty = children.first().and_then(Value::as_type);
-            let (Some(ty), Some(constant)) = (ty, children.get(1)) else {
-                return Err(Error::internal(
-                    "Aggregate state parameter entry should be a (type, value) pair",
-                ));
-            };
-            argument_types.push(ty.clone());
-            if !constant.is_null()
-                && let Some(variant) = roastedduck_types::variant::VariantData::from_value(constant)?
-            {
-                // The constant as it was bound (not cast to the declared argument type),
-                // `VariantValue::GetValue`.
-                constants.insert(index, variant.to_sql_value(0)?);
-            }
-            continue;
-        }
-        return Err(Error::internal(
-            "Aggregate state object should have a property called parameters that is a list of types",
-        ));
-    }
-    Ok((argument_types, constants))
-}
-
 /// The aggregate bound for an aggregate state type, and its state layout.
 fn bind_exported(
     resolver: &dyn AggregateResolver,
@@ -161,7 +125,7 @@ fn bind_aggregate_state_internal(
                 "Aggregate state object should have a property called parameters that is a list of types",
             )
         })?;
-    let (argument_types, constants) = parse_state_parameters(parameters)?;
+    let (argument_types, constants) = parameters.aggregate_state_parameters()?;
     let resolver = input
         .aggregates
         .ok_or_else(|| Error::internal("aggregate state function bound without an aggregate resolver"))?;
