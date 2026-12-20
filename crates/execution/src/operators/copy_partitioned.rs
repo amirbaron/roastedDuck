@@ -751,7 +751,7 @@ impl PartitionedCopy {
         };
         let fresh = match reason {
             FileCreationReason::SortedRunBoundary => file.num_batches > 0,
-            FileCreationReason::Rotation => op.rotate_now(file),
+            FileCreationReason::Rotation => op.rotate_now(file)?,
             FileCreationReason::First => false,
         };
         if !fresh {

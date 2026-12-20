@@ -14,9 +14,30 @@ pub(crate) struct MemoryFs {
     calls: AtomicUsize,
     open_error: Mutex<Option<Error>>,
     wal_faults: Arc<WalFaults>,
+    copy: Arc<CopyEvents>,
 }
 #[derive(Debug)]
-struct Handle(Bytes, Option<Arc<WalFaults>>);
+struct Handle(Bytes, Option<Arc<WalFaults>>, Option<Arc<CopyEvents>>);
+
+#[derive(Debug, Default)]
+struct CopyEvents {
+    operations: Mutex<Vec<(&'static str, bool)>>,
+    fail_close: AtomicBool,
+}
+
+impl CopyEvents {
+    fn record(&self, operation: &'static str) {
+        let helper = std::thread::current().name() == Some("copy-file-io");
+        self.operations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((operation, helper));
+    }
+
+    fn take(&self) -> Vec<(&'static str, bool)> {
+        std::mem::take(&mut *self.operations.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
 
 #[derive(Debug, Default)]
 struct WalFaults {
@@ -71,6 +92,15 @@ impl FileHandle for Handle {
         }
         Ok(())
     }
+    fn close(&self) -> Result<()> {
+        if let Some(copy) = &self.2 {
+            copy.record("close");
+            if copy.fail_close.swap(false, Ordering::Relaxed) {
+                return Err(Error::new(ErrorKind::Io, "injected COPY close failure"));
+            }
+        }
+        self.flush()
+    }
     fn truncate(&self, size: u64) -> Result<()> {
         if self
             .1
@@ -91,7 +121,7 @@ impl FileSystem for MemoryFs {
         "registered_storage_test"
     }
     fn handles(&self, path: &[u8]) -> bool {
-        path.starts_with(b"s3://")
+        path.starts_with(b"s3://") || path.starts_with(b"test-copy/")
     }
     fn open(&self, path: &[u8], write: bool) -> Result<Arc<dyn FileHandle>> {
         self.open_with_flags(
@@ -123,7 +153,11 @@ impl FileSystem for MemoryFs {
             data.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
         let faults = path.ends_with(b".wal").then(|| Arc::clone(&self.wal_faults));
-        Ok(Arc::new(Handle(data, faults)))
+        let copy = (flags.write && path.starts_with(b"test-copy/")).then(|| {
+            self.copy.record("open");
+            Arc::clone(&self.copy)
+        });
+        Ok(Arc::new(Handle(data, faults, copy)))
     }
     fn glob(&self, path: &[u8]) -> Result<Vec<ByteString>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -168,6 +202,9 @@ impl FileSystem for MemoryFs {
         Ok(())
     }
     fn rename(&self, source: &[u8], target: &[u8]) -> Result<()> {
+        if source.starts_with(b"test-copy/") {
+            self.copy.record("rename");
+        }
         self.calls.fetch_add(1, Ordering::Relaxed);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let data = files
@@ -180,6 +217,7 @@ impl FileSystem for MemoryFs {
 impl MemoryFs {
     fn fork(&self) -> Arc<Self> {
         Arc::new(Self {
+            copy: Arc::default(),
             files: Mutex::new(
                 self.files
                     .lock()
@@ -547,5 +585,36 @@ fn streamed_wal_refuses_further_writes_when_truncation_fails() -> Result<()> {
         .query("INSERT INTO remote.t VALUES (3, 'refused')")
         .expect_err("invalid database");
     assert!(error.to_string().contains("invalidated"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn copy_workers_finish_before_publish_and_propagate_close_errors() -> Result<()> {
+    let fs = Arc::new(MemoryFs::default());
+    let mut connection = Database::open_in_memory()?.connect()?;
+    register(&connection, &fs)?;
+    connection.query("SET threads=1")?;
+    for workers in [0, 2] {
+        let on_helper = workers > 0;
+        connection.query(format!("SET async_threads={workers}"))?;
+        connection.query("COPY (SELECT 41 AS i) TO 'test-copy/out.csv' (FORMAT CSV, USE_TMP_FILE true)")?;
+        assert_eq!(
+            fs.copy.take(),
+            [("open", on_helper), ("close", on_helper), ("rename", false)]
+        );
+        let before = fs.bytes(b"test-copy/out.csv");
+        assert_eq!(before, b"i\n41\n");
+        fs.copy.fail_close.store(true, Ordering::Relaxed);
+        let error = connection
+            .query("COPY (SELECT 42 AS i) TO 'test-copy/out.csv' (FORMAT CSV, USE_TMP_FILE true)")
+            .expect_err("publication requires a successful close");
+        assert!(
+            error.to_string().contains("injected COPY close failure"),
+            "{error}"
+        );
+        assert_eq!(fs.copy.take(), [("open", on_helper), ("close", on_helper)]);
+        assert_eq!(fs.bytes(b"test-copy/out.csv"), before);
+        assert!(!fs.is_file(b"test-copy/tmp_out.csv")?);
+    }
     Ok(())
 }

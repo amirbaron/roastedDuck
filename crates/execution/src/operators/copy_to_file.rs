@@ -5,6 +5,10 @@
 //! partition and sorted run (`PARTITION_BY`, `ORDER_BY`; `copy_partitioned.rs`). It returns the
 //! number of rows, the files, or their statistics, and with `RETURN_COLUMN_TYPES` the columns.
 
+mod lifecycle;
+
+use lifecycle::{Finishing, Lifecycle, Pending};
+
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -137,34 +141,6 @@ impl PhysicalCopyToFile {
         self.options.batch_size.filter(|&size| self.batch && size > 0)
     }
 
-    /// Opens a file; `logger` (the operator's, if the query logs it) goes to the format's
-    /// `initialize_operator`.
-    pub(super) fn initialize_global(
-        &self,
-        path: &[u8],
-        logger: Option<&roastedduck_function::logging::OperatorLogger>,
-    ) -> Result<CopyGlobalState> {
-        let initialize = self
-            .function
-            .copy_to_initialize_global
-            .as_ref()
-            .ok_or_else(|| Error::internal("copy function without a writer"))?;
-        let state = initialize(self.bind_data.as_ref(), path)?;
-        if let (Some(initialize_operator), Some(logger)) =
-            (&self.function.copy_to_initialize_operator, logger)
-        {
-            initialize_operator(&state, logger);
-        }
-        Ok(state)
-    }
-
-    fn finalize_file(&self, state: &CopyGlobalState) -> Result<()> {
-        match &self.function.copy_to_finalize {
-            Some(finalize) => finalize(self.bind_data.as_ref(), state),
-            None => Ok(()),
-        }
-    }
-
     /// `GetTrimmedPath`.
     pub(super) fn trimmed_path(&self) -> ByteString {
         let bytes = self.options.file_path.as_bytes();
@@ -195,7 +171,22 @@ impl PhysicalCopyToFile {
         let file = self
             .returns_files()
             .then(|| inner.add_file(path.clone(), partition_keys));
-        let state = Arc::new(self.initialize_global(&path, inner.logger.as_ref())?);
+        let initialize = self
+            .function
+            .copy_to_initialize_global
+            .clone()
+            .ok_or_else(|| Error::internal("copy function without a writer"))?;
+        let initialize_operator = self.function.copy_to_initialize_operator.clone();
+        let bind = Arc::clone(&self.bind_data);
+        let output_path = path.clone();
+        let logger = inner.logger.clone();
+        let state = Arc::new(inner.submit(move || {
+            let writer = initialize(bind.as_ref(), &output_path)?;
+            if let (Some(initialize_operator), Some(logger)) = (initialize_operator, logger) {
+                initialize_operator(&writer, &logger);
+            }
+            Ok(Arc::new(writer))
+        })?);
         if inner.prepare_state.is_none() {
             inner.prepare_state = Some(Arc::clone(&state));
         }
@@ -222,17 +213,23 @@ impl PhysicalCopyToFile {
     /// Finalizes a file and collects its statistics for `RETURN_STATS`
     /// (`copy_to_get_written_statistics`).
     pub(super) fn finish_file(&self, inner: &mut CopyInner, file: &OpenFile) -> Result<()> {
-        self.finalize_file(&file.state)?;
-        if self.options.return_type.base() == CopyFunctionReturnType::WrittenFileStatistics
-            && let (Some(index), Some(statistics)) =
-                (file.file, &self.function.copy_to_get_written_statistics)
-        {
-            let stats = statistics(self.bind_data.as_ref(), &file.state)?;
-            if let Some(entry) = inner.written_files.get_mut(index) {
-                entry.stats = Some(stats);
+        let state = Arc::clone(file.state.get()?);
+        let finalize = self.function.copy_to_finalize.clone();
+        let statistics = if self.options.return_type.base() == CopyFunctionReturnType::WrittenFileStatistics {
+            self.function.copy_to_get_written_statistics.clone()
+        } else {
+            None
+        };
+        let bind = Arc::clone(&self.bind_data);
+        let job = inner.submit(move || {
+            if let Some(finalize) = finalize {
+                finalize(bind.as_ref(), &state)?;
             }
-        }
-        Ok(())
+            statistics
+                .map(|statistics| statistics(bind.as_ref(), &state))
+                .transpose()
+        })?;
+        inner.queue_finalizer(file.file, job)
     }
 
     /// Prepares the output directory (`PrepareOutputDirectory` for directory outputs).
@@ -310,19 +307,20 @@ impl PhysicalCopyToFile {
     }
 
     /// `PhysicalCopyRotateNow`: whether the file holds data and reached a rotation limit.
-    pub(super) fn rotate_now(&self, file: &OpenFile) -> bool {
+    pub(super) fn rotate_now(&self, file: &OpenFile) -> Result<bool> {
         if file.num_batches == 0 {
             // A header alone can exceed the size limit: never rotate a file without data.
-            return false;
+            return Ok(false);
         }
         if let (Some(limit), Some(file_size)) = (self.options.file_size_bytes, &self.function.copy_to_file_size)
-            && file_size(&file.state) >= limit
+            && file_size(file.state.get()?) >= limit
         {
-            return true;
+            return Ok(true);
         }
-        self.options
+        Ok(self
+            .options
             .batches_per_file
-            .is_some_and(|limit| file.num_batches >= limit)
+            .is_some_and(|limit| file.num_batches >= limit))
     }
 
     /// Whether the format writes through `copy_to_sink` (`UsesLegacyCopyBatchAPI`).
@@ -375,7 +373,8 @@ impl PhysicalCopyToFile {
             .prepare_state
             .as_ref()
             .ok_or_else(|| Error::internal("COPY prepares a batch without a file"))?;
-        Ok(global.prepare_state.get_or_init(|| Arc::clone(state)))
+        let writer = state.get()?;
+        Ok(global.prepare_state.get_or_init(|| Arc::clone(writer)))
     }
 
     /// Opens the file a batch goes to, if it is not open (`EnsureFileStateReady`).
@@ -422,7 +421,7 @@ impl PhysicalCopyToFile {
             // A partition's file rotates before its batches are flushed.
             let rotate = !matches!(target, FileTarget::Partition(_)) && {
                 let file = target.file(&mut inner)?;
-                self.rotate_now(file)
+                self.rotate_now(file)?
             };
             if rotate {
                 let file = target
@@ -435,7 +434,7 @@ impl PhysicalCopyToFile {
             let logging = inner.logger.is_some();
             let file = target.file(&mut inner)?;
             file.num_batches += 1;
-            let state = Arc::clone(&file.state);
+            let state = Arc::clone(file.state.get()?);
             let path = logging.then(|| file.path.clone());
             if let (Some(logger), Some(path)) = (&inner.logger, path) {
                 logger.log_bytes(
@@ -644,7 +643,7 @@ fn check_directory(path: &[u8], overwrite_mode: CopyOverwriteMode) -> Result<()>
 /// An open output file (DuckDB's `GlobalFileState`): the function's state, the file's index in
 /// `written_files` if its name is returned, and the batches written to it.
 pub struct OpenFile {
-    pub(super) state: Arc<CopyGlobalState>,
+    state: Arc<Pending<Arc<CopyGlobalState>>>,
     pub(super) file: Option<usize>,
     pub(super) path: ByteString,
     pub(super) num_batches: u64,
@@ -690,7 +689,9 @@ pub(super) struct CopyInner {
     last_file_offset: u64,
     global_state: Option<OpenFile>,
     /// The state every batch is prepared against: the first file's (`prepare_global_state`).
-    prepare_state: Option<Arc<CopyGlobalState>>,
+    prepare_state: Option<Arc<Pending<Arc<CopyGlobalState>>>>,
+    io: Option<Lifecycle>,
+    finishing: Finishing,
     created_files: Vec<CreatedFile>,
     pub(super) owned_directories: Vec<std::path::PathBuf>,
     written_files: Vec<WrittenFile>,
@@ -1208,6 +1209,7 @@ impl PhysicalCopyToFile {
             self.finish_file(inner, &file)?;
             drop(file);
             if options.use_tmp_file {
+                inner.drain_files()?;
                 let target = Self::non_tmp_file(&options.file_path);
                 if let Some(fs) = roastedduck_function::registered_files::lookup(&options.file_path) {
                     fs.rename(&options.file_path, &target)?;
@@ -1223,7 +1225,7 @@ impl PhysicalCopyToFile {
                 }
             }
         }
-        Ok(())
+        inner.drain_files()
     }
 
     /// `ReturnStatistics` (and `ReturnNoFileStatistics`, `ReturnColumnTypes`): a row per
@@ -1354,7 +1356,11 @@ impl Drop for CopyGlobal {
         if inner.finalized {
             return;
         }
-        // Release the writers before removing their files.
+        // Stop issuing I/O, join in-flight workers and release completed
+        // writers before removing files. No callback can recreate a file
+        // after cleanup or write through a closed handle.
+        drop(inner.io.take());
+        inner.finishing.clear();
         inner.global_state = None;
         inner.prepare_state = None;
         self.prepare_state.take();
@@ -1437,6 +1443,7 @@ impl Sink for PhysicalCopyToFile {
         {
             let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.logger = ctx.operator_logger(self);
+            inner.io = Lifecycle::new();
             if self.options.partition_output || self.options.per_thread_output || self.options.rotates() {
                 self.prepare_directory(&mut inner)?;
                 if !self.options.partition_output
@@ -1689,7 +1696,9 @@ impl Sink for PhysicalCopyToFile {
                 .as_ref()
                 .ok_or_else(|| Error::internal("partitioned COPY without its state"))?;
             partitioned.finalize(self, ctx, global)?;
-            global.inner.get_mut().unwrap_or_else(PoisonError::into_inner).finalized = true;
+            let inner = global.inner.get_mut().unwrap_or_else(PoisonError::into_inner);
+            inner.drain_files()?;
+            inner.finalized = true;
             return Ok(SinkFinalize::Ready);
         }
         let last_batch = global.last_batch.get_mut().unwrap_or_else(PoisonError::into_inner).take();
