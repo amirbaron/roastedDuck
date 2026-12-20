@@ -10,6 +10,8 @@ mod can_throw;
 mod display;
 mod equality;
 mod serialize;
+pub(crate) mod window_range;
+pub use window_range::WindowRangeInfo;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -327,6 +329,8 @@ pub struct BoundUnnestExpression {
 /// A window function call (DuckDB's `BoundWindowExpression`).
 #[derive(Clone, Debug)]
 pub struct BoundWindowExpression {
+    /// Binder provenance for exporting RANGE frame offsets after optimization.
+    pub sql_range: Option<Box<WindowRangeInfo>>,
     /// The aggregate, for aggregates used as window functions.
     pub aggregate: Option<AggregateFunction>,
     pub bind_info: Option<Arc<dyn FunctionData>>,

@@ -84,6 +84,7 @@ fn window(
     configure: impl FnOnce(&mut BoundWindowExpression),
 ) -> Expression {
     let mut window = BoundWindowExpression {
+        sql_range: None,
         partition_stats: Vec::new(),
         aggregate: None,
         bind_info: None,

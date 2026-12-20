@@ -291,6 +291,7 @@ fn plan_asof_loop_join(
         ExpressionType::WindowRowNumber,
         LogicalType::BIGINT,
         ExpressionKind::Window(Box::new(BoundWindowExpression {
+            sql_range: None,
             partition_stats: Vec::new(),
             aggregate: None,
             bind_info: None,

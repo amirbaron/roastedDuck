@@ -293,7 +293,13 @@ fn serialize_window(
     serializer.write_property_with_default(211, "default_expr", &window.default_expr.as_ref())?;
     serializer.write_property(212, "exclude_clause", &window.exclude_clause)?;
     serializer.write_property(213, "distinct", &window.distinct)?;
-    serializer.write_property(214, "arg_orders", &window.arg_orders)
+    serializer.write_property(214, "arg_orders", &window.arg_orders)?;
+    if let Some(info) = &window.sql_range {
+        info.write(serializer)?;
+    } else if serializer.options().serialize_default_values {
+        super::WindowRangeInfo::default().write(serializer)?;
+    }
+    Ok(())
 }
 
 impl roastedduck_serde::Serialize for BoundCaseCheck {

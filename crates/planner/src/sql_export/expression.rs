@@ -18,6 +18,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, Value};
 
 use super::{ExportResult, unsupported_feature};
 use crate::ColumnBinding;
+use crate::expression::window_range::is_offset;
 use crate::expression::{
     BoundAggregateExpression, BoundFunctionExpression, BoundOrderByNode, BoundWindowExpression, Expression,
     ExpressionKind,
@@ -785,17 +786,19 @@ impl<'a> ExpressionExporter<'a> {
                 "The window function no longer represents its logical SQL signature",
             ));
         }
-        let range_offset = |boundary: WindowBoundary| {
-            matches!(
-                boundary,
-                WindowBoundary::ExprPrecedingRange | WindowBoundary::ExprFollowingRange
+        let invalid_range =
+            || unsupported_feature("The RANGE endpoint does not retain its SQL offset and ordering operand");
+        let range_order = if is_offset(window.start) || is_offset(window.end) {
+            Some(
+                window
+                    .sql_range
+                    .as_ref()
+                    .and_then(|info| info.order(window))
+                    .ok_or_else(invalid_range)?,
             )
+        } else {
+            None
         };
-        if range_offset(window.start) || range_offset(window.end) {
-            return Err(unsupported_feature(
-                "The RANGE endpoint does not retain its SQL offset and ordering operand",
-            ));
-        }
         let mut partitions = Vec::with_capacity(window.partitions.len());
         for partition in &window.partitions {
             partitions.push(self.export(partition)?);
@@ -808,17 +811,19 @@ impl<'a> ExpressionExporter<'a> {
                     | WindowBoundary::ExprFollowingGroups
             )
         };
-        let needs_order = frame_needs_order(window.start) || frame_needs_order(window.end);
+        let needs_order =
+            range_order.is_some() || frame_needs_order(window.start) || frame_needs_order(window.end);
         let mut orders = Vec::with_capacity(window.orders.len());
         for order in &window.orders {
-            let exported = self.export(&order.expression)?;
+            let key = range_order.unwrap_or(&order.expression);
+            let exported = self.export(key)?;
             if !needs_order && is_constant_order_key(&order.expression, &exported) {
                 continue;
             }
             orders.push(OrderByNode {
                 order_type: order.order_type,
                 null_order: order.null_order,
-                expression: Box::new(order_expression(&order.expression.return_type, exported)),
+                expression: Box::new(order_expression(&key.return_type, exported)),
             });
         }
         let Some(sql_arguments) = sql_arguments(&window.children, &window.dropped_arguments) else {
@@ -845,14 +850,23 @@ impl<'a> ExpressionExporter<'a> {
             Some(filter) => Some(Box::new(self.export(filter)?)),
             None => None,
         };
-        let start_expr = match &window.start_expr {
-            Some(start) => Some(Box::new(self.export(start)?)),
-            None => None,
+        let mut export_boundary = |index, kind, expr: Option<&Expression>| {
+            expr.map(|endpoint| {
+                let value = if is_offset(kind) {
+                    window
+                        .sql_range
+                        .as_ref()
+                        .and_then(|info| info.offset(window, index, endpoint))
+                        .ok_or_else(invalid_range)?
+                } else {
+                    std::borrow::Cow::Borrowed(endpoint)
+                };
+                self.export(&value).map(Box::new)
+            })
+            .transpose()
         };
-        let end_expr = match &window.end_expr {
-            Some(end) => Some(Box::new(self.export(end)?)),
-            None => None,
-        };
+        let start_expr = export_boundary(0, window.start, window.start_expr.as_ref())?;
+        let end_expr = export_boundary(1, window.end, window.end_expr.as_ref())?;
         let arg_orders = self.export_orders(&window.arg_orders)?;
         let result = WindowExpression {
             qualified_name: system_name(name.as_bytes()),

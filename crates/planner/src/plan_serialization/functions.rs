@@ -281,6 +281,7 @@ impl PlanReader<'_> {
             exclude_clause: d.read_property(212, "exclude_clause")?,
             distinct: d.read_property(213, "distinct")?,
             arg_orders: self.orders(d, 214)?,
+            sql_range: crate::expression::WindowRangeInfo::read(d)?,
         };
         Ok(Expression::new(
             ty,

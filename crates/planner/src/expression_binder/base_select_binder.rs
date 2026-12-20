@@ -1309,6 +1309,15 @@ impl SelectBinder<'_> {
             .orders
             .first()
             .map(|order| context.config.resolve_order(order.order_type));
+        let mut sql_range = orders.first().and_then(|order| {
+            crate::expression::WindowRangeInfo::retain(
+                order,
+                [
+                    (window.start, start_expr.as_ref()),
+                    (window.end, end_expr.as_ref()),
+                ],
+            )
+        });
         let range_operator = |preceding: bool, sense: OrderType| {
             if (sense == OrderType::Ascending) == preceding {
                 "-"
@@ -1321,7 +1330,11 @@ impl SelectBinder<'_> {
         {
             range_sense = Some(sense);
             let op = range_operator(window.start == B::ExprPrecedingRange, sense);
+            let offset_type = bound.return_type.clone();
             let expression = bind_range_expression(&context, op, bound, &orders[0])?;
+            if let Some(info) = &mut sql_range {
+                info.capture_arithmetic(0, window.start, sense, &expression, &offset_type);
+            }
             start_type = expression.return_type.clone();
             start_expr = Some(expression);
         }
@@ -1330,7 +1343,11 @@ impl SelectBinder<'_> {
         {
             range_sense = Some(sense);
             let op = range_operator(window.end == B::ExprPrecedingRange, sense);
+            let offset_type = bound.return_type.clone();
             let expression = bind_range_expression(&context, op, bound, &orders[0])?;
+            if let Some(info) = &mut sql_range {
+                info.capture_arithmetic(1, window.end, sense, &expression, &offset_type);
+            }
             end_type = expression.return_type.clone();
             end_expr = Some(expression);
         }
@@ -1386,12 +1403,19 @@ impl SelectBinder<'_> {
         let filter_expr = cast(take_optional(&mut window.filter_expr)?, &LogicalType::BOOLEAN)?;
         let start_expr = cast(start_expr, &start_type)?;
         let end_expr = cast(end_expr, &end_type)?;
+        if let Some(info) = &mut sql_range {
+            info.capture_casts(
+                &bound_orders[0].expression,
+                [start_expr.as_ref(), end_expr.as_ref()],
+            );
+        }
         let offset_expr = cast(offset_bound, &LogicalType::BIGINT)?;
         let default_expr = cast(default_bound, &return_type)?;
         let result = Expression::new(
             window_type,
             return_type.clone(),
             ExpressionKind::Window(Box::new(BoundWindowExpression {
+                sql_range,
                 partition_stats: Vec::new(),
                 aggregate,
                 bind_info,

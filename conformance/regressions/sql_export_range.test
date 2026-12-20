@@ -1,0 +1,36 @@
+# A serialized RANGE frame retains the logical input types separately from
+# the cast operands of decimal arithmetic.
+require json
+
+query TTT
+WITH p AS (
+    SELECT json_extract(json_serialize_plan('SELECT sum(x) OVER (ORDER BY x RANGE BETWEEN 0.5 PRECEDING AND 1000 FOLLOWING) FROM (VALUES (1.0::DECIMAL(9,1)),(2)) t(x)'), '$.plans[0].children[0].expressions[0]') AS w
+)
+SELECT json_extract_string(w, '$.sql_range_start_boundary.arguments[1].type_info.width'),
+       json_extract_string(w, '$.sql_range_end_boundary.arguments[1].id'),
+       json_extract_string(w, '$.sql_range_end_boundary.offset_type.id')
+FROM p
+----
+2	INTEGER	DECIMAL
+
+statement ok
+SET debug_verify_serializer=true
+
+statement ok
+SET debug_verify_statement='explain_sql_strict'
+
+query II
+SELECT x, sum(x) OVER (ORDER BY x DESC RANGE BETWEEN delta PRECEDING AND 1 FOLLOWING)
+FROM (VALUES (1,2),(2,2),(4,1)) t(x,delta) ORDER BY x
+----
+1	3
+2	7
+4	4
+
+query II
+SELECT x, count(*) OVER (ORDER BY x RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW)
+FROM (VALUES (DATE '2024-02-28'),(DATE '2024-02-29'),(DATE '2024-03-02')) t(x) ORDER BY x
+----
+2024-02-28	1
+2024-02-29	2
+2024-03-02	1

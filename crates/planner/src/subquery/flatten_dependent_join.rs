@@ -43,6 +43,7 @@ pub(crate) fn row_number(
         ExpressionType::WindowRowNumber,
         LogicalType::BIGINT,
         ExpressionKind::Window(Box::new(crate::expression::BoundWindowExpression {
+            sql_range: None,
             partition_stats: Vec::new(),
             aggregate: None,
             bind_info: None,
