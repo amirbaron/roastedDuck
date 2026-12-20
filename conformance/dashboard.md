@@ -1,22 +1,22 @@
 # roastedduck conformance dashboard
 
-**6523 of 6919 C++ passes also pass on Rust.**
+**6537 of 6919 C++ passes also pass on Rust.**
 
 | Measure | Files |
 |---|---:|
-| C++ passes without a Rust pass | 396 |
-| Rust passes | 6573 |
+| C++ passes without a Rust pass | 382 |
+| Rust passes | 6587 |
 | Rust passes where C++ skipped | 50 |
 | Rust passes where C++ failed or had no verdict | 0 |
 | Both engines skipped for the same reason | 52 |
-| Rust failures | 397 |
+| Rust failures | 383 |
 | Failures reporting an internal error | 0 |
 | Failures reporting a caught task panic | 0 |
 | Rust crashes | 0 |
 | Rust timeouts | 0 |
 | Missing Rust results | 0 |
 
-The regression check counts Rust passes and matching skips together (6625 of 7024). The last column below uses this count.
+The regression check counts Rust passes and matching skips together (6639 of 7024). The last column below uses this count.
 
 | group | files | C++ pass | C++ skip | C++ fail | Rust passes + matching skips | both pass | Rust pass, C++ skip | both skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Passes + matching skips % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -58,7 +58,7 @@ The regression check counts Rust passes and matching skips together (6625 of 702
 | test/sql/alter | 135 | 135 | 0 | 0 | 135 | 135 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/aoc24 | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/append | 1 | 1 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/attach | 116 | 106 | 10 | 0 | 110 | 101 | 5 | 4 | 6 | 0 | 0 | 94.8% |
+| test/sql/attach | 116 | 106 | 10 | 0 | 111 | 102 | 5 | 4 | 5 | 0 | 0 | 95.7% |
 | test/sql/binder | 44 | 44 | 0 | 0 | 42 | 42 | 0 | 0 | 2 | 0 | 0 | 95.5% |
 | test/sql/cast | 53 | 53 | 0 | 0 | 44 | 44 | 0 | 0 | 9 | 0 | 0 | 83.0% |
 | test/sql/catalog | 189 | 188 | 1 | 0 | 177 | 176 | 0 | 1 | 12 | 0 | 0 | 93.7% |
@@ -67,7 +67,7 @@ The regression check counts Rust passes and matching skips together (6625 of 702
 | test/sql/connect | 7 | 2 | 5 | 0 | 7 | 2 | 0 | 5 | 0 | 0 | 0 | 100.0% |
 | test/sql/constraints | 57 | 57 | 0 | 0 | 57 | 57 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/copy | 749 | 725 | 24 | 0 | 748 | 724 | 21 | 3 | 0 | 0 | 1 | 99.9% |
-| test/sql/copy_database | 13 | 13 | 0 | 0 | 11 | 11 | 0 | 0 | 2 | 0 | 0 | 84.6% |
+| test/sql/copy_database | 13 | 13 | 0 | 0 | 13 | 13 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/create | 18 | 18 | 0 | 0 | 17 | 17 | 0 | 0 | 1 | 0 | 0 | 94.4% |
 | test/sql/cte | 107 | 107 | 0 | 0 | 107 | 107 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/delete | 25 | 25 | 0 | 0 | 25 | 25 | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -94,7 +94,7 @@ The regression check counts Rust passes and matching skips together (6625 of 702
 | test/sql/ordinality | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/outofcore | 11 | 11 | 0 | 0 | 11 | 11 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/overflow | 7 | 7 | 0 | 0 | 7 | 7 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/parallelism | 78 | 77 | 1 | 0 | 75 | 74 | 0 | 1 | 3 | 0 | 0 | 96.2% |
+| test/sql/parallelism | 78 | 77 | 1 | 0 | 77 | 76 | 0 | 1 | 1 | 0 | 0 | 98.7% |
 | test/sql/parser | 71 | 71 | 0 | 0 | 71 | 71 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/peg_parser | 88 | 88 | 0 | 0 | 88 | 88 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/pg_catalog | 18 | 18 | 0 | 0 | 17 | 17 | 0 | 0 | 1 | 0 | 0 | 94.4% |
@@ -114,7 +114,7 @@ The regression check counts Rust passes and matching skips together (6625 of 702
 | test/sql/settings | 57 | 56 | 1 | 0 | 51 | 50 | 1 | 0 | 6 | 0 | 0 | 89.5% |
 | test/sql/show_select | 14 | 14 | 0 | 0 | 14 | 14 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/sql_export | 98 | 98 | 0 | 0 | 72 | 72 | 0 | 0 | 26 | 0 | 0 | 73.5% |
-| test/sql/storage | 845 | 822 | 23 | 0 | 835 | 812 | 15 | 8 | 9 | 0 | 1 | 98.8% |
+| test/sql/storage | 845 | 822 | 23 | 0 | 844 | 821 | 15 | 8 | 0 | 0 | 1 | 99.9% |
 | test/sql/storage_version | 3 | 3 | 0 | 0 | 3 | 3 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/subquery | 125 | 125 | 0 | 0 | 125 | 125 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/table_function | 69 | 67 | 2 | 0 | 62 | 60 | 1 | 1 | 7 | 0 | 0 | 89.9% |
@@ -136,4 +136,4 @@ The regression check counts Rust passes and matching skips together (6625 of 702
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7024 | 6919 | 105 | 0 | 6625 | 6523 | 50 | 52 | 397 | 0 | 2 | 94.3% |
+| **total** | 7024 | 6919 | 105 | 0 | 6639 | 6537 | 50 | 52 | 383 | 0 | 2 | 94.5% |
