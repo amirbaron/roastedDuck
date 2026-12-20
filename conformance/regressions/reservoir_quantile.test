@@ -1,0 +1,10 @@
+# Independent streams per group, NULLs consume no draws. Check exact rows across chunks.
+query ITIR
+WITH vals AS (SELECT i%3 AS g, i, CASE WHEN i%7<>0 THEN i END AS x FROM range(10000) t(i))
+SELECT g, reservoir_quantile(x, [0,.25,.5,.75,1], 13 ORDER BY i) AS sampled,
+reservoir_quantile(x, .5, 1 ORDER BY i) AS singleton,
+reservoir_quantile(x::DECIMAL(20,2), .5, 13 ORDER BY i) AS dec_sample FROM vals GROUP BY g ORDER BY g
+----
+0	[948, 2640, 5190, 7440, 8685]	4842	5190.00
+1	[946, 2641, 5188, 7438, 8686]	4843	5188.00
+2	[947, 2642, 5189, 7439, 8684]	4841	5189.00

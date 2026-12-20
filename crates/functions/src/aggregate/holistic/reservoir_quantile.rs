@@ -1,10 +1,5 @@
 //! `reservoir_quantile(x, q[, sample_size])` (DuckDB's `reservoir_quantile.cpp`): the
 //! quantile of a reservoir sample of at most `sample_size` (default 8192) values.
-//!
-//! Like DuckDB, the sample holds the first `sample_size` values: `FillReservoir` only
-//! replaces an entry when `next_index_to_sample` equals `num_entries_to_skip_b4_next_sample`,
-//! and as the skip counter is never advanced (while `SetNextEntry` draws a skip of at least
-//! one) that never happens.
 
 use std::any::Any;
 use std::marker::PhantomData;
@@ -13,6 +8,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::reservoir::BaseReservoirSampling;
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, AggregateOps, BindInput, FunctionData};
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Value, Vector};
 
@@ -44,6 +40,7 @@ impl FunctionData for Bounds {
 struct Reservoir<T> {
     values: Vec<T>,
     len: usize,
+    sampling: Option<Box<BaseReservoirSampling>>,
 }
 
 impl<T: Copy> Reservoir<T> {
@@ -52,10 +49,17 @@ impl<T: Copy> Reservoir<T> {
         self.len = self.len.max(len);
     }
 
-    /// `FillReservoir`: values beyond the sample size are not sampled (see the module docs).
+    /// Delay allocating the weights until we actually need to sample.
     fn fill(&mut self, value: T) {
         if self.values.len() < self.len {
             self.values.push(value);
+        } else {
+            let sampler = self
+                .sampling
+                .get_or_insert_with(|| Box::new(BaseReservoirSampling::for_quantile(self.len)));
+            if let Some(slot) = sampler.quantile_slot() {
+                self.values[slot] = value;
+            }
         }
     }
 }
@@ -84,6 +88,7 @@ impl<T: Element + 'static> Aggregate for ReservoirQuantile<T> {
         Reservoir {
             values: Vec::new(),
             len: 0,
+            sampling: None,
         }
     }
 

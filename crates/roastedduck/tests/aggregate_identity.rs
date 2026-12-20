@@ -18,10 +18,6 @@ const KNOWN_PLAN_DIFFERENCES: &[&str] = &[
     "bitstring_bounds_diff",
 ];
 
-/// Queries whose values differ from C++ DuckDB 2.0.1's: the reservoir sample behind
-/// `reservoir_quantile` picks other rows (M4).
-const KNOWN_VALUE_DIFFERENCES: &[&str] = &["reservoir_duplicate", "reservoir_size_diff"];
-
 /// roastedDuck's own plans of the queries in [`KNOWN_PLAN_DIFFERENCES`], pinned until its
 /// plans are 2.0.1's (M6): with every plan known to differ from C++'s, a change in which
 /// aggregates roastedDuck shares would otherwise go unnoticed. A plan that changes on purpose
@@ -121,11 +117,6 @@ fn aggregate_sharing_matches_frozen_cpp_plans_and_values() -> Result<()> {
     let known: Vec<String> = KNOWN_PLAN_DIFFERENCES
         .iter()
         .map(|name| format!("{name} plan"))
-        .chain(
-            KNOWN_VALUE_DIFFERENCES
-                .iter()
-                .map(|name| format!("{name} values")),
-        )
         .collect();
     let mut sorted = differences.clone();
     sorted.sort();

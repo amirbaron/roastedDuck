@@ -37,6 +37,7 @@ pub mod logging;
 pub mod object_store;
 pub mod pragma;
 pub mod random;
+pub mod reservoir;
 pub mod registered_files;
 mod scalar;
 pub mod scan_io;

@@ -7,12 +7,10 @@
 //! including libc++'s `std::shuffle`, follow DuckDB exactly, so a `REPEATABLE (seed)`
 //! sample selects the same rows.
 
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
-
 use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::random::RandomEngine;
+use roastedduck_function::reservoir::BaseReservoirSampling;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 /// The sample size that switches fast sampling to reservoir sampling, as a number of
@@ -25,133 +23,6 @@ const FIXED_SAMPLE_SIZE: usize = 2048;
 const FIXED_SAMPLE_SIZE_MULTIPLIER: usize = 10;
 /// Rows per reservoir of a percentage sample (`RESERVOIR_THRESHOLD`).
 const RESERVOIR_THRESHOLD: usize = 100_000;
-
-/// A reservoir entry: the negated weight and the index into the sample's selection, in
-/// a max-heap whose top is the entry with the smallest weight (DuckDB's
-/// `std::priority_queue<std::pair<double, idx_t>>`).
-#[derive(Clone, Copy, Debug)]
-struct WeightEntry {
-    negated_weight: f64,
-    index: usize,
-}
-
-impl PartialEq for WeightEntry {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for WeightEntry {}
-
-impl PartialOrd for WeightEntry {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for WeightEntry {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.negated_weight
-            .total_cmp(&other.negated_weight)
-            .then(self.index.cmp(&other.index))
-    }
-}
-
-/// The weights and skip counters of weighted reservoir sampling (DuckDB's
-/// `BaseReservoirSampling`).
-#[derive(Debug)]
-struct BaseReservoirSampling {
-    random: RandomEngine,
-    weights: BinaryHeap<WeightEntry>,
-    next_index_to_sample: u64,
-    min_weight_threshold: f64,
-    min_weighted_entry_index: usize,
-    num_entries_to_skip_b4_next_sample: u64,
-    num_entries_seen_total: u64,
-}
-
-impl BaseReservoirSampling {
-    fn new(seed: u64) -> Self {
-        Self {
-            random: RandomEngine::new(seed),
-            weights: BinaryHeap::new(),
-            next_index_to_sample: 0,
-            min_weight_threshold: 0.0,
-            min_weighted_entry_index: 0,
-            num_entries_to_skip_b4_next_sample: 0,
-            num_entries_seen_total: 0,
-        }
-    }
-
-    /// Draws how many rows to skip before the next replacement (`SetNextEntry`).
-    fn set_next_entry(&mut self) {
-        let Some(&top) = self.weights.peek() else {
-            return;
-        };
-        let threshold = -top.negated_weight;
-        let r = self.random.next_random32();
-        let x_w = r.ln() / threshold.ln();
-        self.min_weight_threshold = threshold;
-        self.min_weighted_entry_index = top.index;
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "idx_t(ceil(x_w))"
-        )]
-        let next = if x_w >= 1.0 && x_w.is_finite() {
-            x_w.ceil() as u64
-        } else {
-            1
-        };
-        self.next_index_to_sample = next;
-        self.num_entries_to_skip_b4_next_sample = 0;
-    }
-
-    /// `ReplaceElementWithIndex(entry_index, with_weight, pop = false)`.
-    fn replace_element_with_index(&mut self, entry_index: usize, with_weight: f64) {
-        self.weights.push(WeightEntry {
-            negated_weight: -with_weight,
-            index: entry_index,
-        });
-        self.set_next_entry();
-    }
-
-    /// `UpdateMinWeightThreshold`.
-    fn update_min_weight_threshold(&mut self) {
-        if let Some(top) = self.weights.peek() {
-            self.min_weight_threshold = -top.negated_weight;
-            self.min_weighted_entry_index = top.index;
-            return;
-        }
-        self.min_weight_threshold = 1.0;
-    }
-
-    /// Gives every sampled row a weight: the top `count` order statistics of
-    /// `num_entries_seen_total` uniform draws, shuffled (`FillWeights`).
-    fn fill_weights(&mut self, count: usize) {
-        if !self.weights.is_empty() {
-            return;
-        }
-        let mut weights = Vec::with_capacity(count);
-        let mut bound = 1.0;
-        for i in 0..count {
-            // A sample of Beta(n - i, 1).
-            #[allow(clippy::cast_precision_loss, reason = "double(n - i)")]
-            let exponent = 1.0 / (self.num_entries_seen_total - i as u64) as f64;
-            bound *= self.random.next_random().powf(exponent);
-            weights.push(bound);
-        }
-        self.random.libcxx_shuffle(&mut weights);
-        for (index, weight) in weights.into_iter().enumerate() {
-            // Clamped like DuckDB to avoid zero weights from underflow.
-            self.weights.push(WeightEntry {
-                negated_weight: -weight.max(f64::MIN_POSITIVE),
-                index,
-            });
-        }
-        self.set_next_entry();
-    }
-}
 
 /// Reservoir vectors stay resident until they are compacted or consumed.
 /// Keep each block's charges with the buffers, including during resampling.
@@ -242,12 +113,12 @@ impl ReservoirSample {
 
     /// Whether weighted reservoir sampling is in use (`SamplingState::RESERVOIR`).
     fn is_weighted(&self) -> bool {
-        !self.base.weights.is_empty()
+        self.base.weight_count() != 0
     }
 
     pub(crate) fn active_sample_count(&self) -> usize {
         if self.is_weighted() {
-            self.base.weights.len()
+            self.base.weight_count()
         } else {
             self.sel_size
         }
@@ -369,12 +240,7 @@ impl ReservoirSample {
         // (row in the chunk, position in the returned selection), in order of discovery.
         let mut replacements: Vec<(u64, usize)> = Vec::new();
         let mut base_offset = 0u64;
-        loop {
-            let offset = self.base.next_index_to_sample - self.base.num_entries_to_skip_b4_next_sample;
-            if offset >= remaining {
-                self.base.num_entries_to_skip_b4_next_sample += remaining;
-                break;
-            }
+        while let Some((offset, slot)) = self.base.next_in_chunk(remaining) {
             let sample_index = replacements.len();
             let row = base_offset + offset;
             if let Some(entry) = replacements.iter_mut().find(|(existing, _)| *existing == row) {
@@ -382,17 +248,10 @@ impl ReservoirSample {
             } else {
                 replacements.push((row, sample_index));
             }
-            let r2 = self
-                .base
-                .random
-                .next_random32_in(self.base.min_weight_threshold, 1.0);
-            let Some(top) = self.base.weights.pop() else { break };
-            self.base.update_min_weight_threshold();
             #[allow(clippy::cast_possible_truncation, reason = "reservoir offsets fit u32")]
             {
-                self.sel[top.index] = (sample_offset + sample_index) as u32;
+                self.sel[slot] = (sample_offset + sample_index) as u32;
             }
-            self.base.replace_element_with_index(top.index, r2);
             remaining -= offset;
             base_offset += offset;
         }
@@ -478,7 +337,7 @@ impl ReservoirSample {
             && self.base.num_entries_seen_total >= (FIXED_SAMPLE_SIZE * FAST_TO_SLOW_THRESHOLD) as u64
         {
             self.indexes
-                .reserve(self.sel.capacity() * size_of::<u32>() + self.sel_size * size_of::<WeightEntry>())?;
+                .reserve(self.sel.capacity() * size_of::<u32>() + self.sel_size * BaseReservoirSampling::ENTRY_SIZE)?;
             self.convert_to_reservoir_sample();
         }
         if self.reservoir_len + FIXED_SAMPLE_SIZE * 3 >= self.capacity() {
@@ -505,8 +364,7 @@ impl ReservoirSample {
         let mut selection = vec![0u32; size];
         for i in remaining..collected {
             selection[i - remaining] = if self.is_weighted() {
-                let top = self.base.weights.pop().map_or(0, |entry| entry.index);
-                self.base.update_min_weight_threshold();
+                let top = self.base.pop_min().unwrap_or(0);
                 self.sel[top]
             } else {
                 self.sel[i]
