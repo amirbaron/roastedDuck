@@ -511,7 +511,7 @@ fn bind_decimal_sum(
     function: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let decimal_type = input.argument_types[0].clone();
+    let decimal_type = crate::aggregate::decimal_argument("sum", &input.argument_types[0])?;
     let scale = decimal_type.decimal_properties().map_or(0, |(_, scale)| scale);
     let mut bound = decimal_sum_aggregate(decimal_type.physical_type(), decimal_type)?;
     bound.return_type = LogicalType::decimal(LogicalType::MAX_DECIMAL_WIDTH, scale);
@@ -528,6 +528,7 @@ fn decimal_overload(bind: BindFn) -> AggregateFunction {
         LogicalType::simple(LogicalTypeId::Decimal),
         bind,
     )
+    .with_named_parameters(&["arg"])
 }
 
 /// The `sum` set (DuckDB's `SumFun::GetFunctions`). `sum(BIGNUM)` is not supported yet.

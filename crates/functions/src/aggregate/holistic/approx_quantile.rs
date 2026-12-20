@@ -506,6 +506,11 @@ fn overload(ty: &LogicalType, list: bool) -> Result<AggregateFunction> {
         }),
     )
     .with_bind(bind);
+    function.named_parameters = if ty.id() == LogicalTypeId::Decimal {
+        &["x", "pos"]
+    } else {
+        &["pos"]
+    };
     function.ops = ops;
     function.serialize = Some(Arc::new(serialize_quantiles));
     function.deserialize = Some(|d, function, target| {

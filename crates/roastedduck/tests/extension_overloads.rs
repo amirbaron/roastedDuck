@@ -39,7 +39,8 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         // functions and three GeoJSON signatures add seven. Twelve more
         // overloads accept structured file inputs, three readers handle
         // individual files, and duckdb_secret_type_parameters adds one.
-        Value::bigint(3182)
+        // Default sample sizes remove 16 duplicate reservoir_quantile signatures.
+        Value::bigint(3166)
     );
     // Pin the additions by group as well as the total, so replacing a
     // missing signature with an unrelated one cannot satisfy both.

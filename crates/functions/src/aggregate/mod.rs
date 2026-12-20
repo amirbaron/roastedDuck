@@ -22,6 +22,20 @@ use distributive::{
 use holistic::{approx_quantile, approx_top_k, lttb, mode, quantile, reservoir_quantile};
 use nested::{binned_histogram, list};
 
+/// BindDecimalArgument. A named call can select a DECIMAL overload with
+/// an integral input. Give it the full decimal width of the input type.
+fn decimal_argument(
+    name: &str,
+    ty: &roastedduck_types::LogicalType,
+) -> Result<roastedduck_types::LogicalType> {
+    let (width, scale) = ty.numeric_decimal_properties().ok_or_else(|| {
+        roastedduck_common::Error::binder(format!(
+            "{name}: cannot compute the DECIMAL aggregate of type {ty}"
+        ))
+    })?;
+    Ok(roastedduck_types::LogicalType::decimal(width, scale))
+}
+
 /// Every builtin aggregate function set, aliases included.
 pub fn aggregate_functions() -> Result<Vec<AggregateFunctionSet>> {
     let first = first_last_any::first_functions();

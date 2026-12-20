@@ -1,4 +1,4 @@
-//! `reservoir_quantile(x, q[, sample_size])` (DuckDB's `reservoir_quantile.cpp`): the
+//! `reservoir_quantile(x[, q[, sample_size]])` (DuckDB's `reservoir_quantile.cpp`): the
 //! quantile of a reservoir sample of at most `sample_size` (default 8192) values.
 
 use std::any::Any;
@@ -201,6 +201,9 @@ fn check_quantile(value: &Value) -> Result<f64> {
         .ok()
         .and_then(|value| value.as_f64())
         .ok_or_else(|| Error::binder("RESERVOIR_QUANTILE can only take parameters in the range [0, 1]"))?;
+    if quantile.is_nan() {
+        return Err(Error::binder("RESERVOIR_QUANTILE parameter cannot be NaN"));
+    }
     if !(0.0..=1.0).contains(&quantile) {
         return Err(Error::binder(
             "RESERVOIR_QUANTILE can only take parameters in the range [0, 1]",
@@ -219,7 +222,7 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
             "RESERVOIR_QUANTILE can only take constant quantile parameters",
         ));
     };
-    let quantiles = if quantile.logical_type().id() == LogicalTypeId::List {
+    let quantiles = if !quantile.is_null() && quantile.logical_type().id() == LogicalTypeId::List {
         quantile
             .children()
             .unwrap_or_default()
@@ -229,26 +232,20 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     } else {
         vec![check_quantile(quantile)?]
     };
-    let mut sample_size = 8192;
-    if input.argument_types.len() > 2 {
-        let Some(size) = &input.constants[2] else {
-            return Err(Error::binder(
-                "RESERVOIR_QUANTILE can only take constant sample size parameters",
-            ));
-        };
-        if size.is_null() {
-            return Err(Error::binder(
-                "Size of the RESERVOIR_QUANTILE sample cannot be NULL",
-            ));
-        }
-        let size = size.as_i128().unwrap_or(0);
-        if size <= 0 {
-            return Err(Error::binder(
-                "Size of the RESERVOIR_QUANTILE sample must be bigger than 0",
-            ));
-        }
-        sample_size = usize::try_from(size).unwrap_or(usize::MAX);
-    }
+    let Some(size) = &input.constants[2] else {
+        return Err(Error::binder(
+            "RESERVOIR_QUANTILE can only take constant sample size parameters",
+        ));
+    };
+    let size = size.default_cast_as(&LogicalType::INTEGER)?;
+    let Some(size) = size.as_i128() else {
+        return Err(Error::binder(
+            "Size of the RESERVOIR_QUANTILE sample cannot be NULL",
+        ));
+    };
+    let sample_size = usize::try_from(size).ok().filter(|&size| size > 0).ok_or_else(|| {
+        Error::binder("Size of the RESERVOIR_QUANTILE sample must be bigger than 0")
+    })?;
     let ty = input.argument_types[0].clone();
     if ty.id() == LogicalTypeId::Decimal {
         // Preserve the logical DECIMAL width and scale. The physical
@@ -317,8 +314,7 @@ fn deserialize_bounds(
     })))
 }
 
-/// The four overloads of a type: scalar and list quantiles, each with and without a
-/// sample size.
+/// The scalar overload defaults to the median. Both have an optional sample size.
 fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
     let physical = if ty.id() == LogicalTypeId::Decimal {
         PhysicalType::Int64
@@ -335,21 +331,23 @@ fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
     ] {
         let mut function = AggregateFunction::new(
             "reservoir_quantile",
-            vec![ty.clone(), quantile_type],
+            vec![ty.clone(), quantile_type, LogicalType::INTEGER],
             return_type,
             Typed(ReservoirQuantile::<f64> {
                 list,
                 _marker: PhantomData,
             }),
         )
+        .with_named_parameters(&["quantile", "sample_size"])
         .with_bind(bind);
         function.ops = typed_ops(physical, list)?;
         function.serialize = Some(Arc::new(serialize_bounds));
         function.deserialize = Some(deserialize_bounds);
-        let mut sized = function.clone();
-        sized.arguments.push(LogicalType::INTEGER);
+        if !list {
+            function.trailing_defaults.push(Value::double(0.5));
+        }
+        function.trailing_defaults.push(Value::integer(8192));
         set.add(function);
-        set.add(sized);
     }
     Ok(())
 }

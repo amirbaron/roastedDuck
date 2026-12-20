@@ -205,6 +205,25 @@ pub fn f64_to_i128(value: f64) -> Option<i128> {
     (minimum..-minimum).contains(&value).then_some(value as i128)
 }
 
+/// DuckDB's HUGEINT InterpolateOperator for fill, quantiles and MAD.
+pub fn interpolate_i128(lo: i128, d: f64, hi: i128) -> roastedduck_common::Result<i128> {
+    use roastedduck_common::Error;
+    let convert = |value: f64| {
+        f64_to_i128(value)
+            .ok_or_else(|| Error::out_of_range(format!("Value {value} is out of range for HUGEINT")))
+    };
+    // Retain the exact base even when its delta is inexact in DOUBLE.
+    // If the endpoints span more than an i128, weight them separately.
+    if let Some(delta) = hi.checked_sub(lo) {
+        let offset = convert(delta as f64 * d)?;
+        lo.checked_add(offset).ok_or_else(|| {
+            Error::out_of_range(format!("Overflow in HUGEINT addition: {lo} + {offset}"))
+        })
+    } else {
+        convert((lo as f64).mul_add(1.0 - d, hi as f64 * d))
+    }
+}
+
 pub fn f64_to_u128(value: f64) -> Option<u128> {
     // The unsigned maximum rounds up to exactly 2^128 in binary64.
     (0.0..u128::MAX as f64).contains(&value).then_some(value as u128)

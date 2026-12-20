@@ -391,7 +391,11 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
             extra.push(None);
             continue;
         }
-        let Some((_, Some(value))) = arguments.get(index) else {
+        let value = match arguments.get(index) {
+            Some((_, value)) => value.as_ref(),
+            None => bound.function.argument_default(index),
+        };
+        let Some(value) = value else {
             return Err(Error::invalid_input(format!(
                 "Aggregate function {} is not supported for list_aggr: extra arguments must be constant",
                 bound.display

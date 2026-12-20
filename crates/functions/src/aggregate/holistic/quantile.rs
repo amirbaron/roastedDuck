@@ -287,7 +287,7 @@ trait Continuous: Send + Sync + 'static {
 
     fn cast(input: Self::Input) -> Result<Self::Output>;
 
-    fn interpolate(lo: Self::Output, d: f64, hi: Self::Output) -> Self::Output;
+    fn interpolate(lo: Self::Output, d: f64, hi: Self::Output) -> Result<Self::Output>;
 }
 
 /// `quantile_cont`: interpolates between the floor and ceiling ranks.
@@ -311,7 +311,7 @@ impl<C: Continuous> QuantileKind for ContinuousQuantile<C> {
             lo
         } else {
             let hi = C::cast(values[interpolator.crn])?;
-            C::interpolate(lo, interpolator.rn - interpolator.frn as f64, hi)
+            C::interpolate(lo, interpolator.rn - interpolator.frn as f64, hi)?
         };
         result.values_mut::<C::Output>()[row] = value;
         Ok(interpolator.frn)
@@ -339,8 +339,8 @@ macro_rules! integer_to_double {
                 Ok(convert(input))
             }
 
-            fn interpolate(lo: f64, d: f64, hi: f64) -> f64 {
-                lerp(lo, d, hi)
+            fn interpolate(lo: f64, d: f64, hi: f64) -> Result<f64> {
+                Ok(lerp(lo, d, hi))
             }
         }
     )*};
@@ -358,9 +358,9 @@ impl Continuous for FloatQuantile {
         Ok(input)
     }
 
-    fn interpolate(lo: f32, d: f64, hi: f32) -> f32 {
+    fn interpolate(lo: f32, d: f64, hi: f32) -> Result<f32> {
         let delta = f64::from(hi - lo);
-        lo + (delta * d) as f32
+        Ok(lo + (delta * d) as f32)
     }
 }
 
@@ -377,9 +377,9 @@ macro_rules! decimal_quantile {
                 Ok(input)
             }
 
-            fn interpolate(lo: $ty, d: f64, hi: $ty) -> $ty {
+            fn interpolate(lo: $ty, d: f64, hi: $ty) -> Result<$ty> {
                 let delta = hi.wrapping_sub(lo) as f64;
-                lo.wrapping_add((delta * d) as $ty)
+                Ok(lo.wrapping_add((delta * d) as $ty))
             }
         }
     )*};
@@ -394,9 +394,8 @@ impl Continuous for DecimalQuantile<i128> {
         Ok(input)
     }
 
-    fn interpolate(lo: i128, d: f64, hi: i128) -> i128 {
-        let interpolated = lerp(i128_to_f64(lo), d, i128_to_f64(hi));
-        roastedduck_function::cast::numeric::f64_to_i128(interpolated).unwrap_or(0)
+    fn interpolate(lo: i128, d: f64, hi: i128) -> Result<i128> {
+        roastedduck_function::cast::numeric::interpolate_i128(lo, d, hi)
     }
 }
 
@@ -423,8 +422,8 @@ impl Continuous for Temporal64 {
         Ok(input)
     }
 
-    fn interpolate(lo: i64, d: f64, hi: i64) -> i64 {
-        lerp_i64(lo, d, hi)
+    fn interpolate(lo: i64, d: f64, hi: i64) -> Result<i64> {
+        Ok(lerp_i64(lo, d, hi))
     }
 }
 
@@ -444,10 +443,10 @@ impl Continuous for TimeTzQuantile {
         lo: roastedduck_types::TimeTz,
         d: f64,
         hi: roastedduck_types::TimeTz,
-    ) -> roastedduck_types::TimeTz {
+    ) -> Result<roastedduck_types::TimeTz> {
         use roastedduck_types::TimeTz;
         if lo.sort_key() == hi.sort_key() {
-            return lo;
+            return Ok(lo);
         }
         // The sort key holds the normalized time (biased by the maximum offset) in its
         // upper bits.
@@ -460,7 +459,7 @@ impl Continuous for TimeTzQuantile {
         if micros < 0 {
             micros += roastedduck_types::Interval::MICROS_PER_DAY;
         }
-        TimeTz::new(roastedduck_types::Time(micros), 0)
+        Ok(TimeTz::new(roastedduck_types::Time(micros), 0))
     }
 }
 
@@ -480,13 +479,13 @@ impl Continuous for IntervalQuantile {
         lo: roastedduck_types::Interval,
         d: f64,
         hi: roastedduck_types::Interval,
-    ) -> roastedduck_types::Interval {
+    ) -> Result<roastedduck_types::Interval> {
         use roastedduck_types::Interval;
         let lo_micros = lo.total_micros().unwrap_or_default();
         let delta = hi.total_micros().unwrap_or_default().wrapping_sub(lo_micros);
         #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "std::llround")]
         let scaled = (delta as f64 * d).round() as i64;
-        Interval::from_micros(lo_micros.wrapping_add(scaled))
+        Ok(Interval::from_micros(lo_micros.wrapping_add(scaled)))
     }
 }
 
@@ -522,8 +521,8 @@ impl Continuous for DateQuantile {
         date_to_timestamp(input)
     }
 
-    fn interpolate(lo: i64, d: f64, hi: i64) -> i64 {
-        lerp_i64(lo, d, hi)
+    fn interpolate(lo: i64, d: f64, hi: i64) -> Result<i64> {
+        Ok(lerp_i64(lo, d, hi))
     }
 }
 
@@ -1027,6 +1026,9 @@ pub fn quantile_disc_functions() -> AggregateFunctionSet {
             .order_independent(),
     );
     for function in &mut set.functions {
+        if function.arguments.len() == 2 {
+            function.named_parameters = &["quantile"];
+        }
         function.deserialize = Some(deserialize_quantile);
     }
     set.renamed("quantile_disc")
@@ -1072,6 +1074,9 @@ pub fn quantile_cont_functions() -> AggregateFunctionSet {
         }
     }
     for function in &mut set.functions {
+        if function.arguments.len() == 2 {
+            function.named_parameters = &["quantile"];
+        }
         function.deserialize = Some(deserialize_quantile);
     }
     set.renamed("quantile_cont")
@@ -1089,7 +1094,7 @@ trait MadKind: Send + Sync + 'static {
 
     fn deviation(input: Self::Input, median: Self::Median) -> Result<Self::Output>;
 
-    fn interpolate(lo: Self::Output, d: f64, hi: Self::Output) -> Self::Output;
+    fn interpolate(lo: Self::Output, d: f64, hi: Self::Output) -> Result<Self::Output>;
 }
 
 /// `|x - median|` of FLOAT/DOUBLE.
@@ -1108,8 +1113,8 @@ impl MadKind for FloatMad<f64> {
         Ok((input - median).abs())
     }
 
-    fn interpolate(lo: f64, d: f64, hi: f64) -> f64 {
-        lerp(lo, d, hi)
+    fn interpolate(lo: f64, d: f64, hi: f64) -> Result<f64> {
+        Ok(lerp(lo, d, hi))
     }
 }
 
@@ -1119,18 +1124,18 @@ impl MadKind for FloatMad<f32> {
     type Output = f32;
 
     fn median(lo: f32, d: f64, hi: f32, exact: bool) -> Result<f32> {
-        Ok(if exact {
-            lo
+        if exact {
+            Ok(lo)
         } else {
             FloatQuantile::interpolate(lo, d, hi)
-        })
+        }
     }
 
     fn deviation(input: f32, median: f32) -> Result<f32> {
         Ok((input - median).abs())
     }
 
-    fn interpolate(lo: f32, d: f64, hi: f32) -> f32 {
+    fn interpolate(lo: f32, d: f64, hi: f32) -> Result<f32> {
         FloatQuantile::interpolate(lo, d, hi)
     }
 }
@@ -1146,7 +1151,7 @@ macro_rules! decimal_mad {
             type Output = $ty;
 
             fn median(lo: $ty, d: f64, hi: $ty, exact: bool) -> Result<$ty> {
-                Ok(if exact { lo } else { DecimalQuantile::<$ty>::interpolate(lo, d, hi) })
+                if exact { Ok(lo) } else { DecimalQuantile::<$ty>::interpolate(lo, d, hi) }
             }
 
             fn deviation(input: $ty, median: $ty) -> Result<$ty> {
@@ -1156,7 +1161,7 @@ macro_rules! decimal_mad {
                     .ok_or_else(|| Error::out_of_range(format!("Overflow on abs({delta})")))
             }
 
-            fn interpolate(lo: $ty, d: f64, hi: $ty) -> $ty {
+            fn interpolate(lo: $ty, d: f64, hi: $ty) -> Result<$ty> {
                 DecimalQuantile::<$ty>::interpolate(lo, d, hi)
             }
         }
@@ -1216,10 +1221,10 @@ impl<const DATE: bool> MadKind for TemporalMad<DATE> {
     }
 
     /// `lo + (hi - lo) * d` on the intervals' microsecond totals.
-    fn interpolate(lo: Interval, d: f64, hi: Interval) -> Interval {
+    fn interpolate(lo: Interval, d: f64, hi: Interval) -> Result<Interval> {
         let lo = interval_micros(lo);
         let delta = interval_micros(hi) - lo;
-        interval_from_micros(lo + (delta as f64 * d).round() as i64)
+        Ok(interval_from_micros(lo + (delta as f64 * d).round() as i64))
     }
 }
 
@@ -1280,7 +1285,7 @@ impl<M: MadKind> Aggregate for Mad<M> {
         let value = if exact {
             lo
         } else {
-            M::interpolate(lo, d, deviations[interpolator.crn])
+            M::interpolate(lo, d, deviations[interpolator.crn])?
         };
         result.values_mut::<M::Output>()[row] = value;
         Ok(())
@@ -1373,7 +1378,7 @@ impl MadKind for DateMad {
         TemporalMad::<true>::deviation(i64::from(input), median)
     }
 
-    fn interpolate(lo: Interval, d: f64, hi: Interval) -> Interval {
+    fn interpolate(lo: Interval, d: f64, hi: Interval) -> Result<Interval> {
         TemporalMad::<true>::interpolate(lo, d, hi)
     }
 }

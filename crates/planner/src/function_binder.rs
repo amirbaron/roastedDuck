@@ -245,6 +245,9 @@ fn collation_of(ty: &LogicalType) -> &[u8] {
 pub trait FunctionSignature {
     fn name(&self) -> &[u8];
     fn arguments(&self) -> &[LogicalType];
+    fn required_arguments(&self) -> usize {
+        self.arguments().len()
+    }
     fn varargs(&self) -> Option<&LogicalType>;
     /// How the overload prints in error messages (DuckDB's `ToString`).
     fn signature(&self) -> roastedduck_common::ByteString;
@@ -312,6 +315,10 @@ impl FunctionSignature for AggregateFunction {
 
     fn arguments(&self) -> &[LogicalType] {
         &self.arguments
+    }
+
+    fn required_arguments(&self) -> usize {
+        self.arguments.len().saturating_sub(self.trailing_defaults.len())
     }
 
     fn varargs(&self) -> Option<&LogicalType> {
@@ -468,7 +475,7 @@ impl<'a> FunctionBinder<'a> {
         {
             return self.varargs_cost(function, arguments);
         }
-        if function.arguments().len() != arguments.len() {
+        if !(function.required_arguments()..=function.arguments().len()).contains(&arguments.len()) {
             return None;
         }
         let mut cost = 0u64;
@@ -532,12 +539,22 @@ impl<'a> FunctionBinder<'a> {
         functions: &[F],
         arguments: &[LogicalType],
     ) -> Result<std::result::Result<usize, Error>> {
-        let name = name.as_ref();
+        Self::select_overload(name.as_ref(), functions, arguments, |function| {
+            self.function_cost(function, arguments)
+        })
+    }
+
+    fn select_overload<F: FunctionSignature>(
+        name: &[u8],
+        functions: &[F],
+        arguments: &[LogicalType],
+        cost: impl Fn(&F) -> Option<u64>,
+    ) -> Result<std::result::Result<usize, Error>> {
         let mut lowest_cost = u64::MAX;
         let mut candidates: Vec<usize> = Vec::new();
         let mut best = None;
         for (index, function) in functions.iter().enumerate() {
-            let Some(cost) = self.function_cost(function, arguments) else {
+            let Some(cost) = cost(function) else {
                 continue;
             };
             if cost == lowest_cost {
@@ -916,11 +933,18 @@ impl<'a> FunctionBinder<'a> {
     pub fn bind_aggregate_function(
         &self,
         mut function: AggregateFunction,
-        children: Vec<Expression>,
+        mut children: Vec<Expression>,
         filter: Option<Expression>,
         aggr_type: AggregateType,
         order_bys: Option<BoundOrderModifier>,
     ) -> Result<Expression> {
+        // Defaults stay in the expression tree and participate in binding and serialization.
+        for index in children.len()..function.arguments.len() {
+            let Some(value) = function.argument_default(index) else {
+                break;
+            };
+            children.push(Expression::constant(value.clone()));
+        }
         resolve_template_types(
             function.name.as_bytes(),
             &mut function.arguments,
@@ -932,7 +956,6 @@ impl<'a> FunctionBinder<'a> {
         let mut bind_info = None;
         let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
         let original_name = function.name.clone();
-        let mut children = children;
         self.push_aggregate_collations(&mut function, &mut children, aggr_type)?;
         if let Some(bind) = function.bind.clone() {
             let mut constant_errors = Vec::new();
@@ -1101,6 +1124,82 @@ impl<'a> FunctionBinder<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Resolve named arguments against each candidate's declared parameters. An
+    /// ordered-set aggregate can have a leading ORDER BY child without a parsed argument.
+    pub(crate) fn bind_aggregate_call(
+        &self,
+        functions: &AggregateFunctionSet,
+        types: &[LogicalType],
+        arguments: &[roastedduck_ast::FunctionArgument],
+        children: &mut Vec<Expression>,
+    ) -> Result<std::result::Result<AggregateFunction, Error>> {
+        let Some(first) = arguments.iter().position(|arg| !arg.name.is_empty()) else {
+            return self.bind_aggregate_overload(functions, types);
+        };
+        let named = &arguments[first..];
+        if named.iter().any(|arg| arg.name.is_empty()) {
+            return Ok(Err(Error::binder(
+                "Positional arguments cannot follow named arguments in a function call.",
+            )));
+        }
+        let positional = types
+            .len()
+            .checked_sub(named.len())
+            .ok_or_else(|| Error::internal("Missing named argument"))?;
+        let layout = |function: &AggregateFunction| -> Option<Vec<Option<usize>>> {
+            let names = function.named_parameters;
+            let count = function.arguments.len();
+            let prefix = count.checked_sub(names.len())?;
+            if types.len() > count || positional < prefix {
+                return None;
+            }
+            let mut slots: Vec<_> = (0..count).map(|i| (i < positional).then_some(i)).collect();
+            for (index, arg) in named.iter().enumerate() {
+                let slot = names
+                    .iter()
+                    .position(|name| name.as_bytes().eq_ignore_ascii_case(arg.name.as_bytes()))?;
+                if slots[prefix + slot].replace(positional + index).is_some() {
+                    return None;
+                }
+            }
+            Some(slots)
+        };
+        let index = Self::select_overload(functions.name.as_bytes(), &functions.functions, types, |function| {
+            let mut cost = 0;
+            let mut unknown = false;
+            for (index, slot) in layout(function)?.into_iter().enumerate() {
+                let Some(source) = slot else {
+                    function.argument_default(index)?;
+                    continue;
+                };
+                if source < positional && types[source].id() == LogicalTypeId::Unknown {
+                    unknown = true;
+                    continue;
+                }
+                cost += u64::try_from(self.implicit_cast_cost(&types[source], &function.arguments[index])).ok()?;
+            }
+            Some(if unknown { 0 } else { cost })
+        })?;
+        let index = match index {
+            Ok(index) => index,
+            Err(error) => return Ok(Err(error)),
+        };
+        let function = &functions.functions[index];
+        let slots = layout(function).ok_or_else(|| Error::internal("Missing aggregate argument layout"))?;
+        let mut original: Vec<_> = children.drain(..).map(Some).collect();
+        for (index, slot) in slots.into_iter().enumerate() {
+            let expression = match slot {
+                Some(source) => original[source].take(),
+                None => function
+                    .argument_default(index)
+                    .cloned()
+                    .map(Expression::constant),
+            };
+            children.push(expression.ok_or_else(|| Error::internal("Missing aggregate argument"))?);
+        }
+        Ok(Ok(function.clone()))
     }
 
     /// Resolves an aggregate overload (DuckDB's `BindFunction(AggregateFunctionSet)`).

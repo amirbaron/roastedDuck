@@ -544,6 +544,11 @@ pub enum AggregateCollation {
 pub struct AggregateFunction {
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
+    /// Parameters accepting names after the positional-only prefix. Display
+    /// names alone (DuckDB's SetName) do not make an argument nameable.
+    pub named_parameters: &'static [&'static str],
+    /// Constants for the optional suffix of the declared signature.
+    pub trailing_defaults: Vec<Value>,
     pub varargs: Option<LogicalType>,
     pub return_type: LogicalType,
     pub ops: Arc<dyn AggregateOps>,
@@ -614,6 +619,8 @@ impl AggregateFunction {
         Self {
             name: name.into(),
             arguments,
+            named_parameters: &[],
+            trailing_defaults: Vec::new(),
             varargs: None,
             return_type,
             ops: Arc::new(ops),
@@ -647,6 +654,17 @@ impl AggregateFunction {
     pub fn clear_catalog_entry(&mut self) {
         let empty: Arc<[u8]> = Arc::from(b"".as_slice());
         self.set_catalog_entry(&empty, &empty);
+    }
+
+    pub fn with_named_parameters(mut self, names: &'static [&'static str]) -> Self {
+        self.named_parameters = names;
+        self
+    }
+
+    /// The constant substituted for an omitted parameter, if optional.
+    pub fn argument_default(&self, index: usize) -> Option<&Value> {
+        let required = self.arguments.len().checked_sub(self.trailing_defaults.len())?;
+        self.trailing_defaults.get(index.checked_sub(required)?)
     }
 
     /// Removes argument `index`, which the bind consumed, keeping the arguments as they

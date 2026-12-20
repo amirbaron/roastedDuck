@@ -504,7 +504,7 @@ impl<'a> SelectBinder<'a> {
         let types = FunctionBinder::argument_types(&children);
         let binder = FunctionBinder::new(&context);
         let overload = binder
-            .bind_aggregate_overload(functions, &types)?
+            .bind_aggregate_call(functions, &types, &function.arguments, &mut children)?
             .map_err(|error| error.with_position(location))?;
         let mut order_bys = None;
         if !function.order_bys.orders.is_empty() {
@@ -1231,7 +1231,7 @@ impl SelectBinder<'_> {
             };
             let function_binder = FunctionBinder::new(&context);
             let overload = function_binder
-                .bind_aggregate_overload(&functions, &types)?
+                .bind_aggregate_call(&functions, &types, &window.arguments, &mut children)?
                 .map_err(|error| error.with_position(location))?;
             // 2.0.1 binds a windowed aggregate with its DISTINCT flag, so `count(DISTINCT x)
             // OVER (...)` takes the comparison keys of `x` like the plain aggregate.

@@ -310,6 +310,7 @@ fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &Logical
     let mut bounded = function.clone();
     bounded.arguments = vec![ty.clone(), ty.clone(), ty.clone()];
     // Min and max are given as arguments.
+    bounded.named_parameters = &["min", "max"];
     bounded.statistics = None;
     set.add(function);
     set.add(bounded);

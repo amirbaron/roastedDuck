@@ -961,20 +961,7 @@ impl FillValue for i128 {
     }
 
     fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
-        let convert = |value: f64| {
-            roastedduck_function::cast::numeric::f64_to_i128(value)
-                .ok_or_else(|| Error::out_of_range(format!("Value {value} is out of range for HUGEINT")))
-        };
-        // Retain the exact base even when its delta is inexact in DOUBLE.
-        // If the endpoints span more than an i128, weight them separately.
-        if let Some(delta) = hi.checked_sub(lo) {
-            let offset = convert(delta as f64 * d)?;
-            lo.checked_add(offset).ok_or_else(|| {
-                Error::out_of_range(format!("Overflow in HUGEINT addition: {lo} + {offset}"))
-            })
-        } else {
-            convert(weighted_sum(lo as f64, d, hi as f64))
-        }
+        roastedduck_function::cast::numeric::interpolate_i128(lo, d, hi)
     }
 
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {

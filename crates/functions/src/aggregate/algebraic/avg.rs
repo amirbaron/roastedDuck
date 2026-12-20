@@ -754,7 +754,7 @@ fn bind_decimal_avg(
     function: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let decimal_type = input.argument_types[0].clone();
+    let decimal_type = crate::aggregate::decimal_argument("avg", &input.argument_types[0])?;
     let scale = decimal_type.decimal_properties().map_or(0, |(_, scale)| scale);
     let mut bound = average_aggregate(decimal_type.physical_type(), decimal_type)?;
     bound.return_type = LogicalType::DOUBLE;
@@ -767,11 +767,14 @@ fn bind_decimal_avg(
 /// The `avg` set (alias `mean`).
 pub fn avg_functions() -> Result<AggregateFunctionSet> {
     let mut set = AggregateFunctionSet::new("avg");
-    set.add(AggregateFunction::unbound(
-        vec![LogicalType::simple(LogicalTypeId::Decimal)],
-        LogicalType::simple(LogicalTypeId::Decimal),
-        bind_decimal_avg,
-    ));
+    set.add(
+        AggregateFunction::unbound(
+            vec![LogicalType::simple(LogicalTypeId::Decimal)],
+            LogicalType::simple(LogicalTypeId::Decimal),
+            bind_decimal_avg,
+        )
+        .with_named_parameters(&["x"]),
+    );
     set.add(average_aggregate(PhysicalType::Int16, LogicalType::SMALLINT)?);
     set.add(average_aggregate(PhysicalType::Int32, LogicalType::INTEGER)?);
     set.add(average_aggregate(PhysicalType::Int64, LogicalType::BIGINT)?);
