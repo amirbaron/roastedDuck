@@ -1028,7 +1028,17 @@ pub(crate) fn load_extension(
         repositories: Some(repositories),
         allow_community: config.allow_community,
     };
-    try_initial_load(extension, &repository_name, config, database, trust)?;
+    try_initial_load(extension, &repository_name, config, database, trust).inspect_err(|error| {
+        database.instance().log_manager.log_global(
+            "",
+            roastedduck_function::logging::LogLevel::Info,
+            byte_format!(
+                "Failed to load extension {}: {}",
+                extension_name(extension),
+                error
+            ),
+        );
+    })?;
     Ok(None)
 }
 

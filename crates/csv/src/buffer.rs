@@ -323,6 +323,12 @@ impl CsvFileHandle {
         let length = self
             .known_remaining()
             .map_or(buffer.len(), |left| left.min(buffer.len() as u64) as usize);
+        // A seekable UTF-8 source has known ranges. Its final buffer
+        // ends at the original file size, without a zero-length read.
+        if self.known_remaining() == Some(0) {
+            self.finished = true;
+            return Ok(0);
+        }
         let read = loop {
             match self.reader.read(&mut buffer[..length]) {
                 Ok(read) => break read,
@@ -332,7 +338,7 @@ impl CsvFileHandle {
         };
         if !self.finished {
             self.read_position += read as u64;
-            self.finished = read == 0;
+            self.finished = read == 0 || self.known_remaining() == Some(0);
         }
         Ok(read)
     }
@@ -365,9 +371,7 @@ impl CsvBuffer {
     fn read(file_handle: &mut CsvFileHandle, buffer_size: u64, buffer_idx: u64) -> Result<Self> {
         let capacity = file_handle
             .known_remaining()
-            // Keep room for the final bounded zero-byte read, without allocating
-            // a whole CSV buffer for a small file. FileSystem logging records it.
-            .map_or(buffer_size, |left| left.saturating_add(1).min(buffer_size));
+            .map_or(buffer_size, |left| left.min(buffer_size));
         let mut data = vec![0u8; capacity as usize];
         let mut actual = file_handle.read(&mut data)?;
         while actual < data.len() && !file_handle.finished_reading() {

@@ -13,7 +13,7 @@ use roastedduck_function::{
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
-use crate::logging::{ConnectionLogger, FILE_STORAGE, LogConfig, LogManager, LogMode, LogTable};
+use crate::logging::{ConnectionLogger, FILE_STORAGE, LogConfig, LogManager, LogTable};
 
 /// The log manager of the binding connection.
 fn log_manager(input: &TableFunctionBindInput<'_>) -> Result<(Arc<LogManager>, Arc<dyn ClientLogger>)> {
@@ -245,16 +245,7 @@ fn run_action(
                 data.logger
                     .write_log(LogScope::Connection, "", LogLevel::Warning, warning)?;
             }
-            data.manager.set_config(config.clone())?;
-            if log_types.is_empty() {
-                data.manager.set_enabled(true);
-                data.manager.set_mode(LogMode::LevelOnly);
-            } else {
-                data.manager.set_enable_structured_loggers(log_types)?;
-            }
-            if !storage_config.is_empty() {
-                data.manager.update_storage_config(storage_config)?;
-            }
+            data.manager.enable(config.clone(), log_types, storage_config)?;
         }
         LogAction::Disable => data.manager.set_enabled(false),
         LogAction::Truncate => data.manager.truncate()?,
@@ -339,20 +330,7 @@ fn bind_enable_logging(input: &TableFunctionBindInput<'_>) -> Result<TableFuncti
             manager.config().storage
         };
     }
-    if config.storage.eq_ignore_ascii_case(FILE_STORAGE)
-        && !manager.config().storage.eq_ignore_ascii_case(FILE_STORAGE)
-    {
-        let usable = storage_config
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("path"))
-            .is_some_and(|(_, path)| !path.is_null() && !path.to_varchar().unwrap_or_default().is_empty());
-        if !usable {
-            return Err(Error::invalid_input(
-                "Cannot enable 'file' log storage without a valid path. Provide one via storage_path, e.g. CALL \
-                 enable_logging(storage='file', storage_path='mylog.csv');",
-            ));
-        }
-    }
+    manager.verify_path(&config.storage, &storage_config)?;
     let mut log_types = Vec::new();
     if let Some(types) = input.inputs.first() {
         match types.logical_type().id() {

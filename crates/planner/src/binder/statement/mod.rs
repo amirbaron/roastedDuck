@@ -592,7 +592,7 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
             return Err(Error::catalog(roastedduck_common::byte_format!(
                 "Pragma Function with name {0} does not exist, but a table function with the same name \
                  exists, try `CALL {0}(...)`",
-                pragma.name
+                roastedduck_types::identifier::write_quoted_bytes(pragma.name.as_bytes(), b'"')
             )));
         }
         // The lookup again, for its error.

@@ -16,6 +16,7 @@ mod download;
 pub mod huggingface;
 pub use body::BodyReader;
 mod logging;
+pub use logging::{HttpLogger, LogResponse};
 mod metadata_cache;
 mod openssl_tls;
 mod proxy;
@@ -791,7 +792,18 @@ pub fn extension_get(url: &str, etag: Option<&[u8]>) -> std::result::Result<Exte
     if let Some(client) = &client {
         client.record_http_request("GET", 0);
     }
-    let mut response = request.call().map_err(|error| {
+    let logger = HttpLogger::current().filter(HttpLogger::should_record);
+    let start = std::time::SystemTime::now();
+    let clock = std::time::Instant::now();
+    let result = request.call();
+    if let Some(logger) = logger {
+        let mut headers = parameters.headers.clone();
+        if let Some(etag) = etag {
+            headers.push(("If-None-Match".into(), String::from_utf8_lossy(etag).into_owned()));
+        }
+        logger.record("GET", url, &headers, 0, start, clock, &result);
+    }
+    let mut response = result.map_err(|error| {
         if matches!(&error, ureq::Error::Other(error) if error.is::<proxy::ProxyNameResolutionError>()) {
             if parameters.httplib {
                 "Failed to connect".to_owned()

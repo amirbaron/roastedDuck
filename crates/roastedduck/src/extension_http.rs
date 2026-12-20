@@ -207,6 +207,32 @@ pub(crate) fn get(
             failed,
         });
     }
+    let logger =
+        roastedduck_httpfs::HttpLogger::current().filter(roastedduck_httpfs::HttpLogger::should_record);
+    let mut headers = Vec::new();
+    let started = std::time::SystemTime::now();
+    let clock = std::time::Instant::now();
+    let response = get_plain(url, db, etag, logger.as_ref().map(|_| &mut headers));
+    if let Some(logger) = logger {
+        let metadata = response
+            .as_ref()
+            .map(|reply| roastedduck_httpfs::LogResponse {
+                status: reply.status,
+                reason: &reply.reason,
+                headers: &reply.headers,
+            })
+            .map_err(String::as_str);
+        logger.record_install(&String::from_utf8_lossy(url), &headers, started, clock, metadata);
+    }
+    response
+}
+
+fn get_plain(
+    url: &[u8],
+    db: &crate::Database,
+    etag: Option<&[u8]>,
+    logged_headers: Option<&mut Vec<(String, String)>>,
+) -> std::result::Result<Response, String> {
     let connection_error = || "Could not establish connection".to_owned();
     let url_text = std::str::from_utf8(url).map_err(|_| connection_error())?;
     let rest = url_text.strip_prefix("http://").ok_or_else(connection_error)?;
@@ -254,6 +280,16 @@ pub(crate) fn get(
         request.push_bytes(byte_format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
     request.push_bytes("\r\n");
+    if let Some(headers) = logged_headers {
+        for line in request.split(|&byte| byte == b'\n').skip(1) {
+            if let Some(split) = line.iter().position(|&byte| byte == b':') {
+                headers.push((
+                    String::from_utf8_lossy(&line[..split]).into_owned(),
+                    String::from_utf8_lossy(line[split + 1..].trim_ascii()).into_owned(),
+                ));
+            }
+        }
+    }
     let mut writer = &stream;
     writer
         .write_all(&request)

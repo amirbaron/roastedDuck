@@ -101,15 +101,115 @@ impl Read for LoggedStream {
     }
 }
 
+// DuckDB 2.0.1 permits different protocol headers on each side of a
+// request. Preserve spelling, and redact unknown values by default.
+const REQUEST_HEADERS: &[&str] = &[
+    "accept",
+    "accept-charset",
+    "accept-encoding",
+    "accept-language",
+    "connection",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-type",
+    "date",
+    "expect",
+    "if-modified-since",
+    "if-unmodified-since",
+    "max-forwards",
+    "range",
+    "te",
+    "trailer",
+    "upgrade",
+    "user-agent",
+    "cache-control",
+    "transfer-encoding",
+    "x-amz-date",
+    "x-amz-request-payer",
+    "x-amz-server-side-encryption",
+    "x-amz-target",
+];
+
+const RESPONSE_HEADERS: &[&str] = &[
+    "accept",
+    "accept-encoding",
+    "accept-ranges",
+    "allow",
+    "connection",
+    "content-encoding",
+    "content-language",
+    "content-length",
+    "content-range",
+    "content-type",
+    "date",
+    "last-modified",
+    "retry-after",
+    "server",
+    "trailer",
+    "upgrade",
+    "vary",
+    "age",
+    "cache-control",
+    "expires",
+    "transfer-encoding",
+    "x-amz-bucket-region",
+    "x-amz-server-side-encryption",
+];
+
+fn redact_url(url: &str) -> String {
+    let host_start = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .find("://")
+        .map_or(0, |i| i + 3);
+    let authority = url[host_start..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let mut result = url[..host_start].to_owned();
+    if let Some((_, host)) = authority.rsplit_once('@') {
+        result.push_str("redacted@");
+        result.push_str(host);
+    } else {
+        result.push_str(authority);
+    }
+    let path = &url[host_start + authority.len()..];
+    if let Some(i) = path.find(['?', '#']) {
+        result.push_str(&path[..=i]);
+        result.push_str("redacted");
+    } else {
+        result.push_str(path);
+    }
+    result
+}
+
+/// Metadata of a response from the core extension transport.
+pub struct LogResponse<'a> {
+    pub status: u16,
+    pub reason: &'a [u8],
+    pub headers: &'a [(String, Vec<u8>)],
+}
+
+impl std::fmt::Debug for LogResponse<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LogResponse")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(super) struct HttpLogger {
+pub struct HttpLogger {
     client: Arc<dyn ClientLogger>,
-    http_enabled: bool,
+    redact: bool,
     azure_redaction: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl HttpLogger {
     pub(super) fn fallback(&self, url: &str) -> roastedduck_common::Result<()> {
+        let url = self.url(url);
         self.warning(&format!("Falling back to full file download for file '{url}': the server does not support HTTP range requests. Performance and memory usage are potentially degraded."))
     }
 
@@ -125,11 +225,14 @@ impl HttpLogger {
         Ok(())
     }
 
-    pub(super) fn current() -> Option<Self> {
+    pub fn current() -> Option<Self> {
         let client = roastedduck_function::file_system::opener()?;
         Some(Self {
-            // DuckDB 2.0 has no `enable_http_logging`: the log types alone decide.
-            http_enabled: true,
+            redact: client
+                .settings()
+                .and_then(|settings| settings.current_setting("redact_http_logs").ok())
+                .and_then(|value| value.as_bool())
+                .unwrap_or(true),
             client: client.logger()?,
             azure_redaction: None,
         })
@@ -141,19 +244,23 @@ impl HttpLogger {
         Some(logger)
     }
 
-    fn header(&self, name: &str, value: &str) -> (Value, Value) {
+    fn header(&self, name: &str, value: &str, allowed: &[&str]) -> (Value, Value) {
         if let Some((_, redact)) = &self.azure_redaction {
             let name = name.to_ascii_lowercase();
             let value = if redact.contains(&name) { "REDACTED" } else { value };
             (Value::varchar(name), Value::varchar(value))
         } else {
-            (Value::varchar(name), Value::varchar(value))
+            let keep = !self.redact || allowed.iter().any(|key| key.eq_ignore_ascii_case(name));
+            (
+                Value::varchar(name),
+                Value::varchar(if keep { value } else { "redacted" }),
+            )
         }
     }
 
     fn url(&self, url: &str) -> String {
         let Some((redact, _)) = &self.azure_redaction else {
-            return url.into();
+            return if self.redact { redact_url(url) } else { url.into() };
         };
         if redact.is_empty() {
             return url.into();
@@ -189,63 +296,11 @@ impl HttpLogger {
         elapsed: Instant,
         response: &std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) {
-        if self.azure_redaction.is_none() && !self.http_enabled {
+        if !self.should_record() {
             return;
         }
-        if !self
-            .client
-            .should_log(LogScope::Connection, "HTTP", LogLevel::Debug)
-        {
-            return;
-        }
-        let map = |entries: Vec<(Value, Value)>| {
-            // HTTPHeaders::Insert uses a case-insensitive map and keeps the
-            // first value. HTTP responses may repeat a header (e.g. Vary).
-            let mut names = std::collections::HashSet::new();
-            let entries = entries
-                .into_iter()
-                .filter(|(name, _)| names.insert(name.to_varchar().unwrap_or_default().to_ascii_lowercase()))
-                .collect();
-            Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, entries)
-        };
-        let mut request_fields = vec![
-            ("type".into(), Value::varchar(method)),
-            ("url".into(), Value::varchar(self.url(url))),
-            (
-                "start_time".into(),
-                Value::timestamp_tz(Timestamp(
-                    start
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros()
-                        .min(i64::MAX as u128) as i64,
-                )),
-            ),
-            (
-                "duration_ms".into(),
-                Value::bigint(elapsed.elapsed().as_millis().min(i64::MAX as u128) as i64),
-            ),
-            (
-                "request_body_length".into(),
-                if body_length == 0 {
-                    Value::null(LogicalType::UBIGINT)
-                } else {
-                    Value::ubigint(body_length as u64)
-                },
-            ),
-            (
-                "headers".into(),
-                map(headers
-                    .iter()
-                    .map(|(name, value)| self.header(name, value))
-                    .collect()),
-            ),
-        ];
-        if self.azure_redaction.is_some() {
-            request_fields.retain(|(key, _)| key != "request_body_length");
-        }
-        let request = Value::struct_value(request_fields);
-        let (status, reason, headers) = match response {
+        let elapsed = elapsed.elapsed();
+        let (status, reason, reply) = match response {
             Ok(response) => (
                 status_name(response.status()),
                 response
@@ -260,19 +315,143 @@ impl HttpLogger {
                         self.header(
                             super::wire_headers::name(response, name.as_str()),
                             &String::from_utf8_lossy(value.as_bytes()),
+                            RESPONSE_HEADERS,
                         )
                     })
                     .collect(),
             ),
             Err(error) => ("INVALID".to_owned(), error.to_string(), Vec::new()),
         };
-        let response = if response.is_err() && self.azure_redaction.is_some() {
+        self.emit(
+            method,
+            url,
+            headers,
+            body_length,
+            start,
+            elapsed,
+            status,
+            reason,
+            reply,
+            response.is_err(),
+        );
+    }
+
+    pub fn should_record(&self) -> bool {
+        self.client
+            .should_log(LogScope::Connection, "HTTP", LogLevel::Debug)
+    }
+
+    /// Core HTTP installation uses a plain socket without the HTTPFS transport.
+    pub fn record_install(
+        &self,
+        url: &str,
+        request: &[(String, String)],
+        start: SystemTime,
+        elapsed: Instant,
+        response: std::result::Result<LogResponse<'_>, &str>,
+    ) {
+        if !self.should_record() {
+            return;
+        }
+        let elapsed = elapsed.elapsed();
+        let failed = response.is_err();
+        let (status, reason, reply) = match response {
+            Ok(response) => (
+                ureq::http::StatusCode::from_u16(response.status)
+                    .map_or_else(|_| response.status.to_string(), status_name),
+                String::from_utf8_lossy(response.reason).into_owned(),
+                response.headers.iter().map(|(key, value)| {
+                    self.header(key, &String::from_utf8_lossy(value), RESPONSE_HEADERS)
+                }).collect(),
+            ),
+            Err(error) => ("INVALID".into(), error.to_owned(), Vec::new()),
+        };
+        self.emit(
+            "GET", url, request, 0, start, elapsed, status, reason, reply, failed,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body_length: usize,
+        start: SystemTime,
+        elapsed: std::time::Duration,
+        status: String,
+        reason: String,
+        reply: Vec<(Value, Value)>,
+        failed: bool,
+    ) {
+        let micros = elapsed.as_micros().min(i64::MAX as u128) as i64;
+        let map = |entries: Vec<(Value, Value)>| {
+            // HTTPHeaders::Insert uses a case-insensitive map and keeps the
+            // first value. HTTP responses may repeat a header (e.g. Vary).
+            let mut names = std::collections::HashSet::new();
+            let entries = entries
+                .into_iter()
+                .filter(|(name, _)| names.insert(name.to_varchar().unwrap_or_default().to_ascii_lowercase()))
+                .collect();
+            Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, entries)
+        };
+        let logged_url = self.url(url);
+        // Some transport errors include the full target. Keep the same
+        // redaction on the copy of the URL in an error message.
+        let reason = if failed && logged_url != url {
+            reason.replace(url, &logged_url)
+        } else {
+            reason
+        };
+        let mut request_fields = vec![
+            ("type".into(), Value::varchar(method)),
+            ("url".into(), Value::varchar(logged_url)),
+            (
+                "start_time".into(),
+                Value::timestamp_tz(Timestamp(
+                    start
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_micros()
+                        .min(i64::MAX as u128) as i64,
+                )),
+            ),
+            (
+                "duration_ms".into(),
+                Value::bigint(micros / 1000),
+            ),
+            (
+                "duration_us".into(),
+                Value::bigint(micros),
+            ),
+            (
+                "request_body_length".into(),
+                if body_length == 0 {
+                    Value::null(LogicalType::UBIGINT)
+                } else {
+                    Value::ubigint(body_length as u64)
+                },
+            ),
+            (
+                "headers".into(),
+                map(headers
+                    .iter()
+                    .map(|(name, value)| self.header(name, value, REQUEST_HEADERS))
+                    .collect()),
+            ),
+        ];
+        if self.azure_redaction.is_some() {
+            request_fields.retain(|(key, _)| key != "request_body_length");
+        }
+        let request = Value::struct_value(request_fields);
+        let response = if failed && self.azure_redaction.is_some() {
             Value::null(LogicalType::SQLNULL)
         } else {
             Value::struct_value(vec![
                 ("status".into(), Value::varchar(status)),
                 ("reason".into(), Value::varchar(reason)),
-                ("headers".into(), map(headers)),
+                ("headers".into(), map(reply)),
             ])
         };
         if let Ok(message) =
@@ -287,7 +466,7 @@ impl HttpLogger {
 }
 
 fn status_name(status: ureq::http::StatusCode) -> String {
-    // DuckDB 1.5.6 HTTPStatusCode public enum names.
+    // HTTPStatusCode public enum names, with a numeric fallback.
     match status.as_u16() {
         100 => "Continue_100",
         101 => "SwitchingProtocol_101",
@@ -352,7 +531,111 @@ fn status_name(status: ureq::http::StatusCode) -> String {
         508 => "LoopDetected_508",
         510 => "NotExtended_510",
         511 => "NetworkAuthenticationRequired_511",
-        _ => "INVALID",
+        _ => return status.as_u16().to_string(),
     }
     .to_owned()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Capture {
+        redact: bool,
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ClientLogger for Capture {
+        fn should_log(&self, _: LogScope, _: &str, _: LogLevel) -> bool {
+            true
+        }
+
+        fn write_log_bytes(&self, _: LogScope, kind: &str, _: LogLevel, message: &[u8]) -> Result<()> {
+            assert_eq!(kind, "HTTP");
+            let message = String::from_utf8_lossy(message);
+            assert!(message.contains("safe-protocol-value"));
+            assert!(message.contains("duration_us"));
+            assert_eq!(message.contains("sensitive-"), !self.redact);
+            assert_eq!(message.contains("redacted"), self.redact);
+            self.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+
+        fn lookup_log_type(&self, _: &str) -> Option<roastedduck_function::logging::LogTypeInfo> {
+            None
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn installer_redacts_unknown_headers_redirects_and_error_targets() {
+        let url = "http://sensitive-user@example.test/path?key=sensitive-query";
+        for redact in [true, false] {
+            let capture = Arc::new(Capture {
+                redact,
+                count: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let logger = HttpLogger {
+                client: capture.clone(),
+                redact,
+                azure_redaction: None,
+            };
+            let headers = [
+                ("CoOkIe".to_owned(), "sensitive-cookie".to_owned()),
+                ("X-Private".to_owned(), "sensitive-extra".to_owned()),
+                ("aCCept".to_owned(), "safe-protocol-value".to_owned()),
+            ];
+            let response = LogResponse {
+                status: 302,
+                reason: b"Found",
+                headers: &[
+                    (
+                        "Location".to_owned(),
+                        b"https://sensitive-redirect.example".to_vec(),
+                    ),
+                    ("Set-Cookie".to_owned(), b"sensitive-cookie".to_vec()),
+                ],
+            };
+            logger.record_install(url, &headers, SystemTime::now(), Instant::now(), Ok(response));
+            logger.record_install(
+                url,
+                &headers,
+                SystemTime::now(),
+                Instant::now(),
+                Err(&format!("failed: {url}")),
+            );
+            assert_eq!(capture.count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
+    }
+
+    #[test]
+    fn url_redaction_distinguishes_authority_path_and_query() {
+        for (input, expected) in [
+            (
+                "https://user:pass@host.test:88/a@b",
+                "https://redacted@host.test:88/a@b",
+            ),
+            (
+                "https://user@other@host.test/a?key=name@other#fragment",
+                "https://redacted@host.test/a?redacted",
+            ),
+            (
+                "https://host.test/path#fragment?query",
+                "https://host.test/path#redacted",
+            ),
+            (
+                "host.test/path?url=https://example.test",
+                "host.test/path?redacted",
+            ),
+            ("https://host.test/a@b", "https://host.test/a@b"),
+            ("https://host.test?", "https://host.test?redacted"),
+        ] {
+            assert_eq!(redact_url(input), expected);
+        }
+    }
 }
