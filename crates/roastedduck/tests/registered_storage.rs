@@ -1,6 +1,6 @@
 //! Registered backends must carry real database blocks and WAL, not data-file snapshots.
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck::{Database, Error, ErrorKind, Result, Value};
@@ -13,9 +13,20 @@ pub(crate) struct MemoryFs {
     files: Mutex<BTreeMap<Vec<u8>, Bytes>>,
     calls: AtomicUsize,
     open_error: Mutex<Option<Error>>,
+    wal_faults: Arc<WalFaults>,
 }
 #[derive(Debug)]
-struct Handle(Bytes);
+struct Handle(Bytes, Option<Arc<WalFaults>>);
+
+#[derive(Debug, Default)]
+struct WalFaults {
+    fail_after: AtomicUsize,
+    fail_sync: AtomicBool,
+    fail_truncate: AtomicBool,
+    writes: AtomicUsize,
+    largest_request: AtomicUsize,
+}
+
 impl FileHandle for Handle {
     fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         let data = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -29,6 +40,15 @@ impl FileHandle for Handle {
     fn write_at(&self, offset: u64, buffer: &[u8]) -> Result<usize> {
         let mut data = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let start = usize::try_from(offset).map_err(|_| Error::invalid_input("test offset too large"))?;
+        if let Some(faults) = &self.1 {
+            faults.writes.fetch_add(1, Ordering::Relaxed);
+            faults.largest_request.fetch_max(buffer.len(), Ordering::Relaxed);
+            let at = faults.fail_after.load(Ordering::Relaxed);
+            if at != 0 && start >= at {
+                faults.fail_after.store(0, Ordering::Relaxed);
+                return Err(Error::new(ErrorKind::Io, "injected partial WAL write"));
+            }
+        }
         let n = buffer.len().min(4093);
         let size = data.len().max(start + n);
         data.resize(size, 0);
@@ -42,9 +62,23 @@ impl FileHandle for Handle {
         Ok(0)
     }
     fn flush(&self) -> Result<()> {
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|faults| faults.fail_sync.swap(false, Ordering::Relaxed))
+        {
+            return Err(Error::new(ErrorKind::Io, "injected WAL sync failure"));
+        }
         Ok(())
     }
     fn truncate(&self, size: u64) -> Result<()> {
+        if self
+            .1
+            .as_ref()
+            .is_some_and(|faults| faults.fail_truncate.swap(false, Ordering::Relaxed))
+        {
+            return Err(Error::new(ErrorKind::Io, "injected WAL truncate failure"));
+        }
         self.0.lock().unwrap_or_else(PoisonError::into_inner).resize(
             usize::try_from(size).map_err(|_| Error::invalid_input("test size too large"))?,
             0,
@@ -88,7 +122,8 @@ impl FileSystem for MemoryFs {
         if flags.truncate {
             data.lock().unwrap_or_else(PoisonError::into_inner).clear();
         }
-        Ok(Arc::new(Handle(data)))
+        let faults = path.ends_with(b".wal").then(|| Arc::clone(&self.wal_faults));
+        Ok(Arc::new(Handle(data, faults)))
     }
     fn glob(&self, path: &[u8]) -> Result<Vec<ByteString>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -162,6 +197,7 @@ impl MemoryFs {
             ),
             calls: AtomicUsize::new(0),
             open_error: Mutex::default(),
+            wal_faults: Arc::default(),
         })
     }
     pub(crate) fn bytes(&self, path: &[u8]) -> Vec<u8> {
@@ -435,5 +471,81 @@ fn registered_data_files_use_magic_detection_and_virtual_views() -> Result<()> {
         assert_eq!(metadata.value(1, 0), Value::boolean(false));
         connection.query("DETACH remote")?;
     }
+    Ok(())
+}
+
+#[test]
+fn streamed_wal_restores_the_committed_prefix_after_write_and_sync_errors() -> Result<()> {
+    let fs = fixture()?;
+    let database = Database::open_in_memory()?;
+    let mut writer = database.connect()?;
+    register(&writer, &fs)?;
+    writer.query("ATTACH 's3://fixture.duckdb' AS remote (READ_WRITE)")?;
+    writer.query("SET wal_autocheckpoint='1TB'")?;
+    writer.query("INSERT INTO remote.t VALUES (2, 'committed')")?;
+    let path = b"s3://fixture.duckdb.wal";
+    let prefix = fs.bytes(path);
+    assert!(!prefix.is_empty());
+
+    for fault in ["injected partial WAL write", "injected WAL sync failure", "Forced commit failure"] {
+        writer.query("BEGIN")?;
+        writer.query("INSERT INTO remote.t SELECT i, repeat('t', 50) FROM range(3, 50003) r(i)")?;
+        let faults = &fs.wal_faults;
+        faults.writes.store(0, Ordering::Relaxed);
+        faults.largest_request.store(0, Ordering::Relaxed);
+        if fault.contains("partial") {
+            faults.fail_after.store(prefix.len() + 500_000, Ordering::Relaxed);
+        } else if fault.contains("sync") {
+            faults.fail_sync.store(true, Ordering::Relaxed);
+        } else {
+            writer.query("SET debug_force_commit_failure=true")?;
+        }
+        let error = writer.query("COMMIT").expect_err("injected WAL failure");
+        assert!(error.to_string().contains(fault), "{error}");
+        // Each backend write is deliberately short. A failure must occur
+        // after the first staged chunk has already reached the file.
+        assert!(faults.writes.load(Ordering::Relaxed) > 100);
+        assert!(faults.largest_request.load(Ordering::Relaxed) < 512 * 1024);
+        assert_eq!(fs.bytes(path), prefix);
+        writer.query("RESET debug_force_commit_failure")?;
+        assert_eq!(
+            writer.query("SELECT sum(i) FROM remote.t")?.value(0, 0),
+            Value::hugeint(3)
+        );
+    }
+    writer.query("INSERT INTO remote.t VALUES (4, 'after')")?;
+    let recovered = fs.fork();
+    let reader_db = Database::open_in_memory()?;
+    let mut reader = reader_db.connect()?;
+    register(&reader, &recovered)?;
+    reader.query("ATTACH 's3://fixture.duckdb' AS replay (READ_WRITE)")?;
+    assert_eq!(
+        reader.query("SELECT sum(i) FROM replay.t")?.value(0, 0),
+        Value::hugeint(7)
+    );
+    Ok(())
+}
+
+#[test]
+fn streamed_wal_refuses_further_writes_when_truncation_fails() -> Result<()> {
+    let fs = fixture()?;
+    let database = Database::open_in_memory()?;
+    let mut writer = database.connect()?;
+    register(&writer, &fs)?;
+    writer.query("ATTACH 's3://fixture.duckdb' AS remote (READ_WRITE)")?;
+    writer.query("SET wal_autocheckpoint='1TB'")?;
+    fs.wal_faults.fail_after.store(500_000, Ordering::Relaxed);
+    fs.wal_faults.fail_truncate.store(true, Ordering::Relaxed);
+    let error = writer
+        .query("INSERT INTO remote.t SELECT i, repeat('t', 50) FROM range(3, 50003) r(i)")
+        .expect_err("failed WAL truncation");
+    assert!(
+        error.to_string().contains("injected WAL truncate failure"),
+        "{error}"
+    );
+    let error = writer
+        .query("INSERT INTO remote.t VALUES (3, 'refused')")
+        .expect_err("invalid database");
+    assert!(error.to_string().contains("invalidated"), "{error}");
     Ok(())
 }

@@ -1,0 +1,72 @@
+# name: conformance/regressions/cross/streamed_wal.write.test
+# description: Leave a large transaction and an oversized string record for recovery after a failed commit.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/streamed_wal.db' AS db (STORAGE_VERSION 'v2.0.0');
+
+statement ok
+USE db;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET wal_autocheckpoint = '1TB';
+
+statement ok
+PRAGMA disable_checkpoint_on_shutdown;
+
+statement ok
+CREATE TABLE t AS SELECT i, 0::BIGINT v FROM range(180000) r(i);
+
+statement ok
+CREATE TABLE labels(k INTEGER PRIMARY KEY, payload VARCHAR);
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+INSERT INTO labels VALUES (1, 'before');
+
+statement ok
+SET debug_force_commit_failure = true;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE t SET v=-1;
+
+statement ok
+INSERT INTO labels VALUES (2, 'aborted');
+
+statement error
+COMMIT;
+----
+Forced commit failure
+
+statement ok
+RESET debug_force_commit_failure;
+
+statement ok
+BEGIN;
+
+statement ok
+UPDATE t SET v=i+1 WHERE i%2=0;
+
+statement ok
+INSERT INTO labels VALUES (2, repeat('A', 1200000));
+
+statement ok
+DELETE FROM t WHERE i=179999;
+
+statement ok
+COMMIT;
+
+statement ok
+INSERT INTO labels VALUES (3, 'after');

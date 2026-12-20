@@ -1,0 +1,46 @@
+# name: conformance/regressions/cross/streamed_wal.read.test
+# description: Recover only complete WAL batches and reuse the log after a checkpoint.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/streamed_wal.db' AS db;
+
+query IIII
+SELECT count(*), count(*) FILTER (v=-1), count(*) FILTER (v=0), sum(v) FROM db.t;
+----
+179999	0	89999	8100000000
+
+query III
+SELECT k, length(payload), payload = repeat('A', 1200000) FROM db.labels ORDER BY k;
+----
+1	6	false
+2	1200000	true
+3	5	false
+
+statement error
+INSERT INTO db.labels VALUES (2, 'duplicate');
+----
+violates primary key constraint
+
+statement ok
+CHECKPOINT db;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/streamed_wal.db' AS db;
+
+query III
+SELECT count(*), count(*) FILTER (v=-1), sum(v) FROM db.t;
+----
+179999	0	8100000000
+
+query I
+SELECT length(payload) FROM db.labels WHERE k=2;
+----
+1200000

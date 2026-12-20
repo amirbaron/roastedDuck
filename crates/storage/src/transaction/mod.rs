@@ -551,7 +551,7 @@ impl TransactionManager {
     /// stamps it with `commit_id`, so that a checkpoint sees either both or neither
     /// (`DuckTransaction::WriteToWAL` + `UndoBuffer::Commit`). The commit becomes the last
     /// one before the WAL lock is released, so that a checkpoint starting later includes
-    /// it (`last_commit`). Only a successfully stamped commit reaches the WAL.
+    /// it (`last_commit`). Only a successfully stamped commit gets a WAL flush marker.
     /// Without a WAL, or with `skip_wal`, nothing is logged.
     ///
     /// The transaction-local rows reach their tables first (`LocalStorage::Commit`), then
@@ -582,28 +582,31 @@ impl TransactionManager {
         let mut undo = transaction.undo();
         undo.verify_commit(transaction.start_time)?;
         if !undo.is_empty() {
-            // Serialize before stamping, while updates are visible to the writer.
-            // Do not publish a WAL_FLUSH for a transaction that might still fail.
-            let pending = if let Some((wal, guard)) = wal {
+            let force_failure = self.forces_commit_failure(transaction);
+            let stamp = |undo: &mut UndoBuffer| -> Result<()> {
+                undo.commit(commit_id, transaction.data(), others_active)?;
+                if force_failure {
+                    return Err(forced_commit_failure());
+                }
+                Ok(())
+            };
+            if let Some((wal, guard)) = wal {
                 let mut timer = start_timer(MetricType::WriteToWalLatency);
-                let mut batch = wal.batch();
-                undo.write_to_wal(&mut batch, transaction.data(), &commit_state)?;
+                // Optimistically written blocks must be durable before
+                // the first WAL bytes referencing them reach disk.
                 if commit_state.has_row_group_data() {
                     wal.block_manager().file_sync()?;
                 }
+                guard.write_transaction(|batch| {
+                    undo.write_to_wal(batch, transaction.data(), &commit_state)?;
+                    timer.end();
+                    stamp(&mut undo)?;
+                    timer = start_timer(MetricType::WriteToWalLatency);
+                    Ok(())
+                })?;
                 timer.end();
-                Some((guard, batch))
             } else {
-                None
-            };
-            undo.commit(commit_id, transaction.data(), others_active)?;
-            if self.forces_commit_failure(transaction) {
-                return Err(forced_commit_failure());
-            }
-            if let Some((guard, batch)) = pending {
-                let mut timer = start_timer(MetricType::WriteToWalLatency);
-                guard.commit(batch)?;
-                timer.end();
+                stamp(&mut undo)?;
             }
             undo.finalize_commit(commit_id);
         }

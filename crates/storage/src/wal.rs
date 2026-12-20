@@ -152,10 +152,20 @@ pub fn recovery_wal_path(path: impl AsRef<[u8]>) -> roastedduck_common::ByteStri
 // Writing
 // ------------------------------------------------------------------------------------
 
-/// The entries of one commit, serialized and framed but not written yet (DuckDB writes
-/// them through the WAL's buffered writer as `WALWriteState` visits the undo buffer).
+/// Stage at most one block of complete entries between writes. Framing
+/// a single larger entry still needs space proportional to that entry.
+const WAL_BUFFER_SIZE: usize = 256 * 1024;
+
+trait WalSink: std::fmt::Debug {
+    fn write_frames(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
+/// Ordered records for a commit. During transaction commit the sink
+/// writes framed bytes under the WAL lock, retaining the table context
+/// and entry count across buffer boundaries.
 #[derive(Debug)]
-pub struct WalBatch {
+pub struct WalBatch<'a> {
+    sink: Option<&'a mut dyn WalSink>,
     options: SerializationOptions,
     buffer: Vec<u8>,
     entries: u64,
@@ -165,9 +175,10 @@ pub struct WalBatch {
     encryption: Option<FileEncryption>,
 }
 
-impl WalBatch {
+impl WalBatch<'_> {
     pub fn new(options: SerializationOptions) -> Self {
         Self {
+            sink: None,
             options,
             buffer: Vec::new(),
             entries: 0,
@@ -199,6 +210,23 @@ impl WalBatch {
             None => frame_entry(&mut self.buffer, &payload),
         }
         self.entries += 1;
+        if self.buffer.len() >= WAL_BUFFER_SIZE {
+            self.drain_frames()?;
+        }
+        Ok(())
+    }
+
+    fn drain_frames(&mut self) -> Result<()> {
+        if let Some(sink) = &mut self.sink
+            && !self.buffer.is_empty()
+        {
+            sink.write_frames(&self.buffer)?;
+            if self.buffer.capacity() > 2 * WAL_BUFFER_SIZE {
+                self.buffer = Vec::new();
+            } else {
+                self.buffer.clear();
+            }
+        }
         Ok(())
     }
 
@@ -464,7 +492,7 @@ impl WriteAheadLog {
     }
 
     /// A batch for the entries of one commit.
-    pub fn batch(&self) -> WalBatch {
+    pub fn batch<'a>(&self) -> WalBatch<'a> {
         WalBatch {
             encryption: self.block_manager.encryption().cloned(),
             ..WalBatch::new(self.options.clone())
@@ -529,6 +557,84 @@ impl WriteAheadLog {
 pub struct WalGuard<'a> {
     wal: &'a WriteAheadLog,
     state: MutexGuard<'a, WalState>,
+}
+
+/// Exclusive access to the uncommitted suffix of a WAL. A partial
+/// write, serialization failure or failed commit must leave no records
+/// for the next transaction to commit accidentally.
+#[derive(Debug)]
+struct PendingWrite<'g, 'w> {
+    guard: &'g mut WalGuard<'w>,
+    start: Option<u64>,
+    logical_size: u64,
+}
+
+impl WalSink for PendingWrite<'_, '_> {
+    fn write_frames(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Some(message) = &self.guard.state.failed {
+            return Err(Error::new_bytes(ErrorKind::Io, message.clone()));
+        }
+        if self.guard.no_writes() {
+            // Recovery can count WAL bytes without writing a physical file.
+            self.logical_size += bytes.len() as u64;
+            return Ok(());
+        }
+        if self.start.is_none() {
+            // Resolve any torn tail and the physical position before taking
+            // the rollback offset. The previous size can be an estimate.
+            self.guard.file()?;
+            self.start = Some(self.guard.size());
+            self.guard.write_header()?;
+        }
+        self.guard.append(bytes)
+    }
+}
+
+impl PendingWrite<'_, '_> {
+    fn finish(&mut self, entries: u64) -> Result<()> {
+        if entries == 0 {
+            return Ok(());
+        }
+        let Some(start) = self.start else {
+            self.guard.state.size += self.logical_size;
+            self.guard.state.last_commit_size = self.logical_size;
+            return Ok(());
+        };
+        self.guard.sync()?;
+        self.start = None;
+        if self.guard.state.abort_before_flush {
+            // The crash injection deliberately preserves a durable tail
+            // without a commit marker. Recovery must ignore it.
+            const MESSAGE: &str = "Simulated crash before WAL_FLUSH write";
+            self.guard.invalidate(MESSAGE);
+            return Err(Error::new(ErrorKind::Fatal, MESSAGE));
+        }
+        self.guard.state.entries += entries;
+        self.guard.state.last_commit_entries = entries;
+        self.guard.state.last_commit_size = self.guard.size() - start;
+        Ok(())
+    }
+
+    fn rollback(&mut self) -> Result<()> {
+        if let Some(start) = self.start.take()
+            && let Err(error) = self.guard.truncate(start).and_then(|()| self.guard.sync())
+        {
+            let message = roastedduck_common::byte_format!(
+                "Could not restore WAL after failed commit: {}",
+                error.raw_message_bytes()
+            );
+            self.guard.invalidate(message.clone());
+            return Err(Error::new_bytes(ErrorKind::Fatal, message));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingWrite<'_, '_> {
+    fn drop(&mut self) {
+        // Also protect the next commit if an embedding callback unwinds.
+        let _ = self.rollback();
+    }
 }
 
 impl WalGuard<'_> {
@@ -660,55 +766,41 @@ impl WalGuard<'_> {
         self.append(&header)
     }
 
-    /// Appends the entries of a commit followed by a `WAL_FLUSH` entry and syncs the file
-    /// (`WALWriteState` + `WriteAheadLog::Flush`). On failure the WAL is cut back to its
-    /// previous size (`StorageCommitState::RevertCommit`).
-    pub fn commit(&mut self, mut batch: WalBatch) -> Result<()> {
+    /// Commit an already framed batch, including a checkpoint marker.
+    pub fn commit(&mut self, batch: WalBatch<'_>) -> Result<()> {
+        self.write_transaction(|target| {
+            target.options = batch.options;
+            target.encryption = batch.encryption;
+            target.buffer = batch.buffer;
+            target.entries = batch.entries;
+            Ok(())
+        })
+    }
+
+    /// The callback emits records and stamps the undo log. A WAL_FLUSH
+    /// is appended only after the callback succeeds. No other writer or
+    /// checkpoint can interleave with these writes.
+    pub(crate) fn write_transaction(
+        &mut self,
+        write: impl FnOnce(&mut WalBatch<'_>) -> Result<()>,
+    ) -> Result<()> {
         self.state.last_commit_entries = 0;
         self.state.last_commit_size = 0;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        if let Some(message) = &self.state.failed {
-            return Err(roastedduck_common::Error::new_bytes(
-                roastedduck_common::ErrorKind::Io,
-                message.clone(),
-            ));
-        }
-        if self.state.no_writes {
-            // `DuckTransaction::ShouldWriteToWAL` is false: only the size is counted.
-            self.state.size += batch.buffer.len() as u64;
-            self.state.last_commit_size = batch.buffer.len() as u64;
-            return Ok(());
-        }
-        if self.state.abort_before_flush {
-            // `SingleFileStorageCommitState::FlushCommit` under `DEBUG_ABORT_BEFORE_WAL_FLUSH`:
-            // the entries reach the disk without the `WAL_FLUSH` that commits them, are kept
-            // for recovery to discard, and nothing more is written.
-            const MESSAGE: &str = "Simulated crash before WAL_FLUSH write";
-            self.file()?;
-            self.write_header()?;
-            self.append(&batch.buffer)?;
-            self.sync()?;
-            self.state.failed = Some(MESSAGE.into());
-            return Err(roastedduck_common::Error::new(roastedduck_common::ErrorKind::Fatal, MESSAGE));
-        }
-        batch.entry(WalType::WalFlush, |_| Ok(()))?;
-        // A NO_WAL_WRITES checkpoint can enter with an estimated logical size.
-        // Resolve the physical append position before taking its rollback and
-        // byte-accounting baseline; lazy initialization may reduce state.size.
-        self.file()?;
-        let initial_size = self.state.size;
-        let result = self.write_header().and_then(|()| {
-            self.append(&batch.buffer)?;
-            self.sync()
-        });
+        let add_marker = !self.no_writes() && !self.state.abort_before_flush;
+        let mut pending = PendingWrite { guard: self, start: None, logical_size: 0 };
+        let result = (|| {
+            let mut batch = pending.guard.wal.batch();
+            batch.sink = Some(&mut pending);
+            write(&mut batch)?;
+            if !batch.is_empty() && add_marker {
+                batch.entry(WalType::WalFlush, |_| Ok(()))?;
+            }
+            batch.drain_frames()?;
+            Ok(batch.entries)
+        })()
+        .and_then(|entries| pending.finish(entries));
         if result.is_err() {
-            let _ = self.truncate(initial_size);
-        } else {
-            self.state.entries += batch.entries;
-            self.state.last_commit_entries = batch.entries;
-            self.state.last_commit_size = self.state.size - initial_size;
+            pending.rollback()?;
         }
         result
     }
@@ -1169,6 +1261,44 @@ fn checksum_mismatch(offset: u64, computed: u64, stored: u64) -> Error {
 mod tests {
     use super::*;
     use roastedduck_serde::binary::BinaryDeserializer;
+
+    #[test]
+    fn draining_keeps_record_bytes_and_counts() -> Result<()> {
+        #[derive(Debug, Default)]
+        struct Capture {
+            bytes: Vec<u8>,
+            writes: usize,
+        }
+        impl WalSink for Capture {
+            fn write_frames(&mut self, bytes: &[u8]) -> Result<()> {
+                self.writes += 1;
+                self.bytes.extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+
+        let mut expected = WalBatch::new(SerializationOptions::default());
+        let mut capture = Capture::default();
+        {
+            let mut streamed = WalBatch::new(SerializationOptions::default());
+            streamed.sink = Some(&mut capture);
+            for n in 0..80 {
+                let rows = (0..2048).map(|i| i + n * 2048).collect::<Vec<i64>>();
+                expected.delete(&rows)?;
+                streamed.delete(&rows)?;
+                assert!(streamed.buffer.len() < WAL_BUFFER_SIZE);
+            }
+            expected.entry(WalType::WalFlush, |_| Ok(()))?;
+            streamed.entry(WalType::WalFlush, |_| Ok(()))?;
+            streamed.drain_frames()?;
+            assert_eq!(streamed.entries, expected.entries);
+            assert!(streamed.buffer.is_empty());
+            assert!(!streamed.is_empty());
+        }
+        assert!(capture.writes > 1);
+        assert_eq!(capture.bytes, expected.buffer);
+        Ok(())
+    }
 
     #[test]
     fn entries_are_framed_with_their_checksum() {
