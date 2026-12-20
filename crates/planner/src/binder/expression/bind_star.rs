@@ -314,7 +314,7 @@ fn replace_columns_alias(
 /// Rewrites `* LIKE 'pattern'` into `COLUMNS(list_filter(*, x -> x LIKE 'pattern'))`
 /// (DuckDB's `TryTransformStarLike`).
 fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
-    const SUPPORTED: [&str; 11] = [
+    const SUPPORTED: [&str; 12] = [
         "~~",
         "!~~",
         "~~~",
@@ -322,6 +322,7 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
         "~~*",
         "!~~*",
         "regexp_full_match",
+        "regexp_matches",
         "not_like_escape",
         "ilike_escape",
         "not_ilike_escape",
@@ -387,6 +388,7 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
     );
     let regex_shortcut = !inverse
         && function_child(root, inverse)?.function_name().clone() == "regexp_full_match"
+        && function_child(root, inverse)?.arguments.len() == 2
         && star.exclude_list.is_empty();
     let child_expr = if regex_shortcut {
         *function_child(root, inverse)?.arguments.remove(1).expression

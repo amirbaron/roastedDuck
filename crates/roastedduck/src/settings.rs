@@ -925,6 +925,12 @@ impl Settings {
             preserve_identifier_case: !identifier_case.eq_ignore_ascii_case("lowercase"),
             uppercase_identifiers: identifier_case.eq_ignore_ascii_case("uppercase"),
             integer_division: flag("integer_division", false),
+            regex_full_match: self.assigned.iter().any(|(name, value)| {
+                *name == "regex_match_operator_semantics"
+                    && value
+                        .as_bytes()
+                        .is_some_and(|setting| setting.eq_ignore_ascii_case(b"full"))
+            }),
             shell_grammar: self.assigned.iter().any(|(name, value)| {
                 *name == "active_grammar_extensions" && shell_grammar_active(value)
             }),

@@ -1,0 +1,55 @@
+# Grouping compares collation keys. HAVING sees the original selected value.
+query TI
+SELECT s COLLATE NOCASE AS k, count(*) FROM (VALUES ('A'), ('a'), ('b')) t(s)
+GROUP BY ALL HAVING unicode(k) = 65
+----
+A	2
+
+# NULL-extended rows and real rows with all NULL columns have different counts.
+statement ok
+CREATE TABLE edges_l(i INTEGER)
+
+statement ok
+CREATE TABLE edges_r(i INTEGER)
+
+statement ok
+INSERT INTO edges_l VALUES (NULL), (1)
+
+statement ok
+INSERT INTO edges_r VALUES (NULL), (2)
+
+query III
+SELECT count(*), count(edges_l.*), count(edges_r.*)
+FROM edges_l FULL JOIN edges_r ON edges_l.i IS NOT DISTINCT FROM edges_r.i
+----
+3	2	2
+
+# A narrow input may span more than the largest value of its type.
+query II
+SELECT bit_count(bitstring_agg(v, max := 127, min := -128)),
+       bit_length(bitstring_agg(v, min := -128, max := 127))
+FROM (VALUES ((-128)::TINYINT), (127::TINYINT)) t(v)
+----
+2	256
+
+query TT
+SELECT to_hex('-256'::BIGNUM), bin('18446744073709551616'::BIGNUM)
+----
+-100	10000000000000000000000000000000000000000000000000000000000000000
+
+# Byte matching is local to a single regex atom. Validate the final UTF-8 result.
+query TT
+SELECT regexp_replace('ä中b', '\C\C.', 'x'), regexp_replace('ä', '\C', '', 'g')
+----
+xb	(empty)
+
+statement error
+SELECT regexp_extract('ä', '\C')
+----
+matched part of a character
+
+query II
+SELECT list_cosine_similarity([1e308,1e308], [1e-320,1e-320]) > 0.99,
+       isnan(list_cosine_similarity([0.0,0.0], [1.0,1.0]))
+----
+true	true

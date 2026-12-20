@@ -204,6 +204,9 @@ fn translate(pattern: &str) -> String {
                     }
                 };
                 match next {
+                    // RE2's single byte escape includes newlines. Scope the
+                    // byte mode to this one atom so '.' still matches a scalar.
+                    'C' if !in_class => out.push_str("(?s-u:.)"),
                     'd' => out.push_str(&class(DIGIT, false)),
                     'D' => out.push_str(&class(DIGIT, true)),
                     'w' => out.push_str(&class(WORD, false)),
@@ -475,25 +478,26 @@ pub(crate) fn rewrite(
 
 /// The byte length of the UTF-8 character starting at `base` (DuckDB's
 /// `AdvanceOneUTF8Basic`).
-pub(crate) fn advance_one_utf8(input: &[u8], base: usize) -> Result<usize> {
+pub(crate) fn advance_one_utf8(input: &[u8], base: usize) -> usize {
     let Some(&first) = input.get(base) else {
-        return Ok(1);
+        return 1;
     };
-    let length = if first & 0x80 == 0 {
-        1
-    } else if first & 0xE0 == 0xC0 {
-        2
-    } else if first & 0xF0 == 0xE0 {
-        3
-    } else if first & 0xF8 == 0xF0 {
-        4
-    } else {
-        return Err(Error::internal("Invalid UTF-8 lead byte in regexp_extract_all"));
+    let length = match first {
+        0xc0..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf7 => 4,
+        // A byte match can leave us on a continuation byte.
+        _ => 1,
     };
-    if base + length > input.len() {
-        return Err(Error::internal("Invalid UTF-8 sequence in regexp_extract_all"));
-    }
-    Ok(length)
+    if length > input.len() - base { 1 } else { length }
+}
+
+/// Check the completed output. A global replacement can remove all the
+/// bytes of a multi-byte character in separate matches.
+pub(crate) fn verify_result(bytes: &[u8]) -> Result<()> {
+    std::str::from_utf8(bytes).map(|_| ()).map_err(|_| {
+        Error::invalid_input("Regular expression result is not valid UTF-8 - \\C matched part of a character")
+    })
 }
 
 /// `RE2::QuoteMeta`: escapes everything but ASCII letters, digits, `_` and non-ASCII

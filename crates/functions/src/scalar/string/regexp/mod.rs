@@ -251,10 +251,11 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     let mut global_replace = false;
     let options = options_from(input, 3, &function.name, Some(&mut global_replace), None)?;
     let pattern = constant_pattern(input.constants.get(1));
+    // Defer invalid patterns to the fallible execution path. PREPARE
+    // only needs the type and a valid pattern can be cached immediately.
     let constant = pattern
         .as_ref()
-        .map(|pattern| compile(pattern.as_bytes(), options, false))
-        .transpose()?;
+        .and_then(|pattern| compile(pattern.as_bytes(), options, false).ok());
     // A valid pattern without byte escapes and a valid replacement cannot throw
     // (`RegexReplaceBind`).
     if let (Some(pattern), Some(regex), Some(Some(replacement))) =
@@ -290,6 +291,7 @@ fn replace_kernel(
         return binary::<Str, Str, StrOut>(&inputs, result, |input, replacement, out| {
             check_replacement(replacement, regex)?;
             replace(input, regex, replacement, global, &mut captures, out);
+            util::verify_result(out)?;
             Ok(true)
         });
     }
@@ -300,6 +302,7 @@ fn replace_kernel(
         check_replacement(replacement, regex)?;
         let mut captures = regex.capture_locations();
         replace(input, regex, replacement, global, &mut captures, out);
+        util::verify_result(out)?;
         Ok(true)
     })
 }
@@ -426,13 +429,14 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         .argument_types
         .get(2)
         .is_some_and(|ty| ty.id() == LogicalTypeId::List);
-    let constant = pattern
+    let constant = match pattern
         .as_ref()
-        .map(|pattern| {
-            compile(pattern.as_bytes(), options, false)
-                .map_err(|error| if names_list { pattern_failed(error) } else { error })
-        })
-        .transpose()?;
+        .map(|pattern| compile(pattern.as_bytes(), options, false))
+    {
+        Some(Ok(regex)) => Some(regex),
+        Some(Err(error)) if names_list => return Err(pattern_failed(error)),
+        _ => None,
+    };
     let mut group = Some(0);
     let mut names = Vec::new();
     if input.argument_types.len() >= 3 {
@@ -498,6 +502,7 @@ fn extract_kernel(
         let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
         return unary::<Str, StrOut>(&strings, result, |input, out| {
             out.extend_from_slice(extract(input, regex, group, keep_input));
+            util::verify_result(out)?;
             Ok(true)
         });
     }
@@ -508,6 +513,7 @@ fn extract_kernel(
         // 2.0.1 raises the parse error of a non-constant pattern
         let regex = cache.get(pattern, options, false)?;
         out.extend_from_slice(extract(input, regex, group, keep_input));
+        util::verify_result(out)?;
         Ok(true)
     })
 }
@@ -518,6 +524,7 @@ fn varchar_vector(values: &[Option<Vec<u8>>]) -> Result<Vector> {
     StrOut::write(&mut vector, values.len(), |row, out| {
         Ok(match &values[row] {
             Some(value) => {
+                util::verify_result(value)?;
                 out.extend_from_slice(value);
                 true
             }
@@ -620,7 +627,7 @@ fn for_each_match(
         // 2.0.1's `ExtractAll`: an empty match advances one UTF-8 character past it
         start = whole.end();
         if whole.start() == whole.end() {
-            start += util::advance_one_utf8(input, start)?;
+            start += util::advance_one_utf8(input, start);
         }
         each(&captures)?;
         if start > input.len() {
