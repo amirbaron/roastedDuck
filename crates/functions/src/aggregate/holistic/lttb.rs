@@ -373,6 +373,7 @@ fn overload<X: Axis, Y: Axis>(x_type: &LogicalType, y_type: &LogicalType) -> Agg
         LogicalType::list(point),
         Typed(Lttb::<X, Y>(PhantomData)),
     )
+    .with_named_parameters(&["x", "y", "n"])
     .with_bind(bind);
     function.serialize = Some(Arc::new(serialize));
     function.deserialize = Some(|d, _, _| {

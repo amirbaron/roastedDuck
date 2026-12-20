@@ -169,6 +169,16 @@ impl<K: StoredKind, const EXACT: bool> Aggregate for BinnedHistogram<K, EXACT> {
             }
             if let Some(other_value) = &other_value {
                 let position = offset + state.boundaries.len();
+                for bin in offset..position {
+                    if keys.get_value(bin).compare_not_distinct(other_value)
+                        == Some(std::cmp::Ordering::Equal)
+                    {
+                        return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                            "Histogram bin {} collides with the key of the \"other values\" bucket, which has entries - use a different bin value",
+                            other_value.to_sql_string()
+                        )));
+                    }
+                }
                 keys.set_value(position, other_value)?;
                 values.values_mut::<u64>()[position] = other;
             }
@@ -275,7 +285,7 @@ fn bind_binned<const EXACT: bool>(
     {
         return Err(crate::parameter_not_resolved());
     }
-    let mut ty = input.argument_types[0].clone();
+    let mut ty = function.arguments[0].clone();
     if ty.id() == LogicalTypeId::Decimal {
         ty = LogicalType::DOUBLE;
     }
@@ -287,11 +297,13 @@ fn bind_binned<const EXACT: bool>(
 }
 
 fn binned_function<const EXACT: bool>() -> AggregateFunction {
+    let ty = crate::signature::template("T");
     AggregateFunction::unbound(
-        vec![LogicalType::ANY, LogicalType::list(LogicalType::ANY)],
+        vec![ty.clone(), LogicalType::list(ty)],
         LogicalType::simple(LogicalTypeId::Map),
         bind_binned::<EXACT>,
     )
+    .with_named_parameters(&["arg", "bins"])
 }
 
 /// The `histogram` set: binned first, then the plain histogram.

@@ -425,6 +425,10 @@ pub fn greatest_functions() -> ScalarFunctionSet {
 struct SortKeyModifiers(Vec<OrderModifiers>);
 
 impl FunctionData for SortKeyModifiers {
+    fn equals(&self, other: &dyn FunctionData) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }

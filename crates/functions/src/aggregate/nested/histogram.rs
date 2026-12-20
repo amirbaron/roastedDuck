@@ -140,4 +140,5 @@ pub fn histogram_function() -> AggregateFunction {
         LogicalType::simple(LogicalTypeId::Map),
         bind_histogram,
     )
+    .with_named_parameters(&["arg"])
 }

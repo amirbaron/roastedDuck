@@ -68,7 +68,7 @@ fn integer_bins(input_min: i64, input_max: i64, mut bin_count: u64, nice: bool) 
     let min = i128::from(input_min) * FACTOR;
     let mut max = i128::from(input_max) * FACTOR;
     let span = max - min;
-    let mut step = span / i128::from(bin_count);
+    let mut step = (span / i128::from(bin_count)).max(1);
     if nice {
         let new_step = make_nice_int(step, step, Rounding::Round);
         let new_max = round_to_number_int(max, new_step, Rounding::Ceiling);
@@ -96,10 +96,6 @@ fn integer_bins(input_min: i64, input_max: i64, mut bin_count: u64, nice: bool) 
         };
         if !skip {
             result.push(real);
-        }
-        if step == 0 {
-            // DuckDB loops forever here; stop instead.
-            break;
         }
         boundary -= step;
     }
@@ -172,10 +168,10 @@ fn double_bins(min: f64, input_max: f64, mut bin_count: u64, nice: bool) -> Resu
         max = round_to_number(input_max, step, Rounding::Ceiling);
         bin_count *= 2;
     }
-    if step == 0.0 {
-        return Err(Error::internal("step is 0!?"));
-    }
     let round_multiplication = 10.0 / step_power_of_ten;
+    if max - step >= max || (nice && !round_multiplication.is_finite()) {
+        return Ok(vec![max]);
+    }
     let mut result: Vec<f64> = Vec::new();
     let mut boundary = max;
     while boundary > min {

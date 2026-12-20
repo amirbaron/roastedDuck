@@ -477,6 +477,14 @@ fn from_union(
             let plan = match UnionCastPlan::bind(set, source, target) {
                 Ok(plan) => plan,
                 Err(error) if error.kind() == ErrorKind::Conversion => {
+                    // A missing tag can still be represented by wrapping the
+                    // entire source UNION in one target member. Preserve the
+                    // original diagnostic if the fallback cannot bind either.
+                    match bind_union_member(set, source, target) {
+                        Ok(cast) => return Ok(Some(cast)),
+                        Err(nested) if nested.kind() != ErrorKind::Conversion => return Err(nested),
+                        Err(_) => {}
+                    }
                     return Ok(Some(BoundCastInfo::impossible(
                         error.raw_message_bytes().to_vec(),
                     )));

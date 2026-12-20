@@ -228,6 +228,6 @@ pub fn string_agg_functions() -> AggregateFunctionSet {
     let mut with_separator = function.clone();
     with_separator.arguments.push(LogicalType::VARCHAR);
     set.add(function);
-    set.add(with_separator);
+    set.add(with_separator.with_named_parameters(&["arg"]));
     set
 }
