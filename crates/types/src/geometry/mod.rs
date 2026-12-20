@@ -294,7 +294,7 @@ impl<'a> BlobReader<'a> {
     }
 
     fn skip(&mut self, size: usize) -> Result<()> {
-        if self.pos + size > self.data.len() {
+        if size > self.data.len() - self.pos {
             return Err(Error::invalid_input(format!(
                 "Skipping beyond end of binary data at position {}",
                 self.pos
@@ -619,10 +619,23 @@ fn from_text_recursive(
 
 /// `Geometry::FromString`: WKT (or EWKT) to WKB.
 pub fn from_text(text: &[u8]) -> Result<Vec<u8>> {
+    parse_text(text, true)?.ok_or_else(|| Error::invalid_input("Unexpected trailing text"))
+}
+
+/// A non-strict cast uses its ordinary conversion error for trailing
+/// input. A collecting cast needs the exact parse error for the bad row.
+pub fn parse_text(text: &[u8], strict: bool) -> Result<Option<Vec<u8>>> {
     let mut reader = TextReader { text, pos: 0 };
     let mut writer = BlobWriter::default();
     from_text_recursive(&mut reader, &mut writer, 0, false, false)?;
-    Ok(writer.buffer)
+    reader.skip_whitespace();
+    if reader.pos != text.len() {
+        if strict {
+            return Err(reader.error("Unexpected trailing text"));
+        }
+        return Ok(None);
+    }
+    Ok(Some(writer.buffer))
 }
 
 /// The WKB header of a geometry: its type, Z and M flags.
@@ -881,62 +894,127 @@ pub fn to_text(wkb: &[u8], out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// What `AnalyzeWKB` finds out about arbitrary WKB.
-#[derive(Default)]
-struct WkbAnalysis {
-    big_endian: bool,
+/// Header of a single standard or extended WKB object. Children have
+/// their own byte order, but must agree with the root's dimensions.
+struct BinaryHeader {
+    kind: u32,
+    little: bool,
+    z: bool,
+    m: bool,
+    srid: bool,
     extended: bool,
-    unknown: bool,
 }
 
-/// The type id, Z and M flags of an (E)WKB header read in `le` order, skipping an SRID.
-fn read_any_header(reader: &mut BlobReader<'_>, le: bool) -> Result<(u32, bool, bool, bool)> {
-    let meta = reader.u32(le)?;
-    let type_id = (meta & 0xFFFF) % 1000;
+fn read_any_header(reader: &mut BlobReader<'_>) -> Result<BinaryHeader> {
+    let little = reader.u8()? == 1;
+    let meta = reader.u32(little)?;
     let flag = (meta & 0xFFFF) / 1000;
-    let ext_z = meta & 0x8000_0000 != 0;
-    let ext_m = meta & 0x4000_0000 != 0;
-    let srid = meta & 0x2000_0000 != 0;
-    if srid {
-        reader.skip(4)?;
+    if flag > 3 {
+        return Err(Error::invalid_input(format!(
+            "Unsupported geometry flag {flag} in WKB"
+        )));
     }
-    Ok((
-        type_id,
-        flag & 1 != 0 || ext_z,
-        flag & 2 != 0 || ext_m,
-        ext_z || ext_m || srid,
-    ))
+    Ok(BinaryHeader {
+        kind: (meta & 0xFFFF) % 1000,
+        little,
+        z: flag & 1 != 0 || meta & 0x8000_0000 != 0,
+        m: flag & 2 != 0 || meta & 0x4000_0000 != 0,
+        srid: meta & 0x2000_0000 != 0,
+        extended: meta & 0xE000_0000 != 0,
+    })
 }
 
-/// `AnalyzeWKB`.
-fn analyze(wkb: &[u8]) -> Result<WkbAnalysis> {
+/// Infer a shared geometry type from the common WKB header of two
+/// lexicographic bounds. Never infer coordinates or validity from a
+/// prefix. Reject columns with a shortest value too short for the body.
+pub fn type_from_bounds(min: &[u8], max: &[u8], shortest: u32) -> Option<(GeometryType, VertexType)> {
+    if min.get(..5)? != max.get(..5)? {
+        return None;
+    }
+    let header = read_any_header(&mut BlobReader::new(min)).ok()?;
+    let kind = GeometryType::from_id(header.kind)?;
+    let vertex = VertexType::from_flag(u32::from(header.z) | (u32::from(header.m) << 1))?;
+    let body = match kind {
+        GeometryType::Invalid => return None,
+        GeometryType::Point => (2 + u32::from(header.z) + u32::from(header.m)) * 8,
+        _ => 4,
+    };
+    (shortest >= 5 + 4 * u32::from(header.srid) + body).then_some((kind, vertex))
+}
+
+/// Validate exactly one geometry before the conversion pass. The stack
+/// tracks outstanding child counts, never allocating from an input count.
+fn needs_conversion(wkb: &[u8]) -> Result<bool> {
     let mut reader = BlobReader::new(wkb);
-    let mut result = WkbAnalysis::default();
-    while !reader.at_end() {
-        let le = reader.u8()? == 1;
-        let (type_id, has_z, has_m, extended) = read_any_header(&mut reader, le)?;
-        result.extended |= extended;
-        result.big_endian |= !le;
-        let vertex_size = (2 + usize::from(has_z) + usize::from(has_m)) * 8;
-        match type_id {
-            1 => reader.skip(vertex_size)?,
-            2 => {
-                let count = reader.u32(le)? as usize;
-                reader.skip(count * vertex_size)?;
+    let mut parts = Vec::new();
+    let mut dimensions = None;
+    let mut convert = false;
+    loop {
+        let depth = parts.len();
+        let required = match parts.last_mut() {
+            Some((remaining, _)) if *remaining == 0_u32 => {
+                parts.pop();
+                continue;
             }
-            3 => {
-                for _ in 0..reader.u32(le)? {
-                    let count = reader.u32(le)? as usize;
-                    reader.skip(count * vertex_size)?;
+            Some((remaining, required)) => {
+                if depth >= MAX_RECURSION_DEPTH as usize {
+                    return Err(Error::invalid_input(format!(
+                        "Geometry exceeds maximum recursion depth of {MAX_RECURSION_DEPTH}"
+                    )));
+                }
+                *remaining -= 1;
+                *required
+            }
+            None if dimensions.is_some() => break,
+            None => 0,
+        };
+        let header = read_any_header(&mut reader)?;
+        if *dimensions.get_or_insert((header.z, header.m)) != (header.z, header.m) {
+            return Err(Error::invalid_input(format!(
+                "Geometry has inconsistent Z/M dimensions, starting at position {}",
+                reader.pos
+            )));
+        }
+        if required != 0 && required != header.kind {
+            return Err(Error::invalid_input(format!(
+                "Unexpected geometry type {} in a collection of type {} at position {}",
+                header.kind,
+                required + 3,
+                reader.pos
+            )));
+        }
+        if header.srid {
+            reader.skip(4)?;
+        }
+        convert |= header.extended || !header.little;
+        let width = (2 + usize::from(header.z) + usize::from(header.m)) * 8;
+        match header.kind {
+            1 => reader.skip(width)?,
+            2 | 3 => {
+                let rings = if header.kind == 3 {
+                    reader.u32(header.little)?
+                } else {
+                    1
+                };
+                for _ in 0..rings {
+                    let count = reader.u32(header.little)? as usize;
+                    reader.skip(count.saturating_mul(width))?;
                 }
             }
-            4..=7 => reader.skip(4)?,
-            _ => {
-                result.unknown = true;
-                return Ok(result);
+            4..=7 => {
+                let child = if header.kind == 7 { 0 } else { header.kind - 3 };
+                parts.push((reader.u32(header.little)?, child));
             }
+            _ => return Err(Error::invalid_input("Unsupported geometry type in WKB")),
         }
     }
-    Ok(result)
+    if !reader.at_end() {
+        return Err(Error::invalid_input(format!(
+            "Unexpected trailing data at position {}",
+            reader.pos
+        )));
+    }
+    Ok(convert)
 }
 
 /// `ConvertWKB`: any-endian (E)WKB to plain little-endian WKB.
@@ -944,8 +1022,17 @@ fn convert(wkb: &[u8]) -> Result<Vec<u8>> {
     let mut reader = BlobReader::new(wkb);
     let mut writer = BlobWriter::default();
     while !reader.at_end() {
-        let le = reader.u8()? == 1;
-        let (type_id, has_z, has_m, _) = read_any_header(&mut reader, le)?;
+        let BinaryHeader {
+            little: le,
+            kind: type_id,
+            z: has_z,
+            m: has_m,
+            srid,
+            ..
+        } = read_any_header(&mut reader)?;
+        if srid {
+            reader.skip(4)?;
+        }
         let width = 2 + usize::from(has_z) + usize::from(has_m);
         writer.u8(1);
         writer.u32(type_id + 1000 * u32::from(has_z) + 2000 * u32::from(has_m));
@@ -981,20 +1068,15 @@ fn convert(wkb: &[u8]) -> Result<Vec<u8>> {
     Ok(writer.buffer)
 }
 
-/// `Geometry::FromBinary`: validated little-endian WKB, or `None` for unknown geometry
-/// types when not `strict`.
+/// Normalize WKB to little-endian, returning `None` for malformed
+/// geometry in non-strict mode.
 pub fn from_binary(wkb: &[u8], strict: bool) -> Result<Option<Vec<u8>>> {
-    let analysis = analyze(wkb)?;
-    if analysis.unknown {
-        if strict {
-            return Err(Error::invalid_input("Unsupported geometry type in WKB"));
-        }
-        return Ok(None);
+    match needs_conversion(wkb) {
+        Ok(true) => convert(wkb).map(Some),
+        Ok(false) => Ok(Some(wkb.to_vec())),
+        Err(_) if !strict => Ok(None),
+        Err(error) => Err(error),
     }
-    if analysis.big_endian || analysis.extended {
-        return convert(wkb).map(Some);
-    }
-    Ok(Some(wkb.to_vec()))
 }
 
 /// The bounding box of a geometry (`GeometryExtent`).
@@ -1010,13 +1092,16 @@ pub struct GeometryExtent {
     pub m_max: f64,
 }
 
-/// `MinValue`/`MaxValue`: the comparison picks the second operand on NaN.
-fn min_value(a: f64, b: f64) -> f64 {
-    if a < b { a } else { b }
-}
-
-fn max_value(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
+/// Missing coordinates cannot restrict an axis. A later finite point
+/// must not turn an unknown bound back into a finite range.
+fn merge_axis(min: &mut f64, max: &mut f64, low: f64, high: f64) {
+    if low.is_nan() || high.is_nan() || min.is_nan() || max.is_nan() {
+        *min = f64::NEG_INFINITY;
+        *max = f64::INFINITY;
+    } else {
+        *min = if *min < low { *min } else { low };
+        *max = if *max > high { *max } else { high };
+    }
 }
 
 impl GeometryExtent {
@@ -1066,14 +1151,10 @@ impl GeometryExtent {
 
     /// `Merge`.
     pub fn merge(&mut self, other: &Self) {
-        self.x_min = min_value(self.x_min, other.x_min);
-        self.y_min = min_value(self.y_min, other.y_min);
-        self.z_min = min_value(self.z_min, other.z_min);
-        self.m_min = min_value(self.m_min, other.m_min);
-        self.x_max = max_value(self.x_max, other.x_max);
-        self.y_max = max_value(self.y_max, other.y_max);
-        self.z_max = max_value(self.z_max, other.z_max);
-        self.m_max = max_value(self.m_max, other.m_max);
+        merge_axis(&mut self.x_min, &mut self.x_max, other.x_min, other.x_max);
+        merge_axis(&mut self.y_min, &mut self.y_max, other.y_min, other.y_max);
+        merge_axis(&mut self.z_min, &mut self.z_max, other.z_min, other.z_max);
+        merge_axis(&mut self.m_min, &mut self.m_max, other.m_min, other.m_max);
     }
 
     /// `ContainsXY`.
@@ -1100,17 +1181,13 @@ impl GeometryExtent {
 
     /// `Extend` with a vertex whose optional Z and M are given.
     pub fn extend(&mut self, x: f64, y: f64, z: Option<f64>, m: Option<f64>) {
-        self.x_min = min_value(self.x_min, x);
-        self.x_max = max_value(self.x_max, x);
-        self.y_min = min_value(self.y_min, y);
-        self.y_max = max_value(self.y_max, y);
+        merge_axis(&mut self.x_min, &mut self.x_max, x, x);
+        merge_axis(&mut self.y_min, &mut self.y_max, y, y);
         if let Some(z) = z {
-            self.z_min = min_value(self.z_min, z);
-            self.z_max = max_value(self.z_max, z);
+            merge_axis(&mut self.z_min, &mut self.z_max, z, z);
         }
         if let Some(m) = m {
-            self.m_min = min_value(self.m_min, m);
-            self.m_max = max_value(self.m_max, m);
+            merge_axis(&mut self.m_min, &mut self.m_max, m, m);
         }
     }
 
@@ -1230,6 +1307,40 @@ mod tests {
         let mut out = Vec::new();
         to_text(&wkb, &mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn unknown_axis_survives_finite_points_and_merges() {
+        let mut a = GeometryExtent::empty();
+        a.extend(f64::NAN, 5.0, None, None);
+        a.extend(1.0, 1.0, None, None);
+        let mut b = GeometryExtent::empty();
+        b.extend(100.0, 5.0, None, None);
+        assert!(!a.has_x() && a.has_y() && a.intersects_xy(&b));
+        b.merge(&a);
+        assert!(!b.has_x() && b.has_y());
+        let mut old = GeometryExtent::empty();
+        old.x_max = f64::NAN;
+        old.merge(&b);
+        assert!(!old.has_x());
+    }
+
+    #[test]
+    fn non_strict_wkb_rejects_partial_objects_and_extra_bytes() {
+        let bytes = from_text(b"GEOMETRYCOLLECTION (MULTIPOINT (1 2, 3 4), POINT EMPTY)").unwrap();
+        for end in 0..bytes.len() {
+            assert!(from_binary(&bytes[..end], true).is_err());
+            assert_eq!(from_binary(&bytes[..end], false).unwrap(), None);
+        }
+        assert_eq!(
+            from_binary(&bytes, false).unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
+        assert_eq!(from_binary(&bytes.repeat(2), false).unwrap(), None);
+        assert_eq!(
+            from_binary(&[1, 2, 0, 0, 0, 255, 255, 255, 255], false).unwrap(),
+            None
+        );
     }
 
     #[test]

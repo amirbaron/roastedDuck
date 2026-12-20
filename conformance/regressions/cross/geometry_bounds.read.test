@@ -1,0 +1,34 @@
+# name: conformance/regressions/cross/geometry_bounds.read.test
+# description: A finite point cannot narrow an axis containing NaN, including on a read-only reopen.
+# group: [regressions]
+
+require skip_reload
+
+require-env REGRESSION_CROSS_DIR
+
+statement ok
+ATTACH '${REGRESSION_CROSS_DIR}/geometry_bounds.db' AS spatial_data (READ_ONLY)
+
+query I
+SELECT i FROM spatial_data.points WHERE g && 'POINT(10000 5)'::GEOMETRY
+----
+7
+
+query I
+SELECT i FROM spatial_data.points WHERE 'POINT(4 10000)'::GEOMETRY && g
+----
+4094
+
+query I
+SELECT count(*) FROM spatial_data.points WHERE g && 'POINT(1 1)'::GEOMETRY
+----
+4998
+
+query III
+SELECT ST_AsText(g), g::BLOB IS NOT DISTINCT FROM ST_AsWKB(g),
+       g::BLOB IS NOT DISTINCT FROM raw::GEOMETRY::BLOB
+FROM spatial_data.binary_points ORDER BY 1 NULLS LAST
+----
+POINT (1 2)	true	true
+POINT Z (1 2 3)	true	true
+NULL	true	true

@@ -46,6 +46,12 @@ pub(super) fn propagate_scalar_function(
         return Ok(Some(result));
     }
     match &*function.function.name {
+        b"st_geomfromwkb" if expression.return_type.id() == LogicalTypeId::Geometry => {
+            Ok(child_stats.first().and_then(|child| super::geometry::from_wkb(child, &expression.return_type)))
+        }
+        b"vertex_extract" if expression.return_type == LogicalType::DOUBLE => {
+            Ok(super::geometry::vertex_extract(expression, child_stats))
+        }
         b"least" | b"greatest" => Ok(super::scalar_bounds::least_greatest(
             &expression.return_type,
             child_stats,

@@ -141,12 +141,7 @@ pub fn st_setcrs_functions() -> ScalarFunctionSet {
     )
     .with_bind(
         |function, input: &BindInput<'_>| -> Result<Option<Arc<dyn FunctionData>>> {
-            if input.argument_types[1].id() == LogicalTypeId::Unknown {
-                return Err(crate::parameter_not_resolved());
-            }
-            let Some(crs) = input.constants.get(1).cloned().flatten() else {
-                return Err(Error::binder("ST_SetCRS: CRS argument must be constant!"));
-            };
+            let crs = crate::constant_argument(input, 1, "crs", "st_setcrs", true)?;
             if !crs.is_null() {
                 // The identified CRS, else the raw string (better than nothing).
                 let crs = crs.to_varchar()?;

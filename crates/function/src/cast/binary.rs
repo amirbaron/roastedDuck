@@ -57,6 +57,7 @@ fn from_bit(target: &LogicalType) -> Option<BoundCastInfo> {
 /// DuckDB's `BlobCastSwitch`.
 fn from_blob(target: &LogicalType) -> Option<BoundCastInfo> {
     Some(match target.id() {
+        LogicalTypeId::Geometry => super::geometry::from_blob(),
         LogicalTypeId::Varchar => BoundCastInfo::new(|source, result, count, params| {
             try_map_strings_to_string(source, result, count, params, |bytes, out| {
                 blob::write_text(bytes, out);
