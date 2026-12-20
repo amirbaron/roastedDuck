@@ -3167,14 +3167,25 @@ const CONSTRAINT_COLUMNS: Columns = &[
 ];
 
 /// The column names a CHECK expression references (`ExtractReferencedColumns`).
-struct ColumnNames(Vec<ByteString>);
+struct ColumnNames<'a> {
+    table: &'a [u8],
+    names: Vec<ByteString>,
+}
 
-impl roastedduck_ast::visit::VisitorMut for ColumnNames {
+impl roastedduck_ast::visit::VisitorMut for ColumnNames<'_> {
     fn visit_expression(&mut self, expression: &mut roastedduck_ast::ParsedExpression) {
-        if let roastedduck_ast::ParsedExpressionKind::ColumnRef(column) = &expression.kind {
-            self.0.extend(column.column_names.last().cloned());
+        use roastedduck_ast::{LambdaSyntaxType, ParsedExpressionKind};
+        match &expression.kind {
+            // CHECK disallows column captures in lambdas. The arrow form
+            // can be a JSON operator, so still visit both of its operands.
+            ParsedExpressionKind::Lambda(lambda) if lambda.syntax_type == LambdaSyntaxType::LambdaKeyword => {
+            }
+            ParsedExpressionKind::ColumnRef(column) => {
+                let position = column.column_name_index(self.table);
+                self.names.extend(column.column_names.get(position).cloned());
+            }
+            _ => roastedduck_ast::visit::walk_expression(self, expression),
         }
-        roastedduck_ast::visit::walk_expression(self, expression);
     }
 }
 
@@ -3221,10 +3232,10 @@ fn constraint_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 let mut referenced_columns: Vec<ByteString> = Vec::new();
                 let (constraint_type, suffix) = match constraint {
                     Constraint::Check(check) => {
-                        let mut visitor = ColumnNames(Vec::new());
+                        let mut visitor = ColumnNames { table: entry.name(), names: Vec::new() };
                         let mut expression = (*check.expression).clone();
                         roastedduck_ast::visit::VisitorMut::visit_expression(&mut visitor, &mut expression);
-                        names = visitor.0;
+                        names = visitor.names;
                         ("CHECK", "check")
                     }
                     Constraint::NotNull(not_null) => {
