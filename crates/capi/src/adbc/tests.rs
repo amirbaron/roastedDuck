@@ -1023,7 +1023,27 @@ fn rich_error_details_and_stream_error_origin() {
         assert!(error.message.is_null() && error.private_data.is_null());
         // An invalid stream must not be cast to this driver's private state.
         assert!(stream::error_from_stream(&raw mut stream, std::ptr::null_mut()).is_null());
-        let mut result=query(&mut stmt,b"SELECT i::BIGINT FROM range(1000000) t(i) WHERE CASE WHEN i<900000 THEN true ELSE error('late failure '||i::VARCHAR) END",&mut error);
+        // 2.0 buffers 10 MiB by default. The error occurs before the queue
+        // can fill, so the first fetch must report it without yielding a batch.
+        let sql = b"SELECT i::BIGINT FROM range(1000000) t(i) WHERE CASE WHEN i<900000 THEN true ELSE error('late failure '||i::VARCHAR) END";
+        let mut setting = query(&mut stmt, b"SET threads=1", &mut error);
+        setting.release.unwrap()(&raw mut setting);
+        let mut full = query(&mut stmt, sql, &mut error);
+        let mut batch = ArrowArray::empty();
+        assert_ne!(full.get_next.unwrap()(&raw mut full, &raw mut batch), 0);
+        assert!(batch.release.is_none());
+        let mut status = 0;
+        let failure = stream::error_from_stream(&raw mut full, &raw mut status);
+        assert!(!failure.is_null());
+        assert_eq!(status, INTERNAL);
+        assert_eq!(errors::count(failure), 1);
+        full.release.unwrap()(&raw mut full);
+
+        // Force more than one refill so we also exercise materialization
+        // into the previous stream when a second statement starts.
+        let mut setting = query(&mut stmt, b"SET max_streaming_buffer_size='128KB'", &mut error);
+        setting.release.unwrap()(&raw mut setting);
+        let mut result = query(&mut stmt, sql, &mut error);
         let mut initial = ArrowArray::empty();
         assert_eq!(result.get_next.unwrap()(&raw mut result, &raw mut initial), 0);
         assert!(initial.length > 0);

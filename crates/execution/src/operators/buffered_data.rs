@@ -7,7 +7,7 @@
 //! of the reader.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{Error, Result};
@@ -25,17 +25,42 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct SimpleBufferedData {
     decision: StreamDecision,
     state: Mutex<SimpleState>,
-    /// The bytes of the buffered chunks (`buffered_count`).
-    buffered_count: AtomicUsize,
-    /// `streaming_buffer_size`.
+    /// `max_streaming_buffer_size`.
     buffer_size: usize,
 }
 
 #[derive(Debug, Default)]
 struct SimpleState {
     chunks: VecDeque<DataChunk>,
-    /// The tasks whose sink blocked (`blocked_sinks`).
-    blocked_sinks: VecDeque<InterruptState>,
+    buffered_count: usize,
+    /// A blocked producer has already handed over its finished chunk.
+    blocked_sinks: VecDeque<(InterruptState, DataChunk)>,
+}
+
+impl SimpleState {
+    fn fits(&self, bytes: usize, capacity: usize) -> bool {
+        self.buffered_count == 0 || bytes <= capacity.saturating_sub(self.buffered_count)
+    }
+
+    fn append(&mut self, chunk: DataChunk) {
+        self.buffered_count += chunk.allocation_size();
+        self.chunks.push_back(chunk);
+    }
+
+    /// Reserve space in queue order before waking any producer. The
+    /// callbacks acquire the executor lock and must run outside this lock.
+    fn restartable(&mut self, capacity: usize) -> Vec<InterruptState> {
+        let mut wake = Vec::new();
+        while let Some((_, chunk)) = self.blocked_sinks.front() {
+            if !self.fits(chunk.allocation_size(), capacity) {
+                break;
+            }
+            let Some((task, chunk)) = self.blocked_sinks.pop_front() else { break };
+            self.append(chunk);
+            wake.push(task);
+        }
+        wake
+    }
 }
 
 impl SimpleBufferedData {
@@ -43,57 +68,55 @@ impl SimpleBufferedData {
         Self {
             decision: StreamDecision::default(),
             state: Mutex::default(),
-            buffered_count: AtomicUsize::new(0),
             buffer_size,
         }
     }
 
-    /// `BufferIsFull`.
+    /// `BufferSaturated`: a queued unit is readable when the next one won't fit.
     fn buffer_is_full(&self) -> bool {
-        self.buffered_count.load(Ordering::Acquire) >= self.buffer_size
+        let state = lock(&self.state);
+        !state.chunks.is_empty()
+            && (state.buffered_count >= self.buffer_size || !state.blocked_sinks.is_empty())
     }
 
-    /// Reschedules enough blocked sinks to fill the buffer again (`UnblockSinks`).
     fn unblock_sinks(&self) {
-        if self.buffer_is_full() {
-            return;
-        }
-        let mut state = lock(&self.state);
-        while let Some(blocked_sink) = state.blocked_sinks.front() {
-            if self.buffer_is_full() {
-                break;
-            }
-            blocked_sink.callback();
-            state.blocked_sinks.pop_front();
+        let wake = lock(&self.state).restartable(self.buffer_size);
+        for task in wake {
+            task.callback();
         }
     }
 
-    /// `Scan`: the oldest buffered chunk.
     fn scan(&self) -> Option<DataChunk> {
-        let chunk = lock(&self.state).chunks.pop_front()?;
-        self.buffered_count
-            .fetch_sub(chunk.allocation_size(), Ordering::AcqRel);
+        let mut state = lock(&self.state);
+        let chunk = state.chunks.pop_front()?;
+        state.buffered_count -= chunk.allocation_size();
+        if state.buffered_count < (self.buffer_size / 2).max(1) {
+            let wake = state.restartable(self.buffer_size);
+            drop(state);
+            for task in wake {
+                task.callback();
+            }
+        }
         Some(chunk)
     }
 
-    /// The sink's step (`PhysicalBufferedCollector::Sink`): appends a copy of `chunk`, or
-    /// blocks while the buffer is full.
+    /// `AppendOrBlock`: even a single oversize unit can make progress.
+    /// On a blocked return the caller must resume after this chunk.
     pub fn sink(&self, chunk: &DataChunk, interrupt_state: &InterruptState) -> bool {
-        let mut state = lock(&self.state);
-        if self.buffer_is_full() && interrupt_state.can_block() {
-            state.blocked_sinks.push_back(interrupt_state.clone());
-            return false;
-        }
         let chunk = chunk.compacted();
-        let was_full = self.buffer_is_full();
-        self.buffered_count
-            .fetch_add(chunk.allocation_size(), Ordering::AcqRel);
-        state.chunks.push_back(chunk);
-        if !was_full && self.buffer_is_full() {
-            // A fetch waiting for the buffer to fill can go on.
+        let mut state = lock(&self.state);
+        let fits = state.fits(chunk.allocation_size(), self.buffer_size) || !interrupt_state.can_block();
+        if fits {
+            state.append(chunk);
+        } else {
+            state.blocked_sinks.push_back((interrupt_state.clone(), chunk));
+        }
+        let wake = !fits || state.buffered_count >= self.buffer_size;
+        drop(state);
+        if wake {
             interrupt_state.wake_query_thread();
         }
-        true
+        fits
     }
 }
 
@@ -374,5 +397,51 @@ impl BufferedData {
             Self::Simple(data) => data.scan(),
             Self::Batched(data) => data.scan(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roastedduck_types::{Value, Vector};
+    use std::sync::Weak;
+
+    fn row(value: i32) -> Result<DataChunk> {
+        Ok(DataChunk::new(vec![Vector::constant(&Value::integer(value))?], 1))
+    }
+
+    #[test]
+    fn simple_buffer_parks_the_first_chunk_that_would_exceed_capacity() -> Result<()> {
+        let buffer = SimpleBufferedData::new(14);
+        let task = InterruptState::task(Weak::new(), 0);
+        for i in 0..3 {
+            assert!(buffer.sink(&row(i)?, &task));
+        }
+        assert!(!buffer.sink(&row(3)?, &task));
+        assert_eq!(lock(&buffer.state).buffered_count, 12);
+        for i in 0..4 {
+            let chunk = buffer.scan().expect("one chunk per input");
+            assert_eq!(chunk.column(0).get_value(0), Value::integer(i));
+            // After one pop 8 bytes remain, after two only 4, below the
+            // 7-byte low-water mark. The fourth chunk is deposited then.
+            assert_eq!(buffer.buffer_is_full(), i == 0);
+        }
+        assert!(buffer.scan().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn simple_buffer_allows_an_oversize_chunk_when_empty() -> Result<()> {
+        for cap in [0, 1, 4] {
+            let buffer = SimpleBufferedData::new(cap);
+            let task = InterruptState::task(Weak::new(), 0);
+            assert!(!buffer.buffer_is_full());
+            assert!(buffer.sink(&row(1)?, &task));
+            assert!(!buffer.sink(&row(2)?, &task));
+            assert!(buffer.scan().is_some());
+            assert!(buffer.scan().is_some());
+            assert!(!buffer.buffer_is_full());
+        }
+        Ok(())
     }
 }

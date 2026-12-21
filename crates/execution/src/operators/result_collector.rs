@@ -262,6 +262,8 @@ pub struct CollectorLocal {
     collections: BTreeMap<u64, ColumnDataCollection>,
     /// The buffer of a streaming collector.
     buffered: Option<Arc<BufferedData>>,
+    /// A parked simple sink has already handed over this input.
+    chunk_appended: bool,
     /// The batch a streaming batch collector sinks (`BufferedBatchCollectorLocalState`).
     current_batch: u64,
 }
@@ -362,7 +364,15 @@ impl Sink for PhysicalResultCollector {
             }
             let appended = match buffered.as_ref() {
                 // `PhysicalBufferedCollector::Sink`.
-                BufferedData::Simple(data) => data.sink(chunk, &ctx.interrupt_state),
+                BufferedData::Simple(data) => {
+                    if std::mem::take(&mut local.chunk_appended) {
+                        true
+                    } else {
+                        let appended = data.sink(chunk, &ctx.interrupt_state);
+                        local.chunk_appended = !appended;
+                        appended
+                    }
+                }
                 // `PhysicalBufferedBatchCollector::Sink`.
                 BufferedData::Batched(data) => {
                     let batch = ctx.partition_info.batch_index;
