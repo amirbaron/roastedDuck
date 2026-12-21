@@ -5,11 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use roastedduck_ast::{ExpressionType, JoinRefType, JoinType};
 use roastedduck_common::{Error, Result};
-use roastedduck_planner::binding_rewrite::{promote_join_side, remap_projection_map};
+use roastedduck_planner::binding_rewrite::{projection_map_mut, promote_join_side, remap_projection_map};
 use roastedduck_planner::operator::JoinCondition;
 use roastedduck_planner::{
-    Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType, create_join,
-    extract_join_conditions,
+    ColumnBinding, Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType,
+    create_join, extract_join_conditions,
 };
 use roastedduck_types::Value;
 
@@ -89,7 +89,16 @@ fn join_info(op: &LogicalOperator) -> Option<(JoinType, Vec<u64>, Vec<u64>)> {
             join.left_projection_map.clone(),
             join.right_projection_map.clone(),
         )),
-        LogicalKind::AnyJoin { join_type, .. } => Some((*join_type, Vec::new(), Vec::new())),
+        LogicalKind::AnyJoin {
+            join_type,
+            left_projection_map,
+            right_projection_map,
+            ..
+        } => Some((
+            *join_type,
+            left_projection_map.clone(),
+            right_projection_map.clone(),
+        )),
         _ => None,
     }
 }
@@ -152,6 +161,32 @@ fn replace_right_with_null(expression: &mut Expression, right: &BTreeSet<u64>) {
     });
 }
 
+/// Makes `op`, which replaces an inner join that emitted `output`, emit the same bindings in
+/// the same order: the operators above may select its columns by position. DuckDB keeps the
+/// residual predicate among the join's conditions; here it is a filter above the join, which
+/// takes over the projection.
+fn keep_output(mut op: LogicalOperator, output: &[ColumnBinding]) -> Result<LogicalOperator> {
+    if op.column_bindings() == output {
+        return Ok(op);
+    }
+    let positions = |bindings: &[ColumnBinding]| -> Result<Vec<u64>> {
+        output
+            .iter()
+            .map(|column| bindings.iter().position(|binding| binding == column))
+            .map(|position| position.map(|position| position as u64))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Error::internal("filter pushdown lost an output column of an inner join"))
+    };
+    if let LogicalKind::Filter { projection_map } = &mut op.kind
+        && projection_map.is_empty()
+    {
+        *projection_map = positions(&op.children[0].column_bindings())?;
+        return Ok(op);
+    }
+    let projection_map = positions(&op.column_bindings())?;
+    promote_join_side(op, projection_map)
+}
+
 impl FilterPushdown<'_> {
     /// DuckDB's `PushdownJoin`: dispatches on the join type and restores the projection
     /// maps of the join afterwards.
@@ -165,6 +200,7 @@ impl FilterPushdown<'_> {
         } else {
             [Vec::new(), Vec::new()]
         };
+        let output_before = if restore { op.column_bindings() } else { Vec::new() };
         let left_bindings = table_references(&op.children[0]);
         let right_bindings = table_references(&op.children[1]);
         let is_asof = op.operator_type() == LogicalOperatorType::LogicalAsofJoin;
@@ -182,36 +218,26 @@ impl FilterPushdown<'_> {
             // The join's projection maps keep selecting the same bindings of its rewritten
             // children (`RewriteChild`'s `RemapProjectionMap`); an inner join re-created from
             // its cross product with the same children gets them back (`PushdownInnerJoin`).
-            let join_op = match &mut result.kind {
-                LogicalKind::ComparisonJoin(_) => Some(&mut result),
-                LogicalKind::Filter { projection_map }
-                    if projection_map.is_empty() && join_type != JoinType::Inner =>
-                {
-                    result
-                        .children
-                        .first_mut()
-                        .filter(|child| matches!(child.kind, LogicalKind::ComparisonJoin(_)))
-                }
-                _ => None,
+            let join_type_of = |op: &LogicalOperator| join_info(op).map(|(join_type, ..)| join_type);
+            let join_op = if join_type_of(&result).is_some() {
+                Some(&mut result)
+            } else if matches!(&result.kind, LogicalKind::Filter { projection_map } if projection_map.is_empty())
+                && join_type_of(&result.children[0]).is_some_and(|join_type| join_type != JoinType::Inner)
+            {
+                result.children.first_mut()
+            } else if matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Outer) {
+                // An inner join, or an outer join that became one.
+                return keep_output(result, &output_before);
+            } else {
+                None
             };
             if let Some(join_op) = join_op {
-                let after = [
-                    join_op.children[0].column_bindings(),
-                    join_op.children[1].column_bindings(),
-                ];
-                if let LogicalKind::ComparisonJoin(join) = &mut join_op.kind {
-                    join.left_projection_map = left_projection_map;
-                    join.right_projection_map = right_projection_map;
-                    remap_projection_map(
-                        &mut join.left_projection_map,
-                        &child_bindings_before[0],
-                        &after[0],
-                    );
-                    remap_projection_map(
-                        &mut join.right_projection_map,
-                        &child_bindings_before[1],
-                        &after[1],
-                    );
+                let maps = [left_projection_map, right_projection_map];
+                for (side, (mut map, before)) in maps.into_iter().zip(&child_bindings_before).enumerate() {
+                    remap_projection_map(&mut map, before, &join_op.children[side].column_bindings());
+                    if let Some(target) = projection_map_mut(join_op, side) {
+                        *target = map;
+                    }
                 }
             }
         }
