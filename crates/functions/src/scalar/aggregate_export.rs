@@ -103,7 +103,7 @@ fn bind_aggregate_state_internal(
     }
     if !state_type.is_aggregate_state() {
         return Err(Error::binder(format!(
-            "Can only {function_name} {state_type}, not AGGREGATE_STATE"
+            "Can only \"{function_name}\" {state_type}, not AGGREGATE_STATE"
         )));
     }
     let properties = state_type
@@ -252,7 +252,7 @@ fn load_states(data: &ExportAggregateBindData, values: &Vector, count: usize) ->
     unsafe {
         data.aggregate
             .ops
-            .import_states(values, &pointers, data.input(), &data.state_type)?;
+            .import_states(values, &pointers, data.input())?;
     }
     Ok(states)
 }
@@ -271,8 +271,8 @@ fn aggregate_state_finalize(args: &DataChunk, state: &mut FunctionState, result:
             .ops
             .finalize(&pointers, data.input(), result, 0)?;
     }
-    for row in 0..count {
-        if input.is_null(row) {
+    if !input.validity().is_all_valid() {
+        for row in (0..count).filter(|&row| input.is_null(row)) {
             result.set_null(row);
         }
     }
@@ -300,14 +300,16 @@ fn aggregate_state_combine(args: &DataChunk, state: &mut FunctionState, result: 
     *result = Vector::flat(result.logical_type().clone(), count);
     // SAFETY: both sets are initialised, distinct states of the aggregate.
     unsafe {
-        data.aggregate.ops.combine(&source, &target, data.input())?;
         data.aggregate
             .ops
-            .export_states(&target, data.input(), &data.state_type, result, 0)?;
+            .combine_destructive(&source, &target, data.input())?;
+        data.aggregate
+            .ops
+            .export_states(&target, data.input(), result, 0)?;
     }
     // Rows where both inputs are NULL have no meaningful combined state.
-    for row in 0..count {
-        if left.is_null(row) && right.is_null(row) {
+    if !left.validity().is_all_valid() && !right.validity().is_all_valid() {
+        for row in (0..count).filter(|&row| left.is_null(row) && right.is_null(row)) {
             result.set_null(row);
         }
     }
@@ -603,9 +605,9 @@ impl CombineAggrOps {
             // SAFETY: distinct initialised states of the aggregate.
             None => unsafe { self.inner().combine(&sources, targets, input) },
             Some(multiplicities) => {
+                let multiplicities = multiplicities.unified::<i64>();
                 for (row, (&source, &target)) in sources.iter().zip(targets).enumerate() {
-                    let multiplicity = multiplicities.get_value(row);
-                    let Some(multiplicity) = multiplicity.as_i64().filter(|_| !multiplicity.is_null()) else {
+                    let Some(multiplicity) = multiplicities.get(row) else {
                         continue;
                     };
                     if multiplicity < 0 {
@@ -685,22 +687,19 @@ impl AggregateOps for CombineAggrOps {
         unsafe { self.inner().initialize(state) }
     }
 
+    unsafe fn initialize_all(&self, states: &[StatePtr]) {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner().initialize_all(states) }
+    }
+
     unsafe fn update(&self, inputs: &[Vector], input: AggregateInput<'_>, states: &[StatePtr], count: usize) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
         unsafe { self.update_from(inputs, &states[..count], input.memory) }
     }
 
     unsafe fn simple_update(&self, inputs: &[Vector], input: AggregateInput<'_>, state: StatePtr, count: usize) -> Result<()> {
-        // Every row combines into the same state, one row at a time.
-        for row in 0..count {
-            let sliced: Vec<Vector> = inputs
-                .iter()
-                .map(|vector| vector.reference_row(row, 1))
-                .collect::<Result<_>>()?;
-            // SAFETY: forwarded under the caller's contract.
-            unsafe { self.update_from(&sliced, &[state], input.memory)? };
-        }
-        Ok(())
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.update_from(inputs, &vec![state; count], input.memory) }
     }
 
     fn charges_hash_table_memory(&self) -> bool {
@@ -733,7 +732,7 @@ impl AggregateOps for CombineAggrOps {
         // SAFETY: forwarded under the caller's contract.
         unsafe {
             self.inner()
-                .export_states(states, self.data.input(), &self.data.state_type, result, offset)
+                .export_states(states, self.data.input(), result, offset)
         }
     }
 
@@ -751,19 +750,26 @@ impl AggregateOps for CombineAggrOps {
         &self,
         states: &[StatePtr],
         _: AggregateInput<'_>,
-        ty: &LogicalType,
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner().export_states(states, self.data.input(), ty, result, offset) }
+        unsafe {
+            self.inner()
+                .export_states(states, self.data.input(), result, offset)
+        }
     }
 
-    unsafe fn import_states(&self, values: &Vector, states: &[StatePtr], input: AggregateInput<'_>, ty: &LogicalType) -> Result<()> {
+    unsafe fn import_states(
+        &self,
+        values: &Vector,
+        states: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
         unsafe {
             self.inner()
-                .import_states(values, states, self.data.input_with(input.memory), ty)
+                .import_states(values, states, self.data.input_with(input.memory))
         }
     }
 }

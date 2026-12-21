@@ -85,9 +85,7 @@ pub unsafe fn initialize_states(
         // SAFETY: forwarded from the caller.
         unsafe {
             state_pointers(layout, index, selected, &mut states);
-            for &state in &states {
-                aggregate.function.ops.initialize(state);
-            }
+            aggregate.function.ops.initialize_all(&states);
         }
     }
     Ok(())

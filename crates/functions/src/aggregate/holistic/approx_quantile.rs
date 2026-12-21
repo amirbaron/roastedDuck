@@ -7,8 +7,9 @@ use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
 };
 use roastedduck_function::cast::ValueCast;
 use roastedduck_function::cast::numeric::TryCastTo;
@@ -16,7 +17,7 @@ use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, F
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, TimeTz, Value, Vector};
 
 use super::tdigest::TDigest;
-use crate::aggregate::nested::list::append_list;
+use crate::aggregate::nested::list::{append_list, list_parts};
 
 /// The requested quantiles (DuckDB's `ApproximateQuantileBindData`; stored as FLOAT).
 #[derive(Debug, PartialEq)]
@@ -287,75 +288,102 @@ impl<T: Coding + 'static> Aggregate for ApproxQuantile<T> {
 
     // `ApproxQuantileExportState`: NULL without values; otherwise the count, the tracked
     // min/max and the processed centroids.
-    fn export_state(&self, state: &State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        let (Some(digest), true) = (&state.digest, state.count > 0) else {
-            return Ok(Value::null(ty.clone()));
-        };
-        let mut digest = digest.as_ref().clone();
-        digest.process();
-        let types = roastedduck_function::aggregate::state_export::fields::types(ty);
-        let centroid_type = types[3].child_type().cloned().unwrap_or_default();
-        let centroids = digest
-            .processed_centroids()
-            .map(|(mean, weight)| {
-                Value::from_children(centroid_type.clone(), vec![Value::double(mean), Value::double(weight)])
-            })
-            .collect();
-        Ok(Value::from_children(
-            ty.clone(),
-            vec![
-                Value::ubigint(state.count),
-                Value::double(digest.min()),
-                Value::double(digest.max()),
-                Value::list(centroid_type, centroids),
-            ],
-        ))
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        for (row, state) in states.iter() {
+            let (Some(digest), true) = (&state.digest, state.count > 0) else {
+                result.set_null(row);
+                continue;
+            };
+            let mut digest = digest.as_ref().clone();
+            digest.process();
+            let fields = struct_fields_mut(result)?;
+            fields[0].values_mut::<u64>()[row] = state.count;
+            fields[1].values_mut::<f64>()[row] = digest.min();
+            fields[2].values_mut::<f64>()[row] = digest.max();
+            append_list(
+                &mut fields[3],
+                row,
+                |child, offset| {
+                    let parts = struct_fields_mut(child)?;
+                    let means = &mut parts[0].values_mut::<f64>()[offset..];
+                    for (slot, (mean, _)) in means.iter_mut().zip(digest.processed_centroids()) {
+                        *slot = mean;
+                    }
+                    let weights = &mut parts[1].values_mut::<f64>()[offset..];
+                    for (slot, (_, weight)) in weights.iter_mut().zip(digest.processed_centroids()) {
+                        *slot = weight;
+                    }
+                    Ok(())
+                },
+                digest.processed_centroids().count(),
+            )?;
+        }
+        Ok(())
     }
 
     // `ApproxQuantileImportState`.
-    fn import_state(&self, state: &mut State, input: AggregateInput<'_>, value: &Value, _: &LogicalType) -> Result<()> {
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        input: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
         let invalid = |message: &str| Error::invalid_input(format!("Invalid approx_quantile state - {message}"));
-        *state = State::default();
-        let children = value.children().unwrap_or_default();
-        let field = |index: usize| children.get(index).filter(|field| !field.is_null());
-        let (Some(count), Some(min), Some(max), Some(list)) = (field(0), field(1), field(2), field(3)) else {
-            return Err(invalid("the state fields cannot be NULL"));
-        };
-        let count = count.as_u64().unwrap_or_default();
-        let list = list.children().unwrap_or_default();
-        if count != 0 && list.is_empty() {
-            return Err(invalid("non-zero count requires at least one centroid"));
-        }
-        let mut centroids: Vec<(f64, f64)> = Vec::with_capacity(list.len());
-        let mut total_weight = 0.0;
-        for centroid in list {
-            let parts = centroid.children().filter(|_| !centroid.is_null());
-            let mean = parts.and_then(|parts| parts.first()).filter(|v| !v.is_null()).and_then(Value::as_f64);
-            let weight = parts.and_then(|parts| parts.get(1)).filter(|v| !v.is_null()).and_then(Value::as_f64);
-            let (Some(mean), Some(weight)) = (mean, weight) else {
-                return Err(invalid("the centroids cannot be NULL"));
+        let fields = states.fields(values)?;
+        let counts = fields[0].unified::<u64>();
+        let (mins, maxs) = (fields[1].unified::<f64>(), fields[2].unified::<f64>());
+        let (entries, elements, size) = list_parts(&fields[3])?;
+        let elements = elements.flattened(size);
+        let parts = elements
+            .struct_children()
+            .ok_or_else(|| Error::internal("approx_quantile centroids are not STRUCTs"))?;
+        let (means, weights) = (parts[0].unified::<f64>(), parts[1].unified::<f64>());
+        for (row, state) in states.iter_mut() {
+            let (Some(count), Some(min), Some(max), Some(entry)) =
+                (counts.get(row), mins.get(row), maxs.get(row), entries.get(row))
+            else {
+                return Err(invalid("the state fields cannot be NULL"));
             };
-            if mean.is_nan() || !weight.is_finite() || weight <= 0.0 {
-                return Err(invalid("centroids must have a mean and a positive finite weight"));
+            let range = entry.range();
+            if count != 0 && range.is_empty() {
+                return Err(invalid("non-zero count requires at least one centroid"));
             }
-            if centroids.last().is_some_and(|&(last, _)| mean < last) {
-                return Err(invalid("centroids must be sorted by their mean"));
+            let mut centroids: Vec<(f64, f64)> = Vec::with_capacity(range.len());
+            let mut total_weight = 0.0;
+            for element in range {
+                let (Some(mean), Some(weight), false) = (
+                    means.get(element),
+                    weights.get(element),
+                    elements.is_null(element),
+                ) else {
+                    return Err(invalid("the centroids cannot be NULL"));
+                };
+                if mean.is_nan() || !weight.is_finite() || weight <= 0.0 {
+                    return Err(invalid("centroids must have a mean and a positive finite weight"));
+                }
+                if centroids.last().is_some_and(|&(last, _)| mean < last) {
+                    return Err(invalid("centroids must be sorted by their mean"));
+                }
+                total_weight += weight;
+                centroids.push((mean, weight));
             }
-            total_weight += weight;
-            centroids.push((mean, weight));
+            if !f64::is_finite(total_weight) {
+                return Err(invalid("the total centroid weight must be finite"));
+            }
+            if min.is_nan() || max.is_nan() {
+                return Err(invalid("min and max cannot be NaN"));
+            }
+            let mut digest = TDigest::from_centroids(centroids, 100.0);
+            digest.set_min_max(min, max);
+            state.count = count;
+            input.charge(digest.allocated_bytes())?;
+            state.digest = Some(Box::new(digest));
         }
-        if !f64::is_finite(total_weight) {
-            return Err(invalid("the total centroid weight must be finite"));
-        }
-        let (min, max) = (min.as_f64().unwrap_or_default(), max.as_f64().unwrap_or_default());
-        if min.is_nan() || max.is_nan() {
-            return Err(invalid("min and max cannot be NaN"));
-        }
-        let mut digest = TDigest::from_centroids(centroids, 100.0);
-        digest.set_min_max(min, max);
-        state.count = count;
-        input.charge(digest.allocated_bytes())?;
-        state.digest = Some(Box::new(digest));
         Ok(())
     }
 

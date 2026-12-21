@@ -796,6 +796,7 @@ impl Vector {
         }
     }
 
+    #[inline]
     pub fn is_null(&self, row: usize) -> bool {
         match self.repr {
             Repr::Sequence { .. } => false,

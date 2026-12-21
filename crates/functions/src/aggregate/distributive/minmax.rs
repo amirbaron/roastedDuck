@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed, Unary,
-    UnaryAggregate,
+    Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
+    Typed, Unary, UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, Value, Vector};
+use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, Vector};
 
 use crate::aggregate::heap::{MIN_MAX_N_MAX_VALUE, TopN, comparator};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
@@ -73,25 +73,14 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
         Some(input.return_type.clone())
     }
 
-    fn export_state(state: &Option<T>, ty: &LogicalType) -> Result<Value> {
-        match state {
-            Some(value) => Fixed::<T>::export(value, ty),
-            None => Ok(Value::null(ty.clone())),
-        }
-    }
-
-    fn import_state(state: &mut Option<T>, value: &Value, ty: &LogicalType) -> Result<()> {
-        *state = Some(Fixed::<T>::import(value, ty)?);
+    fn export_states(states: &StateExport<'_, Option<T>>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| *state);
         Ok(())
     }
-}
 
-/// The export of an optional stored value (`OptionalStateType<StateTypedValue/StateString/
-/// StateSortKey<StateReturnType>>`): the value with type `ty`, NULL when unset.
-pub(crate) fn export_optional<K: StoredKind>(state: Option<&K::Owned>, ty: &LogicalType) -> Result<Value> {
-    match state {
-        Some(value) => K::export(value, ty),
-        None => Ok(Value::null(ty.clone())),
+    fn import_states(states: &mut StateImport<'_, Option<T>>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| *state = Some(value));
+        Ok(())
     }
 }
 
@@ -186,13 +175,22 @@ impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> Aggregate
         Some(StateLayout::new(input.return_type.clone()))
     }
 
-    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        export_optional::<K>(state.as_ref(), ty)
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        K::export(states, result, |state| state.as_ref())
     }
 
-    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        *state = Some(K::import(value, ty)?);
-        Ok(())
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        K::import(states, values, |state, value| *state = value)
     }
 }
 

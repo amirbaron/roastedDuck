@@ -1287,6 +1287,7 @@ impl AllocatedData {
     }
 
     /// Start of the memory (uninitialised unless allocated zeroed), 16-byte aligned.
+    #[inline]
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }

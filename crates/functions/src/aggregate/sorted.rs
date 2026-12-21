@@ -10,13 +10,18 @@ use std::sync::Arc;
 
 use roastedduck_buffer::{BufferManager, BufferManagerConfig};
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateState, StateLayout, StateMemory, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, AggregateState, StateExport, StateImport, StateLayout, StateMemory,
+    StateTypeInput, States, Typed,
 };
 use roastedduck_function::{AggregateFunction, FunctionData};
 pub use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType};
 use roastedduck_row::sort::{Sort, SortColumn, SortConfig};
+use roastedduck_types::kernels::scatter;
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector};
+
+use crate::aggregate::nested::list::{append_list, list_parts};
 
 /// Rows per sort batch before the batch is sorted (DuckDB's `ordered_aggregate_threshold`).
 const DEFAULT_THRESHOLD: usize = 262_144;
@@ -115,6 +120,25 @@ impl SortedState {
     }
 }
 
+impl SortedState {
+    /// Writes the buffered rows into the fields of the STRUCT vector `target` from row
+    /// `offset`.
+    fn write_to(&self, target: &mut Vector, offset: usize) -> Result<()> {
+        let fields = struct_fields_mut(target)?;
+        let mut position = offset as u32;
+        for (columns, rows) in &self.segments {
+            let end = position + rows.len() as u32;
+            let positions: Vec<u32> = (position..end).collect();
+            let selection = SelectionVector::new(rows.clone());
+            for (column, field) in columns.iter().zip(fields.iter_mut()) {
+                scatter(&column.slice(&selection), field, &positions)?;
+            }
+            position = end;
+        }
+        Ok(())
+    }
+}
+
 /// The bytes `count` rows of the buffered `columns` occupy.
 fn columns_size(columns: &[Vector], count: usize) -> usize {
     columns.iter().map(|column| column.allocation_size(count)).sum()
@@ -176,57 +200,52 @@ impl Aggregate for SortedAggregate {
         ))))
     }
 
-    fn export_state(&self, state: &SortedState, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        let struct_type = ty.child_type().cloned().unwrap_or_default();
-        let mut rows = Vec::with_capacity(state.count);
-        for (columns, selected) in &state.segments {
-            for &row in selected {
-                let fields = columns
-                    .iter()
-                    .map(|column| column.get_value(row as usize))
-                    .collect();
-                rows.push(Value::from_children(struct_type.clone(), fields));
-            }
-        }
-        Ok(Value::list(struct_type, rows))
-    }
-
-    // 2.0.1 `SortedAggregateImportState` appends the buffer through the list update, and
-    // `SinkState` streams a group of more than `STANDARD_VECTOR_SIZE` rows into the sort a
-    // vector at a time (`sorted_aggregate_function.cpp:340`): the buffer is loaded as
-    // segments of at most one vector each.
-    fn import_state(&self, state: &mut SortedState, input: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        let rows = value.children().unwrap_or_default();
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let struct_type = ty.child_type().cloned().unwrap_or_default();
-        let field_types: Vec<LogicalType> = struct_type
-            .struct_children()
-            .unwrap_or_default()
-            .iter()
-            .map(|(_, child)| child.clone())
-            .collect();
-        for piece in rows.chunks(STANDARD_VECTOR_SIZE) {
-            let mut columns: Vec<Vector> = field_types
-                .iter()
-                .map(|ty| Vector::flat(ty.clone(), piece.len()))
-                .collect();
-            for (index, row) in piece.iter().enumerate() {
-                let fields = row.children().filter(|_| !row.is_null()).unwrap_or_default();
-                for (position, (vector, field_type)) in columns.iter_mut().zip(&field_types).enumerate() {
-                    let value = fields
-                        .get(position)
-                        .cloned()
-                        .unwrap_or_else(|| Value::null(field_type.clone()));
-                    vector.set_value(index, &value)?;
-                }
-            }
-            let grown = columns_size(&columns, piece.len())
-                + state.push_segment(Arc::new(columns), (0..piece.len() as u32).collect());
-            input.charge(grown)?;
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        for (row, state) in states.iter() {
+            append_list(
+                result,
+                row,
+                |child, offset| state.write_to(child, offset),
+                state.count,
+            )?;
         }
         Ok(())
+    }
+
+    // 2.0.1 `SortedAggregateImportState` appends the buffer through the list update: the
+    // states select their rows of the shared buffer.
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        input: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        let (entries, buffer, size) = list_parts(values)?;
+        let mut buffer = buffer.flattened(size);
+        // The columns of a NULL row are NULL.
+        for row in 0..size {
+            if buffer.is_null(row) {
+                buffer.set_null(row);
+            }
+        }
+        let columns = buffer
+            .struct_children()
+            .ok_or_else(|| Error::internal("ordered aggregate state is not a LIST of STRUCTs"))?;
+        let columns = Arc::new(columns.to_vec());
+        let mut grown = columns_size(&columns, size);
+        for (row, state) in states.iter_mut() {
+            let entry = entries.values[entries.slot(row)];
+            if entry.length != 0 {
+                let rows = entry.range().map(|row| row as u32).collect();
+                grown += state.push_segment(Arc::clone(&columns), rows);
+            }
+        }
+        input.charge(grown)
     }
 
     fn finalize(

@@ -6,12 +6,12 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{LogicalType, NativeType, Unified, Value, Vector};
+use roastedduck_types::{LogicalType, NativeType, Unified, Vector};
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, set_nulls,
-    state_mut, write_exported,
+    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateTypeInput, set_nulls,
+    state_mut,
 };
 
 /// A two-argument aggregate written in safe Rust.
@@ -34,13 +34,13 @@ pub trait BinaryAggregate: Send + Sync + 'static {
         None
     }
 
-    /// The state as a value of the state type `ty`.
-    fn export_state(_state: &Self::State, _ty: &LogicalType) -> Result<Value> {
+    /// Writes the states as values of the state type into `result`.
+    fn export_states(_states: &StateExport<'_, Self::State>, _result: &mut Vector) -> Result<()> {
         Err(no_state_export())
     }
 
-    /// Loads a non-NULL value of the state type `ty` into an initialised state.
-    fn import_state(_state: &mut Self::State, _value: &Value, _ty: &LogicalType) -> Result<()> {
+    /// Loads values of the state type into initialised states.
+    fn import_states(_states: &mut StateImport<'_, Self::State>, _values: &Vector) -> Result<()> {
         Err(no_state_export())
     }
 }
@@ -166,15 +166,11 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
         &self,
         states: &[StatePtr],
         _: AggregateInput<'_>,
-        ty: &LogicalType,
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
-        write_exported(result, offset, states.len(), |i| {
-            // SAFETY: per the trait contract each state is initialised and exclusive.
-            let state = unsafe { state_mut::<A::State>(states[i]) };
-            A::export_state(state, ty)
-        })
+        // SAFETY: per the trait contract the states are initialised and exclusive.
+        A::export_states(&unsafe { StateExport::new(states, offset) }, result)
     }
 
     unsafe fn import_states(
@@ -182,12 +178,8 @@ impl<A: BinaryAggregate> AggregateOps for Binary<A> {
         values: &Vector,
         states: &[StatePtr],
         _: AggregateInput<'_>,
-        ty: &LogicalType,
     ) -> Result<()> {
-        read_imported(values, states.len(), |row, value| {
-            // SAFETY: per the trait contract each state is initialised and exclusive.
-            let state = unsafe { state_mut::<A::State>(states[row]) };
-            A::import_state(state, value, ty)
-        })
+        // SAFETY: per the trait contract the states are initialised, distinct and exclusive.
+        A::import_states(&mut unsafe { StateImport::new(states, values) }, values)
     }
 }

@@ -4,10 +4,12 @@
 //! 1.5 power sums. The order of floating point operations follows the C++ source.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::state_export::fields;
-use roastedduck_function::aggregate::{ExportableState, StateTypeInput, Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{
+    ExportableState, StateExport, StateImport, StateTypeInput, Unary, UnaryAggregate,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, Vector};
 
 use crate::aggregate::algebraic::stddev::combined_count;
 
@@ -109,31 +111,26 @@ impl<const FOURTH: bool> ExportableState for Moments<FOURTH> {
         LogicalType::struct_type(children)
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let mut children = vec![
-            Value::ubigint(self.n),
-            Value::double(self.mean),
-            Value::double(self.m2),
-            Value::double(self.m3),
-        ];
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.n);
+        states.write(&mut fields[1], |state| state.mean);
+        states.write(&mut fields[2], |state| state.m2);
+        states.write(&mut fields[3], |state| state.m3);
         if FOURTH {
-            children.push(Value::double(self.m4));
+            states.write(&mut fields[4], |state| state.m4);
         }
-        Ok(fields::make(ty, children))
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
-        if let Some(field) = fields::get(value, 0) {
-            self.n = fields::u64_of(field)?;
-        }
-        let doubles: [&mut f64; 4] = [&mut self.mean, &mut self.m2, &mut self.m3, &mut self.m4];
-        for (index, target) in doubles.into_iter().enumerate() {
-            if index == 3 && !FOURTH {
-                break;
-            }
-            if let Some(field) = fields::get(value, index + 1) {
-                *target = fields::f64_of(field)?;
-            }
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.n = value);
+        states.read(&fields[1], |state, value| state.mean = value);
+        states.read(&fields[2], |state, value| state.m2 = value);
+        states.read(&fields[3], |state, value| state.m3 = value);
+        if FOURTH {
+            states.read(&fields[4], |state, value| state.m4 = value);
         }
         Ok(())
     }

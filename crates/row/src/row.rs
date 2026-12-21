@@ -27,14 +27,17 @@ impl RowPtr {
     /// No row.
     pub const NULL: Self = Self(std::ptr::null_mut());
 
+    #[inline]
     pub fn from_ptr(ptr: *mut u8) -> Self {
         Self(ptr)
     }
 
+    #[inline]
     pub fn as_ptr(self) -> *mut u8 {
         self.0
     }
 
+    #[inline]
     pub fn is_null(self) -> bool {
         self.0.is_null()
     }

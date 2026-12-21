@@ -6,12 +6,12 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{LogicalType, NativeType, Sel, Value, Vector, VectorKind};
+use roastedduck_types::{LogicalType, NativeType, Sel, Vector, VectorKind};
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, set_nulls,
-    state_mut, write_exported,
+    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateTypeInput, set_nulls,
+    state_mut,
 };
 
 /// A single-argument aggregate written in safe Rust. NULL inputs are skipped.
@@ -63,13 +63,13 @@ pub trait UnaryAggregate: Send + Sync + 'static {
         None
     }
 
-    /// The state as a value of the state type `ty`.
-    fn export_state(_state: &Self::State, _ty: &LogicalType) -> Result<Value> {
+    /// Writes the states as values of the state type into `result`.
+    fn export_states(_states: &StateExport<'_, Self::State>, _result: &mut Vector) -> Result<()> {
         Err(no_state_export())
     }
 
-    /// Loads a non-NULL value of the state type `ty` into an initialised state.
-    fn import_state(_state: &mut Self::State, _value: &Value, _ty: &LogicalType) -> Result<()> {
+    /// Loads values of the state type into initialised states.
+    fn import_states(_states: &mut StateImport<'_, Self::State>, _values: &Vector) -> Result<()> {
         Err(no_state_export())
     }
 }
@@ -85,27 +85,27 @@ macro_rules! typed_primitive_state {
             _: &$crate::aggregate::StateTypeInput<'_>,
         ) -> Option<$crate::aggregate::StateLayout> {
             Some($crate::aggregate::StateLayout::new(
-                <$state as $crate::aggregate::StateScalar>::primitive_type(),
+                <$state as $crate::aggregate::StateScalar>::LOGICAL_TYPE,
             ))
         }
 
-        fn export_state(
+        fn export_states(
             &self,
-            state: &$state,
+            states: &$crate::aggregate::StateExport<'_, $state>,
             _: $crate::aggregate::AggregateInput<'_>,
-            ty: &roastedduck_types::LogicalType,
-        ) -> roastedduck_common::Result<roastedduck_types::Value> {
-            Ok($crate::aggregate::StateScalar::to_value(*state, ty))
+            result: &mut roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            states.write(result, |state| *state);
+            Ok(())
         }
 
-        fn import_state(
+        fn import_states(
             &self,
-            state: &mut $state,
+            states: &mut $crate::aggregate::StateImport<'_, $state>,
             _: $crate::aggregate::AggregateInput<'_>,
-            value: &roastedduck_types::Value,
-            _: &roastedduck_types::LogicalType,
+            values: &roastedduck_types::Vector,
         ) -> roastedduck_common::Result<()> {
-            *state = <$state as $crate::aggregate::StateScalar>::from_value(value)?;
+            states.read(values, |state, value| *state = value);
             Ok(())
         }
     };
@@ -122,19 +122,18 @@ macro_rules! exportable_state {
             Some(<Self::State as $crate::aggregate::ExportableState>::state_type(input))
         }
 
-        fn export_state(
-            state: &Self::State,
-            ty: &roastedduck_types::LogicalType,
-        ) -> roastedduck_common::Result<roastedduck_types::Value> {
-            $crate::aggregate::ExportableState::export(state, ty)
+        fn export_states(
+            states: &$crate::aggregate::StateExport<'_, Self::State>,
+            result: &mut roastedduck_types::Vector,
+        ) -> roastedduck_common::Result<()> {
+            $crate::aggregate::ExportableState::export(states, result)
         }
 
-        fn import_state(
-            state: &mut Self::State,
-            value: &roastedduck_types::Value,
-            ty: &roastedduck_types::LogicalType,
+        fn import_states(
+            states: &mut $crate::aggregate::StateImport<'_, Self::State>,
+            values: &roastedduck_types::Vector,
         ) -> roastedduck_common::Result<()> {
-            $crate::aggregate::ExportableState::import(state, value, ty)
+            $crate::aggregate::ExportableState::import(states, values)
         }
     };
 }
@@ -402,15 +401,11 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         &self,
         states: &[StatePtr],
         _: AggregateInput<'_>,
-        ty: &LogicalType,
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
-        write_exported(result, offset, states.len(), |i| {
-            // SAFETY: per the trait contract each state is initialised and exclusive.
-            let state = unsafe { state_mut::<A::State>(states[i]) };
-            A::export_state(state, ty)
-        })
+        // SAFETY: per the trait contract the states are initialised and exclusive.
+        A::export_states(&unsafe { StateExport::new(states, offset) }, result)
     }
 
     unsafe fn import_states(
@@ -418,13 +413,9 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         values: &Vector,
         states: &[StatePtr],
         _: AggregateInput<'_>,
-        ty: &LogicalType,
     ) -> Result<()> {
-        read_imported(values, states.len(), |row, value| {
-            // SAFETY: per the trait contract each state is initialised and exclusive.
-            let state = unsafe { state_mut::<A::State>(states[row]) };
-            A::import_state(state, value, ty)
-        })
+        // SAFETY: per the trait contract the states are initialised, distinct and exclusive.
+        A::import_states(&mut unsafe { StateImport::new(states, values) }, values)
     }
 }
 

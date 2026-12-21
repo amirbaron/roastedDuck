@@ -684,11 +684,7 @@ pub fn export_bound_aggregate(
         &buffer_struct,
         &orders,
     )?;
-    Ok(aggr::export::set_state_export(
-        &bound.function,
-        &LogicalType::list(buffer_struct),
-        state_type,
-    ))
+    Ok(aggr::export::set_state_export(&bound.function, state_type))
 }
 
 /// Whether `expression` is determined by `dependencies` (DuckDB's `IsFunctionallyDependent`).

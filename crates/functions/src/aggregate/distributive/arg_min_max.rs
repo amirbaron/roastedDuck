@@ -9,12 +9,13 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
+    Typed,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Vector};
 
 use crate::aggregate::distributive::minmax::check_top_n;
 use crate::aggregate::heap::TopN;
@@ -189,32 +190,31 @@ impl<A: StoredKind, B: StoredKind, const GREATER: bool> Aggregate for ArgMinMax<
         ])))
     }
 
-    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        if !state.initialized {
-            return Ok(Value::null(ty.clone()));
-        }
-        let types = fields::types(ty);
-        let arg = match &state.arg {
-            Some(arg) => A::export(arg, &types[0])?,
-            None => Value::null(types[0].clone()),
-        };
-        let by = match &state.value {
-            Some(value) => B::export(value, &types[1])?,
-            None => Value::null(types[1].clone()),
-        };
-        Ok(fields::make(ty, vec![arg, by]))
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        A::export(states, &mut fields[0], |state| state.arg.as_ref())?;
+        B::export(states, &mut fields[1], |state| state.value.as_ref())?;
+        states.null_unless(result, |state| state.initialized);
+        Ok(())
     }
 
-    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        let types = fields::types(ty);
-        state.initialized = true;
-        state.arg = fields::get(value, 0)
-            .map(|arg| A::import(arg, &types[0]))
-            .transpose()?;
-        state.value = fields::get(value, 1)
-            .map(|by| B::import(by, &types[1]))
-            .transpose()?;
-        Ok(())
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        let fields = states.fields(values)?;
+        A::import(states, &fields[0], |state, arg| {
+            state.initialized = true;
+            state.arg = arg;
+        })?;
+        B::import(states, &fields[1], |state, value| state.value = value)
     }
 }
 

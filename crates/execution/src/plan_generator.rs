@@ -2602,9 +2602,8 @@ fn bind_sorted_export(
             .extend(orders.drain(..).map(|order| order.expression));
     }
     let state_type = aggregate.function.return_type.clone();
-    let layout_type = LogicalType::list(roastedduck_functions::aggregate::sorted::buffer_struct_type(buffer));
     aggregate.function =
-        roastedduck_function::aggregate::export::set_state_export(&binding.function, &layout_type, state_type);
+        roastedduck_function::aggregate::export::set_state_export(&binding.function, state_type);
     aggregate.bind_info = Some(binding.bind_data);
     Ok(aggregate)
 }

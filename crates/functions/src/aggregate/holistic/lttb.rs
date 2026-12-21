@@ -8,14 +8,15 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
 };
 use roastedduck_function::cast::ValueCast;
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{LogicalType, NativeType, Value, Vector};
 
-use crate::aggregate::nested::list::append_list;
+use crate::aggregate::nested::list::{append_list, list_parts};
 
 /// `LTTBBindData`: the constant target point count.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,32 +83,32 @@ impl<X, Y> Point<X, Y> {
 struct Lttb<X, Y>(PhantomData<fn() -> (X, Y)>);
 
 impl<X: Axis, Y: Axis> Lttb<X, Y> {
-    /// The points as a `LIST(STRUCT(x, y))` element vector of type `struct_type`.
-    fn points_vector(points: &[Point<X, Y>], struct_type: &LogicalType) -> Result<Vector> {
-        let mut vector = Vector::flat(struct_type.clone(), points.len().max(1));
-        {
-            let children = vector
-                .struct_children_mut()
-                .ok_or_else(|| Error::internal("lttb points are not a STRUCT"))?;
-            let (xs, ys) = children.split_at_mut(1);
-            let (xs, ys) = (&mut xs[0], &mut ys[0]);
-            for (row, point) in points.iter().enumerate() {
-                xs.values_mut::<X>()[row] = point.x;
-                ys.values_mut::<Y>()[row] = point.y;
-                if point.nulls & 2 != 0 {
-                    xs.set_null(row);
-                }
-                if point.nulls & 4 != 0 {
-                    ys.set_null(row);
-                }
+    /// Writes the points into the STRUCT(x, y) vector `target` from row `offset`.
+    fn write_points(points: &[Point<X, Y>], target: &mut Vector, offset: usize) -> Result<()> {
+        let fields = struct_fields_mut(target)?;
+        let rows = || (offset..).zip(points);
+        let xs = fields[0].values_mut::<X>();
+        for (row, point) in rows() {
+            xs[row] = point.x;
+        }
+        let ys = fields[1].values_mut::<Y>();
+        for (row, point) in rows() {
+            ys[row] = point.y;
+        }
+        for (row, point) in rows() {
+            if point.nulls & 2 != 0 {
+                fields[0].set_null(row);
+            }
+            if point.nulls & 4 != 0 {
+                fields[1].set_null(row);
             }
         }
-        for (row, point) in points.iter().enumerate() {
+        for (row, point) in rows() {
             if point.nulls & 1 != 0 {
-                vector.set_null(row);
+                target.set_null(row);
             }
         }
-        Ok(vector)
+        Ok(())
     }
 
     /// The indexes of the points `LTTBFinalize` keeps out of the complete `points`.
@@ -277,44 +278,53 @@ impl<X: Axis, Y: Axis> Aggregate for Lttb<X, Y> {
         Some(layout)
     }
 
-    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        if state.is_empty() {
-            return Ok(Value::null(ty.clone()));
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        for (row, state) in states.iter() {
+            if state.is_empty() {
+                result.set_null(row);
+            } else {
+                append_list(
+                    result,
+                    row,
+                    |child, offset| Self::write_points(state, child, offset),
+                    state.len(),
+                )?;
+            }
         }
-        let struct_type = ty.child_type().cloned().unwrap_or_default();
-        let vector = Self::points_vector(state, &struct_type)?;
-        let elements = (0..state.len()).map(|row| vector.get_value(row)).collect();
-        Ok(Value::list(struct_type, elements))
+        Ok(())
     }
 
     // The import keeps NULL points and coordinates (no element filtering).
-    fn import_state(
+    fn import_states(
         &self,
-        state: &mut Self::State,
+        states: &mut StateImport<'_, Self::State>,
         _: AggregateInput<'_>,
-        value: &Value,
-        ty: &LogicalType,
+        values: &Vector,
     ) -> Result<()> {
-        let elements = value.children().unwrap_or_default();
-        let struct_type = ty.child_type().cloned().unwrap_or_default();
-        let mut vector = Vector::flat(struct_type, elements.len().max(1));
-        for (row, element) in elements.iter().enumerate() {
-            vector.set_value(row, element)?;
-        }
-        let children = vector
+        let (entries, elements, size) = list_parts(values)?;
+        let points = elements.flattened(size);
+        let fields = points
             .struct_children()
             .ok_or_else(|| Error::internal("lttb state is not a STRUCT list"))?;
-        let (xs, ys) = (&children[0], &children[1]);
-        state.reserve(elements.len());
-        for row in 0..elements.len() {
-            let nulls = u8::from(vector.is_null(row))
-                | (u8::from(xs.is_null(row)) << 1)
-                | (u8::from(ys.is_null(row)) << 2);
-            state.push(Point {
-                x: xs.values::<X>()[row],
-                y: ys.values::<Y>()[row],
-                nulls,
-            });
+        let (xs, ys) = (fields[0].unified::<X>(), fields[1].unified::<Y>());
+        for (row, state) in states.iter_mut() {
+            let range = entries.values[entries.slot(row)].range();
+            state.reserve(range.len());
+            for element in range {
+                let nulls = u8::from(points.is_null(element))
+                    | (u8::from(!xs.is_valid(element)) << 1)
+                    | (u8::from(!ys.is_valid(element)) << 2);
+                state.push(Point {
+                    x: xs.values[xs.slot(element)],
+                    y: ys.values[ys.slot(element)],
+                    nulls,
+                });
+            }
         }
         Ok(())
     }

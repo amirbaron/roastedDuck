@@ -6,11 +6,14 @@
 use std::sync::Arc;
 
 use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
+};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
 use roastedduck_types::{LogicalType, Value, Vector};
 
 use crate::aggregate::collect::RowCollection;
+use crate::aggregate::nested::list::{export_collections, import_collections};
 
 /// The packed pair a state collects (`GetInternalBufferType`).
 fn buffer_type() -> LogicalType {
@@ -129,25 +132,22 @@ impl Aggregate for VariantGroupObject {
         Some(StateLayout::new(LogicalType::list(buffer_type())))
     }
 
-    fn export_state(&self, state: &RowCollection, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        if state.is_empty() {
-            return Ok(Value::null(ty.clone()));
-        }
-        let count = state.len();
-        let mut pairs = Vector::flat(buffer_type(), count);
-        state.write_to(&mut pairs, 0)?;
-        let items = (0..count).map(|row| pairs.get_value(row)).collect();
-        Ok(Value::list(buffer_type(), items))
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        export_collections(states, result)
     }
 
-    fn import_state(&self, state: &mut RowCollection, input: AggregateInput<'_>, value: &Value, _: &LogicalType) -> Result<()> {
-        let elements = value.children().unwrap_or_default();
-        let mut vector = Vector::flat(buffer_type(), elements.len().max(1));
-        for (row, element) in elements.iter().enumerate() {
-            vector.set_value(row, element)?;
-        }
-        let grown = vector.allocation_size(elements.len()) + state.push_all(&Arc::new(vector), elements.len());
-        input.charge(grown)
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        input: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        import_collections(states, input, values)
     }
 }
 
