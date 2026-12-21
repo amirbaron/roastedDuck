@@ -265,6 +265,9 @@ inline string TestJoinPath(const string &dir, const string &file) {
 }
 
 struct FileSystem {
+	static string GetWorkingDirectory() {
+		return std::filesystem::current_path().string();
+	}
 	static unique_ptr<FileSystem> CreateLocal() {
 		return make_uniq<FileSystem>();
 	}

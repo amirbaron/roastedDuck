@@ -3391,6 +3391,12 @@ impl Connection {
         self.transactions.is_auto_commit()
     }
 
+    /// Whether this connection currently has a transaction, including an
+    /// automatic one during a query (`Connection::HasActiveTransaction`).
+    pub fn has_active_transaction(&self) -> bool {
+        self.transactions.has_current()
+    }
+
     /// The current value of option `name` for this connection, or DuckDB's error for an
     /// unknown option (`ClientContext::TryGetCurrentSetting`).
     pub fn current_setting(&self, name: &str) -> Result<Value> {

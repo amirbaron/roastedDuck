@@ -646,6 +646,30 @@ pub unsafe extern "C" fn roastedduck_adbc_test_connection(value: *mut AdbcConnec
     unsafe { connection(value).map_or(std::ptr::null_mut(), |state| state.handle()) }
 }
 
+/// Mirror the upstream query helper which drains all outstanding streams
+/// before using the native connection directly.
+#[cfg(feature = "adbc-test-api")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roastedduck_adbc_test_materialize(value: *mut AdbcConnection) {
+    // SAFETY: the helper holds the live connection throughout the call.
+    if let Some(state) = unsafe { connection(value) } {
+        state.materialize();
+    }
+}
+
+/// Read the transaction itself, independently of the configured autocommit option.
+#[cfg(feature = "adbc-test-api")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn roastedduck_adbc_test_has_transaction(value: *mut AdbcConnection) -> bool {
+    // SAFETY: only the test harness uses these borrowed handles while the
+    // connection is alive. No handle escapes the test helper.
+    unsafe {
+        connection(value)
+            .and_then(|state| crate::open::connection_ref(state.handle()))
+            .is_some_and(|conn| conn.lock().has_active_transaction())
+    }
+}
+
 /// Database handle for creating the independent Arrow-comparison connection in tests.
 #[cfg(feature = "adbc-test-api")]
 #[unsafe(no_mangle)]

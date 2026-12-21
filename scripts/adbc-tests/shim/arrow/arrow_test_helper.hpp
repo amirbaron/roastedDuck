@@ -5,7 +5,21 @@
 #include <unistd.h>
 namespace duckdb {
 class KeywordHelper {public:static string WriteOptionallyQuoted(const string &name){string out="\"";for(char c:name){out+=c;if(c=='"')out+=c;}return out+"\"";}};
-class FileSystem {public:static string GetWorkingDirectory(){char buffer[8192];if(!getcwd(buffer,sizeof(buffer)))throw std::runtime_error("getcwd");return buffer;}};
+#ifdef ADBC_DUCKDB_2
+// The tests only splice identifiers into SQL text, so quoting every name is
+// equivalent to upstream's optional quoting.
+struct SQLIdentifier {
+	explicit SQLIdentifier(const string &raw_string) : raw_string(raw_string) {
+	}
+	string raw_string;
+};
+inline string operator+(const string &lhs, const SQLIdentifier &rhs) {
+	return lhs + KeywordHelper::WriteOptionallyQuoted(rhs.raw_string);
+}
+inline string operator+(const SQLIdentifier &lhs, const string &rhs) {
+	return KeywordHelper::WriteOptionallyQuoted(lhs.raw_string) + rhs;
+}
+#endif
 class ResultValue {
 public:
  ResultValue(string text,int64_t integer,bool null):text(std::move(text)),integer(integer),null(null){}
@@ -21,6 +35,7 @@ public:
  ~CapiTestQueryResult(){duckdb_destroy_result(&result);duckdb_destroy_result(&text_result);}
  bool HasError()const{return status!=DuckDBSuccess;}
  string GetError(){auto error=duckdb_result_error(&result);return error?error:"";}
+ CapiTestQueryResult &Collection(){return *this;}
  idx_t RowCount(){return duckdb_row_count(&result);}
  idx_t ColumnCount(){return duckdb_column_count(&result);}
  string ColumnName(idx_t column){auto name=duckdb_column_name(&result,column);return name?name:"";}
@@ -49,7 +64,61 @@ extern "C" duckdb_connection adbc_cpp_test_connect(AdbcConnection *);
 inline duckdb_connection NativeConnection(AdbcConnection *connection){return adbc_cpp_test_connection(connection);}
 
 #endif
-inline unique_ptr<MaterializedQueryResult> NativeQuery(AdbcConnection *connection,const string &query){return make_uniq<MaterializedQueryResult>(NativeConnection(connection),query);}
+#ifdef ADBC_DUCKDB_2
+#ifdef ADBC_RUST_TARGET
+extern "C" void roastedduck_adbc_test_materialize(AdbcConnection *);
+extern "C" bool roastedduck_adbc_test_has_transaction(AdbcConnection *);
+inline void NativeMaterialize(AdbcConnection *conn) { roastedduck_adbc_test_materialize(conn); }
+inline bool NativeHasActiveTransaction(AdbcConnection *conn) { return roastedduck_adbc_test_has_transaction(conn); }
+#else
+extern "C" void adbc_cpp_test_materialize(AdbcConnection *);
+extern "C" bool adbc_cpp_test_has_transaction(AdbcConnection *);
+inline void NativeMaterialize(AdbcConnection *conn) { adbc_cpp_test_materialize(conn); }
+inline bool NativeHasActiveTransaction(AdbcConnection *conn) { return adbc_cpp_test_has_transaction(conn); }
+#endif
+
+// Observe only committed rows from a second connection to the same database.
+class NativeObserver {
+public:
+	NativeObserver(AdbcDatabase *db, AdbcConnection *conn) {
+#ifdef ADBC_RUST_TARGET
+		if (duckdb_connect(NativeDatabase(db), &handle) != DuckDBSuccess) {
+			throw std::runtime_error("could not open observer connection");
+		}
+#else
+		handle = adbc_cpp_test_connect(conn);
+		if (!handle) throw std::runtime_error("could not open observer connection");
+#endif
+	}
+	NativeObserver(const NativeObserver &) = delete;
+	NativeObserver &operator=(const NativeObserver &) = delete;
+	~NativeObserver() { duckdb_disconnect(&handle); }
+	unique_ptr<MaterializedQueryResult> Query(const string &query) {
+		return make_uniq<MaterializedQueryResult>(handle, query);
+	}
+private:
+	duckdb_connection handle = nullptr;
+};
+
+inline bool CHECK_COLUMN(const unique_ptr<MaterializedQueryResult> &result, idx_t column,
+                         std::initializer_list<int64_t> expected) {
+	if (result->HasError() || result->RowCount() != expected.size() || column >= result->ColumnCount()) {
+		return false;
+	}
+	idx_t row = 0;
+	for (auto value : expected) {
+		if (!(result->GetValue(column, row++) == value)) return false;
+	}
+	return true;
+}
+#endif
+
+inline unique_ptr<MaterializedQueryResult> NativeQuery(AdbcConnection *connection, const string &query) {
+#ifdef ADBC_DUCKDB_2
+	NativeMaterialize(connection);
+#endif
+	return make_uniq<MaterializedQueryResult>(NativeConnection(connection), query);
+}
 
 inline string SchemaSignature(const ArrowSchema &schema){
  string result=schema.format?schema.format:"";result+="|"+std::to_string(schema.flags)+"|"+(schema.name?schema.name:"");
