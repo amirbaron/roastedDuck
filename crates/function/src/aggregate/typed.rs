@@ -11,8 +11,8 @@ use roastedduck_types::{LogicalType, Value, Vector};
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, state_mut,
-    write_exported,
+    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, WindowAggregate, read_imported,
+    state_mut, write_exported,
 };
 
 /// The states an update writes to: input row `i` belongs to the state returned by
@@ -144,6 +144,11 @@ pub trait Aggregate: Send + Sync + 'static {
         result: &mut Vector,
         row: usize,
     ) -> Result<()>;
+
+    /// The function's own windowed evaluation, if it has one (DuckDB's `window` callbacks).
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        None
+    }
 
     /// DuckDB 2.0.1's specialized `RepeatedCombine` (`combine_aggr` with multiplicities):
     /// merges `source` into `target` `count` times; `None` makes the caller combine by
@@ -316,6 +321,10 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
             // SAFETY: per the trait contract the state is initialised and not used again.
             unsafe { std::ptr::drop_in_place(state.as_ptr().cast::<A::State>()) };
         }
+    }
+
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        self.0.window()
     }
 
     unsafe fn combine_repeated(

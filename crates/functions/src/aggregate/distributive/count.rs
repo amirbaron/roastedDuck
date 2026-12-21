@@ -1,8 +1,10 @@
 //! `count(x)`, `count()` and `count_star()` (DuckDB's `count.cpp`).
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{Aggregate, AggregateInput, States, Typed};
-use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling};
+use roastedduck_function::aggregate::{
+    Aggregate, AggregateInput, States, Typed, WindowAggregate, WindowFrame, WindowPartitionInput,
+};
+use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling, StatePtr};
 use roastedduck_types::{LogicalType, Sel, Vector, VectorKind};
 
 /// Counts the non-NULL rows of its argument.
@@ -130,26 +132,7 @@ fn count_valid(input: &Vector, count: usize) -> usize {
         return count;
     }
     match input.sel() {
-        Sel::Identity => match validity.words() {
-            Some(words) => {
-                let full = count / 64;
-                let mut total: usize = words
-                    .iter()
-                    .take(full)
-                    .map(|word| word.count_ones() as usize)
-                    .sum();
-                // Rows past the materialised words are valid.
-                total += 64 * full.saturating_sub(words.len());
-                let rest = count % 64;
-                if rest > 0 {
-                    total += words
-                        .get(full)
-                        .map_or(rest, |word| (word & ((1u64 << rest) - 1)).count_ones() as usize);
-                }
-                total
-            }
-            None => count,
-        },
+        Sel::Identity => validity.count_valid(0..count),
         sel => (0..count).filter(|&row| validity.is_valid(sel.slot(row))).count(),
     }
 }
@@ -238,8 +221,33 @@ impl Aggregate for CountStar {
         Ok(())
     }
 
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        Some(self)
+    }
+
     // 2.0.1: `NullaryAggregate<int64_t>` exports its primitive state.
     roastedduck_function::typed_primitive_state!(i64);
+}
+
+impl WindowAggregate for CountStar {
+    /// `CountStarFunction::Window`: the size of the frames, without the rows FILTER drops.
+    unsafe fn window(
+        &self,
+        _: AggregateInput<'_>,
+        partition: &WindowPartitionInput<'_>,
+        _: Option<StatePtr>,
+        _: StatePtr,
+        frames: &[WindowFrame],
+        result: &mut Vector,
+        row: usize,
+    ) -> Result<()> {
+        let total: usize = frames
+            .iter()
+            .map(|frame| partition.filter_mask.count_valid(frame.start..frame.end))
+            .sum();
+        result.values_mut::<i64>()[row] = total as i64;
+        Ok(())
+    }
 }
 
 /// `count_star() -> BIGINT` (DuckDB's `CountStarFun::GetFunction`).
