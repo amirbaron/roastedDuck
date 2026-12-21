@@ -27,7 +27,7 @@ struct Metadata {
 }
 
 impl Metadata {
-    /// DuckDB 2.0's UsesCAPIV2. The previously unstable v1 tail is stable
+    /// DuckDB 2.0's `UsesCAPIV2`. The previously unstable v1 tail is stable
     /// as of v1.5.6. An engine-pinned extension now uses the v2 calling convention.
     fn uses_c_api_v2(&self) -> bool {
         self.abi == b"C_STRUCT_UNSTABLE"

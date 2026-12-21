@@ -47,7 +47,7 @@ fn database(root: &Path, mismatch: bool) -> Database {
     for (name, value) in [
         (
             "extension_directory",
-            Value::varchar(root.join("install").to_string_lossy().into_owned()),
+            Value::varchar(root.join("install").to_string_lossy()),
         ),
         ("allow_unsigned_extensions", Value::boolean(true)),
         ("allow_extensions_metadata_mismatch", Value::boolean(mismatch)),

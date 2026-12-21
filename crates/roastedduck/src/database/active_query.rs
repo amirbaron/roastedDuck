@@ -202,7 +202,7 @@ impl PlanExecution {
             types,
             return_type: StatementReturnType::QueryResult,
             writes: false,
-            following: Default::default(),
+            following: std::vec::IntoIter::default(),
             profiler,
             streaming,
             buffered: None,

@@ -1392,7 +1392,7 @@ mod streaming_wait_tests {
     use super::*;
     use crate::operators::PhysicalResultCollector;
     use roastedduck_buffer::{BufferManager, BufferManagerConfig};
-    use roastedduck_planner::{LogicalKind, LogicalOperator};
+    use roastedduck_planner::LogicalOperator;
     use roastedduck_types::{DataChunk, LogicalType, Vector};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
