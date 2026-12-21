@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use roastedduck_ast::{SqlStatement, StatementType};
+use roastedduck_ast::{SqlStatement, SqlStatementKind, StatementType};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_execution::operators::QueryResultMemoryType;
 use roastedduck_planner::expression::BoundParameterData;
@@ -22,6 +22,9 @@ use crate::transaction::TransactionContext;
 pub struct PreparedStatement {
     query: roastedduck_common::ByteString,
     data: Arc<PreparedStatementData>,
+    /// Re-expand the original statement on each execution. No child has
+    /// run yet, so the final output schema is still unknown.
+    expands: bool,
 }
 
 impl PreparedStatement {
@@ -220,7 +223,7 @@ impl Connection {
     pub fn prepare(&mut self, query: impl AsRef<[u8]>) -> Result<PreparedStatement> {
         let query = query.as_ref();
         self.initial_cleanup()?;
-        let mut statements = self.parse_statements_to_run(query)?;
+        let mut statements = self.extract_statements_to_run(query)?;
         // These errors go through `ErrorResult` too, which applies the invalidation policy.
         let statement = match statements.len() {
             0 => Err(Error::invalid_input("No statement to prepare!")),
@@ -272,6 +275,41 @@ impl Connection {
     pub fn prepare_statement(&mut self, statement: SqlStatement) -> Result<PreparedStatement> {
         self.initial_cleanup()?;
         self.sync_global_settings();
+        let statement = if matches!(
+            statement.kind,
+            SqlStatementKind::Multi(_) | SqlStatementKind::Pragma(_)
+        ) {
+            let mut expanded = self.expand_statement(statement.clone())?;
+            if expanded.len() != 1 {
+                if !statement.named_param_map.is_empty() {
+                    return Err(Error::invalid_input(
+                        "parameters are not supported for a statement that expands into several",
+                    ));
+                }
+                return Ok(PreparedStatement {
+                    query: statement.query.clone(),
+                    expands: true,
+                    data: Arc::new(PreparedStatementData {
+                        statement_type: statement.statement_type(),
+                        unbound_statement: statement,
+                        default_collation: None,
+                        names: vec!["unknown".into()],
+                        types: vec![LogicalType::UNKNOWN],
+                        properties: roastedduck_planner::StatementProperties {
+                            always_require_rebind: true,
+                            ..Default::default()
+                        },
+                        value_map: CaseInsensitiveMap::default(),
+                        preparation_plan: None,
+                    }),
+                });
+            }
+            expanded
+                .pop()
+                .ok_or_else(|| Error::internal("missing expanded statement"))?
+        } else {
+            statement
+        };
         let query = statement.query.clone();
         self.function_client.set_query(&query);
         self.function_client
@@ -294,6 +332,7 @@ impl Connection {
         let prepared = prepared.and_then(|prepared| ended.map(|()| prepared));
         match prepared {
             Ok(data) => Ok(PreparedStatement {
+                expands: false,
                 query,
                 data: Arc::new(data),
             }),
@@ -360,9 +399,17 @@ impl Connection {
         }
         self.initial_cleanup()?;
         let query = prepared.query.clone();
+        let steps = if prepared.expands {
+            Some(self.expand_statement(prepared.data.unbound_statement.clone())?)
+        } else {
+            None
+        };
         self.begin_query(&query, &prepared.data.unbound_statement)?;
         let started = self.in_query_scope(|connection| {
             connection.begin_query_logging(&query);
+            if let Some(steps) = steps {
+                return connection.start_expansion(steps.into_iter(), false);
+            }
             connection.start_prepared(
                 &prepared.data,
                 values,

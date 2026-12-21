@@ -121,9 +121,13 @@ impl<'a> Transformer<'a> {
         result.location = statement.location;
         result.length = statement.length;
         let mut statement = statement;
+        let parameters = statement.named_param_map.clone();
         statement.query = statement_to_string(&statement);
         statements.push(statement);
         result.kind = SqlStatementKind::Multi(statements);
+        // The wrapper is the statement the client prepares. Preserve the
+        // parameter list so it can reject a parameterized expansion.
+        result.named_param_map = parameters;
         Ok(result)
     }
 }

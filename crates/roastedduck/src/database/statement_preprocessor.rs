@@ -83,6 +83,20 @@ impl Connection {
         &mut self,
         statements: Vec<SqlStatement>,
     ) -> Result<Vec<SqlStatement>> {
+        self.preprocess_batch(statements, false)
+    }
+
+    /// Prepared expansions run as one query. BEGIN/COMMIT wrappers would
+    /// take over that query's transaction, so retain just the actual steps.
+    pub(super) fn expand_statement(&mut self, statement: SqlStatement) -> Result<Vec<SqlStatement>> {
+        self.preprocess_batch(vec![statement], true)
+    }
+
+    fn preprocess_batch(
+        &mut self,
+        statements: Vec<SqlStatement>,
+        single_query: bool,
+    ) -> Result<Vec<SqlStatement>> {
         if !statements.iter().any(|statement| {
             matches!(
                 statement.kind,
@@ -97,7 +111,7 @@ impl Connection {
         let initial_transaction = !self.transactions.is_auto_commit();
         let require_new = self.transactions.is_auto_commit() && !self.transactions.has_current();
         self.transactions.current();
-        let outcome = self.preprocess_in_transaction(statements, initial_transaction);
+        let outcome = self.preprocess_in_transaction(statements, initial_transaction, single_query);
         let invalidates = outcome
             .as_ref()
             .is_err_and(|error| super::invalidates_transaction(error.kind()));
@@ -113,6 +127,7 @@ impl Connection {
         &mut self,
         statements: Vec<SqlStatement>,
         initial_transaction: bool,
+        single_query: bool,
     ) -> Result<Vec<SqlStatement>> {
         let mut chained_transaction = false;
         let mut result = Vec::with_capacity(statements.len());
@@ -131,7 +146,7 @@ impl Connection {
                     let has_select = body
                         .iter()
                         .any(|child| matches!(child.kind, SqlStatementKind::Select(_)));
-                    append_body(&mut result, body, active, has_select);
+                    append_body(&mut result, body, active, single_query || has_select);
                 }
                 SqlStatementKind::Pragma(ref pragma) => {
                     let name = pragma.name.clone();
@@ -156,10 +171,21 @@ impl Connection {
                         };
                         roastedduck_parser::parse(&query)?
                     };
-                    append_body(&mut result, body, active, false);
+                    append_body(&mut result, body, active, single_query);
                 }
                 _ => result.push(statement),
             }
+        }
+        if single_query
+            && result.len() > 1
+            && let Some(child) = result
+                .iter()
+                .find(|s| matches!(s.kind, SqlStatementKind::Transaction(_)))
+        {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "A statement that expands into several cannot contain a transaction statement: {}",
+                child.query
+            )));
         }
         Ok(result)
     }

@@ -428,11 +428,15 @@ impl PegTransformer {
         let location = statement.location;
         let length = statement.length;
         let mut statement = statement;
+        let parameters = statement.named_param_map.clone();
         statement.query = statement_to_string(&statement)?;
         statements.push(statement);
         let mut result = SqlStatement::new(SqlStatementKind::Multi(statements));
         result.location = location;
         result.length = length;
+        // The wrapper is the statement the client prepares. Preserve the
+        // parameter list so it can reject a parameterized expansion.
+        result.named_param_map = parameters;
         Ok(result)
     }
 }
