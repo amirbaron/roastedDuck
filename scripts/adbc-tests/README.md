@@ -1,12 +1,13 @@
 # Frozen upstream ADBC tests
 
-Runs all 64 cases of DuckDB 1.5.6 `test/api/adbc/test_adbc.cpp`. No test case or assertion
+Runs all 105 cases of DuckDB 2.0.1 `test/api/adbc/test_adbc.cpp`. No test case or assertion
 is removed. `prepare.py` checks both counts and records the source/adapted SHA-256 hashes.
 The two database helper bodies and the private autocommit inspection use native APIs;
 the private error initializer is dispatched to the selected implementation.
 
-The Rust run enables the optional `roastedduck-capi/adbc-test-api` feature. Its three bridge
-functions expose borrowed C handles and the private test error initializer. Shipping
+The Rust run enables the optional `roastedduck-capi/adbc-test-api` feature. Its five bridge
+functions expose borrowed C handles, the private test error initializer, whether the
+connection has a transaction, and the draining of its open streams. Shipping
 builds must leave this feature disabled. Build the test dylib, copy it to a dedicated
 SSD directory, change its install name to `@rpath/libduckdb.dylib`, and sign it. Restore
 and verify the feature-free normal build before running the harness.
