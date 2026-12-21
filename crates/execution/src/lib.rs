@@ -32,6 +32,6 @@ pub use parallel::{
 };
 pub use plan_generator::{
     CardinalityEstimates, ExplainOutput, JoinPlanSettings, PhysicalPlan, PlanContext, create_physical_plan,
-    create_physical_plan_with, verify_aggregate_state_layouts,
+    create_physical_plan_with, verify_aggregate_state_layouts, verify_constant_rows,
 };
 pub use profiler::{OperatorProfile, QueryProfiler, ScanMetrics, operator_key};

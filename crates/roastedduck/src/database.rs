@@ -3397,6 +3397,20 @@ impl Connection {
         self.transactions.has_current()
     }
 
+    /// The error that invalidated the open transaction, if one did: its `COMMIT` rolls back
+    /// and reports success (`ValidChecker::InvalidatedMessage` of the active transaction).
+    pub fn invalidated_transaction_message(&self) -> Option<roastedduck_common::ByteString> {
+        self.transactions.invalidated_message().map(Into::into)
+    }
+
+    /// Tracks the progress of this connection's queries without printing it, as a client
+    /// that reports the progress itself asks for (`ClientConfig::enable_progress_bar`).
+    pub fn track_query_progress(&mut self) -> Result<()> {
+        self.settings.set("enable_progress_bar", &Value::boolean(true))?;
+        self.settings
+            .set("enable_progress_bar_print", &Value::boolean(false))
+    }
+
     /// The current value of option `name` for this connection, or DuckDB's error for an
     /// unknown option (`ClientContext::TryGetCurrentSetting`).
     pub fn current_setting(&self, name: &str) -> Result<Value> {
@@ -3703,8 +3717,11 @@ impl Connection {
     /// statement as written. A parse error applies the invalidation policy.
     pub fn extract_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         self.verify_no_open_result()?;
-        self.extract_statements_bytes(sql)
-            .inspect_err(|error| self.apply_invalidation_policy(error))
+        // The policy sees the error without its place in the query (`ErrorResult`).
+        self.extract_statements_internal_bytes(sql).map_err(|error| {
+            self.apply_invalidation_policy(&error);
+            self.process_error(error, sql).rethrown()
+        })
     }
 
     /// Parse and expand statements for a client that executes the individual steps.
@@ -3718,6 +3735,8 @@ impl Connection {
     fn apply_invalidation_policy(&mut self, error: &Error) {
         self.transactions
             .apply_invalidation_policy(invalidates_transaction(error.kind()));
+        self.transactions
+            .set_invalidated_message(error.raw_message_bytes());
     }
 
     /// The policy a transaction gets (`TransactionContext::SetInvalidationPolicy`): the
@@ -3986,6 +4005,10 @@ impl Connection {
             },
             checkpoint,
         );
+        if outcome.is_err() {
+            self.transactions
+                .set_invalidated_message(TransactionContext::QUERY_FAILED);
+        }
         if was_explicit && self.transactions.is_auto_commit() {
             self.finish_transaction_attaches(outcome.is_err());
         }

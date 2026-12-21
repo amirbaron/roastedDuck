@@ -26,6 +26,8 @@ pub(crate) struct TransactionContext {
     current: Option<Arc<Transaction>>,
     auto_commit: bool,
     invalidated: bool,
+    /// The error that invalidated the transaction (`ValidChecker::InvalidatedMessage`).
+    invalidated_message: roastedduck_common::ByteString,
     /// `BEGIN TRANSACTION READ ONLY`.
     read_only: bool,
     invalidation_policy: roastedduck_ast::TransactionInvalidationPolicy,
@@ -58,6 +60,7 @@ impl TransactionContext {
             current: None,
             auto_commit: true,
             invalidated: false,
+            invalidated_message: roastedduck_common::ByteString::new(),
             read_only: false,
             invalidation_policy: roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy,
             auto_rollback: false,
@@ -104,6 +107,22 @@ impl TransactionContext {
     /// Whether a failed statement aborted the explicit transaction.
     pub fn is_invalidated(&self) -> bool {
         self.invalidated
+    }
+
+    /// The error that invalidated the open transaction, if one did.
+    pub fn invalidated_message(&self) -> Option<&[u8]> {
+        self.invalidated.then_some(&*self.invalidated_message)
+    }
+
+    /// The reason a transaction gives once a query failed in it (`EndQueryInternal`).
+    pub const QUERY_FAILED: &[u8] = b"Failed to commit";
+
+    /// Keeps `message` as the reason an invalidated transaction gives
+    /// (`ValidChecker::Invalidate`: a later error replaces an earlier one).
+    pub fn set_invalidated_message(&mut self, message: &[u8]) {
+        if self.invalidated {
+            self.invalidated_message = message.into();
+        }
     }
 
     /// The transaction a statement runs in, starting one if needed. Statements that

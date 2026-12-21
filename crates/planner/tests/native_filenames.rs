@@ -3,7 +3,7 @@
 mod codec;
 #[test]
 fn native_filename_patterns_match_cpp() {
-    for line in include_str!("data/native_filenames_1.5.6.tsv").lines() {
+    for line in include_str!("data/native_filenames_2.0.1.tsv").lines() {
         codec::compare(line).unwrap();
     }
 }

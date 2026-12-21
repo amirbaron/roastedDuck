@@ -54,6 +54,12 @@ impl PreparedStatement {
         self.data.parameter_type(identifier)
     }
 
+    /// Whether the result columns are known before execution (`MetadataAvailable`): not
+    /// those of a statement that expands into several, nor while a parameter has no type.
+    pub fn metadata_available(&self) -> bool {
+        !self.expands && self.data.properties.bound_all_parameters
+    }
+
     /// The names of the result columns.
     pub fn names(&self) -> &[roastedduck_common::ByteString] {
         &self.data.names
@@ -339,7 +345,10 @@ impl Connection {
             Err(error) => {
                 // A statement that fails to prepare leaves no profile behind.
                 self.profiler.reset();
-                Err(self.process_error(error, &query))
+                let error = self.process_error(error, &query);
+                self.transactions
+                    .set_invalidated_message(error.raw_message_bytes());
+                Err(error)
             }
         }
     }
@@ -375,6 +384,7 @@ impl Connection {
                 roastedduck_optimizer::Optimizer::new(client, connection.settings.optimizer_config());
             let mut plan = optimizer.optimize(plan)?;
             nested(connection, &mut plan)?;
+            roastedduck_execution::verify_constant_rows(&plan)?;
             roastedduck_execution::verify_aggregate_state_layouts(&mut plan)
         })
     }
@@ -395,6 +405,8 @@ impl Connection {
         {
             self.initial_cleanup()?;
             self.apply_invalidation_policy(&error);
+            self.transactions
+                .set_invalidated_message(TransactionContext::QUERY_FAILED);
             return Err(error);
         }
         self.initial_cleanup()?;

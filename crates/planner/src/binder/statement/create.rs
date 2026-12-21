@@ -30,6 +30,7 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
     if matches!(info.kind, CreateInfoKind::Schema(_)) {
         bind_schema_path(scope, info)?;
     }
+    let mut return_type = StatementReturnType::Nothing;
     let plan = match &info.kind {
         CreateInfoKind::Schema(schema) => {
             if !schema.options.is_empty() {
@@ -94,8 +95,7 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
             }
             let mut plan = LogicalOperator::new(LogicalKind::CreateTable(Box::new(bound)));
             if let Some(query) = query {
-                // DuckDB marks `CREATE TABLE AS` as changing rows, but `BindCreate` ends
-                // by setting every create statement's return type to NOTHING.
+                return_type = StatementReturnType::ChangedRows;
                 plan.add_child(query);
             }
             plan
@@ -119,7 +119,7 @@ pub fn bind_create(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Result<B
             ));
         }
     };
-    scope.with_properties(|properties| properties.return_type = StatementReturnType::Nothing);
+    scope.with_properties(|properties| properties.return_type = return_type);
     Ok(count_result(plan))
 }
 

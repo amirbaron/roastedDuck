@@ -40,7 +40,7 @@ fn create_sql(
     names: &[ByteString],
     options: &IngestOptions,
 ) -> ByteString {
-    let quoted = roastedduck_ast::keyword::write_optionally_quoted_bytes;
+    let quoted = roastedduck_ast::keyword::sql_identifier_bytes;
     let mut sql = ByteString::from(if matches!(options.mode, Mode::Replace) {
         "CREATE OR REPLACE "
     } else {
@@ -82,8 +82,33 @@ unsafe fn set_ingest_error(error: *mut AdbcError, message: &[u8], table: &[u8]) 
         }
     }
 }
+/// Reports why the appender failed.
+unsafe fn appender_error(
+    state: &ConnectionState,
+    appender: DuckdbAppender,
+    table: &[u8],
+    error: *mut AdbcError,
+) -> u8 {
+    // SAFETY: the appender is live; its error data is owned here and copied before it is destroyed.
+    unsafe {
+        let mut data = duckdb_appender_error_data(appender);
+        set_ingest_error(
+            error,
+            opt_bytes(duckdb_error_data_message(data)).unwrap_or_default(),
+            table,
+        );
+        let kind = duckdb_error_data_error_type(data);
+        errors::append(error, kind);
+        duckdb_destroy_error_data(&raw mut data);
+        if state.is_cancellation(kind) {
+            CANCELLED
+        } else {
+            INTERNAL
+        }
+    }
+}
 pub(super) unsafe fn execute(
-    connection: DuckdbConnection,
+    state: &ConnectionState,
     options: &IngestOptions,
     input: *mut ArrowArrayStream,
     rows: *mut i64,
@@ -91,6 +116,7 @@ pub(super) unsafe fn execute(
 ) -> u8 {
     // SAFETY: the statement retains stream ownership, and all C API/Arrow resources have unique guards.
     unsafe {
+        let connection = state.handle();
         if connection.is_null() {
             return fail(error, INVALID_ARGUMENT, b"Missing connection object");
         }
@@ -178,7 +204,8 @@ pub(super) unsafe fn execute(
             let outcome = duckdb_query(connection, sql.as_ptr(), &raw mut result);
             if outcome != DuckdbState::DuckDBSuccess {
                 let message = opt_bytes(duckdb_result_error(&raw mut result)).unwrap_or_default();
-                let code = if message == b"Interrupted!" {
+                let kind = duckdb_result_error_type(&raw mut result);
+                let code = if state.is_cancellation(kind) {
                     CANCELLED
                 } else if matches!(options.mode, Mode::Create) && contains(message, b"already exists") {
                     4
@@ -186,7 +213,7 @@ pub(super) unsafe fn execute(
                     INTERNAL
                 };
                 set_error(error, message);
-                errors::append(error, duckdb_result_error_type(&raw mut result));
+                errors::append(error, kind);
                 duckdb_destroy_result(&raw mut result);
                 return code;
             }
@@ -240,18 +267,12 @@ pub(super) unsafe fn execute(
                 affected += chunk.len() as i64;
             }
             if duckdb_append_data_chunk(appender.0, chunk.0) != DuckdbState::DuckDBSuccess {
-                let mut data = duckdb_appender_error_data(appender.0);
-                let message = opt_bytes(duckdb_error_data_message(data)).unwrap_or_default();
-                let code = if message == b"Interrupted!" {
-                    CANCELLED
-                } else {
-                    INTERNAL
-                };
-                set_ingest_error(error, message, table);
-                errors::append(error, duckdb_error_data_error_type(data));
-                duckdb_destroy_error_data(&raw mut data);
-                return code;
+                return appender_error(state, appender.0, table, error);
             }
+        }
+        // Closing writes the rows the appender still holds.
+        if duckdb_appender_close(appender.0) != DuckdbState::DuckDBSuccess {
+            return appender_error(state, appender.0, table, error);
         }
         if !rows.is_null() {
             *rows = affected;

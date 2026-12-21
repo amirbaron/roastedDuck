@@ -558,7 +558,7 @@ pub unsafe extern "C" fn duckdb_bind_null(
 ///
 /// # Safety
 /// As for `duckdb_execute_prepared`.
-unsafe fn execute_prepared(
+pub(crate) unsafe fn execute_prepared(
     prepared_statement: DuckdbPreparedStatement,
     out_result: *mut DuckdbResult,
     stream: roastedduck::Streaming,
@@ -572,7 +572,11 @@ unsafe fn execute_prepared(
     };
     let (outcome, properties) = {
         let mut connection = wrapper.context.lock();
-        let outcome = catch(|| connection.execute_prepared(statement, &wrapper.values, stream));
+        // A stream is handed out before its query runs: its errors are those of its fetches.
+        let outcome = catch(|| {
+            let pending = connection.pending_prepared(statement, &wrapper.values, stream)?;
+            connection.submit_pending(&pending)
+        });
         (outcome, connection.client_properties())
     };
     // SAFETY: `out_result` is NULL or writable.

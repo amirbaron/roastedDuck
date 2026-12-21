@@ -78,11 +78,8 @@ fn decimal_average_preserves_the_scaled_dividend() -> Result<()> {
         "SELECT avg(n) FROM (VALUES ('9007199.254740992'::DECIMAL(38,9)), \
          ('0.000000001'::DECIMAL(38,9)), ('0'::DECIMAL(38,9))) t(n)",
     )?;
-    let expected: f64 = if wide_precision() {
-        3_002_399.751_580_331
-    } else {
-        9_007_199_254_740_992.0 / 3_000_000_000.0
-    };
+    // DuckDB 2.0.1 divides the HUGEINT sum instead of a rounded DOUBLE.
+    let expected = 3_002_399.751_580_331_f64;
     assert_eq!(result.value(0, 0).as_f64().unwrap().to_bits(), expected.to_bits());
     Ok(())
 }

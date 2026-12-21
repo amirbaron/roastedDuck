@@ -82,6 +82,28 @@ pub fn verify_aggregate_state_layouts(plan: &mut LogicalOperator) -> Result<()> 
     plan.try_for_each_expression_mut(expression)
 }
 
+/// Fails as physical planning does if a `VALUES` row cannot be evaluated: rows of constant
+/// expressions are evaluated once planned, so a statement with such a row cannot be prepared
+/// (`CreatePlan(LogicalExpressionGet &)`). The optimizer folded what evaluates.
+pub fn verify_constant_rows(plan: &LogicalOperator) -> Result<()> {
+    if let LogicalKind::ExpressionGet {
+        expressions: rows, ..
+    } = &plan.kind
+        && plan
+            .children
+            .first()
+            .is_some_and(|child| matches!(child.kind, LogicalKind::DummyScan { .. }))
+        && rows.iter().flatten().all(Expression::is_foldable)
+    {
+        for expression in rows.iter().flatten() {
+            if !matches!(expression.kind, ExpressionKind::Constant(_)) {
+                ExpressionExecutor::evaluate_scalar(expression)?;
+            }
+        }
+    }
+    plan.children.iter().try_for_each(verify_constant_rows)
+}
+
 /// Converts a logical plan whose column references are resolved into a physical plan.
 /// Plans that read or change tables or the catalog need [`create_physical_plan_with`].
 pub fn create_physical_plan(mut op: LogicalOperator) -> Result<PhysicalRef> {

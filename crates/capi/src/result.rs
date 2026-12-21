@@ -129,8 +129,35 @@ impl ResultData {
         self.error.is_some()
     }
 
-    fn is_streaming(&self) -> bool {
+    pub(crate) fn is_streaming(&self) -> bool {
         matches!(self.state, ResultState::Stream(_))
+    }
+
+    /// Ends the query of a streaming result, of which no more rows can be fetched.
+    pub(crate) fn close_stream(&mut self) {
+        if let ResultState::Stream(stream) = &self.state {
+            let id = stream.id();
+            self.state = ResultState::Failed;
+            if let Some(context) = self.context.take() {
+                context.lock().close_query(id);
+            }
+        }
+    }
+
+    /// The number of rows the statement changed, unless it returns something else.
+    pub(crate) fn changed_rows(&self) -> Option<Idx> {
+        if self.return_type != StatementReturnType::ChangedRows {
+            return None;
+        }
+        Some(match &self.state {
+            ResultState::Materialized(result) if result.row_count() == 1 && result.column_count() == 1 => {
+                roastedduck_function::cast::ValueCast::try_cast(&result.value(0, 0), &LogicalType::UBIGINT)
+                    .ok()
+                    .and_then(|count| count.as_u64())
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        })
     }
 
     pub(crate) fn column_count(&self) -> usize {
@@ -204,11 +231,7 @@ impl ResultData {
 impl Drop for ResultData {
     fn drop(&mut self) {
         // A stream still open ends with its result (`StreamQueryResult::Close`).
-        if let ResultState::Stream(stream) = &self.state
-            && let Some(context) = &self.context
-        {
-            context.lock().close_query(stream.id());
-        }
+        self.close_stream();
     }
 }
 
@@ -701,18 +724,7 @@ pub unsafe extern "C" fn duckdb_rows_changed(result: *mut DuckdbResult) -> Idx {
         // SAFETY: `result` is non-null (it has data).
         return unsafe { (*result).deprecated_rows_changed };
     }
-    if data.return_type != StatementReturnType::ChangedRows {
-        return 0;
-    }
-    match &data.state {
-        ResultState::Materialized(result) if result.row_count() == 1 && result.column_count() == 1 => {
-            roastedduck_function::cast::ValueCast::try_cast(&result.value(0, 0), &LogicalType::UBIGINT)
-                .ok()
-                .and_then(|count| count.as_u64())
-                .unwrap_or(0)
-        }
-        _ => 0,
-    }
+    data.changed_rows().unwrap_or(0)
 }
 
 /// `void *duckdb_column_data(duckdb_result *result, idx_t col)` (capi/result-c.cpp): the C

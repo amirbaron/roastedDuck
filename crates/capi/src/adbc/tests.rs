@@ -299,23 +299,30 @@ fn result_schema_without_execution_and_invalid_query_errors() {
             ),
             &mut error,
         );
+        // The query only starts when the stream is read, so the stream reports its error; the
+        // text alone does not make it a cancellation.
         let mut output = ArrowArrayStream::empty();
-        assert_eq!(
+        ok(
             statement::execute(
                 &raw mut stmt,
                 &raw mut output,
                 std::ptr::null_mut(),
-                &raw mut error
+                &raw mut error,
             ),
-            INVALID_ARGUMENT
+            &mut error,
         );
+        let mut batch = ArrowArray::empty();
+        assert_ne!(output.get_next.unwrap()(&raw mut output, &raw mut batch), 0);
+        let mut status = 0;
+        let failure = stream::error_from_stream(&raw mut output, &raw mut status);
+        assert_eq!(status, INTERNAL);
         assert!(
-            opt_bytes(error.message)
+            opt_bytes((*failure).message)
                 .unwrap()
                 .windows(9)
                 .any(|part| part == b"interrupt")
         );
-        release_error(&raw mut error);
+        output.release.unwrap()(&raw mut output);
         ok(statement::release(&raw mut stmt, &raw mut error), &mut error);
         ok(connection_release(&raw mut conn, &raw mut error), &mut error);
         ok(database_release(&raw mut db, &raw mut error), &mut error);
@@ -996,11 +1003,12 @@ fn rich_error_details_and_stream_error_origin() {
         ok(
             statement::set_sql(
                 &raw mut stmt,
-                c"SELECT error('rich failure')".as_ptr(),
+                c"CREATE TABLE failed AS SELECT error('rich failure')".as_ptr(),
                 &raw mut error,
             ),
             &mut error,
         );
+        // A statement without a streamable result runs at once and fails here.
         let mut stream = ArrowArrayStream::empty();
         assert_eq!(
             statement::execute(

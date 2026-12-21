@@ -1,12 +1,17 @@
-//! Ownership of a streaming result and of batches buffered when the connection is reused.
+//! Ownership of a result stream and of the arrays buffered when the connection is reused.
 use super::*;
+use progress::Execution;
+
+const ERROR_TRANSACTION: DuckdbErrorType = 10;
 
 pub(super) struct StreamState {
-    pub result: DuckdbResult,
-    buffered: Option<VecDeque<ArrowArray>>,
+    result: DuckdbResult,
+    /// What draining the result collected, handed out before the error it ran into, if any.
+    buffered: VecDeque<ArrowArray>,
     last_error: CString,
     status: u8,
     adbc_error: AdbcError,
+    execution: Execution,
 }
 // SAFETY: the result and exported batches are exclusively owned by this state.
 // ADBC permits moving a stream between threads with serialized access. All result
@@ -14,13 +19,14 @@ pub(super) struct StreamState {
 // through SharedConnection's synchronization, and callbacks own no thread-local data.
 unsafe impl Send for StreamState {}
 impl StreamState {
-    pub fn new(result: DuckdbResult) -> Self {
+    fn new(result: DuckdbResult, execution: Execution) -> Self {
         Self {
             result,
-            buffered: None,
+            buffered: VecDeque::new(),
             last_error: CString::default(),
             status: OK,
             adbc_error: AdbcError::default(),
+            execution,
         }
     }
     fn record_error(&mut self, message: &[u8], kind: DuckdbErrorType) {
@@ -33,13 +39,24 @@ impl StreamState {
                 kind,
             );
         }
-        self.status = if message == b"Interrupted!" {
+        self.status = if self.execution.connection().is_cancellation(kind) {
             CANCELLED
         } else {
             INTERNAL
         };
     }
+    /// The next array of the result; at its end or on an error, the execution ends.
     fn fetch(&mut self) -> Option<ArrowArray> {
+        if self.status != OK {
+            return None;
+        }
+        let array = self.fetch_result();
+        if array.is_none() {
+            self.execution.end(self.status == OK);
+        }
+        array
+    }
+    fn fetch_result(&mut self) -> Option<ArrowArray> {
         // SAFETY: this state exclusively owns its live result, chunk, options and error handles.
         unsafe {
             let mut chunk = duckdb_fetch_chunk(std::ptr::read(&raw const self.result));
@@ -71,26 +88,50 @@ impl StreamState {
             Some(array)
         }
     }
+    /// Whether the result still runs on the connection; one completed before it was handed
+    /// out is not affected by later statements.
+    fn is_open(&self) -> bool {
+        // SAFETY: the result was filled in by this library and is owned here.
+        unsafe { crate::result::result_data(&raw const self.result) }.is_some_and(|data| data.is_streaming())
+    }
+    /// Reads the rest of an open stream into memory, so that the connection can run another
+    /// statement.
     pub fn materialize(&mut self) {
-        if self.buffered.is_some() {
+        if !self.is_open() {
             return;
         }
-        let mut buffered = VecDeque::new();
         while let Some(array) = self.fetch() {
-            buffered.push_back(array);
+            self.buffered.push_back(array);
         }
-        self.buffered = Some(buffered);
+        self.end_result();
+    }
+    /// Ends an open stream, which then fails with `reason` once its buffered arrays are read.
+    pub fn close(&mut self, reason: &[u8]) {
+        if !self.is_open() {
+            return;
+        }
+        // A reader may still hold the pointer get_last_error returned.
+        if self.status == OK {
+            self.record_error(reason, ERROR_TRANSACTION);
+        }
+        self.end_result();
+        self.execution.end(false);
+    }
+    /// Closes the query of the result, whose columns stay known.
+    fn end_result(&mut self) {
+        // SAFETY: as for `is_open`.
+        if let Some(data) = unsafe { crate::result::result_data(&raw const self.result) } {
+            data.close_stream();
+        }
     }
 }
 impl Drop for StreamState {
     fn drop(&mut self) {
         // SAFETY: all queued arrays and the result remain exclusively owned until release.
         unsafe {
-            if let Some(arrays) = &mut self.buffered {
-                for array in arrays {
-                    if let Some(release) = array.release {
-                        release(array);
-                    }
+            for array in &mut self.buffered {
+                if let Some(release) = array.release {
+                    release(array);
                 }
             }
             if let Some(release) = self.adbc_error.release {
@@ -121,12 +162,8 @@ unsafe extern "C" fn get_next(stream: *mut ArrowArrayStream, out: *mut ArrowArra
             return 1;
         };
         let mut state = lock(shared);
-        let next = if let Some(buffered) = &mut state.buffered {
-            buffered.pop_front()
-        } else {
-            state.fetch()
-        };
-        if let Some(array) = next {
+        let next = state.buffered.pop_front();
+        if let Some(array) = next.or_else(|| state.fetch()) {
             *out = array;
             0
         } else {
@@ -189,9 +226,16 @@ unsafe extern "C" fn release(stream: *mut ArrowArrayStream) {
         }
     }
 }
-pub(super) unsafe fn export(connection: &ConnectionState, result: DuckdbResult, out: *mut ArrowArrayStream) {
-    let shared = Arc::new(Mutex::new(StreamState::new(result)));
+/// Hands `result` out as a stream, which keeps its execution going as long as the result is
+/// open; without `out` the result is dropped.
+pub(super) unsafe fn export(result: DuckdbResult, execution: Execution, out: *mut ArrowArrayStream) {
+    let state = StreamState::new(result, execution);
+    if out.is_null() || !state.is_open() {
+        state.execution.end(true);
+    }
     if !out.is_null() {
+        let connection = Arc::clone(state.execution.connection());
+        let shared = Arc::new(Mutex::new(state));
         lock(&connection.streams).push(Arc::downgrade(&shared));
         // SAFETY: caller provided writable output, ownership transfers to stream release.
         unsafe {

@@ -1,4 +1,4 @@
-//! Metadata SQL is preserved from DuckDB 1.5.6's ADBC implementation, including filters and nested schemas.
+//! Metadata SQL is preserved from DuckDB's ADBC implementation, including filters and nested schemas.
 use super::*;
 use roastedduck_arrow::ffi::{ArrowArrayStreamWrapper, ArrowArrayWrapper};
 pub(super) unsafe fn query_internal(
@@ -11,7 +11,9 @@ pub(super) unsafe fn query_internal(
     unsafe {
         let mut statement = AdbcStatement::default();
         let mut code = statement::new(connection, &raw mut statement, error);
-        if code == OK {
+        if let Some(state) = super::statement(&raw mut statement) {
+            // The result is a snapshot of the catalog at the call.
+            state.eager_result = true;
             let sql = to_cstring(sql);
             code = statement::set_sql(&raw mut statement, sql.as_ptr(), error);
         }
@@ -19,9 +21,6 @@ pub(super) unsafe fn query_internal(
             code = statement::execute(&raw mut statement, out, std::ptr::null_mut(), error);
         }
         statement::release(&raw mut statement, error);
-        if code != OK {
-            set_error(error, b"unable to initialize statement");
-        }
         code
     }
 }
@@ -142,7 +141,7 @@ pub(super) unsafe extern "C" fn get_table_schema(
                 b"AdbcConnectionGetTableSchema: must provide table_name",
             );
         };
-        let quoted = roastedduck_ast::keyword::write_optionally_quoted_bytes;
+        let quoted = roastedduck_ast::keyword::sql_identifier_bytes;
         let mut sql = ByteString::from("SELECT * FROM ");
         if let Some(catalog) = opt_bytes(catalog).filter(|v| !v.is_empty()) {
             sql.push_bytes(quoted(catalog));

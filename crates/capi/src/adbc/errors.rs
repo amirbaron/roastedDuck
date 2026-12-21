@@ -119,6 +119,8 @@ fn type_name(kind: DuckdbErrorType) -> &'static [u8] {
         40 => b"Autoload",
         41 => b"Sequence",
         42 => b"InvalidConfiguration",
+        43 => b"DataCorruption",
+        44 => b"ResourceInUse",
         _ => b"Unknown",
     }
 }
