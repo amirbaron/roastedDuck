@@ -69,6 +69,8 @@ pub struct Pool<R> {
     sender: Option<mpsc::Sender<Task<R>>>,
     receiver: Arc<Mutex<mpsc::Receiver<Task<R>>>>,
     stopped: Arc<AtomicBool>,
+    /// Queued requests run even though the query was interrupted.
+    draining: Arc<AtomicBool>,
 }
 
 impl<R: Send + 'static> Pool<R> {
@@ -82,6 +84,7 @@ impl<R: Send + 'static> Pool<R> {
             sender: Some(sender),
             receiver: Arc::new(Mutex::new(receiver)),
             stopped: Arc::default(),
+            draining: Arc::default(),
         }
     }
 
@@ -91,6 +94,7 @@ impl<R: Send + 'static> Pool<R> {
         };
         let receiver = Arc::clone(&self.receiver);
         let stopped = Arc::clone(&self.stopped);
+        let draining = Arc::clone(&self.draining);
         let client = Arc::clone(client);
         let execute = self.execute;
         let worker = std::thread::Builder::new().name(self.name.into()).spawn(move || {
@@ -103,7 +107,9 @@ impl<R: Send + 'static> Pool<R> {
                     break;
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    client.interrupt_check()?;
+                    if !draining.load(Ordering::Acquire) {
+                        client.interrupt_check()?;
+                    }
                     let _metrics = roastedduck_common::profiling::activate(task.metrics.as_ref());
                     execute(task.request)
                 }))
@@ -159,15 +165,29 @@ impl<R: Send + 'static> Pool<R> {
     }
 }
 
-impl<R> Drop for Pool<R> {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::Release);
-        // Wake a worker blocked on recv before joining it. Unstarted requests
-        // are dropped with the receiver, never detached from the database.
+impl<R> Pool<R> {
+    /// Runs every scheduled request and stops the workers. Dropping the pool
+    /// instead discards the requests no worker has started.
+    pub fn drain(mut self) {
+        self.draining.store(true, Ordering::Release);
+        self.join();
+    }
+
+    /// Closes the queue, which wakes a worker blocked on `recv`, and joins the workers.
+    fn join(&mut self) {
         drop(self.sender.take());
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+impl<R> Drop for Pool<R> {
+    fn drop(&mut self) {
+        // Unstarted requests are dropped with the receiver, never detached
+        // from the database.
+        self.stopped.store(true, Ordering::Release);
+        self.join();
     }
 }
 

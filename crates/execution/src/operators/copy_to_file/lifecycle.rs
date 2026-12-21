@@ -82,6 +82,11 @@ impl Lifecycle {
             limit: workers.saturating_mul(2),
         })
     }
+
+    /// Runs the opens and finalizers already queued (`WaitForLifecycleTasks`).
+    pub(super) fn drain(self) {
+        self.pool.drain();
+    }
 }
 
 pub(super) type Finishing = VecDeque<(Option<usize>, Pending<Stats>)>;

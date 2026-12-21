@@ -1356,10 +1356,13 @@ impl Drop for CopyGlobal {
         if inner.finalized {
             return;
         }
-        // Stop issuing I/O, join in-flight workers and release completed
-        // writers before removing files. No callback can recreate a file
+        // Finish the queued I/O, so a failed copy has always opened (and
+        // truncated) its output, however early the query failed. Release the
+        // writers before removing files: no callback can recreate a file
         // after cleanup or write through a closed handle.
-        drop(inner.io.take());
+        if let Some(io) = inner.io.take() {
+            io.drain();
+        }
         inner.finishing.clear();
         inner.global_state = None;
         inner.prepare_state = None;
