@@ -7,10 +7,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
 use roastedduck_ast::keyword::sql_string_bytes;
 use roastedduck_ast::{
-    AlterInfo, Constraint, CreateInfo, CreateInfoKind, DropInfo, QualifiedName, QualifiedNameToStringMode,
-    SchemaKey, SelectStatement, SqlStatementKind,
+    AlterInfo, Constraint, CreateInfo, CreateInfoKind, DropInfo, FunctionArgument, ParsedExpression,
+    QualifiedName, QualifiedNameToStringMode, SchemaKey, SelectStatement, SqlStatementKind,
 };
-use roastedduck_catalog::backend::{BackendScan, CatalogBackend, TableBackend};
+use roastedduck_catalog::backend::{
+    BackendScan, CatalogBackend, RemoteServer, RemoteStatement, TableBackend,
+};
 use roastedduck_catalog::{
     Catalog, CatalogEntry, CatalogName, CatalogType, DEFAULT_SCHEMA, EntryKind, MacroEntry, SchemaEntry,
     TableEntry, Transaction, ViewEntry,
@@ -479,6 +481,10 @@ impl CatalogBackend for QuackCatalog {
         DEFAULT_SCHEMA.as_bytes()
     }
 
+    fn server(&self) -> Option<&dyn RemoteServer> {
+        Some(self)
+    }
+
     fn scan(
         &self,
         client: &Arc<FunctionClient>,
@@ -601,6 +607,36 @@ impl CatalogBackend for QuackCatalog {
 
     fn alter(&self, _: &Arc<FunctionClient>, _: &Transaction, _: &AlterInfo) -> Result<()> {
         Err(Error::not_implemented("Alter not implemented yet, Alter!"))
+    }
+}
+
+impl RemoteServer for QuackCatalog {
+    fn display_name(&self) -> ByteString {
+        self.uri().into()
+    }
+
+    /// `query` is a function of this catalog, which sends its argument itself.
+    fn runs_table_function(&self, name: &[u8]) -> bool {
+        !name.eq_ignore_ascii_case(b"query")
+    }
+
+    fn execute(&self, sql: ByteString, statement: RemoteStatement) -> Result<ParsedExpression> {
+        let flag = |name: &str, value| {
+            FunctionArgument::from_child(ParsedExpression::boolean_constant(value).with_alias(name))
+        };
+        let mut arguments = vec![
+            FunctionArgument::new(ParsedExpression::string_constant(self.native()?.name().as_ref())),
+            FunctionArgument::new(ParsedExpression::string_constant(sql)),
+            // A `BEGIN` of the user must not end up in a transaction that was begun for it.
+            flag("use_transaction", statement != RemoteStatement::Verbatim),
+        ];
+        if statement == RemoteStatement::Definition {
+            arguments.push(flag("refresh_catalog", true));
+        }
+        Ok(ParsedExpression::function_with_arguments(
+            QualifiedName::new("quack_query_by_name"),
+            arguments,
+        ))
     }
 }
 

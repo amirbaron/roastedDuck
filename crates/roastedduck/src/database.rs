@@ -1116,6 +1116,8 @@ impl DatabaseInstance {
             if extension == StaticExtension::Quack {
                 self.secrets.register_quack_type();
                 self.log_manager.register_type(crate::quack::log_type());
+                self.optimizer_rules
+                    .register(Arc::new(crate::quack::optimizer::Rule))?;
                 for option in crate::quack::settings::options()? {
                     self.add_extension_option(option);
                 }
@@ -4944,6 +4946,10 @@ impl Connection {
                         && !optimizer
                             .disabled
                             .contains(&roastedduck_optimizer::OptimizerType::Deliminator),
+                    remote_pushdown: optimizer.enabled
+                        && !optimizer
+                            .disabled
+                            .contains(&roastedduck_optimizer::OptimizerType::RemotePushdown),
                     ..self.settings.planner.clone()
                 }
             },

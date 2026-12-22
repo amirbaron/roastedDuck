@@ -1662,7 +1662,19 @@ impl PlanGenerator {
                 let info = *info;
                 let catalog = context.catalog(&info.catalog)?;
                 if let Some(backend) = catalog.backend() {
-                    let query = children.next();
+                    // Nothing is computed for a table that is there already: creating it
+                    // does nothing or fails.
+                    let exists = info.info.on_conflict != roastedduck_ast::OnCreateConflict::ReplaceOnConflict
+                        && backend
+                            .lookup(
+                                &context.client.function_client,
+                                &context.transaction,
+                                roastedduck_catalog::CatalogType::Table,
+                                &info.info.schema,
+                                &created_table(&info.info)?.table,
+                            )?
+                            .is_some();
+                    let query = children.next().filter(|_| !exists);
                     let plan = match &query {
                         Some(_) => backend.create_table_as_plan(&info.info)?,
                         None => None,
@@ -1698,15 +1710,12 @@ impl PlanGenerator {
                     // its foreign keys, as with `DROP TABLE`.
                     let replaced =
                         if info.info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict {
-                            let roastedduck_ast::CreateInfoKind::Table(table) = &info.info.kind else {
-                                return Err(Error::internal("expected a table"));
-                            };
                             crate::operators::replaced_table_references(
                                 &context.client,
                                 &catalog,
                                 &context.transaction,
                                 &info.schema,
-                                &table.table,
+                                &created_table(&info.info)?.table,
                             )?
                         } else {
                             Vec::new()
@@ -2880,6 +2889,14 @@ fn resolve_defaults(insert: &LogicalInsert, child: PhysicalRef) -> Result<Physic
         .collect::<Result<Vec<_>>>()?;
     let types = expressions.iter().map(|e| e.return_type.clone()).collect();
     Ok(Arc::new(PhysicalProjection::new(types, expressions, child)))
+}
+
+/// The table a `CREATE TABLE` creates.
+fn created_table(info: &roastedduck_ast::CreateInfo) -> Result<&roastedduck_ast::CreateTableInfo> {
+    match &info.kind {
+        roastedduck_ast::CreateInfoKind::Table(table) => Ok(table),
+        _ => Err(Error::internal("expected a table")),
+    }
 }
 
 /// The operator of another system for an INSERT of `rows`.

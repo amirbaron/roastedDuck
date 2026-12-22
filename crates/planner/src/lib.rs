@@ -49,6 +49,7 @@ pub mod parsed_equality;
 pub mod plan_serialization;
 pub mod planner;
 pub mod prepared;
+mod remote_pushdown;
 pub mod sql_export;
 pub mod subquery;
 

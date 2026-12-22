@@ -26,6 +26,7 @@ mod create_sql;
 mod deep_clone;
 mod dependency;
 mod display;
+mod dml;
 mod explain_format;
 mod expression;
 mod file_sql;

@@ -46,6 +46,10 @@ pub trait CatalogBackend: std::fmt::Debug + Send + Sync {
             "CREATE is not implemented for this catalog",
         ))
     }
+    /// The server behind the catalog, if it runs statements itself.
+    fn server(&self) -> Option<&dyn RemoteServer> {
+        None
+    }
     /// The provider's own operator for a CREATE TABLE AS, as [`TableBackend::insert_plan`].
     fn create_table_as_plan(
         &self,
@@ -73,6 +77,36 @@ pub trait CatalogBackend: std::fmt::Debug + Send + Sync {
             "ALTER is not implemented for this catalog",
         ))
     }
+}
+
+/// How a statement goes to a [`RemoteServer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum RemoteStatement {
+    /// A query or a change of rows, in the transaction of the client.
+    Query,
+    /// A change of the catalog, in the transaction of the client: the provider forgets what
+    /// it knows of the catalog.
+    Definition,
+    /// What the user of a connected session wrote, `BEGIN` and `COMMIT` included.
+    Verbatim,
+}
+
+/// A server that runs whole statements for its clients (DuckDB's `RemoteCapability` and
+/// `Catalog::RemoteExecute`).
+#[doc(hidden)]
+pub trait RemoteServer: Send + Sync {
+    /// The server as a prompt shows it (`GetConnectDisplay`).
+    fn display_name(&self) -> ByteString;
+    /// Whether a call of the table function `name` can be part of a statement for the server
+    /// (`SupportsPushdown`).
+    fn runs_table_function(&self, name: &[u8]) -> bool;
+    /// The call of a table function that runs `sql` at the server and returns its result.
+    fn execute(
+        &self,
+        sql: ByteString,
+        statement: RemoteStatement,
+    ) -> Result<roastedduck_ast::ParsedExpression>;
 }
 
 /// A real table entry can bind a provider scan while keeping its table identity

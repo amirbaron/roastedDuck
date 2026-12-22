@@ -339,6 +339,7 @@ impl Planner {
             binder.capture_external_replacements();
         }
         binder.set_parameters(parameters);
+        crate::remote_pushdown::rewrite(&binder, statement)?;
         let bound = {
             let mut scope = BindScope::root(&mut binder);
             bind_statement(&mut scope, statement)

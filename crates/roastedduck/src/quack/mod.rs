@@ -13,6 +13,7 @@ mod fetch_collector;
 mod functions;
 mod insert;
 mod log;
+pub(crate) mod optimizer;
 mod rebalancer;
 mod result_stream;
 mod scan;
