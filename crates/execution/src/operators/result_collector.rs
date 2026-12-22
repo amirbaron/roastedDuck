@@ -46,6 +46,31 @@ pub enum CollectedRows {
     Collection(ColumnDataCollection),
 }
 
+/// How a sink above a plan that must keep the plan's order takes its rows
+/// (`PhysicalPlanGenerator::PreserveInsertionOrder` and `UseBatchIndex`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkOrder {
+    /// The order does not matter: any number of threads, in order of arrival.
+    Unordered,
+    /// Any number of threads, which put the rows in the order of their batch indices.
+    ByBatchIndex,
+    /// One thread, which gets the rows in order.
+    SingleThreaded,
+}
+
+impl SinkOrder {
+    /// The order for a sink of `plan`'s rows, with `preserve_insertion_order` set or not.
+    pub fn of(plan: &dyn PhysicalOperator, threads: usize, preserve_order_setting: bool) -> Self {
+        if !preserve_insertion_order(plan, preserve_order_setting) {
+            Self::Unordered
+        } else if use_batch_index(plan, threads) {
+            Self::ByBatchIndex
+        } else {
+            Self::SingleThreaded
+        }
+    }
+}
+
 /// How a result collector keeps the rows' order (the subclasses DuckDB's
 /// `PhysicalResultCollector::GetResultCollector` chooses from).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,12 +130,10 @@ impl PhysicalResultCollector {
     /// plan's order does not matter, by batch index when every source supports it, and
     /// single-threaded otherwise.
     pub fn for_plan(plan: PhysicalRef, threads: usize, preserve_order_setting: bool) -> Self {
-        let kind = if !preserve_insertion_order(plan.as_ref(), preserve_order_setting) {
-            CollectorKind::Materialized { parallel: true }
-        } else if !use_batch_index(plan.as_ref(), threads) {
-            CollectorKind::Materialized { parallel: false }
-        } else {
-            CollectorKind::Batch
+        let kind = match SinkOrder::of(plan.as_ref(), threads, preserve_order_setting) {
+            SinkOrder::Unordered => CollectorKind::Materialized { parallel: true },
+            SinkOrder::ByBatchIndex => CollectorKind::Batch,
+            SinkOrder::SingleThreaded => CollectorKind::Materialized { parallel: false },
         };
         Self::with_kind(plan, kind)
     }
@@ -125,12 +148,10 @@ impl PhysicalResultCollector {
         preserve_order_setting: bool,
         buffer_size: usize,
     ) -> Self {
-        let kind = if !preserve_insertion_order(plan.as_ref(), preserve_order_setting) {
-            CollectorKind::Buffered { parallel: true }
-        } else if !use_batch_index(plan.as_ref(), threads) {
-            CollectorKind::Buffered { parallel: false }
-        } else {
-            CollectorKind::BufferedBatch
+        let kind = match SinkOrder::of(plan.as_ref(), threads, preserve_order_setting) {
+            SinkOrder::Unordered => CollectorKind::Buffered { parallel: true },
+            SinkOrder::ByBatchIndex => CollectorKind::BufferedBatch,
+            SinkOrder::SingleThreaded => CollectorKind::Buffered { parallel: false },
         };
         let mut collector = Self::with_kind(plan, kind);
         collector.buffer_size = buffer_size;

@@ -67,7 +67,7 @@ pub use table::{
     PartitionRowGroup, PartitionStatistics, ProjectionExpression, TableFunction, TableFunctionBind, TableFunctionBindInput,
     TableFunctionBindOutput, TableFunctionBindReplace, TableFunctionFilterSupport,
     TableFunctionPartitionInfo, TableFunctionPartitionStats, TableFunctionPushdownFilters,
-    TableFunctionReplacement, TableFunctionScan, TableFunctionSerialize, TableFunctionSet,
+    TableFunctionReplacement, TableFunctionScan, TableFunctionScanWait, TableFunctionSerialize, TableFunctionSet,
     TableFunctionStatistics, TableFunctionTypePushdown, TableFunctionVirtualColumns, TableInOutFunction,
     TablePartitionInfo, TableScanState, named_parameters_in_map_order,
 };

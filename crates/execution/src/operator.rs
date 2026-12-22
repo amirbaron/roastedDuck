@@ -54,6 +54,15 @@ pub enum SinkFinalize {
     NoOutputPossible,
 }
 
+/// Outcome of [`Sink::poll_finalize_task`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinalizeTaskResult {
+    Finished,
+    /// The task waits for something other than the query's own threads: it kept the
+    /// interrupt state of the task and runs again once that is called back.
+    Blocked,
+}
+
 /// The row order an operator produces (DuckDB's `OrderPreservationType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrderPreservationType {
@@ -558,6 +567,18 @@ pub trait Sink: PhysicalOperator {
             self.name()
         )))
     }
+
+    /// [`Sink::execute_finalize_task`] for sinks whose finalize tasks may have to wait, as
+    /// for a peer to take what the sink sends it. Such a sink implements this instead.
+    fn poll_finalize_task(
+        &self,
+        ctx: &ExecutionContext,
+        global: &Self::Global,
+        task: usize,
+    ) -> Result<FinalizeTaskResult> {
+        self.execute_finalize_task(ctx, global, task)?;
+        Ok(FinalizeTaskResult::Finished)
+    }
 }
 
 /// A sink's global state after finalisation, shared with the operator's source role.
@@ -812,12 +833,12 @@ pub trait ErasedSink {
         partition: &PartitionInfo,
     ) -> Result<()>;
     fn finalize_tasks(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<usize>;
-    fn execute_finalize_task(
+    fn poll_finalize_task(
         &self,
         ctx: &ExecutionContext,
         global: &(dyn Any + Send + Sync),
         task: usize,
-    ) -> Result<()>;
+    ) -> Result<FinalizeTaskResult>;
 }
 
 impl<T: Sink> ErasedSink for T {
@@ -894,12 +915,12 @@ impl<T: Sink> ErasedSink for T {
     fn finalize_tasks(&self, ctx: &ExecutionContext, global: &(dyn Any + Send + Sync)) -> Result<usize> {
         Sink::finalize_tasks(self, ctx, downcast(global, self.name())?)
     }
-    fn execute_finalize_task(
+    fn poll_finalize_task(
         &self,
         ctx: &ExecutionContext,
         global: &(dyn Any + Send + Sync),
         task: usize,
-    ) -> Result<()> {
-        Sink::execute_finalize_task(self, ctx, downcast(global, self.name())?, task)
+    ) -> Result<FinalizeTaskResult> {
+        Sink::poll_finalize_task(self, ctx, downcast(global, self.name())?, task)
     }
 }

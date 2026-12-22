@@ -445,6 +445,11 @@ pub struct TableFunction {
     pub get_partition_info: Option<TableFunctionPartitionInfo>,
     /// A scan by several threads at once; used instead of `scan` when set.
     pub parallel_scan: Option<ParallelTableScan>,
+    /// For a `parallel_scan` whose rows come from a peer: how a thread waits for them.
+    pub scan_wait: Option<TableFunctionScanWait>,
+    /// Whether the rows of a scan with this bind data come in no particular order (DuckDB's
+    /// `order_preservation_type` as a bind sets it); otherwise they keep their order.
+    pub is_unordered: Option<fn(Option<&dyn FunctionData>) -> bool>,
     /// Filter pushdown into the scanned files (`pushdown_complex_filter`).
     pub file_filter_pushdown: Option<FileFilterPushdown>,
     /// The (virtual) columns that identify a row, for late materialization
@@ -466,6 +471,12 @@ pub struct TableFunction {
     /// Restores the specific file list and options retained by a serialized scan.
     pub deserialize: Option<TableFunctionDeserialize>,
 }
+
+/// See [`TableFunction::scan_wait`] (a scan's `AsyncResultType::BLOCKED`). Called after the
+/// thread's scan had no rows to give: returns `true` if it left the callback to be called
+/// once the thread has something to do, `false` if there already is.
+pub type TableFunctionScanWait =
+    Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal, Box<dyn FnOnce() + Send>) -> bool + Send + Sync>;
 
 pub type TableFunctionDeserialize =
     fn(&mut dyn roastedduck_serde::Deserializer, &dyn std::any::Any) -> Result<TableFunctionBindOutput>;
@@ -510,6 +521,8 @@ impl TableFunction {
             get_partition_stats: None,
             get_partition_info: None,
             parallel_scan: None,
+            scan_wait: None,
+            is_unordered: None,
             file_filter_pushdown: None,
             get_row_id_columns: None,
             projected_output: false,
