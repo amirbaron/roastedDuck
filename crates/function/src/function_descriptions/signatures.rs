@@ -1,6 +1,6 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
 //! pragma overload, recorded from the catalog of DuckDB 2.0.1 with ICU, JSON and Parquet loaded
-//! (`FunctionSignature`), `getenv` of its shell and the table functions of its quack extension.
+//! (`FunctionSignature`), `getenv` of its shell and the table functions of its quack and aws extensions.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can
@@ -4232,6 +4232,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("listagg", "aggregate", "ANY", "str/"),
     ("listagg", "aggregate", "ANY\u{1}VARCHAR", "str/,arg"),
     ("ln", "scalar", "DOUBLE", "x"),
+    ("load_aws_credentials", "table", "VARCHAR", "profile"),
     ("log", "scalar", "DOUBLE", "x"),
     ("log", "scalar", "DOUBLE\u{1}DOUBLE", "b,x"),
     ("log10", "scalar", "DOUBLE", "x"),

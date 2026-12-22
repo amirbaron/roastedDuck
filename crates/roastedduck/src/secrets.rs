@@ -31,12 +31,14 @@ mod catalog;
 mod huggingface;
 mod parameters;
 mod s3;
+pub(crate) use s3::{cast_options, default_scope};
 pub(crate) use parameters::Parameters;
 pub(crate) mod postgres;
 pub(crate) use azure::AzureSecretLookup;
 pub(crate) use huggingface::HuggingFaceSecretLookup;
 pub(crate) use s3::S3SecretLookup;
 use catalog::SecretCatalog;
+use crate::aws::DefaultSecrets;
 use roastedduck_storage::transaction::Transaction;
 
 const CONNECTION_STORAGE: &str = "connection";
@@ -123,6 +125,8 @@ impl KeyValueSecret {
             .map(|(key, value)| {
                 let shown = if redact
                     && (self.redact_keys.contains(key)
+                        // It repeats the options of the secret.
+                        || key == "refresh_info"
                         || self.secret_type == "http" && key == "extra_http_headers")
                 {
                     ByteString::from("redacted")
@@ -693,7 +697,8 @@ struct ManagerState {
     temporary: Arc<SecretCatalog>,
     local_file: Option<LocalFileStorage>,
     httpfs_registered: bool,
-    aws_registered: bool,
+    /// The default secrets of the `aws` extension, once it is loaded.
+    aws_defaults: Option<Arc<DefaultSecrets>>,
     azure_registered: bool,
     postgres_registered: bool,
     quack_registered: bool,
@@ -728,7 +733,7 @@ impl Default for SecretManager {
                 temporary: Arc::default(),
                 local_file: None,
                 httpfs_registered: false,
-                aws_registered: false,
+                aws_defaults: None,
                 azure_registered: false,
                 postgres_registered: false,
                 quack_registered: false,
@@ -840,7 +845,7 @@ impl SecretManager {
     }
 
     pub fn register_aws_provider(&self) {
-        self.lock().aws_registered = true;
+        self.lock().aws_defaults.get_or_insert_default();
     }
 
     pub fn register_azure_type(&self) {
@@ -936,6 +941,11 @@ impl SecretManager {
                 Some(local) => local.catalog_get(&key, Some(transaction)),
                 None => Ok(None),
             },
+            DefaultSecrets::STORAGE => Ok(state
+                .aws_defaults
+                .as_ref()
+                .and_then(|defaults| defaults.get(&key))
+                .map(|entry| entry.secret)),
             _ => Ok(None),
         }
     }
@@ -979,6 +989,11 @@ impl SecretManager {
                 storage: LOCAL_FILE_STORAGE.into(),
             });
         }
+        if storage.is_none_or(|s| s.eq_ignore_ascii_case(DefaultSecrets::STORAGE))
+            && let Some(defaults) = &state.aws_defaults
+        {
+            result.extend(defaults.get(&key));
+        }
         let remotes = state
             .remote
             .values()
@@ -989,6 +1004,7 @@ impl SecretManager {
             s.eq_ignore_ascii_case(TEMPORARY_STORAGE)
                 || s.eq_ignore_ascii_case(CONNECTION_STORAGE)
                 || s.eq_ignore_ascii_case(LOCAL_FILE_STORAGE) && state.local_file.is_some()
+                || s.eq_ignore_ascii_case(DefaultSecrets::STORAGE) && state.aws_defaults.is_some()
                 || state.remote.contains_key(&s.to_ascii_lowercase())
         });
         drop(state);
@@ -1092,7 +1108,7 @@ impl SecretManager {
         }
         if state.postgres_registered
             && input.secret_type == "rds"
-            && (!state.aws_registered || !input.provider.is_empty() && input.provider != "credential_chain")
+            && (state.aws_defaults.is_none() || !input.provider.is_empty() && input.provider != "credential_chain")
         {
             return Err(provider_not_found(
                 "rds",
@@ -1104,14 +1120,13 @@ impl SecretManager {
                 input.provider.is_empty(),
             ));
         }
-        if state.aws_registered
-            && (input.provider == "credential_chain"
+        if state.aws_defaults.is_some()
+            && (matches!(input.provider.as_str(), "credential_chain" | "none")
                 || input.secret_type == "rds" && input.provider.is_empty())
             && matches!(input.secret_type.as_str(), "s3" | "aws" | "r2" | "gcs" | "rds")
         {
-            if input.secret_type == "rds" && !state.postgres_registered
-                || input.secret_type != "rds" && !state.httpfs_registered
-            {
+            // The type only has to be known for its default provider.
+            if was_default && !state.postgres_registered {
                 return Err(type_not_found(&input.secret_type));
             }
             // Credential providers perform file/process/network I/O. Unrelated
@@ -1220,6 +1235,16 @@ impl SecretManager {
             }
             drop(state);
             return remote.store(&secret, input.on_conflict, transaction);
+        }
+        if let Some(defaults) = &state.aws_defaults
+            && storage.eq_ignore_ascii_case(DefaultSecrets::STORAGE)
+        {
+            if input.persist_type == SecretPersistType::Persistent {
+                return Err(Error::invalid_input(
+                    "Cannot create persistent secrets in a temporary secret storage!",
+                ));
+            }
+            return defaults.store(secret, input.on_conflict);
         }
         Self::register(&mut state, secret, input, transaction)
     }
@@ -1380,6 +1405,12 @@ impl SecretManager {
         {
             matches.push(CONNECTION_STORAGE.to_owned());
         }
+        if persist_type != SecretPersistType::Persistent
+            && let Some(defaults) = &state.aws_defaults
+            && defaults.get(&key).is_some()
+        {
+            matches.push(DefaultSecrets::STORAGE.to_owned());
+        }
         drop(state);
         if persist_type != SecretPersistType::Temporary {
             for remote in &remotes {
@@ -1442,6 +1473,10 @@ impl SecretManager {
         let in_connection = connection
             .as_ref()
             .is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some());
+        let aws_defaults = state.aws_defaults.clone();
+        let in_aws_defaults = aws_defaults
+            .as_ref()
+            .is_some_and(|defaults| defaults.get(&key).is_some());
         let mut matches = Vec::new();
         if storage.is_empty() {
             if in_memory && persist_type != SecretPersistType::Persistent {
@@ -1452,6 +1487,9 @@ impl SecretManager {
             }
             if in_connection && persist_type != SecretPersistType::Persistent {
                 matches.push(CONNECTION_STORAGE);
+            }
+            if in_aws_defaults && persist_type != SecretPersistType::Persistent {
+                matches.push(DefaultSecrets::STORAGE);
             }
         } else {
             match storage.to_ascii_lowercase().as_slice() {
@@ -1483,6 +1521,15 @@ impl SecretManager {
                         )));
                     }
                 }
+                b"aws_default" if aws_defaults.is_some() => {
+                    if in_aws_defaults {
+                        matches.push(DefaultSecrets::STORAGE);
+                    } else if if_not_found == OnEntryNotFound::ThrowException {
+                        return Err(Error::invalid_input(byte_format!(
+                            "Failed to remove non-existent secret with name \"{name}\""
+                        )));
+                    }
+                }
                 _ => {
                     return Err(Error::invalid_input(byte_format!(
                         "Unknown storage type found for drop secret: \"{storage}\""
@@ -1507,6 +1554,12 @@ impl SecretManager {
             Some(&CONNECTION_STORAGE) => connection
                 .ok_or_else(|| Error::internal("Missing connection secret catalog"))?
                 .change(key, None, transaction, "alter"),
+            Some(&DefaultSecrets::STORAGE) => {
+                if let Some(defaults) = aws_defaults {
+                    defaults.drop_all();
+                }
+                Ok(())
+            }
             Some(&TEMPORARY_STORAGE) => state.temporary.change(key, None, transaction, "alter"),
             Some(_) => match state.local_file.as_mut() {
                 Some(local) => {
@@ -1521,7 +1574,14 @@ impl SecretManager {
     /// `SecretManager::AllSecrets`: local catalogs followed by registered storages.
     pub fn all_secrets_in(&self, transaction: Option<&Transaction>) -> Result<Vec<SecretEntry>> {
         let mut result = self.local_secrets_in(transaction)?;
-        let remotes = self.lock().remote.values().cloned().collect::<Vec<_>>();
+        let (defaults, remotes) = {
+            let state = self.lock();
+            let remotes = state.remote.values().cloned().collect::<Vec<_>>();
+            (state.aws_defaults.clone(), remotes)
+        };
+        if let Some(defaults) = defaults {
+            result.extend(defaults.all());
+        }
         for remote in remotes {
             result.extend(remote.all(transaction)?);
         }
@@ -1611,6 +1671,14 @@ impl SecretManager {
             };
             if better {
                 best = Some((score, entry));
+            }
+        }
+        if best.is_none() {
+            // DuckDB asks the credential chain here even when another secret wins.
+            let defaults = self.lock().aws_defaults.clone();
+            if let Some(defaults) = defaults {
+                let entry = defaults.lookup(&secret_type.to_ascii_lowercase())?;
+                return Ok(entry.filter(|entry| entry.secret.match_score(path).is_some()));
             }
         }
         Ok(best.map(|(_, entry)| entry))

@@ -537,7 +537,7 @@ impl StaticExtension {
                 }
             }
             Self::Aws => {
-                system.register_table_functions(crate::aws::legacy_function())?;
+                system.register_table_functions(crate::aws::removed_function())?;
             }
             // legacy_parser: the parser override and its option are registered by the database
             Self::Httpfs | Self::Azure | Self::LegacyParser => {}
@@ -1085,6 +1085,9 @@ impl DatabaseInstance {
             }
             if extension == StaticExtension::Aws {
                 self.secrets.register_aws_provider();
+                for option in crate::aws::options() {
+                    self.add_extension_option(option)?;
+                }
             }
             if extension == StaticExtension::Httpfs {
                 self.register_http_file_system()?;
@@ -3083,16 +3086,6 @@ impl Database {
         }
         self.instance.add_extension_option(option)?;
         Ok(true)
-    }
-
-    pub(crate) fn set_extension_global_value(&self, name: &str, value: &Value) -> Result<()> {
-        let option = self
-            .instance
-            .extension_option(name)
-            .ok_or_else(|| Error::internal(format!("Missing extension option {name}")))?;
-        let value = value.default_cast_as(&option.input_type)?;
-        self.instance.set_extension_global(&option, Some(value));
-        Ok(())
     }
 
     /// Resolve the effective database-wide flag even while the initial

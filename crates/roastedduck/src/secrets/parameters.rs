@@ -102,6 +102,12 @@ impl Parameters {
                         "profile",
                         "validation",
                     ]);
+                    if kind != "rds" {
+                        params.strings(&["kms_key_id"]);
+                    }
+                    if kind == "s3" {
+                        params.strings(&["sse_c_key"]);
+                    }
                     if kind == "rds" {
                         params.strings(&["rds_user", "rds_host", "rds_port", "rds_template_secret_name"]);
                     }
@@ -157,7 +163,7 @@ impl SecretManager {
                 add(kind, "config");
             }
         }
-        if state.aws_registered {
+        if state.aws_defaults.is_some() {
             for kind in ["s3", "aws", "r2", "gcs", "rds"] {
                 add(kind, "credential_chain");
             }

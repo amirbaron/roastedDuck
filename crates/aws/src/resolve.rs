@@ -9,41 +9,39 @@ use std::time::Duration;
 use aws_config::provider_config::ProviderConfig;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_runtime::env_config::file::EnvConfigFiles;
-use aws_runtime::env_config::section::EnvConfigSections;
+use aws_runtime::env_config::section::{EnvConfigSections, Profile};
 use aws_types::os_shim_internal::{Env, Fs};
 use aws_types::region::Region;
 
 use crate::{Credentials, Provider};
 
-/// SQL's explicit credential selection. Region includes the engine setting
-/// override; environment/profile fallbacks are resolved below.
+/// Which credentials to look for.
 #[derive(Clone, Debug)]
 pub struct Request {
-    pub profile: Option<String>,
+    /// The name of a profile. Empty for the one that the environment names.
+    pub profile: String,
+    /// Without a chain, look only at the profile instead of the SDK's default chain.
+    pub profile_only: bool,
     pub chain: String,
     pub assume_role: String,
     pub external_id: String,
     pub web_identity_token_file: String,
     pub session_name: String,
-    pub region: String,
     pub require_credentials: bool,
-    /// The legacy table function uses the SDK lookup without secret validation/fallback.
-    pub legacy: bool,
     pub interrupted: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Request {
     fn default() -> Self {
         Self {
-            profile: None,
+            profile: String::new(),
+            profile_only: false,
             chain: String::new(),
             assume_role: String::new(),
             external_id: String::new(),
             web_identity_token_file: String::new(),
             session_name: String::new(),
-            region: String::new(),
             require_credentials: true,
-            legacy: false,
             interrupted: None,
         }
     }
@@ -52,7 +50,8 @@ impl Default for Request {
 #[derive(Debug)]
 pub struct Resolution {
     pub credentials: Option<Credentials>,
-    pub region: String,
+    /// The chain that found them, which is not the one that was asked for when a profile without
+    /// access keys takes on a role.
     pub effective_chain: String,
 }
 
@@ -80,10 +79,17 @@ impl std::error::Error for ResolveError {}
 struct Context {
     providers: ProviderConfig,
     sdk: aws_types::SdkConfig,
-    profiles: EnvConfigSections,
-    config_profiles: EnvConfigSections,
+    /// The profiles of the configuration file and the credentials file together.
+    merged: EnvConfigSections,
+    /// The profiles of the configuration file, the only ones the SDK takes roles, single sign-on,
+    /// commands and regions from.
+    configuration: EnvConfigSections,
+    /// The profiles of the credentials file, the only ones that the `config` provider takes
+    /// access keys from.
+    credentials: EnvConfigSections,
     profile: String,
-    default_profile: String,
+    /// The profile that the SDK's own settings come from.
+    sdk_profile: String,
 }
 
 type Material = Option<aws_credential_types::Credentials>;
@@ -93,18 +99,39 @@ type Material = Option<aws_credential_types::Credentials>;
 pub fn resolve(request: &Request) -> Result<Resolution, ResolveError> {
     resolve_mode(request, true)
 }
-/// Resolve the region and validate provider construction without fetching credentials.
-/// RDS template creation defers credential I/O until a token is generated.
-pub fn resolve_configuration(request: &Request) -> Result<Resolution, ResolveError> {
-    resolve_mode(request, false)
+/// Checks the chain like [`resolve`], without looking for credentials.
+pub fn check(request: &Request) -> Result<(), ResolveError> {
+    resolve_mode(request, false).map(drop)
 }
-fn resolve_mode(request: &Request, fetch_credentials: bool) -> Result<Resolution, ResolveError> {
-    // Synchronous SQL may be called from a Tokio-based application. Drive our
-    // credential futures on a separate thread rather than nesting runtimes.
-    if tokio::runtime::Handle::try_current().is_ok() {
-        return std::thread::scope(|scope| scope.spawn(|| resolve_mode(request, fetch_credentials)).join())
-            .map_err(|_| ResolveError::Runtime("AWS credential worker panicked".into()))?;
+
+/// The region of a profile in the configuration file, unless the environment has one. An empty
+/// `AWS_REGION` hides `AWS_DEFAULT_REGION`.
+pub fn default_region(profile: &str) -> String {
+    let region = std::env::var("AWS_REGION").or_else(|_| std::env::var("AWS_DEFAULT_REGION"));
+    if let Ok(region) = region
+        && !region.is_empty()
+    {
+        return region;
     }
+    let profile = if profile.is_empty() { "default" } else { profile };
+    block_on(async || {
+        read_profiles(&configuration_file(), Some(profile))
+            .await
+            .get_profile(profile)
+            .and_then(|profile| profile.get("region"))
+            .unwrap_or_default()
+            .to_owned()
+    })
+    .unwrap_or_default()
+}
+
+fn configuration_file() -> EnvConfigFiles {
+    EnvConfigFiles::builder()
+        .include_default_config_file(true)
+        .build()
+}
+
+fn resolve_mode(request: &Request, fetch_credentials: bool) -> Result<Resolution, ResolveError> {
     if !request.assume_role.is_empty() && request.chain.is_empty() {
         return Err(ResolveError::Configuration(
             "Must pass CHAIN value when passing ASSUME_ROLE_ARN".into(),
@@ -115,16 +142,10 @@ fn resolve_mode(request: &Request, fetch_credentials: bool) -> Result<Resolution
     } else {
         request.chain.split(';').collect::<Vec<_>>()
     };
-    // No worker threads; the blocking pool (DNS lookups, profile files) is bounded too.
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(4)
-        .enable_all()
-        .build()
-        .map_err(|_| ResolveError::Runtime("Unable to start AWS credential runtime".into()))?;
-    runtime.block_on(async {
+    block_on(async || {
         if let Some(interrupted) = &request.interrupted {
             tokio::select! {
-                result = resolve_async(request, &chain, fetch_credentials) => result,
+                result = Box::pin(resolve_async(request, &chain, fetch_credentials)) => result,
                 () = async {
                     while !interrupted.load(Ordering::Acquire) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -132,12 +153,37 @@ fn resolve_mode(request: &Request, fetch_credentials: bool) -> Result<Resolution
                 } => Err(ResolveError::Interrupted),
             }
         } else {
-            resolve_async(request, &chain, fetch_credentials).await
+            Box::pin(resolve_async(request, &chain, fetch_credentials)).await
         }
     })
+    .map_err(|_| ResolveError::Runtime("Unable to start AWS credential runtime".into()))?
 }
 
-async fn read_profiles(files: &EnvConfigFiles, profile: Option<&str>) -> EnvConfigSections {
+/// Runs a future to its end on an event loop of its own.
+pub(crate) fn block_on<T: Send>(work: impl AsyncFnOnce() -> T + Send) -> std::io::Result<T> {
+    // Synchronous SQL may be called from a Tokio-based application, where a second event loop
+    // on the same thread is not allowed.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return std::thread::scope(|scope| scope.spawn(|| block_on(work)).join())
+            .unwrap_or_else(|_| Err(std::io::Error::other("The AWS worker panicked")));
+    }
+    // No worker threads; the blocking pool (DNS lookups, profile files) is bounded too.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()?;
+    Ok(runtime.block_on(work()))
+}
+
+/// The profile that the SDK's own settings come from.
+pub fn sdk_profile() -> String {
+    ["AWS_DEFAULT_PROFILE", "AWS_PROFILE"]
+        .into_iter()
+        .find_map(environment)
+        .unwrap_or_else(|| "default".into())
+}
+
+pub(crate) async fn read_profiles(files: &EnvConfigFiles, profile: Option<&str>) -> EnvConfigSections {
     aws_config::profile::load(
         &Fs::real(),
         &Env::real(),
@@ -155,67 +201,21 @@ async fn resolve_async(
     chain: &[&str],
     fetch_credentials: bool,
 ) -> Result<Resolution, ResolveError> {
-    let default_profile = ["AWS_DEFAULT_PROFILE", "AWS_PROFILE"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
-        .unwrap_or_else(|| "default".into());
-    let selected_profile = request
-        .profile
-        .as_deref()
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&default_profile);
-    let profiles = read_profiles(&EnvConfigFiles::default(), Some(selected_profile)).await;
-    let config_profiles = read_profiles(
+    let sdk_profile = sdk_profile();
+    let profile = if request.profile.is_empty() {
+        sdk_profile.clone()
+    } else {
+        request.profile.clone()
+    };
+    let merged = read_profiles(&EnvConfigFiles::default(), Some(&profile)).await;
+    let configuration = read_profiles(&configuration_file(), Some(&profile)).await;
+    let credentials = read_profiles(
         &EnvConfigFiles::builder()
-            .include_default_config_file(true)
+            .include_default_credentials_file(true)
             .build(),
-        Some(selected_profile),
+        Some(&profile),
     )
     .await;
-    let profile = profiles.selected_profile().to_owned();
-    let region = if request.legacy {
-        // ClientConfiguration(profile): SDK environment priority differs from
-        // CREATE SECRET, and a named profile's region overrides that SDK result.
-        let mut region = std::env::var("AWS_DEFAULT_REGION")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .or_else(|| std::env::var("AWS_REGION").ok().filter(|v| !v.is_empty()))
-            .or_else(|| {
-                config_profiles
-                    .get_profile(&default_profile)
-                    .and_then(|p| nonempty(p.get("region")))
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "us-east-1".into());
-        if let Some(name) = request.profile.as_deref()
-            && let Some(value) = config_profiles
-                .get_profile(name)
-                .and_then(|p| nonempty(p.get("region")))
-        {
-            value.clone_into(&mut region);
-        }
-        region
-    } else {
-        let mut region = request.region.clone();
-        if region.is_empty() {
-            region = std::env::var("AWS_REGION")
-                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-                .unwrap_or_default();
-        }
-        if region.is_empty() {
-            let name = request
-                .profile
-                .as_deref()
-                .filter(|name| !name.is_empty())
-                .unwrap_or("default");
-            region = config_profiles
-                .get_profile(name)
-                .and_then(|p| p.get("region"))
-                .unwrap_or_default()
-                .into();
-        }
-        region
-    };
     let http = aws_smithy_http_client::Builder::new()
         .tls_provider(aws_smithy_http_client::tls::Provider::Rustls(
             aws_smithy_http_client::tls::rustls_provider::CryptoMode::Ring,
@@ -223,15 +223,11 @@ async fn resolve_async(
         .build_https();
     // Service clients use ClientConfiguration's default region, independently
     // of the region stored in the generated S3 secret.
-    let client_region = std::env::var("AWS_DEFAULT_REGION")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| std::env::var("AWS_REGION").ok().filter(|v| !v.is_empty()))
+    let client_region = environment("AWS_DEFAULT_REGION")
+        .or_else(|| environment("AWS_REGION"))
         .or_else(|| {
-            config_profiles
-                .get_profile(&default_profile)
-                .and_then(|p| nonempty(p.get("region")))
-                .map(str::to_owned)
+            let profile = configuration.get_profile(&sdk_profile)?;
+            nonempty(profile.get("region")).map(str::to_owned)
         })
         .unwrap_or_else(|| "us-east-1".into());
     let sdk_region = Region::new(client_region);
@@ -247,10 +243,11 @@ async fn resolve_async(
     let context = Context {
         providers,
         sdk,
-        profiles,
-        config_profiles,
+        merged,
+        configuration,
+        credentials,
         profile,
-        default_profile,
+        sdk_profile,
     };
     // Construct/validate each component in order before fetching credentials.
     // For example, a missing config profile before an unknown provider reports
@@ -260,6 +257,10 @@ async fn resolve_async(
         let provider = Provider::parse(name).map_err(ResolveError::InvalidInput)?;
         if provider == Provider::Config {
             context.config_role(request)?;
+        } else if provider == Provider::Container && !crate::metadata::container_is_configured().await {
+            return Err(ResolveError::Configuration(
+                "Chain value 'container' requires container credentials to be available: AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or AWS_CONTAINER_CREDENTIALS_FULL_URI must be set in the environment (ECS and EKS Pod Identity set these automatically)".into(),
+            ));
         } else if provider == Provider::Sts && request.assume_role.is_empty() {
             return Err(ResolveError::Configuration(
                 "Chain value 'STS' is only supported with an ASSUME_ROLE_ARN value. If the selected profile uses STS, add \"CHAIN 'config'\"".into(),
@@ -267,55 +268,45 @@ async fn resolve_async(
         }
         providers.push(provider);
     }
-    if !fetch_credentials {
-        return Ok(Resolution {
-            credentials: None,
-            region,
-            effective_chain: request.chain.clone(),
-        });
-    }
     let mut effective_chain = request.chain.clone();
-    let credentials = if chain.is_empty() {
-        let result = if request
-            .profile
-            .as_ref()
-            .is_some_and(|p| !request.legacy || !p.is_empty())
-        {
-            context.static_profile(&context.profile)
+    let mut credentials = None;
+    if !fetch_credentials {
+        // Only the providers were asked for.
+    } else if chain.is_empty() {
+        credentials = if request.profile_only {
+            context.shared_credentials()
         } else {
-            context.default_chain().await
+            context.default_chain(&crt_profile()).await
         };
-        // The pinned extension retries the config chain whenever the default
-        // or explicitly named static profile returned no credentials. This also
-        // changes the chain name in validation errors, even without a role.
-        if result.is_none() && !request.legacy {
+        // The extension tries the config chain when the default chain or the profile has no
+        // credentials. This also changes the chain in validation errors.
+        if credentials.is_none() {
             effective_chain = "config".into();
-            context.config(request).await?
-        } else {
-            result
+            credentials = context.config(request).await?;
         }
     } else {
-        let mut result = None;
         for provider in &providers {
-            result = match provider {
+            credentials = match provider {
                 Provider::Config => context.config(request).await?,
-                Provider::Sso => context.sso(request.profile.as_deref().unwrap_or_default()).await,
                 Provider::Sts => {
                     context
                         .assume_role(&request.assume_role, &request.external_id)
                         .await
                 }
-                _ => context.leaf(*provider, request, &context.profile).await,
+                Provider::Environment => environment_credentials().await,
+                Provider::Process => context.process(&context.configuration, &context.profile).await,
+                Provider::Instance => crate::metadata::instance().await,
+                Provider::Container => context.container().await,
+                Provider::WebIdentity => context.web_identity(request).await,
+                Provider::Sso => context.sso(&context.profile).await,
             };
-            if result.is_some() {
+            if credentials.is_some() {
                 break;
             }
         }
-        result
-    };
+    }
     Ok(Resolution {
         credentials: credentials.map(Into::into),
-        region,
         effective_chain,
     })
 }
@@ -324,68 +315,130 @@ fn nonempty(value: Option<&str>) -> Option<&str> {
     value.filter(|value| !value.is_empty())
 }
 
+fn environment(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// The profile of the providers that the SDK takes from the AWS Common Runtime. These do not know
+/// `AWS_DEFAULT_PROFILE`, the one the rest of the SDK prefers.
+fn crt_profile() -> String {
+    environment("AWS_PROFILE").unwrap_or_else(|| "default".into())
+}
+
+async fn environment_credentials() -> Material {
+    aws_config::environment::credentials::EnvironmentVariableCredentialsProvider::new()
+        .provide_credentials()
+        .await
+        .ok()
+}
+
+/// The access key that a profile spells out.
+fn access_key(profile: &Profile) -> Material {
+    Some(aws_credential_types::Credentials::new(
+        nonempty(profile.get("aws_access_key_id"))?,
+        nonempty(profile.get("aws_secret_access_key"))?,
+        nonempty(profile.get("aws_session_token")).map(str::to_owned),
+        None,
+        "roastedDuck-profile",
+    ))
+}
+
 impl Context {
-    fn static_profile(&self, name: &str) -> Material {
-        let profile = self.profiles.get_profile(name)?;
-        Some(aws_credential_types::Credentials::new(
-            nonempty(profile.get("aws_access_key_id"))?,
-            nonempty(profile.get("aws_secret_access_key"))?,
-            nonempty(profile.get("aws_session_token")).map(str::to_owned),
-            None,
-            "roastedDuck-profile",
-        ))
+    fn shared_credentials(&self) -> Material {
+        access_key(self.credentials.get_profile(&self.profile)?)
     }
 
-    async fn default_chain(&self) -> Material {
-        let request = Request::default();
-        for provider in [
-            Provider::Environment,
-            Provider::Config,
-            Provider::Process,
-            Provider::WebIdentity,
-            Provider::Sso,
-        ] {
-            let result = if provider == Provider::Config {
-                self.static_profile(&self.default_profile)
-            } else {
-                self.leaf(provider, &request, &self.default_profile).await
-            };
-            if result.is_some() {
-                return result;
-            }
+    /// `DefaultAWSCredentialsProviderChain`, whose second provider looks at `profile`.
+    async fn default_chain(&self, profile: &str) -> Material {
+        let mut credentials = environment_credentials().await;
+        if credentials.is_none() {
+            credentials = self.profile_chain(profile).await;
         }
-        if std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_ok_and(|value| !value.is_empty())
-            || std::env::var("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_ok_and(|value| !value.is_empty())
+        if credentials.is_none() {
+            credentials = self.web_identity(&Request::default()).await;
+        }
+        if credentials.is_none() {
+            credentials = self.sso(&self.sdk_profile).await;
+        }
+        if credentials.is_some() {
+            return credentials;
+        }
+        if environment("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
+            || environment("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some()
         {
-            crate::metadata::ecs(&self.providers, &self.sdk).await
-        } else if !std::env::var("AWS_EC2_METADATA_DISABLED")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+            self.container().await
+        } else if environment("AWS_EC2_METADATA_DISABLED")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"))
         {
-            self.leaf(Provider::Instance, &request, &self.default_profile)
-                .await
-        } else {
             None
+        } else {
+            crate::metadata::instance().await
         }
     }
 
-    async fn leaf(&self, provider: Provider, request: &Request, profile: &str) -> Material {
-        match provider {
-            Provider::Environment => {
-                aws_config::environment::credentials::EnvironmentVariableCredentialsProvider::new()
-                    .provide_credentials()
-                    .await
-                    .ok()
+    /// The credentials of a profile, which may take on roles with those of another profile
+    /// (`aws_credentials_provider_new_profile` of the AWS Common Runtime).
+    async fn profile_chain(&self, name: &str) -> Material {
+        let mut roles = Vec::new();
+        let mut visited: Vec<&str> = Vec::new();
+        let mut name = name;
+        let mut credentials = loop {
+            let profile = self.merged.get_profile(name)?;
+            let has_key =
+                profile.get("aws_access_key_id").is_some() || profile.get("aws_secret_access_key").is_some();
+            // A profile may be its own source when it has an access key.
+            if visited.contains(&name) && (visited.len() > 1 || !has_key) {
+                return None;
             }
-            Provider::Process => {
-                let command = nonempty(self.profiles.get_profile(profile)?.get("credential_process"))?;
-                crate::process::credentials(command).await
+            visited.push(name);
+            if let Some(role) = profile.get("role_arn")
+                && (visited.len() == 1 || !has_key)
+            {
+                roles.push((role, profile));
+                if let Some(source) = profile.get("source_profile") {
+                    name = source;
+                    continue;
+                }
+                let source = profile.get("credential_source")?;
+                break if source.eq_ignore_ascii_case("Environment") {
+                    environment_credentials().await
+                } else if source.eq_ignore_ascii_case("Ec2InstanceMetadata") {
+                    crate::metadata::instance().await
+                } else if source.eq_ignore_ascii_case("EcsContainer") {
+                    self.container().await
+                } else {
+                    None
+                };
             }
-            Provider::Instance => crate::metadata::instance().await,
-            Provider::WebIdentity => self.web_identity(request).await,
-            Provider::Sso => self.sso(profile).await,
-            // Role-aware config and STS are handled by the outer dispatcher.
-            Provider::Config | Provider::Sts => None,
+            break if has_key {
+                access_key(profile)
+            } else {
+                self.process(&self.merged, name).await
+            };
+        }?;
+        for (role, profile) in roles.into_iter().rev() {
+            let session = profile.get("role_session_name").map_or_else(
+                || format!("aws-common-runtime-profile-config-{}", std::process::id()),
+                |name| name.chars().take(64).collect(),
+            );
+            let region = environment("AWS_REGION")
+                .or_else(|| environment("AWS_DEFAULT_REGION"))
+                .or_else(|| nonempty(profile.get("region")).map(str::to_owned));
+            let external = profile.get("external_id").unwrap_or_default();
+            credentials = self
+                .role_credentials(credentials, role, external, session, region)
+                .await?;
         }
+        Some(credentials)
+    }
+
+    async fn process(&self, profiles: &EnvConfigSections, profile: &str) -> Material {
+        let command = nonempty(profiles.get_profile(profile)?.get("credential_process"))?;
+        crate::process::credentials(command).await
+    }
+
+    async fn container(&self) -> Material {
+        crate::metadata::ecs(&self.providers, &self.sdk).await
     }
 
     async fn web_identity(&self, request: &Request) -> Material {
@@ -393,28 +446,22 @@ impl Context {
         // The C++ default constructor supplies values from its selected profile;
         // the explicit provider leaves resolution to CRT, which uses AWS_PROFILE.
         // SQL PROFILE is not passed to this provider by the pinned extension.
-        let crt_name = std::env::var("AWS_PROFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "default".into());
-        let crt = self.config_profiles.get_profile(&crt_name);
+        let crt = self.configuration.get_profile(&crt_profile());
         let primary = if explicit {
             crt
         } else {
-            self.config_profiles.get_profile(&self.default_profile)
+            self.configuration.get_profile(&self.sdk_profile)
         };
-        let field = |profile: Option<&aws_runtime::env_config::section::Profile>, key| {
-            profile.and_then(|p| nonempty(p.get(key))).map(str::to_owned)
-        };
-        let env = |key| std::env::var(key).ok().filter(|s| !s.is_empty());
+        let field =
+            |profile: Option<&Profile>, key| profile.and_then(|p| nonempty(p.get(key))).map(str::to_owned);
         let role = nonempty(Some(&request.assume_role))
             .map(str::to_owned)
-            .or_else(|| env("AWS_ROLE_ARN"))
+            .or_else(|| environment("AWS_ROLE_ARN"))
             .or_else(|| field(primary, "role_arn"))
             .or_else(|| field(crt, "role_arn"))?;
         let token = nonempty(Some(&request.web_identity_token_file))
             .map(str::to_owned)
-            .or_else(|| env("AWS_WEB_IDENTITY_TOKEN_FILE"))
+            .or_else(|| environment("AWS_WEB_IDENTITY_TOKEN_FILE"))
             .or_else(|| field(primary, "web_identity_token_file"))
             .or_else(|| field(crt, "web_identity_token_file"))?;
         let name = nonempty(Some(&request.session_name))
@@ -423,17 +470,17 @@ impl Context {
                 if explicit {
                     None
                 } else {
-                    env("AWS_ROLE_SESSION_NAME").or_else(|| field(primary, "role_session_name"))
+                    environment("AWS_ROLE_SESSION_NAME").or_else(|| field(primary, "role_session_name"))
                 }
             })
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().to_ascii_uppercase());
         let region = if explicit {
             None
         } else {
-            env("AWS_DEFAULT_REGION").or_else(|| field(primary, "region"))
+            environment("AWS_DEFAULT_REGION").or_else(|| field(primary, "region"))
         }
-        .or_else(|| env("AWS_REGION"))
-        .or_else(|| env("AWS_DEFAULT_REGION"))
+        .or_else(|| environment("AWS_REGION"))
+        .or_else(|| environment("AWS_DEFAULT_REGION"))
         .or_else(|| field(crt, "region"))?;
         let providers = self.providers.clone().with_region(Some(Region::new(region)));
         aws_config::web_identity_token::WebIdentityTokenCredentialsProvider::builder()
@@ -450,13 +497,11 @@ impl Context {
     }
 
     fn config_role(&self, request: &Request) -> Result<Option<(String, String)>, ResolveError> {
-        let Some(name) = request.profile.as_deref().filter(|name| !name.is_empty()) else {
-            return Ok(None);
-        };
-        let profile = self.config_profiles.get_profile(name);
+        let name = &self.profile;
+        let profile = self.configuration.get_profile(name);
         if profile.is_none() && request.require_credentials {
-            let path = std::env::var("AWS_CONFIG_FILE")
-                .unwrap_or_else(|_| format!("{}/.aws/config", std::env::var("HOME").unwrap_or_default()));
+            let path = environment("AWS_CONFIG_FILE")
+                .unwrap_or_else(|| format!("{}/.aws/config", std::env::var("HOME").unwrap_or_default()));
             return Err(ResolveError::Configuration(format!(
                 "Secret Validation Failure: no profile '{name}' found in config file {path}"
             )));
@@ -492,40 +537,19 @@ impl Context {
     async fn config(&self, request: &Request) -> Result<Material, ResolveError> {
         Ok(match self.config_role(request)? {
             Some((role, external)) => self.assume_role(&role, &external).await,
-            None => self.static_profile(
-                request
-                    .profile
-                    .as_deref()
-                    .filter(|p| !p.is_empty())
-                    .unwrap_or(&self.profile),
-            ),
+            None => self.shared_credentials(),
         })
     }
 
+    /// `STSAssumeRoleCredentialsProvider`, whose own requests use the default chain.
     async fn assume_role(&self, role: &str, external: &str) -> Material {
-        let credentials = self.default_chain().await?;
-        let sdk = self
-            .sdk
-            .clone()
-            .into_builder()
-            .credentials_provider(SharedCredentialsProvider::new(credentials))
-            .build();
-        let millis = aws_smithy_types::DateTime::from(std::time::SystemTime::now())
-            .to_millis()
-            .ok()?;
-        let mut builder = aws_config::sts::AssumeRoleProvider::builder(role)
-            .configure(&sdk)
-            .session_length(Duration::from_mins(15))
-            .session_name(format!("aws-sdk-cpp-{millis}"));
-        if !external.is_empty() {
-            builder = builder.external_id(external);
-        }
-        let credentials = builder.build().await.provide_credentials().await.ok()?;
-        if credentials.access_key_id().is_empty() || credentials.secret_access_key().is_empty() {
-            return None;
-        }
-        // The pinned provider keeps expiry for its own refresh bookkeeping but
-        // constructs returned AWSCredentials without an expiry field.
+        let credentials = self.default_chain(&self.sdk_profile).await?;
+        let millis = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
+        let session = format!("aws-sdk-cpp-{millis}");
+        let credentials = self
+            .role_credentials(credentials, role, external, session, None)
+            .await?;
+        // The provider keeps the expiry for its own refresh and returns credentials without one.
         Some(aws_credential_types::Credentials::new(
             credentials.access_key_id(),
             credentials.secret_access_key(),
@@ -535,10 +559,38 @@ impl Context {
         ))
     }
 
+    async fn role_credentials(
+        &self,
+        credentials: aws_credential_types::Credentials,
+        role: &str,
+        external: &str,
+        session: String,
+        region: Option<String>,
+    ) -> Material {
+        let mut sdk = self
+            .sdk
+            .clone()
+            .into_builder()
+            .credentials_provider(SharedCredentialsProvider::new(credentials));
+        if let Some(region) = region {
+            sdk = sdk.region(Region::new(region));
+        }
+        let mut builder = aws_config::sts::AssumeRoleProvider::builder(role)
+            .configure(&sdk.build())
+            .session_length(Duration::from_mins(15))
+            .session_name(session);
+        if !external.is_empty() {
+            builder = builder.external_id(external);
+        }
+        let credentials = builder.build().await.provide_credentials().await.ok()?;
+        (!credentials.access_key_id().is_empty() && !credentials.secret_access_key().is_empty())
+            .then_some(credentials)
+    }
+
     async fn sso(&self, profile: &str) -> Material {
-        let profile = self.profiles.get_profile(profile)?;
+        let profile = self.configuration.get_profile(profile)?;
         if let Some(name) = profile.get("sso_session").filter(|s| !s.is_empty())
-            && let Some(session) = self.profiles.sso_session(name)
+            && let Some(session) = self.configuration.sso_session(name)
         {
             let conflict = ["sso_region", "sso_start_url"].iter().any(|key| {
                 let a = profile.get(key).unwrap_or_default();

@@ -304,6 +304,22 @@ async fn allowed_uri(uri: &url::Url) -> bool {
     !addresses.is_empty() && addresses.iter().all(|a| allowed_address(a.ip()))
 }
 
+/// Whether the environment names an address that container credentials may come from.
+pub(crate) async fn container_is_configured() -> bool {
+    let variable = |name| std::env::var(name).unwrap_or_default();
+    if variable("AWS_CONTAINER_AUTHORIZATION_TOKEN").contains("\r\n") {
+        return false;
+    }
+    let relative = variable("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
+    if !relative.is_empty() {
+        return relative.starts_with('/');
+    }
+    match url::Url::parse(&variable("AWS_CONTAINER_CREDENTIALS_FULL_URI")) {
+        Ok(uri) => allowed_uri(&uri).await,
+        Err(_) => false,
+    }
+}
+
 pub(crate) async fn ecs(
     providers: &aws_config::provider_config::ProviderConfig,
     sdk: &aws_types::SdkConfig,
