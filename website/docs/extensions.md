@@ -15,7 +15,7 @@
 | azure | `LOAD azure;` | `az://`, `azure://`, `abfs://` and `abfss://` reads, writes and globbing; connection strings, SAS, SharedKey and the Azure identity providers |
 | icu | `LOAD icu;` | Collations such as `COLLATE de`, time zones, calendars and ICU date functions |
 | postgres_scanner | `LOAD postgres;` | `ATTACH ... (TYPE postgres)`, `postgres_scan`, `postgres_query`, `postgres_execute`, writes and DDL, pooling, RDS IAM and OAuth tokens |
-| fts | `LOAD fts;` | Full-text indexes and BM25 ranking |
+| fts | `LOAD fts;` | Full-text indexes, BM25 ranking, and phrase, fuzzy, pattern and Boolean searches |
 | vss | `LOAD vss;` | In-memory HNSW vector indexes |
 
 All of them are compiled into normal builds. No extra package, downloaded
@@ -214,21 +214,41 @@ CREATE TABLE documents(id INTEGER PRIMARY KEY, body VARCHAR);
 INSERT INTO documents VALUES
     (1, 'a red fox running through the forest'),
     (2, 'a blue bird above the ocean');
-PRAGMA create_fts_index('documents', 'id', 'body');
-SELECT id, body, fts_main_documents.match_bm25(id, 'fox') AS score
-FROM documents
+PRAGMA create_fts_index('documents', 'id', 'body', incremental=true);
+SELECT id, body, score
+FROM (SELECT *, fts_main_documents.match_bm25(id, 'fox') AS score FROM documents)
 WHERE score IS NOT NULL
 ORDER BY score DESC, id;
--- After changing documents, refresh the snapshot with:
+-- Without incremental=true the index is a snapshot, which this refreshes:
 -- PRAGMA create_fts_index('documents', 'id', 'body', overwrite=true);
 -- PRAGMA drop_fts_index('documents');
 ```
 
 FTS indexing creates ordinary tables and macros in `fts_main_documents`.
 `match_bm25` returns NULL for no match; filter those rows and order scores descending.
-The index is a snapshot: rebuild with `overwrite=true` after document changes.
-An FTS database can be reopened by roastedDuck or the pinned C++ DuckDB 1.5.6
-with its matching FTS implementation loaded.
+
+With `incremental=true`, triggers keep the index up to date after inserts and deletes. This needs an id
+column that is `NOT NULL` or a primary key, and a database file with storage version v2.0.0 or newer.
+An `UPDATE` does not change the index: delete the row and insert the new one instead. Other indexes are
+a snapshot: rebuild them with `overwrite=true` after changes.
+
+With `layered_search=true`, the index can also find similar words, prefixes, phrases, words near each
+other, and patterns:
+
+```sql
+PRAGMA create_fts_index('documents', 'id', 'body', overwrite=true, layered_search=true);
+FROM fts_main_documents.search_layered_bm25('forst');
+FROM fts_main_documents.search_layered_bm25('red fox', query_mode := 'phrase');
+FROM fts_main_documents.search_layered_bm25('for*', query_mode := 'wildcard');
+LOAD json;
+PRAGMA create_fts_boolean_query_macros('documents');
+FROM fts_main_documents.search_layered_bm25_query(
+    '{"must": [{"query": "fox"}], "must_not": [{"query": "ocean"}]}');
+```
+
+The options and macros are those of
+[DuckDB's fts extension](https://github.com/duckdb/duckdb-fts/tree/623ee80e0bd5a771347f7dd320915cc3ef2fb965).
+roastedDuck and DuckDB 2.0.1 can open, search and change each other's FTS databases.
 
 ### Vector search
 
@@ -297,7 +317,7 @@ qualification of every client package or platform.
 | Function or HNSW index type is missing | Run `LOAD fts` or `LOAD vss`; check the engine came from a source build containing these implementations. |
 | `INSTALL ... FROM ...` or `VERSION ...` is rejected | Use the bundled name with `LOAD`; upgrade roastedDuck to update it. |
 | Persistent HNSW creation is rejected | Open `:memory:` and rebuild the graph there. FTS can use a persistent file. |
-| FTS results omit new documents | Rebuild the FTS snapshot with `overwrite=true`. |
+| FTS results omit new documents | Create the index with `incremental=true`, or rebuild it with `overwrite=true`. |
 | HNSW query does not use the index | Check fixed FLOAT dimension, matching distance metric, ORDER BY/LIMIT shape and EXPLAIN. |
 | A `.duckdb_extension` C++ file is rejected | These are roastedDuck's compatible implementations; C++ extension binaries are not used. The stable C bridge is separate. |
 

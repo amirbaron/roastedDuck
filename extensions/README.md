@@ -22,8 +22,8 @@ The independent algorithm crates are already separated from engine integration:
 | Layer | FTS | VSS |
 | --- | --- | --- |
 | Algorithm | `crates/snowball` | `crates/hnsw` |
-| SQL registration | `crates/roastedduck/src/fts.rs` | `crates/roastedduck/src/vss/` |
-| Storage hooks | Ordinary tables/macros | `crates/storage/src/index/hnsw.rs` |
+| SQL registration | `crates/roastedduck/src/fts/` | `crates/roastedduck/src/vss/` |
+| Storage hooks | Ordinary tables, macros and triggers | `crates/storage/src/index/hnsw.rs` |
 | Contract | [FTS spec](../docs/fts-extension-spec.md) | [VSS spec](../docs/vss-extension-spec.md) |
 
 The `fts/extension.toml` and `vss/extension.toml` files are maintenance inventories,

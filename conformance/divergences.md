@@ -312,6 +312,19 @@ from installing independently distributed DuckDB extension binaries. Other names
 and explicit file paths retain their existing behavior. See the
 [developer workflow](../extensions/README.md) and [loading guide](../website/docs/extensions.md).
 
+## Full-text search
+
+Where roastedDuck differs from the fts extension of DuckDB 2.0.1:
+
+- An unknown stemmer, as in `stem('duck', 'nope')`, is an Invalid Input Error. DuckDB raises an
+  internal error there, after which the database cannot be used.
+- `NULL` for an option of `create_fts_index` that takes a boolean is an error. DuckDB reads
+  uninitialized memory.
+- When several patterns of one Boolean query are invalid, the engines can report different ones. It
+  depends on which part of the query plan runs first.
+- `rank` can differ for documents with practically equal scores: the last bit of a sum depends on
+  the order of its parts. This was one of about 4,000 random searches.
+
 ## Autoloading a bundled extension needs no install
 
 roastedDuck's compatible implementations of httpfs, json and the other bundled

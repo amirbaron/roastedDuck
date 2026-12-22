@@ -134,16 +134,16 @@ and official C++ extension binaries are not loaded.
 
 ### FTS and VSS
 
-Release 1.5.6.post3 added roastedDuck's compatible implementations of DuckDB
-1.5.6's FTS and VSS SQL surfaces, enabled in normal builds:
+roastedDuck has its own implementations of DuckDB 2.0.1's FTS and VSS extensions, enabled in
+normal builds:
 
 ```sql
 LOAD fts;
 LOAD vss;
 ```
 
-FTS provides Snowball stemming, index creation/drop pragmas, and BM25 ranking over
-ordinary persisted tables. VSS provides Rust HNSW indexes, vector-search rewrites,
+FTS provides BM25 ranking, incremental indexes, and phrase, typo-tolerant, pattern and Boolean
+searches. Its indexes are ordinary tables that DuckDB can use too. VSS provides Rust HNSW indexes, vector-search rewrites,
 join/match macros, settings, and index maintenance. HNSW is **in-memory only**;
 persisted C++ HNSW indexes remain opaque when their databases are opened.
 
