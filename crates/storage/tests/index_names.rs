@@ -7,7 +7,8 @@ use roastedduck_storage::index::VerifyExistenceType;
 use roastedduck_storage::index::art::ArtStorageInfo;
 use roastedduck_storage::index::conflict_manager::ConflictManager;
 use roastedduck_storage::index::{
-    Art, IndexConstraintType, IndexKeyExpressions, TableIndexList, UnboundIndex, UnboundIndexStorage,
+    Art, BoundIndex, IndexConstraintType, IndexKeyExpressions, TableIndexList, UnboundIndex,
+    UnboundIndexStorage,
 };
 use roastedduck_types::LogicalType;
 use std::sync::Arc;
@@ -53,6 +54,7 @@ fn raw_names_survive_unbound_binding_delta_lookup_and_removal() -> Result<()> {
             manager.clone(),
             262_136,
         )
+        .map(BoundIndex::from)
     })?;
     let delta = list.delta_list()?;
     let mut conflicts = ConflictManager::new(VerifyExistenceType::Append, 1);
@@ -102,6 +104,7 @@ fn selective_binding_leaves_unsupported_formats_opaque() -> Result<()> {
                     manager.clone(),
                     262_136,
                 )
+                .map(BoundIndex::from)
             },
         )?;
     }

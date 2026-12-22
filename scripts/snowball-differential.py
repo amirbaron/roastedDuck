@@ -1,120 +1,95 @@
 #!/usr/bin/env python3
-"""Compare every pinned Snowball vocabulary word against DuckDB's FTS oracle.
+"""Compare stem() of roastedDuck with DuckDB 2.0.1 and its official fts extension, for all names.
 
-Build/sign crates/snowball/examples/stem-lines separately; this script never builds.
-Input corpus: snowballstem/snowball-data@a32eee945f8a71cda47a88f660910a59dacf6955.
-Expected outputs ALWAYS come from C++ DuckDB 1.5.6, not corpus output.txt files.
-Each algorithm runs serially; successful scratch outputs are removed after hashing.
+The words of an algorithm are made of the strings in its own tables, so that they reach its rules,
+with random letters around them. Usage:
+  python3 scripts/snowball-differential.py --oracle duckdb --extensions DIR --roastedduck CLI --out DIR
 """
 import argparse
-import gzip
-import hashlib
-import itertools
 import json
 from pathlib import Path
+import random
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_PIN = 'a32eee945f8a71cda47a88f660910a59dacf6955'
-BOUNDARIES = ['', 'information', 'information information', 'information ', '\0information',
-              'information\0s', 'INFORMATION', 'Connection', '🦆', 'a\nword', 'word\tword',
-              'café', 'cafe\u0301', 'привет', 'العربية', 'தமிழ்', 'हिन्दी', 'šuma',
-              '\u200b', '\r\n', "can't", 'i' * 4096 + 'nformation']
+AMONG = re.compile(r'Among\("((?:[^"\\]|\\.)*)"')
+BOUNDARIES = ['', ' ', 'information information', 'information ', 'INFORMATION', 'Connection', '🦆', 'a\nword',
+              'word\tword', 'café', 'cafe\u0301', 'привет', 'العربية', 'தமிழ்', 'हिन्दी', 'šuma', '\u200b', '\r\n',
+              "can't", "'s", "''", 'i' * 4096 + 'nformation']
 
 
-def sha(path):
-    h = hashlib.sha256()
-    with path.open('rb') as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b''):
-            h.update(chunk)
-    return h.hexdigest()
+def unescape(text):
+    text = re.sub(r'\\u\{([0-9a-fA-F]+)\}', lambda match: chr(int(match[1], 16)), text)
+    return text.replace("\\'", "'").replace('\\"', '"').replace('\\\\', '\\')
+
+
+def words(algorithm, count, dictionary):
+    source = (ROOT / f'crates/snowball/src/algorithms/{algorithm}_stemmer.rs').read_text()
+    parts = [unescape(part) for part in AMONG.findall(source) if part]
+    letters = sorted({letter for part in parts for letter in part} | set('aeiou'))
+    chooser = random.Random(algorithm)
+    result = list(BOUNDARIES) + parts
+    for word in dictionary:
+        result.append(word + chooser.choice(parts) if chooser.random() < 0.3 else word)
+    while len(result) < count:
+        word = ''.join(chooser.choice(letters) for _ in range(chooser.randint(0, 8)))
+        for _ in range(chooser.randint(0, 3)):
+            word += chooser.choice(parts)
+            if chooser.random() < 0.2:
+                word += chooser.choice(letters)
+        result.append(word.upper() if chooser.random() < 0.02 else word)
+    return result
 
 
 def quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def vocabulary(data, name):
-    path = data / name / 'voc.txt'
-    if path.exists():
-        with path.open('rb') as file:
-            yield from (line.rstrip(b'\r\n') for line in file)
-    else:
-        with gzip.open(path.with_suffix('.txt.gz'), 'rb') as file:
-            yield from (line.rstrip(b'\r\n') for line in file)
+def stem(command, setup, names, inputs, output):
+    selects = [f'''COPY (SELECT id, to_hex(encode(stem(decode(from_hex(word)), {quote(name)}))) AS stem
+        FROM read_csv({quote(path)}, columns={{'id': 'BIGINT', 'word': 'VARCHAR'}}, header=false, nullstr='NULL')
+        ORDER BY id) TO {quote(f'{output}-{name}.csv')} (HEADER false);''' for name, path in names_with_inputs(names, inputs)]
+    subprocess.run([*command, '-c', setup + 'SET memory_limit=\'2GB\'; SET threads=4;' + '\n'.join(selects)], check=True)
+
+
+def names_with_inputs(names, inputs):
+    return [(name, inputs[algorithm]) for name, algorithm in names]
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ['oracle', 'extension', 'rust', 'data', 'out']:
+    for name in ['oracle', 'extensions', 'roastedduck', 'out']:
         parser.add_argument('--' + name, type=Path, required=True)
-    parser.add_argument('--algorithms', nargs='*', help='Focused diagnostic subset; omitted means all 27')
-    parser.add_argument('--limit', type=int, help='Diagnostic cap, not full vocabulary acceptance')
+    parser.add_argument('--words', type=int, default=100_000, help='per algorithm')
     args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=False)
+    args.out.mkdir(parents=True)
     provenance = json.loads((ROOT / 'crates/snowball/provenance.json').read_text())
-    algorithms = args.algorithms or [row['name'] for row in provenance['algorithms']]
-    report = {'data_commit': DATA_PIN, 'oracle_sha256': sha(args.oracle), 'extension_sha256': sha(args.extension),
-              'rust_sha256': sha(args.rust), 'limit': args.limit, 'algorithm_subset': args.algorithms,
-              'cases': []}
-    identity = subprocess.run([str(args.oracle.resolve()), '-csv', '-noheader', '-c',
-        f"LOAD {quote(args.extension.resolve())}; SELECT version(), extension_version FROM duckdb_extensions() WHERE extension_name='fts';"], capture_output=True, text=True, check=True)
-    report['oracle_identity'] = identity.stdout.strip()
-    assert identity.stdout.startswith('v1.5.6,'), identity.stdout
-    cases = [(name, name, True) for name in algorithms]
-    cases += [(alias, canonical, False) for alias, canonical in provenance['aliases'] if alias != canonical and canonical in algorithms]
-    if args.algorithms is None:
-        cases += [('none', 'porter', False), ('porter\0ignored', 'porter', False)]
-    for case_number, (alias, canonical, full) in enumerate(cases):
-        base = args.out / f'{case_number:03d}-{canonical}'
-        input_path = base.with_suffix('.input.tsv')
-        rust_input = base.with_suffix('.rust-input.tsv')
-        oracle_output = base.with_suffix('.oracle.tsv')
-        rust_output = base.with_suffix('.rust.txt')
-        words = vocabulary(args.data, canonical) if full else iter(())
-        if args.limit is not None:
-            words = itertools.islice(words, args.limit)
-        words = itertools.chain(words, (word.encode() for word in BOUNDARIES))
-        count = 0
-        with input_path.open('w') as inputs, rust_input.open('w') as rust_inputs:
-            for count, word in enumerate(words, 1):
-                # SQL VARCHAR input must be valid UTF-8; malformed bytes are tested in Rust runtime tests.
-                word.decode('utf-8')
-                inputs.write(f'{count}\t{word.hex()}\n')
-                rust_inputs.write(f'{alias}\t{word.hex()}\n')
-        algorithm_sql = f"decode(from_hex('{alias.encode().hex()}'))"
-        sql = f"""LOAD {quote(args.extension.resolve())}; SET threads=1;
-SELECT id, hex(stem(decode(from_hex(word)), {algorithm_sql}))
-FROM read_csv({quote(input_path.resolve())}, columns={{'id':'BIGINT','word':'VARCHAR'}}, delim='\\t', header=false, nullstr='NO_NULL_SENTINEL');"""
-        with oracle_output.open('w') as out:
-            p = subprocess.run([str(args.oracle.resolve()), '-list', '-separator', '\t', '-noheader', '-c', sql], stdout=out, stderr=subprocess.PIPE, text=True)
-        assert p.returncode == 0, (alias, p.stderr)
-        with rust_input.open('r') as source, rust_output.open('w') as out:
-            p = subprocess.run([str(args.rust.resolve())], stdin=source, stdout=out, stderr=subprocess.PIPE, text=True)
-        assert p.returncode == 0, (alias, p.stderr)
-        differences = []
-        mismatch_count = 0
-        seen = 0
-        with oracle_output.open() as oracle, rust_output.open() as rust:
-            for seen, (expected, actual) in enumerate(itertools.zip_longest(oracle, rust), 1):
-                parts = expected.rstrip('\n').split('\t') if expected else []
-                assert len(parts) == 2 and int(parts[0]) == seen, (alias, seen, expected)
-                actual = actual.rstrip('\n') if actual is not None else None
-                if parts[1] != actual:
-                    mismatch_count += 1
-                    if len(differences) < 20:
-                        differences.append({'row': seen, 'oracle': parts[1], 'rust': actual})
-        assert seen == count, (alias, seen, count)
-        record = {'algorithm': alias, 'canonical': canonical, 'full_vocabulary': full and args.limit is None,
-                  'count': count, 'mismatches': mismatch_count, 'examples': differences,
-                  'input_sha256': sha(input_path), 'oracle_sha256': sha(oracle_output), 'rust_sha256': sha(rust_output)}
-        report['cases'].append(record)
-        (args.out / 'verification.json').write_text(json.dumps(report, indent=2) + '\n')
-        print(json.dumps({k: record[k] for k in ['algorithm', 'count', 'mismatches']}), flush=True)
-        if mismatch_count == 0:
-            for path in [input_path, rust_input, oracle_output, rust_output]:
-                path.unlink()
-    assert all(case['mismatches'] == 0 for case in report['cases']), 'Snowball differential mismatches retained'
+    algorithms = [row['name'] for row in provenance['algorithms']]
+    names = [(name, name) for name in algorithms]
+    names += [(alias, name) for alias, name in provenance['aliases'] if alias != name] + [('none', 'english')]
+    dictionary = Path('/usr/share/dict/words')
+    dictionary = dictionary.read_text().split()[::10] if dictionary.exists() else []
+    inputs = {}
+    for name in algorithms:
+        inputs[name] = args.out / f'{name}.words.csv'
+        inputs[name].write_text(''.join(
+            f'{number},{word.encode().hex()}\n' for number, word in enumerate(words(name, args.words, dictionary))))
+    setup = f"SET extension_directories=[{quote(args.extensions)}]; LOAD fts;"
+    stem([args.oracle, '-no-agent', '-unsigned'], setup, names, inputs, args.out / 'duckdb')
+    stem([args.roastedduck], 'LOAD fts;', names, inputs, args.out / 'roastedduck')
+    total = different = 0
+    for name, _ in names:
+        expected = (args.out / f'duckdb-{name}.csv').read_bytes().splitlines()
+        actual = (args.out / f'roastedduck-{name}.csv').read_bytes().splitlines()
+        assert len(expected) == len(actual) >= args.words, name
+        total += len(expected)
+        mismatches = [pair for pair in zip(expected, actual) if pair[0] != pair[1]]
+        different += len(mismatches)
+        if mismatches:
+            print(f'{name}: {len(mismatches)} differences, first {mismatches[0]}')
+    print(f'{len(names)} names, {total} words, {different} differences')
+    raise SystemExit(different != 0)
 
 
 if __name__ == '__main__':

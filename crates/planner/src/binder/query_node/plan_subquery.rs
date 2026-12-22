@@ -461,7 +461,7 @@ fn perform_delim_on_type(ty: &LogicalType) -> bool {
 
 /// Like `is_volatile`, but `error()` does not count: it is deterministic, so it can be
 /// evaluated once per distinct correlated value (DuckDB 2.0.1's `IsVolatileIgnoringError`).
-/// Comparisons are functions in 2.0.1 and are treated as such.
+/// Casts, comparisons and `BETWEEN` are functions in 2.0.1 and are treated as such.
 fn is_volatile_ignoring_error(expression: &Expression) -> bool {
     match &expression.kind {
         ExpressionKind::Function(function) => {
@@ -472,10 +472,12 @@ fn is_volatile_ignoring_error(expression: &Expression) -> bool {
                 return expression.is_volatile();
             }
         }
-        ExpressionKind::Case(_)
+        ExpressionKind::Between(_)
+        | ExpressionKind::Case(_)
+        | ExpressionKind::Cast(_)
+        | ExpressionKind::Comparison(_)
         | ExpressionKind::Conjunction(_)
-        | ExpressionKind::Operator(_)
-        | ExpressionKind::Comparison(_) => {}
+        | ExpressionKind::Operator(_) => {}
         _ => return expression.is_volatile(),
     }
     roastedduck_common::stack::grow(|| expression.children().into_iter().any(is_volatile_ignoring_error))

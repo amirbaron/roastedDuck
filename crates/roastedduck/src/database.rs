@@ -542,7 +542,9 @@ impl StaticExtension {
             Self::Httpfs | Self::Azure | Self::LegacyParser => {}
             Self::Avro => crate::avro::register(system)?,
             Self::Fts => {
-                system.register_scalar_functions(crate::fts::stem_function())?;
+                for set in crate::fts::scalar_functions() {
+                    system.register_scalar_functions(set)?;
+                }
             }
             Self::Vss => crate::vss::register_catalog(system)?,
             Self::Quack => crate::quack::register(system)?,

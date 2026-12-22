@@ -248,12 +248,10 @@ fn string_functions(sets: &mut Vec<ScalarFunctionSet>) {
     for (set, aliases) in list::lambda::lambda_functions() {
         with_aliases(sets, set, aliases);
     }
-    for (set, aliases) in list::has_any_or_all::has_any_or_all_functions()
-        .into_iter()
-        .chain(array::array_functions::distance_functions())
-    {
+    for (set, aliases) in list::has_any_or_all::has_any_or_all_functions() {
         with_aliases(sets, set, aliases);
     }
+    sets.extend(array::array_functions::distance_functions());
     sets.push(map::map_functions());
     sets.push(map::cardinality_functions());
     sets.extend(map::map_unpack_functions());

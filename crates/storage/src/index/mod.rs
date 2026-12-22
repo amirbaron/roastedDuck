@@ -15,8 +15,10 @@ pub use conflict_manager::ConflictManager;
 pub use fixed_size_allocator::{
     BufferLoader, BufferPointer, FixedSizeAllocator, FixedSizeAllocatorInfo, IndexBufferWriter,
 };
-pub use hnsw::{HnswIndex, HnswIndexType};
-pub use secondary::{BoundIndex, IndexType, IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec};
+pub use hnsw::{HnswIndex, HnswIndexType, HnswSearcher};
+pub use secondary::{
+    BoundIndex, BuildOptions, IndexBlocks, IndexType, IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec,
+};
 pub use table_index_list::{IndexEntry, IndexId, IndexSlot, TableIndexList};
 pub use unbound_index::{UnboundIndex, UnboundIndexStorage};
 

@@ -1,0 +1,24 @@
+# error() is volatile, but a call of it does not stop a correlated subquery from being
+# decorrelated, also below a cast or a comparison with BETWEEN.
+statement ok
+CREATE TABLE inputs AS SELECT i AS id FROM range(3000) r(i)
+
+query II
+SELECT count(*), sum(s) FROM (
+    SELECT (SELECT CASE WHEN count(*) > 5 THEN CAST(error('too many') AS BIGINT) ELSE sum(b.id) END
+            FROM inputs b WHERE b.id = a.id) AS s
+    FROM inputs a)
+----
+3000	4498500
+
+query I
+SELECT count(*) FROM inputs a
+WHERE (SELECT CASE WHEN count(*) > 5 THEN error('too many')::INTEGER ELSE 1 END BETWEEN 0 AND 2 FROM inputs b WHERE b.id = a.id)
+----
+3000
+
+statement error
+SELECT (SELECT CASE WHEN count(*) > 0 THEN CAST(error('too many') AS BIGINT) ELSE 1 END
+        FROM inputs b WHERE b.id = a.id) FROM inputs a
+----
+too many

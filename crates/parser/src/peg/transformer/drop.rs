@@ -20,7 +20,7 @@ fn drop_info(catalog_type: CatalogType) -> DropInfo {
 }
 
 /// The one entry of `List(entry)`.
-fn single_entry(entries: &ParseResult) -> Result<&ParseResult> {
+fn single_entry<'a>(entries: &'a ParseResult<'a>) -> Result<&'a ParseResult<'a>> {
     let entries = entries.list_elements()?;
     if entries.len() > 1 {
         return Err(Error::not_implemented("Can only drop one object at a time"));

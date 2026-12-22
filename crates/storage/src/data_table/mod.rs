@@ -514,15 +514,23 @@ impl DataTable {
         &self.row_groups
     }
 
-    /// Committed and uncommitted rows of the base table (deleted ones included).
-    /// How many threads can usefully scan the table: one per row group
-    /// (`DataTable::MaxThreads`).
+    /// How many threads can usefully scan the rows of the base table: one per row group.
     pub fn max_threads(&self) -> usize {
-        self.max_threads_verifying(false)
+        self.threads_for(self.total_rows(), false)
     }
 
-    /// [`Self::max_threads`]; with `verify_parallelism` a thread per vector.
-    pub fn max_threads_verifying(&self, verify_parallelism: bool) -> usize {
+    /// How many threads can usefully scan the table in `transaction`, whose own rows are
+    /// scanned in parallel as well (`DataTable::MaxThreads`); with `verify_parallelism` a
+    /// thread per vector.
+    pub fn max_scan_threads(self: &Arc<Self>, transaction: &Transaction, verify_parallelism: bool) -> usize {
+        let local_rows = transaction
+            .local_storage()
+            .storage(self)
+            .map_or(0, |local| local.collection().total_rows());
+        self.threads_for(self.total_rows() + local_rows, verify_parallelism)
+    }
+
+    fn threads_for(&self, rows: u64, verify_parallelism: bool) -> usize {
         let vector_size = roastedduck_common::STANDARD_VECTOR_SIZE as u64;
         let parallel_scan_vector_count = if verify_parallelism {
             1
@@ -530,9 +538,10 @@ impl DataTable {
             (self.row_groups.row_group_size() / vector_size).max(1)
         };
         let parallel_scan_tuple_count = parallel_scan_vector_count * vector_size;
-        usize::try_from(self.total_rows() / parallel_scan_tuple_count + 1).unwrap_or(usize::MAX)
+        usize::try_from(rows / parallel_scan_tuple_count + 1).unwrap_or(usize::MAX)
     }
 
+    /// Committed and uncommitted rows of the base table (deleted ones included).
     pub fn total_rows(&self) -> u64 {
         self.row_groups.total_rows()
     }
@@ -655,9 +664,20 @@ impl DataTable {
         column_ids: Vec<StorageIndex>,
         filters: Option<&TableFilterSet>,
     ) -> Result<()> {
-        state.initialize(column_ids, filters);
+        self.initialize_local_scan(transaction, state, column_ids, filters)?;
         self.row_groups
-            .initialize_scan(&mut state.table_state, &state.column_ids, &mut state.filters)?;
+            .initialize_scan(&mut state.table_state, &state.column_ids, &mut state.filters)
+    }
+
+    /// Starts a scan of only the transaction's local rows.
+    pub fn initialize_local_scan(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        state: &mut TableScanState,
+        column_ids: Vec<StorageIndex>,
+        filters: Option<&TableFilterSet>,
+    ) -> Result<()> {
+        state.initialize(column_ids, filters);
         state.local_state = CollectionScanState::default();
         if let Some(local) = transaction.local_storage().storage(self) {
             let collection = local.collection();

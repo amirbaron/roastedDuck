@@ -705,6 +705,14 @@ impl ColumnSegment {
         }
     }
 
+    /// Rows fetched by id (late materialisation, index lookups) are read a few at a time and
+    /// again by later queries: their blocks stay cached like DuckDB's.
+    pub(super) fn keep_cached(&self) {
+        if let Some(block) = &self.location().block {
+            block.keep_cached();
+        }
+    }
+
     /// Reads row `row` of the segment into `result[result_index]` (`FetchRow`).
     pub fn fetch_row(&self, row: u64, result: &mut Vector, result_index: usize) -> Result<()> {
         if row > self.count() {
@@ -712,11 +720,7 @@ impl ColumnSegment {
                 "ColumnSegment::FetchRow - row_id out of range for segment",
             ));
         }
-        // Rows fetched by id (late materialisation, index lookups) are read a few at a
-        // time and again by later queries: their blocks stay cached like DuckDB's.
-        if let Some(block) = &self.location().block {
-            block.keep_cached();
-        }
+        self.keep_cached();
         match self.compression {
             CompressionType::Constant | CompressionType::Empty => {
                 constant::scan(self, 1, result, result_index)

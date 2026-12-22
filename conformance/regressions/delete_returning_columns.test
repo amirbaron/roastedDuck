@@ -1,0 +1,59 @@
+# DELETE ... RETURNING takes the columns from its scan (DuckDB 2.0.1's
+# `LogicalDelete::return_columns`) instead of fetching the deleted rows again.
+statement ok
+CREATE TABLE t(a INTEGER, b VARCHAR, g INTEGER GENERATED ALWAYS AS (a * 2), c INTEGER[])
+
+statement ok
+INSERT INTO t SELECT i, 'v' || i, [i] FROM range(5000) r(i)
+
+query IIIII rowsort
+DELETE FROM t WHERE a < 2 RETURNING *, rowid
+----
+0	v0	0	[0]	0
+1	v1	2	[1]	1
+
+# Only a column that the condition does not read.
+query I rowsort
+DELETE FROM t WHERE a < 4 RETURNING b
+----
+v2
+v3
+
+# The columns of USING, and a row that joins twice.
+query IIIII rowsort
+DELETE FROM t USING range(6) r(i), range(2) s(j) WHERE a = i RETURNING a, g, c, rowid, b
+----
+4	8	[4]	4	v4
+5	10	[5]	5	v5
+
+statement ok
+CREATE TABLE keyed(k INTEGER PRIMARY KEY, v VARCHAR)
+
+statement ok
+INSERT INTO keyed SELECT i, 'x' || i FROM range(10) r(i)
+
+query II
+WITH gone AS (DELETE FROM keyed WHERE k > 5 RETURNING *) SELECT sum(k), max(v) FROM gone
+----
+30	x9
+
+# Rows of this transaction and committed rows.
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO keyed VALUES (20, 'new')
+
+query II rowsort
+DELETE FROM keyed WHERE k > 4 RETURNING v, k
+----
+new	20
+x5	5
+
+statement ok
+ROLLBACK
+
+query I
+SELECT count(*) FROM keyed
+----
+6

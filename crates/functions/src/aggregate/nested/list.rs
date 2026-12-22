@@ -9,7 +9,7 @@ use roastedduck_function::aggregate::{
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{ListEntry, LogicalType, Unified, Vector};
 
-use crate::aggregate::collect::RowCollection;
+use crate::aggregate::collect::{CollectionWriter, RowCollection};
 use crate::signature::template;
 
 struct List;
@@ -55,19 +55,29 @@ impl Aggregate for List {
     fn finalize(
         &self,
         state: &mut RowCollection,
-        _: AggregateInput<'_>,
+        input: AggregateInput<'_>,
         result: &mut Vector,
         row: usize,
     ) -> Result<()> {
-        if state.is_empty() {
-            result.set_null(row);
-            return Ok(());
-        }
-        append_list(
+        self.finalize_all(&mut States::single(state), 1, input, result, row)
+    }
+
+    fn finalize_all(
+        &self,
+        states: &mut States<'_, RowCollection>,
+        count: usize,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+        offset: usize,
+    ) -> Result<()> {
+        append_collections(
             result,
-            row,
-            |child, offset| state.write_to(child, offset),
-            state.len(),
+            (0..count).map(|index| (offset + index, index)),
+            |index, writer| {
+                let state = states.get(index);
+                writer.add(state);
+                state.is_empty()
+            },
         )
     }
 
@@ -98,18 +108,35 @@ impl Aggregate for List {
 
 /// Exports collected rows as lists, NULL where there are none (`AggregateFieldKind::LIST`).
 pub(crate) fn export_collections(states: &StateExport<'_, RowCollection>, result: &mut Vector) -> Result<()> {
-    for (row, state) in states.iter() {
-        if state.is_empty() {
+    append_collections(result, states.iter(), |state, writer| {
+        writer.add(state);
+        state.is_empty()
+    })
+}
+
+/// Makes the rows of the LIST vector `result` that `rows` gives new lists at the end of its
+/// child vector. `add` adds the collection of a row to the writer and returns whether it is
+/// empty, which makes the list NULL.
+fn append_collections<T>(
+    result: &mut Vector,
+    rows: impl Iterator<Item = (usize, T)>,
+    mut add: impl FnMut(T, &mut CollectionWriter) -> bool,
+) -> Result<()> {
+    let mut writer = CollectionWriter::new(result.list_child().map_or(0, |(_, size)| size));
+    for (row, collection) in rows {
+        let start = writer.position();
+        if add(collection, &mut writer) {
             result.set_null(row);
         } else {
-            append_list(
-                result,
-                row,
-                |child, offset| state.write_to(child, offset),
-                state.len(),
-            )?;
+            result.values_mut::<ListEntry>()[row] = ListEntry::new(start, writer.position() - start);
         }
     }
+    let size = writer.position();
+    let child = result
+        .list_child_mut()
+        .ok_or_else(|| Error::internal("list aggregate result is not a list"))?;
+    writer.write_to(child)?;
+    result.set_list_size(size);
     Ok(())
 }
 

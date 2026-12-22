@@ -4,8 +4,9 @@
 use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManager};
 use roastedduck_common::{CaseInsensitiveMap, ErrorKind, Result};
 use roastedduck_storage::index::{
-    BoundIndex, HnswIndex, HnswIndexType, IndexConstraintType, IndexKeyExpressions, IndexRemovalType,
-    IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec,
+    BoundIndex, BuildOptions, HnswIndex, HnswIndexType, IndexConstraintType, IndexKeyExpressions,
+    IndexRemovalType, IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec,
+    hnsw::{Metric, Neighbor},
 };
 use roastedduck_storage::table::StorageIndex;
 use roastedduck_storage::{
@@ -22,8 +23,22 @@ fn spec() -> SecondaryIndexSpec {
         key_types: vec![LogicalType::array(LogicalType::FLOAT, 3)],
         expressions: IndexKeyExpressions::Columns(vec!["vec".into()]),
         options: CaseInsensitiveMap::default(),
-        persistent: false,
+        blocks: None,
+        estimated_rows: 0,
     }
+}
+/// The rows that a search can find, whether or not their deletion is committed.
+fn searchable(index: &HnswIndex) -> Vec<i64> {
+    let found = index
+        .searcher()
+        .search(&[0.0, 0.0, 0.0], 1000, None, |_| true)
+        .unwrap();
+    let mut rows: Vec<i64> = found.iter().map(|neighbor| neighbor.key).collect();
+    rows.sort_unstable();
+    rows
+}
+fn nearest(index: &HnswIndex, query: [f32; 3]) -> Neighbor {
+    index.searcher().search(&query, 1, None, |_| true).unwrap()[0]
 }
 fn chunk(values: &[Option<[f32; 3]>]) -> DataChunk {
     let ty = LogicalType::array(LogicalType::FLOAT, 3);
@@ -53,20 +68,22 @@ fn table() -> Arc<DataTable> {
     )
 }
 
+/// The neighbors that a row may have in the base layer.
+fn base_connectivity(mut index: HnswIndex) -> usize {
+    let vectors: Vec<_> = (0..2000u16).map(|row| Some([f32::from(row), 1.0, 0.0])).collect();
+    let rows: Vec<i64> = (0..2000).collect();
+    index.append(&chunk(&vectors), &rows).unwrap();
+    let stats = index.stats();
+    let base = &stats.levels[0];
+    base.max_edges / base.nodes
+}
+
 #[test]
 fn options_match_pinned_validation_and_derived_defaults() -> Result<()> {
     let index = HnswIndex::new(spec())?;
-    assert_eq!(index.metric(), "l2sq");
+    assert_eq!(index.metric(), Metric::L2Squared);
     assert_eq!(index.dimensions(), 3);
-    assert_eq!(
-        (
-            index.config().m,
-            index.config().m0,
-            index.config().ef_construction,
-            index.config().ef_search
-        ),
-        (16, 32, 128, 64)
-    );
+    assert_eq!(base_connectivity(index), 32);
     for (key, value, message) in [
         (
             "ef_construction",
@@ -112,10 +129,10 @@ fn options_match_pinned_validation_and_derived_defaults() -> Result<()> {
     input.options.insert("m", Value::integer(7));
     input.options.insert("metric", Value::varchar("CoSiNe"));
     let index = HnswIndex::new(input.clone())?;
-    assert_eq!(index.config().m0, 14);
-    assert_eq!(index.metric(), "cosine");
+    assert_eq!(index.metric(), Metric::Cosine);
+    assert_eq!(base_connectivity(index), 14);
     input.options.insert("M0", Value::integer(9));
-    assert_eq!(HnswIndex::new(input)?.config().m0, 9);
+    assert_eq!(base_connectivity(HnswIndex::new(input)?), 9);
     for constraint in [
         IndexConstraintType::Unique,
         IndexConstraintType::Primary,
@@ -162,25 +179,21 @@ fn append_skips_null_arrays_preserves_raw_child_payload_and_is_atomic() -> Resul
         .validity_mut()
         .set_invalid(1, 6);
     index.append(&batch, &[0, 1])?;
-    assert_eq!(index.active_count(), 1);
-    assert!(index.contains(0));
-    assert!(!index.contains(1));
+    assert_eq!(index.stats().count, 1);
+    assert!(searchable(&index).contains(&0));
+    assert!(!searchable(&index).contains(&1));
     assert_eq!(
-        index.search(&[1.0, 8.0, 3.0], 1, None)?.neighbors[0]
-            .distance
-            .to_bits(),
-        0.0f64.to_bits()
+        nearest(&index, [1.0, 8.0, 3.0]).distance.to_bits(),
+        0.0f32.to_bits()
     );
-    let before = index.stats();
     assert!(
         index
             .append(&chunk(&[Some([2.0, 2.0, 2.0]), Some([3.0, 3.0, 3.0])]), &[2, 0])
             .is_err()
     );
-    assert_eq!(index.stats(), before);
-    assert!(!index.contains(2));
-    assert!(index.append(&batch, &[0]).is_err());
-    assert_eq!(index.stats(), before);
+    assert_eq!(searchable(&index), [0]);
+    assert!(index.append(&batch, &[0, 1]).is_err());
+    assert_eq!(searchable(&index), [0]);
     assert_eq!(index.revert_append(&batch, &[0, 1])?, 1);
     assert_eq!(index.revert_append(&batch, &[0, 1])?, 0);
     Ok(())
@@ -215,8 +228,8 @@ fn dictionary_constant_and_bound_expression_keys_keep_row_alignment() -> Result<
     let mut index = HnswIndex::new(input)?;
     let batch = DataChunk::new(vec![Vector::constant(&Value::integer(99))?, selected], 2);
     index.append(&batch, &[10, 11])?;
-    assert_eq!(index.search(&[3.0, 0.0, 0.0], 1, None)?.neighbors[0].label, 10);
-    assert_eq!(index.search(&[1.0, 0.0, 0.0], 1, None)?.neighbors[0].label, 11);
+    assert_eq!(nearest(&index, [3.0, 0.0, 0.0]).key, 10);
+    assert_eq!(nearest(&index, [1.0, 0.0, 0.0]).key, 11);
     let constant = Vector::constant(&Value::array(
         LogicalType::FLOAT,
         vec![Value::float(4.0), Value::float(0.0), Value::float(0.0)],
@@ -225,8 +238,8 @@ fn dictionary_constant_and_bound_expression_keys_keep_row_alignment() -> Result<
         &DataChunk::new(vec![Vector::constant(&Value::integer(99))?, constant], 2),
         &[12, 13],
     )?;
-    let found = index.search(&[4.0, 0.0, 0.0], 2, None)?;
-    assert!(found.neighbors.iter().all(|n| [12, 13].contains(&n.label)));
+    let found = index.searcher().search(&[4.0, 0.0, 0.0], 2, None, |_| true)?;
+    assert!(found.iter().all(|neighbor| [12, 13].contains(&neighbor.key)));
     Ok(())
 }
 
@@ -237,28 +250,27 @@ fn retire_compact_revert_and_cleanup_preserve_old_visible_candidates() -> Result
     index.append(&batch, &[0, 1])?;
     let first = chunk(&[Some([1.0, 0.0, 0.0])]);
     index.remove(&first, &[0], IndexRemovalType::MainIndex)?;
-    assert_eq!(index.active_count(), 1);
-    assert_eq!(index.searchable_count(), 2);
-    assert!(index.is_retired(0));
-    index.compact()?;
-    assert_eq!(index.search(&[1.0, 0.0, 0.0], 1, None)?.neighbors[0].label, 0);
+    assert_eq!(index.stats().count, 1);
+    assert_eq!(searchable(&index).len(), 2);
+    assert!(searchable(&index).contains(&0));
+    index.compact();
+    assert_eq!(nearest(&index, [1.0, 0.0, 0.0]).key, 0);
     index.remove(&first, &[0], IndexRemovalType::RevertMainIndex)?;
-    assert_eq!(index.retired_count(), 0);
-    assert_eq!(index.active_count(), 2);
+    assert_eq!(index.stats().count, searchable(&index).len());
+    assert_eq!(index.stats().count, 2);
     index.remove(&first, &[0], IndexRemovalType::MainIndex)?;
     index.remove(&first, &[0], IndexRemovalType::DeletedRowsInUse)?;
     index.remove(&first, &[0], IndexRemovalType::DeletedRowsInUse)?;
-    assert!(!index.contains(0));
-    assert_eq!(index.search(&[1.0, 0.0, 0.0], 1, None)?.neighbors[0].label, 1);
-    index.compact()?;
-    assert_eq!(index.stats().deleted, 0);
+    assert!(!searchable(&index).contains(&0));
+    assert_eq!(nearest(&index, [1.0, 0.0, 0.0]).key, 1);
+    index.compact();
     index.remove(&first, &[0], IndexRemovalType::RevertMainIndexOnly)?;
     index.remove(&first, &[0], IndexRemovalType::RevertMainIndexOnly)?;
-    assert_eq!(index.searchable_count(), 2);
-    assert_eq!(index.search(&[1.0, 0.0, 0.0], 1, None)?.neighbors[0].label, 0);
+    assert_eq!(searchable(&index).len(), 2);
+    assert_eq!(nearest(&index, [1.0, 0.0, 0.0]).key, 0);
     index.reset();
-    assert_eq!(index.searchable_count(), 0);
-    assert_eq!(index.retired_count(), 0);
+    assert_eq!(searchable(&index).len(), 0);
+    assert_eq!(index.stats().count, searchable(&index).len());
     Ok(())
 }
 
@@ -290,10 +302,10 @@ fn real_table_commit_delete_and_snapshot_cleanup_drive_the_graph() -> Result<()>
             .as_any_mut()
             .downcast_mut::<HnswIndex>()
             .unwrap();
-        assert_eq!(index.searchable_count(), 2);
-        assert_eq!(index.active_count(), 1);
-        index.compact()?;
-        assert_eq!(index.search(&[1.0, 0.0, 0.0], 1, None)?.neighbors[0].label, 0);
+        assert_eq!(searchable(index).len(), 2);
+        assert_eq!(index.stats().count, 1);
+        index.compact();
+        assert_eq!(nearest(index, [1.0, 0.0, 0.0]).key, 0);
     }
     let mut fetched = DataChunk::default();
     table.fetch(&old, &mut fetched, &[StorageIndex::new(0)], &[0])?;
@@ -312,9 +324,9 @@ fn real_table_commit_delete_and_snapshot_cleanup_drive_the_graph() -> Result<()>
             .as_any()
             .downcast_ref::<HnswIndex>()
             .unwrap();
-        assert_eq!(index.searchable_count(), 1);
-        assert!(!index.contains(0));
-        assert_eq!(index.retired_count(), 0);
+        assert_eq!(searchable(index).len(), 1);
+        assert!(!searchable(index).contains(&0));
+        assert_eq!(index.stats().count, searchable(index).len());
     }
     assert!(matches!(entry.lock().index, BoundIndex::Secondary(_)));
     Ok(())
@@ -352,10 +364,10 @@ fn index_built_after_delete_classifies_old_visible_rows_for_later_cleanup() -> R
             .as_any_mut()
             .downcast_mut::<HnswIndex>()
             .unwrap();
-        assert_eq!(index.searchable_count(), 2);
-        index.compact()?;
-        assert!(index.contains(0));
-        index.active_count()
+        assert_eq!(searchable(index).len(), 2);
+        index.compact();
+        assert!(searchable(index).contains(&0));
+        index.stats().count
     };
     let mut fetched = DataChunk::default();
     table.fetch(&old_reader, &mut fetched, &[StorageIndex::new(0)], &[0])?;
@@ -370,7 +382,7 @@ fn index_built_after_delete_classifies_old_visible_rows_for_later_cleanup() -> R
         .downcast_mut::<HnswIndex>()
         .unwrap();
     assert_eq!(
-        index.searchable_count(),
+        searchable(index).len(),
         1,
         "cleanup must retire a deletion that predates index creation"
     );
@@ -378,10 +390,9 @@ fn index_built_after_delete_classifies_old_visible_rows_for_later_cleanup() -> R
         active_before_cleanup, 1,
         "old-visible row must not count as currently active"
     );
-    assert!(!index.contains(0));
-    assert_eq!(index.retired_count(), 0);
-    index.compact()?;
-    assert_eq!(index.stats().deleted, 0);
+    assert!(!searchable(index).contains(&0));
+    assert_eq!(index.stats().count, searchable(index).len());
+    index.compact();
     Ok(())
 }
 
@@ -415,9 +426,9 @@ fn uncommitted_delete_during_build_does_not_retire_a_rolled_back_row() -> Result
         .as_any()
         .downcast_ref::<HnswIndex>()
         .unwrap();
-    assert_eq!(index.active_count(), 1);
-    assert_eq!(index.retired_count(), 0);
-    assert!(index.contains(0));
+    assert_eq!(index.stats().count, 1);
+    assert_eq!(index.stats().count, searchable(index).len());
+    assert!(searchable(index).contains(&0));
     Ok(())
 }
 
@@ -433,13 +444,11 @@ fn rebuilt_index_ignores_delayed_cleanup_for_reused_row_ids() -> Result<()> {
     rebuilt.append(&chunk(&[Some([9.0, 0.0, 0.0])]), &[0])?;
     rebuilt.remove(&old_row, &[0], IndexRemovalType::DeletedRowsInUse)?;
     let rebuilt = rebuilt.as_any().downcast_ref::<HnswIndex>().unwrap();
-    assert!(rebuilt.contains(0));
-    assert_eq!(rebuilt.active_count(), 1);
+    assert!(searchable(rebuilt).contains(&0));
+    assert_eq!(rebuilt.stats().count, 1);
     assert_eq!(
-        rebuilt.search(&[9.0, 0.0, 0.0], 1, None)?.neighbors[0]
-            .distance
-            .to_bits(),
-        0.0f64.to_bits()
+        nearest(rebuilt, [9.0, 0.0, 0.0]).distance.to_bits(),
+        0.0f32.to_bits()
     );
     Ok(())
 }
@@ -474,10 +483,13 @@ fn delete_commit_waits_for_index_publication_after_build_classification() -> Res
         fn empty_like(&self) -> Result<Box<dyn SecondaryIndex>> {
             self.inner.empty_like()
         }
-        fn compact(&mut self) -> Result<()> {
+        fn finish_build(&mut self, options: &BuildOptions) -> Result<()> {
             self.started.send(()).unwrap();
             self.resume.lock().unwrap().recv().unwrap();
-            self.inner.compact()
+            self.inner.finish_build(options)
+        }
+        fn begin_build(&mut self) {
+            self.inner.begin_build();
         }
         fn reset(&mut self) {
             self.inner.reset();
@@ -555,9 +567,9 @@ fn delete_commit_waits_for_index_publication_after_build_classification() -> Res
             .as_any()
             .downcast_ref::<HnswIndex>()
             .unwrap();
-        assert_eq!(index.searchable_count(), 2);
-        assert_eq!(index.active_count(), 1);
-        assert!(index.is_retired(0));
+        assert_eq!(searchable(index).len(), 2);
+        assert_eq!(index.stats().count, 1);
+        assert!(searchable(index).contains(&0));
     }
     manager.rollback(&old_reader);
     let guard = entry.lock();
@@ -568,7 +580,7 @@ fn delete_commit_waits_for_index_publication_after_build_classification() -> Res
         .as_any()
         .downcast_ref::<HnswIndex>()
         .unwrap();
-    assert_eq!(index.searchable_count(), 1);
-    assert!(!index.contains(0));
+    assert_eq!(searchable(index).len(), 1);
+    assert!(!searchable(index).contains(&0));
     Ok(())
 }

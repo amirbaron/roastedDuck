@@ -2240,12 +2240,26 @@ fn find_cte(op: &LogicalOperator, cte_index: u64) -> Option<&LogicalOperator> {
     roastedduck_common::stack::grow(|| op.children.iter().find_map(|child| find_cte(child, cte_index)))
 }
 
+/// The indexes of the recursive CTEs of a plan.
+fn collect_recursive_ctes(op: &LogicalOperator, recursive_ctes: &mut HashSet<u64>) {
+    if let LogicalKind::RecursiveCte { table_index, .. } = &op.kind {
+        recursive_ctes.insert(*table_index);
+    }
+    roastedduck_common::stack::grow(|| {
+        for child in &op.children {
+            collect_recursive_ctes(child, recursive_ctes);
+        }
+    });
+}
+
 /// Removes the joins between a generated dedup reference and the domain CTE it was
 /// deduplicated from, across the whole plan (DuckDB's `GeneratedDomainJoinEliminator`).
 struct GeneratedDomainJoinEliminator<'a> {
     binder: &'a Binder,
     generated_dedup_cte_indexes: &'a [u64],
     preserve_marker_indexes: &'a BTreeSet<u64>,
+    /// Collected once: the rewrite asks for them at every join, and makes none itself.
+    recursive_ctes: HashSet<u64>,
 }
 
 impl GeneratedDomainJoinEliminator<'_> {
@@ -2446,16 +2460,14 @@ impl GeneratedDomainJoinEliminator<'_> {
     }
 
     /// DuckDB's `ContainsRecursiveCTERef`.
-    fn contains_recursive_cte_ref(root: &LogicalOperator, op: &LogicalOperator) -> bool {
-        if let LogicalKind::CteRef { cte_index, .. } = &op.kind
-            && let Some(cte) = find_cte(root, *cte_index)
-        {
-            return matches!(cte.kind, LogicalKind::RecursiveCte { .. });
+    fn contains_recursive_cte_ref(&self, op: &LogicalOperator) -> bool {
+        if let LogicalKind::CteRef { cte_index, .. } = &op.kind {
+            return self.recursive_ctes.contains(cte_index);
         }
         roastedduck_common::stack::grow(|| {
             op.children
                 .iter()
-                .any(|child| Self::contains_recursive_cte_ref(root, child))
+                .any(|child| self.contains_recursive_cte_ref(child))
         })
     }
 
@@ -2491,7 +2503,7 @@ impl GeneratedDomainJoinEliminator<'_> {
             return Ok(false);
         }
         let dedup_index = usize::from(!left_is_generated);
-        if Self::contains_recursive_cte_ref(root, &join_op.children[1 - dedup_index]) {
+        if self.contains_recursive_cte_ref(&join_op.children[1 - dedup_index]) {
             return Ok(false);
         }
         let Some(mut dedup_ref) = self.get_generated_dedup_ref(&join_op.children[dedup_index], true, true)
@@ -3409,10 +3421,13 @@ impl<'a> DelimJoinCteRewriter<'a> {
         while push_eligible_filters_into_delim_join_inputs(plan)? {}
         self.rewrite_delim_joins_to_ctes(plan, &[], false, false)?;
         if self.cte_deliminator_enabled {
+            let mut recursive_ctes = HashSet::new();
+            collect_recursive_ctes(plan, &mut recursive_ctes);
             let eliminator = GeneratedDomainJoinEliminator {
                 binder: self.binder,
                 generated_dedup_cte_indexes: &self.generated_dedup_cte_indexes,
                 preserve_marker_indexes: &self.preserve_marker_indexes,
+                recursive_ctes,
             };
             eliminator.rewrite(plan)?;
         }

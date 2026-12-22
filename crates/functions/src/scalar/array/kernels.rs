@@ -1,8 +1,9 @@
 //! Vector distance kernels shared by the `list_*` and `array_*` distance functions
 //! (DuckDB's `array_kernels.hpp`).
 //!
-//! The reference build contracts `acc += x * y` into fused multiply-adds, which these
-//! kernels reproduce with `mul_add` (the reductions are not vectorized: no reassociation).
+//! The sums go from left to right, but their last bits also depend on which products the
+//! reference build rounds before it adds them. Its loops multiply whole groups with SIMD. On
+//! ARM64, whose baseline has fused multiply-adds, it fuses the products that are left over.
 
 /// A floating point element type.
 pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
@@ -10,10 +11,13 @@ pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
     const ONE: Self;
     const MIN_POSITIVE: Self;
     const NAN: Self;
+    /// The products per iteration of a loop with one sum.
+    const GROUP: usize;
     fn abs(self) -> Self;
     fn is_finite(self) -> bool;
     fn mul_add(self, a: Self, b: Self) -> Self;
     fn sqrt(self) -> Self;
+    fn add(self, other: Self) -> Self;
     fn sub(self, other: Self) -> Self;
     fn mul(self, other: Self) -> Self;
     fn div(self, other: Self) -> Self;
@@ -21,12 +25,13 @@ pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
 }
 
 macro_rules! float {
-    ($ty:ty) => {
+    ($ty:ty, $group:literal) => {
         impl Float for $ty {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
             const MIN_POSITIVE: Self = <$ty>::MIN_POSITIVE;
             const NAN: Self = <$ty>::NAN;
+            const GROUP: usize = $group;
             #[inline]
             fn abs(self) -> Self {
                 <$ty>::abs(self)
@@ -42,6 +47,10 @@ macro_rules! float {
             #[inline]
             fn sqrt(self) -> Self {
                 <$ty>::sqrt(self)
+            }
+            #[inline]
+            fn add(self, other: Self) -> Self {
+                self + other
             }
             #[inline]
             fn sub(self, other: Self) -> Self {
@@ -62,8 +71,8 @@ macro_rules! float {
         }
     };
 }
-float!(f32);
-float!(f64);
+float!(f32, 4);
+float!(f64, 8);
 
 /// A fold of two equally long vectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,34 +97,51 @@ impl Fold {
             Self::CosineSimilarity => cosine_similarity(left, right),
             Self::CosineDistance => T::ONE.sub(cosine_similarity(left, right)),
             Self::Distance => {
-                let mut distance = T::ZERO;
-                for (&x, &y) in left.iter().zip(right) {
-                    let diff = x.sub(y);
-                    distance = diff.mul_add(diff, distance);
-                }
-                distance.sqrt()
+                let [sum] = sums(left, right, T::GROUP, |x, y| [(x.sub(y), x.sub(y))]);
+                sum.sqrt()
             }
         }
     }
 }
 
-fn inner_product<T: Float>(left: &[T], right: &[T]) -> T {
-    let mut result = T::ZERO;
-    for (&x, &y) in left.iter().zip(right) {
-        result = x.mul_add(y, result);
+/// The products of the loops with the three sums of a cosine.
+const COSINE_GROUP: usize = 4;
+
+/// The sums of the products that `factors` gives for each pair of elements.
+#[inline]
+fn sums<T: Float, const N: usize>(
+    left: &[T],
+    right: &[T],
+    group: usize,
+    factors: impl Fn(T, T) -> [(T, T); N],
+) -> [T; N] {
+    let mut sums = [T::ZERO; N];
+    let count = left.len().min(right.len());
+    let grouped = if cfg!(target_arch = "aarch64") {
+        count - count % group
+    } else {
+        count
+    };
+    for (&x, &y) in left[..grouped].iter().zip(&right[..grouped]) {
+        for (sum, (a, b)) in sums.iter_mut().zip(factors(x, y)) {
+            *sum = sum.add(a.mul(b));
+        }
     }
-    result
+    for (&x, &y) in left[grouped..count].iter().zip(&right[grouped..count]) {
+        for (sum, (a, b)) in sums.iter_mut().zip(factors(x, y)) {
+            *sum = a.mul_add(b, *sum);
+        }
+    }
+    sums
+}
+
+fn inner_product<T: Float>(left: &[T], right: &[T]) -> T {
+    let [sum] = sums(left, right, T::GROUP, |x, y| [(x, y)]);
+    sum
 }
 
 fn cosine_similarity<T: Float>(left: &[T], right: &[T]) -> T {
-    let mut distance = T::ZERO;
-    let mut norm_left = T::ZERO;
-    let mut norm_right = T::ZERO;
-    for (&x, &y) in left.iter().zip(right) {
-        distance = x.mul_add(y, distance);
-        norm_left = x.mul_add(x, norm_left);
-        norm_right = y.mul_add(y, norm_right);
-    }
+    let [distance, norm_left, norm_right] = sums(left, right, COSINE_GROUP, |x, y| [(x, y), (x, x), (y, y)]);
     let product = norm_left.mul(norm_right);
     if distance.is_finite() && product.is_finite() && product >= T::MIN_POSITIVE {
         return clamp_similarity(distance.div(product.sqrt()));
@@ -134,13 +160,10 @@ fn cosine_similarity<T: Float>(left: &[T], right: &[T]) -> T {
     if a == T::ZERO || b == T::ZERO || !a.is_finite() || !b.is_finite() {
         return T::NAN;
     }
-    let (mut dot, mut lhs, mut rhs) = (T::ZERO, T::ZERO, T::ZERO);
-    for (&x, &y) in left.iter().zip(right) {
+    let [dot, lhs, rhs] = sums(left, right, COSINE_GROUP, |x, y| {
         let (x, y) = (x.div(a), y.div(b));
-        dot = x.mul_add(y, dot);
-        lhs = x.mul_add(x, lhs);
-        rhs = y.mul_add(y, rhs);
-    }
+        [(x, y), (x, x), (y, y)]
+    });
     clamp_similarity(dot.div(lhs.mul(rhs).sqrt()))
 }
 

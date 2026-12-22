@@ -147,21 +147,21 @@ impl PegTransformer {
     /// `TransformIdentifierOrKeyword`: the text of an identifier or keyword rule.
     pub(super) fn transform_identifier_or_keyword(&mut self, parse_result: &ParseResult) -> Result<String> {
         match &parse_result.kind {
-            ParseResultKind::Identifier(identifier) => return Ok(identifier.clone()),
-            ParseResultKind::Keyword(keyword) => return Ok(keyword.clone()),
+            ParseResultKind::Identifier(identifier) => return Ok(identifier.to_string()),
+            ParseResultKind::Keyword(keyword) => return Ok(keyword.to_string()),
             ParseResultKind::Choice { result, .. } => return self.transform(result),
             ParseResultKind::List(children) => {
-                for child in children {
+                for child in *children {
                     match &child.kind {
                         ParseResultKind::List(grandchildren) if grandchildren.is_empty() => {}
                         ParseResultKind::Choice { result, .. } => {
                             return match &result.kind {
-                                ParseResultKind::Identifier(identifier) => Ok(identifier.clone()),
-                                ParseResultKind::Keyword(keyword) => Ok(keyword.clone()),
+                                ParseResultKind::Identifier(identifier) => Ok(identifier.to_string()),
+                                ParseResultKind::Keyword(keyword) => Ok(keyword.to_string()),
                                 _ => self.transform(result),
                             };
                         }
-                        ParseResultKind::Identifier(identifier) => return Ok(identifier.clone()),
+                        ParseResultKind::Identifier(identifier) => return Ok(identifier.to_string()),
                         _ => {
                             return Err(Error::internal(format!(
                                 "Unexpected IdentifierOrKeyword type encountered {}.",

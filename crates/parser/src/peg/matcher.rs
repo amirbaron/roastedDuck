@@ -9,6 +9,7 @@
 //! matchers in a `MatcherAllocator` and links them by reference; here they live in one
 //! arena and refer to each other by [`MatcherId`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use roastedduck_common::{Error, Result};
@@ -16,7 +17,9 @@ use roastedduck_common::{Error, Result};
 use super::compiled_grammar::RuleId;
 use super::keyword_helper::{KeywordHelper, identifier_mask};
 use super::literal_table::{KeywordCategories, LiteralInfo};
-use super::parse_result::{ParseResult, ParseResultKind, ParseResultRef, special_string_info};
+use super::parse_result::{
+    ParseResult, ParseResultArena, ParseResultKind, ParseResultRef, special_string_info,
+};
 use super::parsed_grammar::ParsedGrammar;
 use super::peg_parser::{PegExpression, PegExpressionType};
 use super::tokenizer::{
@@ -170,7 +173,7 @@ pub enum MatcherKind {
     /// dispatches on the current token's literal (`LiteralChoiceMatcher`).
     Choice {
         matchers: Vec<MatcherId>,
-        literal_children: Option<HashMap<u16, usize>>,
+        literal_children: Option<Vec<(u16, usize)>>,
     },
     /// `OptionalMatcher`.
     Optional(MatcherId),
@@ -327,24 +330,24 @@ pub enum IdentifierCaseMode {
 
 impl IdentifierCaseMode {
     /// `MatchState::FoldIdentifier`.
-    pub fn fold(self, text: &mut String) {
+    pub fn fold(self, text: Cow<'_, str>) -> Cow<'_, str> {
         match self {
-            Self::PreserveCase => {}
-            Self::Lowercase => *text = text.to_lowercase(),
-            Self::Uppercase => *text = text.to_uppercase(),
+            Self::PreserveCase => text,
+            Self::Lowercase => text.to_lowercase().into(),
+            Self::Uppercase => text.to_uppercase().into(),
         }
     }
 }
 
 /// What an atomic matcher produced (DuckDB's `MatcherResult`).
-#[derive(Clone, Debug)]
-pub enum MatcherResult {
+#[derive(Clone, Copy, Debug)]
+pub enum MatcherResult<'a> {
     Failure,
     /// A match, with its parse result when results are built.
-    Success(Option<ParseResultRef>),
+    Success(Option<ParseResultRef<'a>>),
 }
 
-impl MatcherResult {
+impl MatcherResult<'_> {
     pub const fn is_success(&self) -> bool {
         matches!(self, Self::Success(_))
     }
@@ -455,15 +458,16 @@ pub fn is_dotted_name(text: &str) -> bool {
 
 /// The state atomic matchers advance (the token cursor of DuckDB's `MatchState`).
 #[derive(Debug)]
-pub struct AtomicInput<'t> {
+pub struct AtomicInput<'c, 't> {
     pub tokens: &'t [MatcherToken],
     pub position: usize,
-    pub max_token_index: &'t mut usize,
-    pub build_parse_result: bool,
+    pub max_token_index: &'c mut usize,
+    /// Where the results go, if they are built.
+    pub arena: Option<&'t ParseResultArena<'t>>,
     pub case_mode: IdentifierCaseMode,
     /// The token types the match assigns (`TokenIterator::SetPreviousTokenType`), when
     /// they are being collected (`sql_tokenize`).
-    pub token_types: Option<&'t mut [TokenType]>,
+    pub token_types: Option<&'c mut [TokenType]>,
 }
 
 /// `IdentifierMatcher::GetTokenType`: what an identifier matched in a position is.
@@ -482,7 +486,7 @@ const fn identifier_token_type(suggestion_type: SuggestionState) -> TokenType {
     }
 }
 
-impl AtomicInput<'_> {
+impl AtomicInput<'_, '_> {
     fn current(&self) -> Option<&MatcherToken> {
         self.tokens.get(self.position)
     }
@@ -497,23 +501,34 @@ impl AtomicInput<'_> {
 }
 
 /// A leaf parse result for `matcher`, named after its rule (`AllocateParseResult`).
-fn leaf(matcher: &Matcher, kind: ParseResultKind, token: &MatcherToken) -> ParseResultRef {
-    leaf_at(matcher, kind, token.offset, token.length)
+fn leaf<'t>(
+    arena: &'t ParseResultArena<'t>,
+    matcher: &Matcher,
+    kind: ParseResultKind<'t>,
+    token: &MatcherToken,
+) -> ParseResultRef<'t> {
+    leaf_at(arena, matcher, kind, token.offset, token.length)
 }
 
-fn leaf_at(matcher: &Matcher, kind: ParseResultKind, offset: usize, length: usize) -> ParseResultRef {
+fn leaf_at<'t>(
+    arena: &'t ParseResultArena<'t>,
+    matcher: &Matcher,
+    kind: ParseResultKind<'t>,
+    offset: usize,
+    length: usize,
+) -> ParseResultRef<'t> {
     let mut result = ParseResult::new(kind, Some(offset), Some(length));
     result.rule = matcher.rule;
     result.name = matcher.name;
-    ParseResultRef::new(result)
+    arena.alloc(result)
 }
 
 /// `AtomicMatcher::MatchAtomic` of every atomic matcher.
-pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<MatcherResult> {
-    let Some(token) = input.current() else {
+pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> Result<MatcherResult<'t>> {
+    let tokens = input.tokens;
+    let Some(token) = tokens.get(input.position) else {
         return Ok(MatcherResult::Failure);
     };
-    let token = token.clone();
     match &matcher.kind {
         MatcherKind::Keyword { keyword, literal, .. } => {
             let matches = if literal.literal_id != 0 {
@@ -525,17 +540,17 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
                 return Ok(MatcherResult::Failure);
             }
             input.advance();
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
+            };
             // a keyword result carries the keyword matcher's (empty) name
             let mut result = ParseResult::new(
-                ParseResultKind::Keyword(token.text.clone()),
+                ParseResultKind::Keyword(&token.text),
                 Some(token.offset),
                 Some(token.length),
             );
             result.rule = matcher.rule;
-            Ok(MatcherResult::Success(Some(ParseResultRef::new(result))))
+            Ok(MatcherResult::Success(Some(arena.alloc(result))))
         }
         MatcherKind::Identifier {
             suggestion_type,
@@ -553,29 +568,28 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
             {
                 *ty = identifier_token_type(*suggestion_type);
             }
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
+            };
             let path_literal = is_single_quoted(&token.text) && supports_string_literal(*suggestion_type);
             let text = if is_quoted(&token.text) {
-                unquote_identifier(&token.text)
+                Cow::Owned(unquote_identifier(&token.text))
             } else if path_literal {
                 if *reserved {
                     // the reserved rule does not unwrap path literals, it only avoids folding
-                    token.text.clone()
+                    Cow::Borrowed(token.text.as_str())
                 } else {
                     // a single-quoted token in a table or file-name position is a path
-                    token.text[1..token.text.len() - 1].replace("''", "'")
+                    Cow::Owned(token.text[1..token.text.len() - 1].replace("''", "'"))
                 }
             } else {
-                let mut text = token.text.clone();
-                input.case_mode.fold(&mut text);
-                text
+                input.case_mode.fold(Cow::Borrowed(&token.text))
             };
             Ok(MatcherResult::Success(Some(leaf(
+                arena,
                 matcher,
                 ParseResultKind::Identifier(text),
-                &token,
+                token,
             ))))
         }
         MatcherKind::NumberLiteral => {
@@ -611,24 +625,25 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
                 }
             }
             input.advance();
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
+            };
             Ok(MatcherResult::Success(Some(leaf(
+                arena,
                 matcher,
-                ParseResultKind::Number(token.text.clone()),
-                &token,
+                ParseResultKind::Number(&token.text),
+                token,
             ))))
         }
         MatcherKind::StringLiteral => {
             let (string_type, prefix_len) = special_string_info(&token.text);
-            let allows_continuation = is_single_quoted_string_literal(&token, prefix_len);
-            if !allows_continuation && dollar_quote_delimiter_length(&token).is_none() {
+            let allows_continuation = is_single_quoted_string_literal(token, prefix_len);
+            if !allows_continuation && dollar_quote_delimiter_length(token).is_none() {
                 return Ok(MatcherResult::Failure);
             }
             input.advance();
-            let mut stripped = if input.build_parse_result {
-                strip_string_literal(&token, prefix_len)
+            let mut stripped = if input.arena.is_some() {
+                strip_string_literal(token, prefix_len)
             } else {
                 String::new()
             };
@@ -646,20 +661,21 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
                     {
                         break;
                     }
-                    if input.build_parse_result {
+                    if input.arena.is_some() {
                         stripped.push_str(&strip_string_literal(next, next_prefix));
                     }
                     end_offset = next.offset + next.length;
                     input.advance();
                 }
             }
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
+            };
             Ok(MatcherResult::Success(Some(leaf_at(
+                arena,
                 matcher,
                 ParseResultKind::String {
-                    text: stripped,
+                    text: stripped.into(),
                     string_type,
                 },
                 token.offset,
@@ -674,13 +690,14 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
                 return Ok(MatcherResult::Failure);
             }
             input.advance();
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
+            };
             Ok(MatcherResult::Success(Some(leaf(
+                arena,
                 matcher,
-                ParseResultKind::Operator(token.text.clone()),
-                &token,
+                ParseResultKind::Operator(&token.text),
+                token,
             ))))
         }
         MatcherKind::DottedName => {
@@ -711,11 +728,12 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
             if input.position > *input.max_token_index {
                 *input.max_token_index = input.position;
             }
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
-            input.case_mode.fold(&mut text);
+            };
+            let text = input.case_mode.fold(text.into());
             Ok(MatcherResult::Success(Some(leaf_at(
+                arena,
                 matcher,
                 ParseResultKind::Identifier(text),
                 start_offset,
@@ -727,13 +745,13 @@ pub fn match_atomic(matcher: &Matcher, input: &mut AtomicInput<'_>) -> Result<Ma
                 return Ok(MatcherResult::Failure);
             }
             input.advance();
-            if !input.build_parse_result {
+            let Some(arena) = input.arena else {
                 return Ok(MatcherResult::Success(None));
-            }
+            };
             let mut result = ParseResult::new(ParseResultKind::EndOfInput, None, None);
             result.rule = matcher.rule;
             result.name = matcher.name;
-            Ok(MatcherResult::Success(Some(ParseResultRef::new(result))))
+            Ok(MatcherResult::Success(Some(arena.alloc(result))))
         }
         MatcherKind::List { .. } | MatcherKind::Choice { .. } | MatcherKind::Optional(_) | MatcherKind::Repeat(_) => {
             Err(Error::internal("match_atomic called on a composite matcher"))
@@ -1106,13 +1124,12 @@ impl<'g> MatcherFactory<'g> {
     fn choice(&mut self, children: Vec<MatcherId>) -> MatcherId {
         let mut literal_children = None;
         if children.len() > 1 {
-            let mut map = HashMap::new();
+            let mut literals: Vec<(u16, usize)> = Vec::new();
             let mut all_literals = true;
             for (index, child) in children.iter().enumerate() {
                 match &self.matchers.get(*child).kind {
                     MatcherKind::Keyword { literal, .. } if literal.literal_id != 0 => {
-                        // the first alternative wins when spellings share an id
-                        map.entry(literal.literal_id).or_insert(index);
+                        literals.push((literal.literal_id, index));
                     }
                     _ => {
                         all_literals = false;
@@ -1121,7 +1138,10 @@ impl<'g> MatcherFactory<'g> {
                 }
             }
             if all_literals {
-                literal_children = Some(map);
+                // the first alternative wins when spellings share an id
+                literals.sort_unstable();
+                literals.dedup_by_key(|(literal, _)| *literal);
+                literal_children = Some(literals);
             }
         }
         let mut matcher = Matcher::new(MatcherKind::Choice {

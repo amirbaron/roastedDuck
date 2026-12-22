@@ -9,8 +9,8 @@
 //! - `CASE` and `COALESCE` evaluate each branch only on the rows routed to it.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::FunctionState;
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
+use roastedduck_function::{FunctionState, NullHandling};
 
 use crate::operators::DebugVectorVerification;
 use roastedduck_planner::expression::{
@@ -254,6 +254,10 @@ fn execute(
     sel: Option<&[u32]>,
     count: usize,
 ) -> Result<Vector> {
+    // For no rows, not even a constant is computed: its cast could fail.
+    if count == 0 {
+        return Ok(Vector::flat(expression.return_type.clone(), 0));
+    }
     let mut result = execute_expression(expression, state, input, sel, count)?;
     // `debug_verify_stats`: the result lies within the statistics the optimizer derived.
     if let Some(stats) = &expression.verification_stats {
@@ -365,8 +369,13 @@ fn execute_function(
     // The previous call's arguments are released first, so their buffers can be reused.
     let mut arguments = state.arguments.take_columns();
     arguments.clear();
+    let null_for_null = function.function.null_handling == NullHandling::Default;
     for (child, child_state) in function.children.iter().zip(&mut state.children) {
-        arguments.push(execute(child, child_state, input, sel, count)?);
+        let argument = execute(child, child_state, input, sel, count)?;
+        if null_for_null && argument.is_constant() && argument.is_null(0) {
+            return Ok(Vector::constant_null(function.function.return_type.clone()));
+        }
+        arguments.push(argument);
     }
     state.arguments.set_columns(arguments, count);
     state.function.bind_data.clone_from(&function.bind_info);
@@ -408,6 +417,12 @@ fn execute_cast(
         parameters.source_column = Some(cast.child.alias.clone());
     }
     parameters.query_location = expression.query_location;
+    // A constant is cast once. For a UNION, a NULL is a value with a tag.
+    let constant = child.is_constant();
+    if constant && child.is_null(0) && expression.return_type.id() != LogicalTypeId::Union {
+        return Ok(Vector::constant_null(expression.return_type.clone()));
+    }
+    let count = if constant { 1 } else { count };
     let mut result = Vector::flat(expression.return_type.clone(), count);
     cast.bound_cast
         .execute(&child, &mut result, count, &mut parameters)
@@ -420,6 +435,10 @@ fn execute_cast(
                 error
             }
         })?;
+    if constant {
+        result.flatten(count);
+        result.make_constant();
+    }
     Ok(result)
 }
 

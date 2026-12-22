@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::PerColumnMetadataBlocks;
@@ -1171,6 +1171,29 @@ impl RowGroup {
     // ----------------------------------------------------------------------------------
     // Appends
     // ----------------------------------------------------------------------------------
+
+    /// The rows `rows` of a vector of a column with the committed updates.
+    pub(crate) fn select_committed(
+        &self,
+        column: usize,
+        vector_index: usize,
+        rows: &SelectionVector,
+    ) -> Result<Vector> {
+        let column = self.column(column)?;
+        let mut state = ColumnScanState::for_type(column.logical_type());
+        column.initialize_scan_with_offset(&mut state, vector_index as u64 * VECTOR_SIZE)?;
+        state.keep_cached();
+        let mut vector = Vector::flat(column.logical_type().clone(), STANDARD_VECTOR_SIZE);
+        column.select(
+            TransactionData::latest_committed(),
+            vector_index,
+            &mut state,
+            &mut vector,
+            rows,
+        )?;
+        vector.flatten(rows.len());
+        Ok(vector)
+    }
 
     /// Prepares appending to every column (`InitializeAppend`).
     pub fn initialize_append(&self) -> Result<RowGroupAppendState> {

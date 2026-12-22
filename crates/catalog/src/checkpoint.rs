@@ -1135,22 +1135,13 @@ fn serialize_indexes(
                 if let Some(index) = rebuilt.as_deref_mut().and_then(|rebuilt| rebuilt.get_mut(bound)) =>
             {
                 bound += 1;
-                index
-                    .as_art_mut()
-                    .ok_or_else(|| {
-                        Error::not_implemented("Persistence of secondary indexes is not supported")
-                    })?
-                    .serialize_to_disk(&index_options, &mut index_blocks, &mut |block| kept.push(block))?
+                index.serialize_to_disk(&index_options, &mut index_blocks, &mut |block| kept.push(block))?
             }
             IndexSlot::Bound(entry) => {
                 bound += 1;
                 entry
                     .lock()
                     .index
-                    .as_art_mut()
-                    .ok_or_else(|| {
-                        Error::not_implemented("Persistence of secondary indexes is not supported")
-                    })?
                     .serialize_to_disk(&index_options, &mut index_blocks, &mut |block| kept.push(block))?
             }
             IndexSlot::Unbound(index) => {

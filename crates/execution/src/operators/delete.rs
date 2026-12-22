@@ -13,7 +13,7 @@ use crate::{ExecutionContext, Sink, SinkResult, Source, SourceResult};
 /// Deletes the rows whose row ids its input carries (DuckDB's `PhysicalDelete`).
 ///
 /// Returns the number of deleted rows as a BIGINT, or with `RETURNING` the deleted rows
-/// (all physical columns, fetched before the delete).
+/// (all physical columns).
 #[derive(Debug)]
 pub struct PhysicalDelete {
     types: Vec<LogicalType>,
@@ -57,7 +57,7 @@ impl PhysicalDelete {
         }
     }
 
-    /// The optional MERGE projection is indexed in physical column order.
+    /// The input column of each physical column, to return the deleted rows from the input.
     pub(crate) fn with_return_columns(mut self, columns: &[u64]) -> Result<Self> {
         if self.return_chunk && !columns.is_empty() {
             let input = self.children[0].types();
@@ -68,7 +68,7 @@ impl PhysicalDelete {
             }
             for (&column, ty) in columns.iter().zip(&self.types) {
                 let index = usize::try_from(column).map_err(|_| roastedduck_common::Error::serialization("Invalid DELETE RETURNING column"))?;
-                if input.get(index) != Some(ty) || index >= self.row_id_index {
+                if input.get(index) != Some(ty) || index == self.row_id_index {
                     return Err(roastedduck_common::Error::serialization(
                         "Invalid DELETE RETURNING projection",
                     ));

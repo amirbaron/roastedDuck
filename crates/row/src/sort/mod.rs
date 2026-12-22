@@ -19,6 +19,7 @@
 pub(crate) mod algorithm;
 mod block_iterator;
 pub mod encode;
+mod fixed;
 mod group_data;
 pub mod key;
 mod merger;

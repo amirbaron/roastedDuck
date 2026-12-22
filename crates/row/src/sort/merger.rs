@@ -18,7 +18,8 @@ use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{DataChunk, PhysicalType, Vector};
 
 use super::algorithm::KeyBlocks;
-use super::encode::{decode_fixed_into, decode_sort_key};
+use super::encode::decode_sort_key;
+use super::fixed::KeyBytes;
 use super::key::{SortKey, dispatch_sort_key};
 use super::pdqsort::pdqsort_branchless;
 use super::run::SortedRun;
@@ -723,52 +724,18 @@ impl SortLayouts {
     /// Decodes inline keys of fixed-width columns without the generic decoder: each column
     /// is a validity byte followed by the value (absent for NULLs).
     fn decode_fixed_keys<K: SortKey>(&self, keys: &[K], decoded: &mut [Vector]) {
-        struct Column {
-            physical: PhysicalType,
-            width: usize,
-            null_byte: u8,
-            flip: bool,
-        }
-        let columns: Vec<Column> = self
-            .key_types
+        let data: Vec<[u8; 8]> = keys
             .iter()
-            .zip(&self.modifiers)
-            .map(|(ty, modifiers)| {
-                let physical = ty.physical_type();
-                Column {
-                    physical,
-                    width: physical.size(),
-                    null_byte: modifiers.validity_bytes().0,
-                    flip: modifiers.flip(),
-                }
-            })
+            .flat_map(|key| key.parts().iter().map(|part| part.to_be_bytes()))
             .collect();
-        let mut nulls: Vec<Vec<usize>> = vec![Vec::new(); columns.len()];
-        {
-            let mut targets: Vec<&mut [u8]> = decoded.iter_mut().map(Vector::data_bytes_mut).collect();
-            let mut bytes = [0u8; 32];
-            for (row, key) in keys.iter().enumerate() {
-                for (part, chunk) in key.parts().iter().zip(bytes.chunks_mut(8)) {
-                    chunk.copy_from_slice(&part.to_be_bytes());
-                }
-                let mut position = 0;
-                for ((column, target), nulls) in columns.iter().zip(&mut targets).zip(&mut nulls) {
-                    position += 1;
-                    if bytes[position - 1] == column.null_byte {
-                        nulls.push(row);
-                        continue;
-                    }
-                    decode_fixed_into(
-                        column.physical,
-                        &bytes[position..position + column.width],
-                        column.flip,
-                        &mut target[row * column.width..(row + 1) * column.width],
-                    );
-                    position += column.width;
-                }
-            }
-        }
-        for (vector, nulls) in decoded.iter_mut().zip(nulls) {
+        let mut keys = KeyBytes {
+            data: data.as_flattened(),
+            stride: K::INLINE_LENGTH,
+            positions: &mut vec![0; keys.len()],
+        };
+        for (vector, &modifiers) in decoded.iter_mut().zip(&self.modifiers) {
+            let physical = vector.logical_type().physical_type();
+            let nulls = keys.decode_column(physical, modifiers, vector.data_bytes_mut());
             let capacity = vector.capacity();
             let validity = vector.validity_mut();
             for row in nulls {

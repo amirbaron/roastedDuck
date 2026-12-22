@@ -8,7 +8,7 @@ use roastedduck_common::{ByteString, Result};
 use roastedduck_types::DataChunk;
 
 use super::unbound_index::{BufferedIndexReplay, UnboundIndex};
-use super::{Art, BoundIndex};
+use super::{Art, BoundIndex, IndexRemovalType};
 
 /// Which side of a foreign key an index lookup is for (`ForeignKeyType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,8 +394,29 @@ impl TableIndexList {
 
     /// Every physical column needed by bound or unbound indexes, sorted.
     pub fn required_columns(&self) -> Vec<usize> {
+        self.columns_of(|_| true)
+    }
+
+    /// The physical columns that the indexes need to remove rows, sorted.
+    pub(crate) fn columns_for_removal(&self, removal: IndexRemovalType) -> Vec<usize> {
+        self.columns_of(|slot| match slot {
+            IndexSlot::Bound(entry) => {
+                let state = entry.lock();
+                match state.index.as_secondary() {
+                    Some(index) => index.removes_by_value(removal),
+                    None => {
+                        removal != IndexRemovalType::DeletedRowsInUse || state.deleted_rows_in_use.is_some()
+                    }
+                }
+            }
+            IndexSlot::Unbound(_) => true,
+        })
+    }
+
+    fn columns_of(&self, needs_values: impl Fn(&IndexSlot) -> bool) -> Vec<usize> {
         self.read()
             .iter()
+            .filter(|slot| needs_values(slot))
             .flat_map(|slot| slot.column_ids().iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -468,7 +489,7 @@ impl TableIndexList {
     /// Binds every unbound index with `bind`, which returns the built index
     /// (`TableIndexList::Bind`). One caller binds at a time; the others wait and find the
     /// indexes bound.
-    pub fn bind(&self, bind: &mut dyn FnMut(&UnboundIndex) -> Result<Art>) -> Result<()> {
+    pub fn bind(&self, bind: &mut dyn FnMut(&UnboundIndex) -> Result<BoundIndex>) -> Result<()> {
         self.bind_matching(&|_| true, bind)
     }
 
@@ -477,7 +498,7 @@ impl TableIndexList {
     pub fn bind_matching(
         &self,
         supported: &dyn Fn(&UnboundIndex) -> bool,
-        bind: &mut dyn FnMut(&UnboundIndex) -> Result<Art>,
+        bind: &mut dyn FnMut(&UnboundIndex) -> Result<BoundIndex>,
     ) -> Result<()> {
         if !self.has_unbound() {
             return Ok(());

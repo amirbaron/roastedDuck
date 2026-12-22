@@ -6,16 +6,21 @@
 mod match_range;
 pub(crate) mod util;
 
+pub use util::{is_valid, quote_meta};
+
 use std::any::Any;
 use std::sync::Arc;
 
 use regex::bytes::{CaptureLocations, Regex};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::ValueCast;
-use roastedduck_function::{BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{
+    BindInput, FunctionData, FunctionState, NullHandling, ScalarFunction, ScalarFunctionSet,
+};
 use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, Value, Vector};
 
 use crate::scalar::executor::{ScalarOutput, Str, StrOut, addressable, binary, ternary, unary};
+use crate::scalar::list::string_lists::StringLists;
 use crate::scalar::structs::build_struct;
 use util::{RegexOptions, compile, constant_pattern, group_count, parse_options_value};
 
@@ -51,13 +56,19 @@ impl FunctionData for RegexpBindData {
     }
 
     fn match_range(&self) -> Option<(&[u8], &[u8])> {
-        self.match_range.as_ref().map(|(min, max)| (min.as_slice(), max.as_slice()))
+        self.match_range
+            .as_ref()
+            .map(|(min, max)| (min.as_slice(), max.as_slice()))
     }
 }
 
 /// Compiles the constant pattern argument, if there is one. An invalid pattern fails while
 /// executing, where TRY can catch it.
-fn compile_constant(pattern: Option<&str>, options: RegexOptions, full: bool) -> (Option<Regex>, Option<Error>) {
+fn compile_constant(
+    pattern: Option<&str>,
+    options: RegexOptions,
+    full: bool,
+) -> (Option<Regex>, Option<Error>) {
     match pattern.map(|pattern| compile(pattern.as_bytes(), options, full)) {
         Some(Ok(regex)) => (Some(regex), None),
         Some(Err(error)) => (None, Some(error)),
@@ -65,12 +76,27 @@ fn compile_constant(pattern: Option<&str>, options: RegexOptions, full: bool) ->
     }
 }
 
-fn bind_data(state: &roastedduck_function::FunctionState) -> Result<&RegexpBindData> {
+fn bind_data(state: &FunctionState) -> Result<&RegexpBindData> {
     state
         .bind_data
         .as_ref()
         .and_then(|data| data.as_any().downcast_ref::<RegexpBindData>())
         .ok_or_else(|| Error::internal("regexp function executed without bind data"))
+}
+
+/// The bind data and this thread's copy of the constant pattern, if there is one (DuckDB's
+/// `RegexLocalState`). Threads sharing one `Regex` contend for its pool of scratch memory.
+fn prepare(state: &mut FunctionState) -> Result<(&RegexpBindData, Option<&Regex>)> {
+    if state.local.is_none()
+        && let Some(regex) = &bind_data(state)?.constant
+    {
+        state.local = Some(Box::new(regex.clone()));
+    }
+    let regex = state
+        .local
+        .as_ref()
+        .and_then(|local| local.downcast_ref::<Regex>());
+    Ok((bind_data(state)?, regex))
 }
 
 /// A pattern compiled once per distinct value, for non-constant pattern columns.
@@ -145,12 +171,10 @@ fn bind_matches(full: bool) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> B
     }
 }
 
-fn matches_kernel(
-    full: bool,
-) -> impl Fn(&DataChunk, &mut roastedduck_function::FunctionState, &mut Vector) -> Result<()> {
+fn matches_kernel(full: bool) -> impl Fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()> {
     move |args, state, result| {
-        let data = bind_data(state)?;
-        if let Some(regex) = &data.constant {
+        let (data, constant) = prepare(state)?;
+        if let Some(regex) = constant {
             let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
             return unary::<Str, bool>(&strings, result, |input, out| {
                 *out = regex.is_match(input);
@@ -252,7 +276,9 @@ fn replace(
 /// RE2's `CheckRewriteString`: whether `rewrite` only uses `\\` and `\N` with `N` at most the
 /// pattern's capture group count.
 fn check_replacement(rewrite: &[u8], regex: &Regex) -> Result<()> {
-    let invalid = |reason: &str| Error::invalid_input(format!("Invalid replacement string for regexp_replace: {reason}"));
+    let invalid = |reason: &str| {
+        Error::invalid_input(format!("Invalid replacement string for regexp_replace: {reason}"))
+    };
     let mut max_token = 0;
     let mut bytes = rewrite.iter();
     while let Some(&byte) = bytes.next() {
@@ -263,7 +289,11 @@ fn check_replacement(rewrite: &[u8], regex: &Regex) -> Result<()> {
             Some(b'\\') => {}
             Some(&digit) if digit.is_ascii_digit() => max_token = max_token.max(usize::from(digit - b'0')),
             None => return Err(invalid(r"Rewrite schema error: '\' not allowed at end.")),
-            _ => return Err(invalid(r"Rewrite schema error: '\' must be followed by a digit or '\'.")),
+            _ => {
+                return Err(invalid(
+                    r"Rewrite schema error: '\' must be followed by a digit or '\'.",
+                ));
+            }
         }
     }
     let groups = group_count(regex);
@@ -304,14 +334,10 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     })))
 }
 
-fn replace_kernel(
-    args: &DataChunk,
-    state: &mut roastedduck_function::FunctionState,
-    result: &mut Vector,
-) -> Result<()> {
-    let data = bind_data(state)?;
+fn replace_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (data, constant) = prepare(state)?;
     let global = data.global_replace;
-    if let Some(regex) = &data.constant {
+    if let Some(regex) = constant {
         let inputs = DataChunk::new(vec![args.column(0).clone(), args.column(2).clone()], args.len());
         let mut captures = regex.capture_locations();
         return binary::<Str, Str, StrOut>(&inputs, result, |input, replacement, out| {
@@ -444,7 +470,11 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     let mut keep_input = false;
     let mut options = options_from(input, 3, &function.name, None, Some(&mut keep_input))?;
     // the options overload (string, regex, options): parsed before the pattern is compiled
-    if input.argument_types.get(2).is_some_and(|ty| ty.id() == LogicalTypeId::Varchar) {
+    if input
+        .argument_types
+        .get(2)
+        .is_some_and(|ty| ty.id() == LogicalTypeId::Varchar)
+    {
         let value = crate::constant_argument(input, 2, "options", &function_name(&function.name), true)?;
         parse_options_value(&value, &mut options, None, Some(&mut keep_input))?;
     }
@@ -515,14 +545,10 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     })))
 }
 
-fn extract_kernel(
-    args: &DataChunk,
-    state: &mut roastedduck_function::FunctionState,
-    result: &mut Vector,
-) -> Result<()> {
-    let data = bind_data(state)?;
+fn extract_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (data, constant) = prepare(state)?;
     let (group, keep_input) = (data.group, data.keep_input);
-    if let Some(regex) = &data.constant {
+    if let Some(regex) = constant {
         let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
         return unary::<Str, StrOut>(&strings, result, |input, out| {
             out.extend_from_slice(extract(input, regex, group, keep_input));
@@ -560,13 +586,9 @@ fn varchar_vector(values: &[Option<Vec<u8>>]) -> Result<Vector> {
 
 /// `regexp_extract(string, pattern, [names])`: a STRUCT of the named groups (DuckDB's
 /// `RegexExtractStructFunction`).
-fn extract_struct_kernel(
-    args: &DataChunk,
-    state: &mut roastedduck_function::FunctionState,
-    result: &mut Vector,
-) -> Result<()> {
-    let data = bind_data(state)?;
-    let regex = data.constant.as_ref().ok_or_else(|| {
+fn extract_struct_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (data, constant) = prepare(state)?;
+    let regex = constant.ok_or_else(|| {
         Error::internal("REGEXP_EXTRACT struct variant executed without constant pattern state")
     })?;
     let count = args.len();
@@ -706,12 +728,8 @@ fn bind_extract_all(function: &mut ScalarFunction, input: &BindInput<'_>) -> Bin
 }
 
 /// DuckDB's `RegexpExtractAll::Execute`.
-fn extract_all_kernel(
-    args: &DataChunk,
-    state: &mut roastedduck_function::FunctionState,
-    result: &mut Vector,
-) -> Result<()> {
-    let data = bind_data(state)?;
+fn extract_all_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (data, constant_regex) = prepare(state)?;
     let count = args.len();
     let columns: Vec<_> = args
         .columns()
@@ -726,7 +744,7 @@ fn extract_all_kernel(
     let mut cache = PatternCache::default();
     let mut lists = Vec::with_capacity(rows);
     for row in 0..rows {
-        let regex = match &data.constant {
+        let regex = match constant_regex {
             Some(regex) => Some(regex),
             None => match patterns.get(row) {
                 Some(pattern) => Some(
@@ -802,15 +820,9 @@ fn bind_extract_all_struct(function: &mut ScalarFunction, input: &BindInput<'_>)
 }
 
 /// DuckDB's `RegexpExtractAllStruct::Execute`: a list of STRUCTs of the named groups.
-fn extract_all_struct_kernel(
-    args: &DataChunk,
-    state: &mut roastedduck_function::FunctionState,
-    result: &mut Vector,
-) -> Result<()> {
-    let data = bind_data(state)?;
-    let regex = data
-        .constant
-        .as_ref()
+fn extract_all_struct_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
+    let (data, constant) = prepare(state)?;
+    let regex = constant
         .ok_or_else(|| Error::internal("regexp_extract_all struct variant without constant pattern"))?;
     let count = args.len();
     let strings = addressable(args.column(0), count);
@@ -911,19 +923,20 @@ fn escape_set() -> ScalarFunctionSet {
 
 /// DuckDB 2.0.1's `StringSplitter::Split`; `find(start)` returns the offset (in the whole
 /// input, so that a regex's anchors see the original context) and size of the next
-/// delimiter at or after `start`. An empty string split by an empty delimiter has no parts.
-fn split<'a>(
-    input: &'a [u8],
+/// delimiter at or after `start`, and `emit` takes each part. An empty string split by an
+/// empty delimiter has no parts.
+fn split(
+    input: &[u8],
     delimiter: &[u8],
-    mut find: impl FnMut(usize) -> Result<Option<(usize, usize)>>,
-) -> Result<Vec<&'a [u8]>> {
-    let mut parts = Vec::new();
+    mut find: impl FnMut(usize) -> Option<(usize, usize)>,
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     if input.is_empty() && delimiter.is_empty() {
-        return Ok(parts);
+        return Ok(());
     }
     let mut start = 0;
     while start < input.len() {
-        let Some((mut position, size)) = find(start)? else {
+        let Some((mut position, size)) = find(start) else {
             break;
         };
         if size == 0 && position == start {
@@ -936,19 +949,18 @@ fn split<'a>(
                 break;
             }
         }
-        parts.push(&input[start..position]);
+        emit(&input[start..position])?;
         start = position + size;
     }
-    parts.push(&input[start..]);
-    Ok(parts)
+    emit(&input[start..])
 }
 
-/// Runs a splitter over (string, delimiter) rows (DuckDB's `StringSplitExecutor`): a NULL
-/// string gives NULL, a NULL delimiter the whole string.
+/// Runs a splitter over (string, delimiter) rows (DuckDB's `StringSplitExecutor`), which adds
+/// the parts of a string: a NULL string gives NULL, a NULL delimiter the whole string.
 fn split_executor(
     args: &DataChunk,
     result: &mut Vector,
-    mut split_row: impl FnMut(&[u8], &[u8]) -> Result<Vec<Vec<u8>>>,
+    mut split_row: impl FnMut(&[u8], &[u8], &mut StringLists) -> Result<()>,
 ) -> Result<()> {
     let count = args.len();
     let strings = addressable(args.column(0), count);
@@ -957,20 +969,20 @@ fn split_executor(
     let rows = if constant { 1 } else { count };
     let string_values = strings.unified::<roastedduck_types::StringT>();
     let delimiter_values = delimiters.unified::<roastedduck_types::StringT>();
-    let mut lists = Vec::with_capacity(rows);
+    let mut lists = StringLists::default();
     for row in 0..rows {
         let Some(string) = string_values.get(row) else {
-            lists.push(None);
+            lists.push_null_list();
             continue;
         };
         let input = strings.string_value(&string);
-        let parts = match delimiter_values.get(row) {
-            Some(delimiter) => split_row(input, delimiters.string_value(&delimiter))?,
-            None => vec![input.to_vec()],
-        };
-        lists.push(Some(parts.into_iter().map(Some).collect()));
+        match delimiter_values.get(row) {
+            Some(delimiter) => split_row(input, delimiters.string_value(&delimiter), &mut lists)?,
+            None => lists.push(input),
+        }
+        lists.finish_list();
     }
-    *result = varchar_lists(&lists, constant)?;
+    *result = lists.into_vector(constant);
     Ok(())
 }
 
@@ -980,15 +992,18 @@ fn split_set() -> ScalarFunctionSet {
         vec![varchar(), varchar()],
         LogicalType::list(varchar()),
         |args, _, result| {
-            split_executor(args, result, |input, delimiter| {
-                let parts = split(input, delimiter, |start| {
+            split_executor(args, result, |input, delimiter, parts| {
+                let find = |start| {
                     if delimiter.is_empty() {
-                        return Ok(Some((start, 0)));
+                        return Some((start, 0));
                     }
-                    Ok(crate::scalar::string::contains::find(&input[start..], delimiter)
-                        .map(|position| (start + position, delimiter.len())))
-                })?;
-                Ok(parts.into_iter().map(<[u8]>::to_vec).collect())
+                    crate::scalar::string::contains::find(&input[start..], delimiter)
+                        .map(|position| (start + position, delimiter.len()))
+                };
+                split(input, delimiter, find, |part| {
+                    parts.push(part);
+                    Ok(())
+                })
             })
         },
     );
@@ -998,13 +1013,18 @@ fn split_set() -> ScalarFunctionSet {
     set
 }
 
-fn regex_split(input: &[u8], delimiter: &[u8], regex: &Regex) -> Result<Vec<Vec<u8>>> {
-    let parts = split(input, delimiter, |start| {
-        Ok(regex
+fn regex_split(input: &[u8], delimiter: &[u8], regex: &Regex, parts: &mut StringLists) -> Result<()> {
+    let find = |start| {
+        regex
             .find_at(input, start)
-            .map(|found| (found.start(), found.len())))
-    })?;
-    Ok(parts.into_iter().map(<[u8]>::to_vec).collect())
+            .map(|found| (found.start(), found.len()))
+    };
+    split(input, delimiter, find, |part| {
+        // `\C` can split a multi-byte character
+        util::verify_result(part)?;
+        parts.push(part);
+        Ok(())
+    })
 }
 
 fn split_regex_set() -> ScalarFunctionSet {
@@ -1015,17 +1035,17 @@ fn split_regex_set() -> ScalarFunctionSet {
             arguments,
             LogicalType::list(varchar()),
             |args, state, result| {
-                let data = bind_data(state)?;
-                if let Some(regex) = &data.constant {
-                    return split_executor(args, result, |input, delimiter| {
-                        regex_split(input, delimiter, regex)
+                let (data, constant) = prepare(state)?;
+                if let Some(regex) = constant {
+                    return split_executor(args, result, |input, delimiter, parts| {
+                        regex_split(input, delimiter, regex, parts)
                     });
                 }
                 // 2.0.1 compiles a non-constant delimiter with the call's options.
                 let mut cache = PatternCache::default();
                 let options = data.options;
-                split_executor(args, result, |input, delimiter| {
-                    regex_split(input, delimiter, cache.get(delimiter, options, false)?)
+                split_executor(args, result, |input, delimiter, parts| {
+                    regex_split(input, delimiter, cache.get(delimiter, options, false)?, parts)
                 })
             },
         )

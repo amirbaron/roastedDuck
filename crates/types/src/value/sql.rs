@@ -14,10 +14,9 @@ impl Value {
     pub fn try_to_sql_string(&self) -> Result<ByteString> {
         let ty = self.logical_type();
         if self.is_null() {
-            return Ok(if ty.id() == LogicalTypeId::SqlNull {
-                "NULL".into()
-            } else {
-                format!("NULL::{ty}")
+            return Ok(match ty.id() {
+                LogicalTypeId::SqlNull => "NULL".into(),
+                _ => format!("NULL::{ty}"),
             });
         }
         let text = || self.to_varchar_bytes();
@@ -128,7 +127,7 @@ impl Value {
     /// struct. Inferring a common element type would lose numeric widths.
     fn variant_payload_sql(&self) -> Result<ByteString> {
         if self.is_null() {
-            return Ok("NULL".into());
+            return Ok("NULL::VARIANT".into());
         }
         let ty = self.logical_type();
         match ty.id() {

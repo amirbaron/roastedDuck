@@ -80,6 +80,17 @@ pub(crate) unsafe fn is_valid(row: *const u8, col: usize) -> bool {
     unsafe { (*row.add(col / 8) >> (col % 8)) & 1 == 1 }
 }
 
+/// Whether the first `count` columns of the row at `row` are valid.
+///
+/// # Safety
+/// `row` must point to a row with at least `count` validity bits.
+pub(crate) unsafe fn is_all_valid(row: *const u8, count: usize) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let (bytes, rest) = unsafe { (std::slice::from_raw_parts(row, count / 8), count / 8 * 8..count) };
+    // SAFETY: as above.
+    bytes.iter().all(|&byte| byte == u8::MAX) && rest.into_iter().all(|col| unsafe { is_valid(row, col) })
+}
+
 /// Marks column `col` of the row at `row` NULL.
 ///
 /// # Safety
