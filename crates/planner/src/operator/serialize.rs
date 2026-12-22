@@ -368,7 +368,7 @@ impl SerializeObject for LogicalOperator {
                     table_info: &table_info,
                     table_index: delete.table_index,
                     return_chunk: delete.return_chunk,
-                    return_columns: &[],
+                    return_columns: &delete.return_columns,
                     expressions,
                 }
                 .serialize_fields(serializer)

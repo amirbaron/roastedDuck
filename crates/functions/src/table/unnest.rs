@@ -9,7 +9,7 @@ use roastedduck_function::{
     FunctionData, InOutResult, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
     TableFunctionSet, TableScanState,
 };
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
+use roastedduck_types::{DataChunk, ListEntry, LogicalType, LogicalTypeId, SelectionVector, Value, Vector};
 
 /// The list of one call and its element type (`UnnestBindData`, plus the constant input
 /// row of the in-out function).
@@ -96,29 +96,57 @@ fn unnest_in_out(
         .get_or_insert_with(|| Box::new(UnnestInOutState::default()))
         .downcast_mut::<UnnestInOutState>()
         .ok_or_else(|| Error::internal("unnest in-out state of another function"))?;
-    let mut column = Vector::flat(data.child_type.clone(), STANDARD_VECTOR_SIZE);
     if state.row >= input.len() {
         state.row = 0;
         state.position = 0;
-        output.set_columns(vec![column], 0);
+        output.set_columns(vec![Vector::flat(data.child_type.clone(), 1)], 0);
         return Ok(InOutResult::NeedMoreInput);
     }
-    let mut count = 0;
-    while count < STANDARD_VECTOR_SIZE && state.row < input.len() {
-        let list = input.column(0).get_value(state.row);
-        let elements = list.children().unwrap_or_default();
-        while count < STANDARD_VECTOR_SIZE && state.position < elements.len() {
-            column.set_value(count, &elements[state.position])?;
-            count += 1;
-            state.position += 1;
-        }
-        if state.position >= elements.len() {
+    let list = input.column(0);
+    let mut elements = Vec::with_capacity(STANDARD_VECTOR_SIZE);
+    while elements.len() < STANDARD_VECTOR_SIZE && state.row < input.len() {
+        let (offset, length) = list_range(list, state.row);
+        let end = length.min(state.position + STANDARD_VECTOR_SIZE - elements.len());
+        elements.extend((state.position..end).map(|position| (offset + position) as u32));
+        state.position = end;
+        if state.position >= length {
             state.row += 1;
             state.position = 0;
         }
     }
+    let count = elements.len();
+    let column = match list
+        .list_child()
+        .map(|(child, _)| child)
+        .or_else(|| list.array_child())
+    {
+        Some(child) if count > 0 => child.slice(&SelectionVector::new(elements)),
+        _ => Vector::flat(data.child_type.clone(), 1),
+    };
     output.set_columns(vec![column], count);
     Ok(InOutResult::HaveMoreOutput)
+}
+
+/// Where the elements of row `row` are in the child of a LIST or ARRAY vector: the first
+/// one and how many (none for NULL).
+fn list_range(list: &Vector, row: usize) -> (usize, usize) {
+    if list.is_null(row) {
+        return (0, 0);
+    }
+    match list.logical_type().id() {
+        LogicalTypeId::List => {
+            let entry = list.unified::<ListEntry>().get(row);
+            entry.map_or((0, 0), |entry| (entry.offset as usize, entry.length as usize))
+        }
+        LogicalTypeId::Array => {
+            let size = list
+                .logical_type()
+                .array_child()
+                .map_or(0, |(_, size)| size as usize);
+            (list.sel().slot(row) * size, size)
+        }
+        _ => (0, 0),
+    }
 }
 
 /// `unnest`.

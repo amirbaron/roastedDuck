@@ -381,6 +381,21 @@ pub(super) fn bind_row_id_column(get: &mut LogicalOperator) -> Result<Expression
     ))
 }
 
+/// Where the scan has column `logical`, which is added if it is missing.
+fn scan_column(get: &mut LogicalOperator, logical: usize) -> Result<(u64, u64)> {
+    if let LogicalKind::Get(scan) = &get.kind
+        && let Some(shared) = &scan.shared_column_ids
+        && let Some(position) = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .position(|id| id.index == logical as u64)
+    {
+        return Ok((scan.table_index, position as u64));
+    }
+    add_scan_column(get, logical)
+}
+
 /// Adds column `logical` to the scan (`LogicalGet::AddColumnId`) and returns its position.
 fn add_scan_column(get: &mut LogicalOperator, logical: usize) -> Result<(u64, u64)> {
     let LogicalKind::Get(get) = &mut get.kind else {
@@ -401,6 +416,28 @@ fn table_catalog(get: &crate::operator::LogicalGet) -> roastedduck_common::ByteS
         .as_ref()
         .map(|(catalog, _)| catalog.clone())
         .unwrap_or_default()
+}
+
+/// Adds the table's physical columns to the scan and to the expressions of a DELETE, whose
+/// `RETURNING` then reads them from its input instead of fetching the rows by row id
+/// (`BindDeleteReturningColumns`). Gives the expression of each column.
+fn bind_delete_returning_columns(
+    table: &roastedduck_catalog::TableEntry,
+    get: &mut LogicalOperator,
+    expressions: &mut Vec<Expression>,
+) -> Result<Vec<u64>> {
+    let mut return_columns = Vec::new();
+    for (_, logical, column) in table.physical_columns() {
+        let (table_index, position) = scan_column(get, logical)?;
+        return_columns.push(expressions.len() as u64);
+        expressions.push(Expression::column_ref(
+            "",
+            column.logical_type.clone(),
+            ColumnBinding::new(table_index, position),
+            0,
+        ));
+    }
+    Ok(return_columns)
 }
 
 /// `DELETE` (DuckDB's `Binder::Bind(DeleteStatement &)`).
@@ -467,11 +504,13 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
     let bound_constraints = roastedduck_common::stack::grow_to(entry.stack_size(), || {
         bind_constraints(scope, &table_name, table)
     })?;
-    let row_id = {
-        let get = base_get(&mut root).ok_or_else(|| Error::binder("Can only delete from base table"))?;
-        bind_row_id_column(get)?
-    };
+    let get = base_get(&mut root).ok_or_else(|| Error::binder("Can only delete from base table"))?;
+    let mut expressions = vec![bind_row_id_column(get)?];
+    let mut return_columns = Vec::new();
     if !stmt.returning_list.is_empty() {
+        if table.backend.is_none() {
+            return_columns = bind_delete_returning_columns(table, get, &mut expressions)?;
+        }
         // The returned rows get a table index of their own.
         table_index = scope.generate_table_index();
     }
@@ -487,8 +526,9 @@ pub fn bind_delete(scope: &mut BindScope<'_>, stmt: &mut DeleteStatement) -> Res
         table_index,
         bound_constraints,
         return_chunk: !stmt.returning_list.is_empty(),
+        return_columns,
     })))
-    .with_expressions(vec![row_id])
+    .with_expressions(expressions)
     .with_children(vec![root]);
     if !stmt.returning_list.is_empty() {
         let returning = std::mem::take(&mut stmt.returning_list);

@@ -178,7 +178,7 @@ impl Operator for PhysicalTableInOutFunction {
         let row_input = DataChunk::new(
             input.columns()[..input_length]
                 .iter()
-                .map(|column| Vector::constant(&column.get_value(row)))
+                .map(|column| column.reference_row(row, 1))
                 .collect::<Result<Vec<_>>>()?,
             1,
         );
@@ -194,7 +194,7 @@ impl Operator for PhysicalTableInOutFunction {
                 .columns()
                 .get(source as usize)
                 .ok_or_else(|| Error::internal("projected input column out of range"))?;
-            columns.push(Vector::constant(&column.get_value(row))?);
+            columns.push(column.reference_row(row, count)?);
         }
         *output = DataChunk::new(columns, count);
         match result {

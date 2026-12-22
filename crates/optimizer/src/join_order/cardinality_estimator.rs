@@ -530,6 +530,28 @@ impl CardinalityEstimator {
         result
     }
 
+    /// The rows of a join estimated to be empty if each of its empty relations had one row.
+    pub fn estimate_populated(&self, set: &RelationSet, filters: &[FilterInfo]) -> f64 {
+        let is_lookup = |relation: usize| {
+            filters.iter().any(|filter| {
+                matches!(filter.join_type, JoinType::Semi | JoinType::Anti)
+                    && set.contains_set(&filter.set)
+                    && filter
+                        .right_set
+                        .as_ref()
+                        .is_some_and(|right| right.relations().contains(&relation))
+            })
+        };
+        let rows = set
+            .relations()
+            .iter()
+            .filter(|&&relation| !is_lookup(relation))
+            .map(|&relation| self.leaf(relation))
+            .filter(|leaf| !leaf.is_zero())
+            .fold(Product::ONE, |product, leaf| product * leaf);
+        (rows / self.denominator(set, filters)).value()
+    }
+
     pub fn estimate_cardinality(&mut self, set: &RelationSet, filters: &[FilterInfo]) -> f64 {
         self.estimate(set, filters).value()
     }

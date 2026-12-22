@@ -458,7 +458,7 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
     assert_eq!(rows, total as usize);
     assert_eq!(sum, expected);
     assert_eq!(morsels, (total as usize).div_ceil(2048));
-    assert!(table.max_threads_verifying(true) > table.max_threads());
+    assert!(table.max_scan_threads(&t2, true) > table.max_scan_threads(&t2, false));
     manager.commit(&t2).unwrap();
 }
 

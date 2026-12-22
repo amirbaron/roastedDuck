@@ -1,13 +1,13 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
-//! pragma overload, recorded from the catalog of DuckDB 2.0.1 with ICU, JSON and Parquet loaded
-//! (`FunctionSignature`), and `getenv` of its shell.
+//! pragma overload, recorded from the catalog of DuckDB 2.0.1 with FTS, ICU, JSON and Parquet
+//! loaded (`FunctionSignature`), and `getenv` of its shell.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can
 //! only be passed by position and in `=value` if it has a default; it is empty for a
-//! parameter declared without a name. Variadic parameters are left out: they are always
-//! called `args` and `kwargs`. So are the keyword-only parameters and the options of table
-//! functions, which the functions declare themselves. The rows are sorted by name.
+//! parameter declared without a name. Variadic parameters are left out: they are called `args`
+//! and `kwargs`, except where the function says otherwise. So are the keyword-only parameters
+//! and the options, which the functions declare themselves. The rows are sorted by name.
 
 pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("!=", "scalar", "ANY\u{1}ANY", "left,right"),
@@ -3124,6 +3124,18 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("covar_pop", "aggregate", "DOUBLE\u{1}DOUBLE", "y/,x/"),
     ("covar_samp", "aggregate", "DOUBLE\u{1}DOUBLE", "y/,x/"),
     ("create_external_resource", "table", "VARCHAR", "type/"),
+    (
+        "create_fts_boolean_query_macros",
+        "pragma",
+        "VARCHAR",
+        "input_table",
+    ),
+    (
+        "create_fts_index",
+        "pragma",
+        "VARCHAR\u{1}VARCHAR",
+        "input_table,input_id",
+    ),
     ("create_sort_key", "scalar", "ANY", "key1/"),
     ("current_connection_id", "scalar", "", ""),
     ("current_database", "scalar", "", ""),
@@ -3421,6 +3433,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("divide", "scalar", "UINTEGER\u{1}UINTEGER", "left/,right/"),
     ("divide", "scalar", "USMALLINT\u{1}USMALLINT", "left/,right/"),
     ("divide", "scalar", "UTINYINT\u{1}UTINYINT", "left/,right/"),
+    ("drop_fts_index", "pragma", "VARCHAR", "input_table"),
     ("duckdb_format_sql", "scalar", "VARCHAR", "sql"),
     (
         "duckdb_format_sql",

@@ -655,7 +655,8 @@ impl PlanGenerator {
         ))
     }
 
-    /// `DELETE`: the single expression references the row id column of the input.
+    /// `DELETE`: the first expression references the row id column of the input, the others
+    /// the columns to return.
     fn plan_delete(
         &self,
         delete: &LogicalDelete,
@@ -686,6 +687,14 @@ impl PlanGenerator {
             Some(ExpressionKind::Reference(reference)) => reference.index as usize,
             _ => return Err(Error::internal("DELETE without a row id reference")),
         };
+        let return_columns = delete
+            .return_columns
+            .iter()
+            .map(|&column| match expressions.get(column as usize).map(|e| &e.kind) {
+                Some(ExpressionKind::Reference(reference)) => Ok(reference.index),
+                _ => Err(Error::internal("DELETE without a reference to a returned column")),
+            })
+            .collect::<Result<Vec<_>>>()?;
         let constraints = table_constraints(
             &context.transaction,
             &context.catalogs,
@@ -701,6 +710,7 @@ impl PlanGenerator {
                 row_id_index,
                 delete.return_chunk,
             )
+            .with_return_columns(&return_columns)?
             .returning_row_id()
             .with_constraints(constraints),
         ))

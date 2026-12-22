@@ -29,6 +29,10 @@ pub struct DpJoinNode {
     pub left_set: RelationSet,
     pub right_set: RelationSet,
     pub cost: f64,
+    /// The cost with one row in every relation estimated to be empty. An empty relation
+    /// makes the cost of all orders of its joins zero, whatever else they read: this
+    /// decides between those.
+    pub populated_cost: f64,
     pub cardinality: u64,
 }
 
@@ -41,6 +45,7 @@ impl DpJoinNode {
             info: None,
             is_leaf: true,
             cost: 0.0,
+            populated_cost: 0.0,
             cardinality: 0,
         }
     }
@@ -96,13 +101,22 @@ impl<'a> PlanEnumerator<'a> {
     }
 
     /// DuckDB's `CostModel::ComputeCost`: the join's cardinality plus its inputs' costs.
-    fn compute_cost(&mut self, left: &DpJoinNode, right: &DpJoinNode) -> f64 {
+    /// The second cost is [`DpJoinNode::populated_cost`].
+    fn compute_cost(&mut self, left: &DpJoinNode, right: &DpJoinNode) -> (f64, f64) {
         let combination = left.set.union(&right.set);
         let join_cardinality = self.estimator.estimate_cardinality(&combination, self.filters);
+        let populated_cardinality = if join_cardinality == 0.0 {
+            self.estimator.estimate_populated(&combination, self.filters)
+        } else {
+            join_cardinality
+        };
         // Keep DuckDB's addition order. Adding a small fractional result
         // before the child costs can round two otherwise equal plans to
         // different costs and displace the first plan in EmitPair.
-        left.cost + right.cost + join_cardinality
+        (
+            left.cost + right.cost + join_cardinality,
+            left.populated_cost + right.populated_cost + populated_cardinality,
+        )
     }
 
     /// DuckDB's `CreateJoinTree`: the connection with a join filter is preferred over a
@@ -125,7 +139,7 @@ impl<'a> PlanEnumerator<'a> {
                 }
             }
         }
-        let cost = self.compute_cost(left, right);
+        let (cost, populated_cost) = self.compute_cost(left, right);
         let cardinality = self.estimator.estimate_cardinality_rows(&set, self.filters);
         Ok(DpJoinNode {
             set,
@@ -134,6 +148,7 @@ impl<'a> PlanEnumerator<'a> {
             left_set: left.set.clone(),
             right_set: right.set.clone(),
             cost,
+            populated_cost,
             cardinality,
         })
     }
@@ -155,7 +170,11 @@ impl<'a> PlanEnumerator<'a> {
         let new_set = left.union(right);
         let new_plan = self.create_join_tree(new_set.clone(), connections, &left_plan, &right_plan)?;
         match self.plans.get(&new_set) {
-            Some(existing) if new_plan.cost >= existing.cost => Ok(existing.clone()),
+            Some(existing)
+                if (new_plan.cost, new_plan.populated_cost) >= (existing.cost, existing.populated_cost) =>
+            {
+                Ok(existing.clone())
+            }
             _ => {
                 self.plans.insert(new_set, new_plan.clone());
                 Ok(new_plan)

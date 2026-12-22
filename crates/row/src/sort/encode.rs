@@ -19,6 +19,7 @@
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, StringT, TypeInfo, Vector};
 
+use super::fixed;
 use crate::format::{FormatKind, VectorFormat};
 use crate::heap::ensure_capacity;
 
@@ -235,13 +236,12 @@ impl<'a> Encoder<'a> {
         match self.format.kind {
             FormatKind::Fixed(width) => {
                 if valid {
-                    let start = out.len();
-                    encode_fixed(
+                    fixed::encode_value(
                         self.format.vector.logical_type().physical_type(),
                         self.format.slot_bytes(slot, width),
+                        flip,
                         out,
                     );
-                    flip_bytes(&mut out[start..], flip);
                 }
             }
             FormatKind::Varchar => {
@@ -289,153 +289,35 @@ fn flip_bytes(bytes: &mut [u8], flip: bool) {
     }
 }
 
-/// `Radix::EncodeFloat`.
-fn encode_f32(value: f32) -> u32 {
-    if value == 0.0 {
-        return 1 << 31;
-    }
-    if value.is_nan() {
-        return u32::MAX;
-    }
-    if value > f32::MAX {
-        return u32::MAX - 1;
-    }
-    if value < -f32::MAX {
-        return 0;
-    }
-    let bits = value.to_bits();
-    if bits & (1 << 31) == 0 {
-        bits | (1 << 31)
-    } else {
-        !bits
-    }
-}
-
-fn decode_f32(input: u32) -> f32 {
-    match input {
-        u32::MAX => f32::NAN,
-        x if x == u32::MAX - 1 => f32::INFINITY,
-        0 => f32::NEG_INFINITY,
-        x if x & (1 << 31) != 0 => f32::from_bits(x ^ (1 << 31)),
-        x => f32::from_bits(!x),
-    }
-}
-
-/// `Radix::EncodeDouble`.
-fn encode_f64(value: f64) -> u64 {
-    if value == 0.0 {
-        return 1 << 63;
-    }
-    if value.is_nan() {
-        return u64::MAX;
-    }
-    if value > f64::MAX {
-        return u64::MAX - 1;
-    }
-    if value < -f64::MAX {
-        return 0;
-    }
-    let bits = value.to_bits();
-    if bits < (1 << 63) { bits + (1 << 63) } else { !bits }
-}
-
-fn decode_f64(input: u64) -> f64 {
-    match input {
-        u64::MAX => f64::NAN,
-        x if x == u64::MAX - 1 => f64::INFINITY,
-        0 => f64::NEG_INFINITY,
-        x if x & (1 << 63) != 0 => f64::from_bits(x ^ (1 << 63)),
-        x => f64::from_bits(!x),
-    }
-}
-
-macro_rules! read_ne {
-    ($ty:ty, $bytes:expr) => {{
-        let mut buffer = [0u8; size_of::<$ty>()];
-        buffer.copy_from_slice(&$bytes[..size_of::<$ty>()]);
-        <$ty>::from_ne_bytes(buffer)
-    }};
-}
-
-/// Big-endian with the sign bit flipped for signed integers.
-fn put_signed(out: &mut [u8], be: &[u8]) {
-    out[..be.len()].copy_from_slice(be);
-    out[0] ^= 0x80;
-}
-
-/// `Radix::EncodeData` for a value of physical type `physical` stored natively in `bytes`:
-/// writes `bytes.len()` encoded bytes to the start of `out`.
-fn encode_fixed_into(physical: PhysicalType, bytes: &[u8], out: &mut [u8]) {
-    match physical {
-        PhysicalType::Bool => out[0] = u8::from(bytes[0] != 0),
-        PhysicalType::UInt8 => out[0] = bytes[0],
-        PhysicalType::Int8 => put_signed(out, &read_ne!(i8, bytes).to_be_bytes()),
-        PhysicalType::Int16 => put_signed(out, &read_ne!(i16, bytes).to_be_bytes()),
-        PhysicalType::UInt16 => out[..2].copy_from_slice(&read_ne!(u16, bytes).to_be_bytes()),
-        PhysicalType::Int32 => put_signed(out, &read_ne!(i32, bytes).to_be_bytes()),
-        PhysicalType::UInt32 => out[..4].copy_from_slice(&read_ne!(u32, bytes).to_be_bytes()),
-        PhysicalType::Int64 => put_signed(out, &read_ne!(i64, bytes).to_be_bytes()),
-        PhysicalType::UInt64 => out[..8].copy_from_slice(&read_ne!(u64, bytes).to_be_bytes()),
-        // hugeint_t is (upper: i64, lower: u64): signed upper half, unsigned lower half.
-        PhysicalType::Int128 => put_signed(out, &read_ne!(i128, bytes).to_be_bytes()),
-        PhysicalType::UInt128 => out[..16].copy_from_slice(&read_ne!(u128, bytes).to_be_bytes()),
-        PhysicalType::Float => out[..4].copy_from_slice(&encode_f32(read_ne!(f32, bytes)).to_be_bytes()),
-        PhysicalType::Double => out[..8].copy_from_slice(&encode_f64(read_ne!(f64, bytes)).to_be_bytes()),
-        PhysicalType::Interval => {
-            put_signed(&mut out[0..4], &read_ne!(i32, bytes[0..4]).to_be_bytes());
-            put_signed(&mut out[4..8], &read_ne!(i32, bytes[4..8]).to_be_bytes());
-            put_signed(&mut out[8..16], &read_ne!(i64, bytes[8..16]).to_be_bytes());
-        }
-        _ => out[..bytes.len()].copy_from_slice(bytes),
-    }
-}
-
-/// [`encode_fixed_into`] appending to `out`.
-fn encode_fixed(physical: PhysicalType, bytes: &[u8], out: &mut Vec<u8>) {
-    let start = out.len();
-    out.resize(start + bytes.len(), 0);
-    encode_fixed_into(physical, bytes, &mut out[start..]);
-}
-
-/// Keys of fixed-width columns only: every row's key is written in one pass into a
-/// buffer sized for the widest key, without measuring the rows first.
+/// Keys of fixed-width columns only: written column by column into a buffer whose rows have the length
+/// their NULLs leave them, without measuring each value.
 fn create_fixed_sort_keys(encoders: &[Encoder<'_>], count: usize) -> SortKeyBuffer {
-    let max_row: usize = encoders
-        .iter()
-        .map(|encoder| match encoder.format.kind {
-            FormatKind::Fixed(width) => 1 + width,
-            _ => 0,
-        })
-        .sum();
-    let mut data = vec![0u8; count * max_row];
-    let mut offsets = Vec::with_capacity(count + 1);
-    offsets.push(0);
-    let mut position = 0;
-    for row in 0..count {
-        for encoder in encoders {
-            let FormatKind::Fixed(width) = encoder.format.kind else {
-                continue;
-            };
-            let slot = encoder.format.slot(row);
-            let (null_byte, valid_byte) = encoder.modifiers.validity_bytes();
-            if encoder.format.slot_is_valid(slot) {
-                data[position] = valid_byte;
-                let value = &mut data[position + 1..position + 1 + width];
-                encode_fixed_into(
-                    encoder.format.vector.logical_type().physical_type(),
-                    encoder.format.slot_bytes(slot, width),
-                    value,
-                );
-                flip_bytes(value, encoder.modifiers.flip());
-                position += 1 + width;
-            } else {
-                data[position] = null_byte;
-                position += 1;
+    let width = |encoder: &Encoder<'_>| match encoder.format.kind {
+        FormatKind::Fixed(width) => width,
+        _ => 0,
+    };
+    let widest: usize = encoders.iter().map(|encoder| 1 + width(encoder)).sum();
+    let mut lengths = vec![widest; count];
+    for encoder in encoders.iter().filter(|encoder| !encoder.format.all_valid()) {
+        for (row, length) in lengths.iter_mut().enumerate() {
+            if !encoder.format.slot_is_valid(encoder.format.slot(row)) {
+                *length -= width(encoder);
             }
         }
-        offsets.push(position);
     }
-    data.truncate(position);
+    let mut offsets = Vec::with_capacity(count + 1);
+    let mut size = 0;
+    offsets.push(size);
+    offsets.extend(lengths.iter().map(|length| {
+        size += length;
+        size
+    }));
+    let mut data = vec![0u8; size];
+    let mut ends = lengths;
+    ends.copy_from_slice(&offsets[..count]);
+    for encoder in encoders {
+        fixed::encode_column(&encoder.format, encoder.modifiers, &mut ends, &mut data);
+    }
     SortKeyBuffer { data, offsets }
 }
 
@@ -674,7 +556,7 @@ fn decode_value(
         fixed => {
             let width = fixed.size();
             let encoded = take(key, position, width)?;
-            decode_fixed_into(
+            fixed::decode_value(
                 fixed,
                 encoded,
                 flip,
@@ -683,58 +565,6 @@ fn decode_value(
         }
     }
     Ok(())
-}
-
-/// Inverse of [`encode_fixed`]: writes the native bytes of the value encoded in `encoded`
-/// (bitwise inverted first when `flip`) to `out`, which has the value's width.
-pub(crate) fn decode_fixed_into(physical: PhysicalType, encoded: &[u8], flip: bool, out: &mut [u8]) {
-    let width = out.len();
-    let mut bytes = [0u8; 16];
-    bytes[..width].copy_from_slice(&encoded[..width]);
-    if flip {
-        for byte in &mut bytes[..width] {
-            *byte = !*byte;
-        }
-    }
-    macro_rules! be {
-        ($ty:ty, $range:expr) => {{
-            let mut buffer = [0u8; size_of::<$ty>()];
-            buffer.copy_from_slice(&bytes[$range]);
-            <$ty>::from_be_bytes(buffer)
-        }};
-    }
-    match physical {
-        PhysicalType::Int8
-        | PhysicalType::Int16
-        | PhysicalType::Int32
-        | PhysicalType::Int64
-        | PhysicalType::Int128 => {
-            bytes[0] ^= 0x80;
-            match physical {
-                PhysicalType::Int8 => out.copy_from_slice(&be!(i8, 0..1).to_ne_bytes()),
-                PhysicalType::Int16 => out.copy_from_slice(&be!(i16, 0..2).to_ne_bytes()),
-                PhysicalType::Int32 => out.copy_from_slice(&be!(i32, 0..4).to_ne_bytes()),
-                PhysicalType::Int64 => out.copy_from_slice(&be!(i64, 0..8).to_ne_bytes()),
-                _ => out.copy_from_slice(&be!(i128, 0..16).to_ne_bytes()),
-            }
-        }
-        PhysicalType::UInt16 => out.copy_from_slice(&be!(u16, 0..2).to_ne_bytes()),
-        PhysicalType::UInt32 => out.copy_from_slice(&be!(u32, 0..4).to_ne_bytes()),
-        PhysicalType::UInt64 => out.copy_from_slice(&be!(u64, 0..8).to_ne_bytes()),
-        PhysicalType::UInt128 => out.copy_from_slice(&be!(u128, 0..16).to_ne_bytes()),
-        PhysicalType::Float => out.copy_from_slice(&decode_f32(be!(u32, 0..4)).to_ne_bytes()),
-        PhysicalType::Double => out.copy_from_slice(&decode_f64(be!(u64, 0..8)).to_ne_bytes()),
-        PhysicalType::Interval => {
-            bytes[0] ^= 0x80;
-            bytes[4] ^= 0x80;
-            bytes[8] ^= 0x80;
-            out[0..4].copy_from_slice(&be!(i32, 0..4).to_ne_bytes());
-            out[4..8].copy_from_slice(&be!(i32, 4..8).to_ne_bytes());
-            out[8..16].copy_from_slice(&be!(i64, 8..16).to_ne_bytes());
-        }
-        // BOOLEAN, UTINYINT and anything stored as raw bytes.
-        _ => out.copy_from_slice(&bytes[..width]),
-    }
 }
 
 #[cfg(test)]

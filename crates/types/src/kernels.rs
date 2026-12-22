@@ -6,9 +6,9 @@
 
 use std::convert::Infallible;
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 
-use crate::{NativeType, ValidityMask, Vector, VectorKind};
+use crate::{ListEntry, NativeType, SelectionVector, ValidityMask, Vector, VectorKind};
 
 fn is_constant(vector: &Vector) -> bool {
     vector.kind() == VectorKind::Constant
@@ -345,8 +345,12 @@ pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Resul
             typed::<crate::StringT>(source, target, positions);
             target.add_heap_references(source);
         }
+        P::Struct | P::List | P::Array => {
+            let source = source.flattened(positions.len());
+            let (rows, positions) = valid_rows(&source, target, positions);
+            scatter_nested(&source, target, &rows, &positions)?;
+        }
         _ => {
-            // Nested and other types: value-wise copy until specialised paths exist.
             for (row, &position) in positions.iter().enumerate() {
                 target.set_value(position as usize, &source.get_value(row))?;
             }
@@ -355,10 +359,84 @@ pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Resul
     Ok(())
 }
 
+/// Gives the rows at `positions` of `target` the validity of the rows of `source`. Returns the valid
+/// rows and their positions.
+fn valid_rows(source: &Vector, target: &mut Vector, positions: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let mut rows = Vec::with_capacity(positions.len());
+    let mut valid_positions = Vec::with_capacity(positions.len());
+    let overwrites_nulls = !target.validity().is_all_valid();
+    for (row, &position) in (0..).zip(positions) {
+        if source.is_null(row as usize) {
+            target.set_null(position as usize);
+            continue;
+        }
+        if overwrites_nulls {
+            target.validity_mut().set_valid(position as usize);
+        }
+        rows.push(row);
+        valid_positions.push(position);
+    }
+    (rows, valid_positions)
+}
+
+/// [`scatter`] of the values below the rows `rows` of a flat nested vector.
+fn scatter_nested(source: &Vector, target: &mut Vector, rows: &[u32], positions: &[u32]) -> Result<()> {
+    let child_missing = || Error::internal("nested vector without a child");
+    match source.logical_type().physical_type() {
+        crate::PhysicalType::Struct => {
+            let sources = source.struct_children().ok_or_else(child_missing)?;
+            let targets = target.struct_children_mut().ok_or_else(child_missing)?;
+            for (source, target) in sources.iter().zip(targets) {
+                scatter_rows(source, target, rows.to_vec(), positions)?;
+            }
+        }
+        crate::PhysicalType::List => {
+            let (elements, _) = source.list_child().ok_or_else(child_missing)?;
+            let start = target.list_child().map_or(0, |(_, size)| size);
+            let mut size = start;
+            let mut selected = Vec::new();
+            let entries = source.values::<ListEntry>();
+            let new_entries = target.values_mut::<ListEntry>();
+            for (&row, &position) in rows.iter().zip(positions) {
+                let ListEntry { offset, length } = entries[row as usize];
+                new_entries[position as usize] = ListEntry::new(size, length as usize);
+                selected.extend((offset..offset + length).map(|element| element as u32));
+                size += length as usize;
+            }
+            let child = target.list_child_mut().ok_or_else(child_missing)?;
+            if child.row_capacity() < size {
+                child.resize(size.max(child.row_capacity() * 2));
+            }
+            let element_positions: Vec<u32> = (start as u32..size as u32).collect();
+            scatter_rows(elements, child, selected, &element_positions)?;
+            target.set_list_size(size);
+        }
+        _ => {
+            let (_, length) = source.logical_type().array_child().ok_or_else(child_missing)?;
+            let elements_of = |rows: &[u32]| -> Vec<u32> {
+                rows.iter()
+                    .flat_map(|&row| row * length..(row + 1) * length)
+                    .collect()
+            };
+            let elements = source.array_child().ok_or_else(child_missing)?;
+            let child = target.array_child_mut().ok_or_else(child_missing)?;
+            scatter_rows(elements, child, elements_of(rows), &elements_of(positions))?;
+        }
+    }
+    Ok(())
+}
+
+fn scatter_rows(source: &Vector, target: &mut Vector, rows: Vec<u32>, positions: &[u32]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    scatter(&source.slice(&SelectionVector::new(rows)), target, positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LogicalType, SelectionVector, Value};
+    use crate::{LogicalType, Value};
 
     fn int_vector(values: &[Option<i32>]) -> Vector {
         let mut vector = Vector::flat(LogicalType::INTEGER, values.len());
@@ -386,6 +464,39 @@ mod tests {
                 Value::integer(1)
             ]
         );
+    }
+
+    #[test]
+    fn scatter_writes_nested_values() {
+        let struct_type = LogicalType::struct_type(vec![("s".into(), LogicalType::VARCHAR)]);
+        let list_type = LogicalType::list(struct_type.clone());
+        let array_type = LogicalType::array(list_type.clone(), 2);
+        let list = |texts: &[&str]| {
+            let values = texts
+                .iter()
+                .map(|text| Value::struct_value(vec![("s".into(), Value::varchar(*text))]))
+                .collect();
+            Value::list(struct_type.clone(), values)
+        };
+        let array = |a, b| Value::array(list_type.clone(), vec![a, b]);
+        let null = Value::null(array_type.clone());
+        let rows = [
+            array(list(&["a string longer than inline", "b"]), list(&[])),
+            null.clone(),
+            array(Value::null(list_type.clone()), list(&["c"])),
+        ];
+        let mut source = Vector::flat(array_type.clone(), rows.len());
+        for (row, value) in rows.iter().enumerate() {
+            source.set_value(row, value).unwrap();
+        }
+        let mut target = Vector::flat(array_type, 4);
+        target.set_null(0);
+        scatter(&source, &mut target, &[3, 1, 0]).unwrap();
+        // Overwrites a value of the first call, and reads a dictionary.
+        let sliced = source.slice(&SelectionVector::new(vec![2, 1]));
+        scatter(&sliced, &mut target, &[3, 2]).unwrap();
+        let values: Vec<_> = (0..4).map(|row| target.get_value(row)).collect();
+        assert_eq!(values, [rows[2].clone(), null.clone(), null, rows[2].clone()]);
     }
 
     #[test]

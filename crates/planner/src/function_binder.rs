@@ -267,6 +267,10 @@ pub trait FunctionSignature {
         self.arguments().len()
     }
     fn varargs(&self) -> Option<&LogicalType>;
+    /// What `varargs` is called.
+    fn varargs_name(&self) -> &'static str {
+        "args"
+    }
     /// How a call passes the arguments `varargs` receives.
     fn variadic(&self) -> Variadic {
         Variadic::Positional
@@ -455,6 +459,10 @@ impl FunctionSignature for roastedduck_function::PragmaFunction {
 
     fn varargs(&self) -> Option<&LogicalType> {
         self.varargs.as_ref()
+    }
+
+    fn varargs_name(&self) -> &'static str {
+        self.varargs_name
     }
 
     fn parameters(&self) -> Option<Vec<SignatureParameter>> {

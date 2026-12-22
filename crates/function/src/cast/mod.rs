@@ -31,6 +31,7 @@ pub mod text_parse;
 mod value;
 mod variant;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -265,6 +266,9 @@ struct CastEntry {
 #[derive(Clone, Default)]
 pub struct CastFunctionSet {
     registered: Vec<CastEntry>,
+    /// The type ids of the registered casts: one bit per target id, by source id. Binding a
+    /// call asks for the cost of many casts, and nearly all of them are default casts.
+    registered_ids: BTreeMap<LogicalTypeId, u128>,
     /// The connection casts are bound for (DuckDB's `GetCastFunctionInput::context`), if
     /// any: extension casts that depend on the connection's settings read them from it.
     client: Option<Arc<crate::FunctionClient>>,
@@ -277,6 +281,11 @@ impl fmt::Debug for CastFunctionSet {
             .field("client", &self.client.is_some())
             .finish()
     }
+}
+
+/// The bit of a type id in a set of them.
+const fn type_id_bit(id: LogicalTypeId) -> u128 {
+    1 << id as u8
 }
 
 /// Whether a registered type pattern covers `ty`: exact match, `ANY`, or the same nested
@@ -320,6 +329,7 @@ impl CastFunctionSet {
     pub fn with_client(&self, client: Arc<crate::FunctionClient>) -> Self {
         Self {
             registered: self.registered.clone(),
+            registered_ids: self.registered_ids.clone(),
             client: Some(client),
         }
     }
@@ -338,12 +348,17 @@ impl CastFunctionSet {
         cast: BoundCastInfo,
         implicit_cost: i64,
     ) {
-        self.registered.push(CastEntry {
+        self.register(CastEntry {
             source,
             target,
             cast: RegisteredCast::Bound(cast),
             implicit_cost,
         });
+    }
+
+    fn register(&mut self, entry: CastEntry) {
+        *self.registered_ids.entry(entry.source.id()).or_default() |= type_id_bit(entry.target.id());
+        self.registered.push(entry);
     }
 
     /// Registers a bind function producing casts for type patterns (`ANY`, `LIST(ANY)`, ...).
@@ -354,7 +369,7 @@ impl CastFunctionSet {
         bind: BindCastFn,
         implicit_cost: i64,
     ) {
-        self.registered.push(CastEntry {
+        self.register(CastEntry {
             source,
             target,
             cast: RegisteredCast::Bind(bind),
@@ -363,6 +378,13 @@ impl CastFunctionSet {
     }
 
     fn registered_entry(&self, source: &LogicalType, target: &LogicalType) -> Option<&CastEntry> {
+        let targets = [source.id(), LogicalTypeId::Any]
+            .into_iter()
+            .filter_map(|id| self.registered_ids.get(&id))
+            .fold(0, |targets, ids| targets | ids);
+        if targets & (type_id_bit(target.id()) | type_id_bit(LogicalTypeId::Any)) == 0 {
+            return None;
+        }
         let exact = self
             .registered
             .iter()

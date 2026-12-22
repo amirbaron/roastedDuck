@@ -124,10 +124,12 @@ pub trait SortKey: Copy + Default + Send + Sync + 'static {
         *self = Self::default();
         let inline = key.len().min(Self::INLINE_LENGTH);
         let parts = self.parts_mut();
-        for (part, chunk) in parts.iter_mut().zip(key[..inline].chunks(8)) {
-            let mut bytes = [0u8; 8];
-            bytes[..chunk.len()].copy_from_slice(chunk);
-            *part = u64::from_be_bytes(bytes);
+        let (words, tail) = key[..inline].as_chunks::<8>();
+        for (part, word) in parts.iter_mut().zip(words) {
+            *part = u64::from_be_bytes(*word);
+        }
+        if let Some(part) = parts.get_mut(words.len()) {
+            *part = big_endian_prefix(key, tail);
         }
         if key.len() > Self::INLINE_LENGTH {
             // SAFETY: the caller reserved `key.len()` heap bytes.
@@ -154,6 +156,23 @@ pub trait SortKey: Copy + Default + Send + Sync + 'static {
             }
         }
     }
+}
+
+/// `tail`, the last bytes of `key` after its whole words, as the first bytes of a big-endian integer. Keys
+/// of eight bytes and more are read with one load that ends at the key's end.
+#[inline]
+fn big_endian_prefix(key: &[u8], tail: &[u8]) -> u64 {
+    if tail.is_empty() {
+        return 0;
+    }
+    if let Some(last) = key.last_chunk::<8>() {
+        return u64::from_be_bytes(*last) << (64 - 8 * tail.len());
+    }
+    let mut value = 0;
+    for &byte in tail {
+        value = value << 8 | u64::from(byte);
+    }
+    value << (64 - 8 * tail.len())
 }
 
 /// Payload pointer accessors for key structs with a `payload` field.

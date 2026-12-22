@@ -1,0 +1,28 @@
+# `unnest` over the rows of a table, for lists and arrays that span several vectors.
+statement ok
+CREATE TABLE lists AS
+SELECT i, CASE WHEN i % 5 = 0 THEN NULL WHEN i % 7 = 0 THEN [] ELSE range(i * 30) END AS l,
+       [i, i + 1, NULL]::BIGINT[3] AS a, [{'x': i, 's': 'text ' || i}, NULL] AS s
+FROM range(200) r(i)
+
+query IIII
+SELECT count(*), sum(u), sum(o), sum(i) FROM lists, unnest(l) WITH ORDINALITY u(u, o)
+----
+410490	819959805	820370295	54677670
+
+query III
+SELECT count(*), count(u), sum(u) FROM lists, unnest(a) u(u)
+----
+600	400	40000
+
+query III
+SELECT count(*), sum(u.x), max(u.s) FROM lists, unnest(s) t(u)
+----
+400	19900	text 99
+
+query II
+SELECT z, w FROM (VALUES ([[1, 2], NULL, [3]]), (NULL), ([[]])) v(l), unnest(l) q(z), unnest(z) p(w) ORDER BY w
+----
+[1, 2]	1
+[1, 2]	2
+[3]	3
