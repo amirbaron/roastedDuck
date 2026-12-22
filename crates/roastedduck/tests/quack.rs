@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use roastedduck::{Connection, Database, QueryResult, StreamQueryResult, Streaming};
-use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Retries};
+use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits};
 use roastedduck_quack::message::{ConnectionRequest, FetchRequest, PrepareRequest, Request, Response};
 use roastedduck_quack::uri::QuackUri;
 
@@ -137,7 +137,6 @@ impl Raw {
                 tls: None,
                 proxy: None,
                 headers: Vec::new(),
-                retries: Retries::default(),
             })),
             id: String::new(),
         }
@@ -158,6 +157,7 @@ impl Raw {
         self.http.post(
             message,
             Limits {
+                is_repeatable: true,
                 timeout: PATIENCE,
                 is_cancelled: &|| false,
                 observer: None,
