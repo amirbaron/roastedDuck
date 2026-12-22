@@ -439,6 +439,9 @@ impl Vector {
     /// `ConstantVector::Reference`). Values of nested types are referenced through a
     /// selection rather than copied out, so a large LIST or MAP costs nothing per call.
     pub fn reference_row(&self, row: usize, count: usize) -> Result<Self> {
+        if self.is_null(row) {
+            return Ok(Self::constant_null(self.ty.clone()));
+        }
         if self.ty.is_nested() {
             return Ok(self.slice(&SelectionVector::new(vec![row as u32; count])));
         }

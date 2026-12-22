@@ -472,3 +472,37 @@ fn except_all_and_intersect_all_keep_duplicates() {
         &[&["1"], &["3"], &["3"]],
     );
 }
+
+#[test]
+fn constant_null_arrays_have_no_elements_to_reject() {
+    let mut con = connect();
+    con.query("CREATE TABLE v AS SELECT i, [i, 0]::FLOAT[2] AS vec FROM range(3) t(i)")
+        .unwrap();
+    // The one row of the other side reaches the function as a constant.
+    assert_rows(
+        &mut con,
+        "SELECT i, array_distance(vec, q), q::FLOAT[] FROM v, (SELECT NULL::FLOAT[2] AS q) ORDER BY i",
+        &[
+            &["0", "NULL", "NULL"],
+            &["1", "NULL", "NULL"],
+            &["2", "NULL", "NULL"],
+        ],
+    );
+    assert_rows(
+        &mut con,
+        "SELECT i, vec <-> q FROM v, (SELECT NULL::FLOAT[2] AS q) WHERE i = 1",
+        &[&["1", "NULL"]],
+    );
+}
+
+/// A lambda over an empty list casts what it captures for no rows.
+#[test]
+fn a_constant_is_cast_for_no_rows() {
+    let mut con = connect();
+    assert_rows(
+        &mut con,
+        "SELECT list_filter(l, lambda x: x = y::VARCHAR), list_filter(l, lambda x: x = s::INTEGER::VARCHAR)
+         FROM (SELECT []::VARCHAR[] AS l, 1 AS y, 'no number' AS s)",
+        &[&["[]", "[]"]],
+    );
+}

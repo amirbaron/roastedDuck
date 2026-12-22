@@ -310,7 +310,7 @@ impl BatchInsertGlobal {
 /// Appends every collection after the first to the first and writes the rows of the
 /// result not written yet with `writer`, unless it is a single collection that was
 /// `flushed` already (`CollectionMerger::Flush`).
-fn merge(
+pub(super) fn merge(
     collections: Vec<OptimisticCollection>,
     flushed: bool,
     writer: &mut OptimisticDataWriter,

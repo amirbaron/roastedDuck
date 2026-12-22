@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{FunctionData, InOutResult, TableFunction, TableInOutFunction, TableScanState};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
@@ -100,6 +101,18 @@ impl PhysicalOperator for PhysicalTableInOutFunction {
     }
     fn as_operator(&self) -> Option<&dyn ErasedOperator> {
         Some(self)
+    }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        let mut result = RenderParams::new();
+        if let Some(explain) = &self.function.static_explain {
+            for (key, value) in explain(self.bind_data.as_deref()) {
+                result.insert(key, value);
+            }
+        } else {
+            result.insert("Name".to_owned(), self.function.name.to_string());
+        }
+        crate::operator::set_estimated_cardinality(&mut result, estimated_cardinality);
+        result
     }
     fn parallel_operator(&self) -> bool {
         !self.function.name.eq_ignore_ascii_case("hnsw_index_join")

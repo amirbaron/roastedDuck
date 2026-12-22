@@ -104,7 +104,7 @@ pub(crate) fn compare_rows(
     }
     match lhs.kind {
         FormatKind::Fixed(width) => compare_fixed(
-            lhs.vector.logical_type().physical_type(),
+            lhs.physical,
             lhs.slot_bytes(lhs_slot, width),
             rhs.slot_bytes(rhs_slot, width),
         ),
@@ -120,6 +120,14 @@ pub(crate) fn compare_rows(
             let (lhs_offset, lhs_len) = lhs.list_entry(lhs_slot);
             let (rhs_offset, rhs_len) = rhs.list_entry(rhs_slot);
             let (lhs_child, rhs_child) = (&lhs.children[0], &rhs.children[0]);
+            // The same bytes are the same elements, which is what a join mostly finds.
+            if lhs_len == rhs_len
+                && let FormatKind::Fixed(width) = lhs_child.kind
+                && let Some(lhs_run) = lhs_child.run(lhs_offset..lhs_offset + lhs_len, width)
+                && rhs_child.run(rhs_offset..rhs_offset + rhs_len, width) == Some(lhs_run)
+            {
+                return Ordering::Equal;
+            }
             (0..lhs_len.min(rhs_len))
                 .map(|i| compare_rows(lhs_child, lhs_offset + i, rhs_child, rhs_offset + i))
                 .find(|ordering| ordering.is_ne())

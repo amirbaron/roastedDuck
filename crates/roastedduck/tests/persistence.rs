@@ -1035,3 +1035,66 @@ fn a_commit_without_its_wal_flush_is_not_replayed() {
     con.query("INSERT INTO t VALUES (2)").unwrap();
     assert_eq!(rows(&mut con, "SELECT count(*) FROM t"), [["130002"]]);
 }
+
+/// Filters and index lookups that leave a few rows read only those of an array.
+#[test]
+fn a_few_rows_of_arrays_are_the_rows_asked_for() {
+    let path = temp_path("arrays");
+    let floats = "[CASE WHEN i % 7 = 0 THEN NULL ELSE (i + j) / 4 END FOR j IN range(100)]::FLOAT[100]";
+    let columns = format!(
+        "CASE WHEN i % 5 = 0 THEN NULL ELSE {floats} END AS floats,
+         [[i, i + 1], [i + 2, NULL]]::INTEGER[2][2] AS nested,
+         ['a' || i, NULL, 'a long string with the number ' || i]::VARCHAR[3] AS strings,
+         [[i], [], [i, i]]::INTEGER[][3] AS lists"
+    );
+    {
+        let (_database, mut con) = open(&path);
+        con.query(format!(
+            "CREATE TABLE t AS SELECT i, {columns} FROM range(10000) r(i)"
+        ))
+        .unwrap();
+        con.query("CREATE INDEX t_i ON t(i)").unwrap();
+    }
+    let (_database, mut con) = open(&path);
+    for filter in [
+        "i = 6001",
+        "i IN (0, 1, 2047, 2048, 2049, 4095, 4096, 9999)",
+        "i BETWEEN 2040 AND 2060",
+        "i % 1000 IN (7, 8, 9, 500)",
+        "rowid IN (3, 5000, 5001, 7003)",
+    ] {
+        let read = rows(&mut con, &format!("SELECT * FROM t WHERE {filter} ORDER BY i"));
+        let expected = format!(
+            "SELECT i, {columns} FROM range(10000) r(i) WHERE {} ORDER BY i",
+            filter.replace("rowid", "i")
+        );
+        assert_eq!(read, rows(&mut con, &expected), "{filter}");
+    }
+}
+
+/// The threads of an insert whose order does not matter are left with parts of row groups. They
+/// are appended when they are few, and otherwise merged into row groups in parallel.
+#[test]
+fn a_parallel_insert_keeps_what_its_threads_are_left_with() {
+    let path = temp_path("leftovers");
+    let (_database, mut con) = open(":memory:");
+    con.query("SET threads = 4").unwrap();
+    con.query("SET preserve_insertion_order = false").unwrap();
+    con.query(format!("ATTACH '{path}' AS db (ROW_GROUP_SIZE 2048)"))
+        .unwrap();
+    for count in [0, 1, 2047, 2048, 5000, 9000, 60_000] {
+        let source = format!("SELECT i, 'row ' || i AS s FROM range({count}) r(i) GROUP BY i");
+        con.query(format!("CREATE OR REPLACE TABLE db.t AS {source}"))
+            .unwrap();
+        con.query("BEGIN").unwrap();
+        con.query(format!("INSERT INTO db.t {source}")).unwrap();
+        con.query("ROLLBACK").unwrap();
+        con.query("DETACH db").unwrap();
+        con.query(format!("ATTACH '{path}' AS db")).unwrap();
+        let different = "SELECT count(*), count(DISTINCT i), count(*) FILTER (s <> 'row ' || i) FROM db.t";
+        assert_eq!(
+            rows(&mut con, different),
+            [[count.to_string(), count.to_string(), "0".to_owned()]]
+        );
+    }
+}

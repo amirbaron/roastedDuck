@@ -1168,7 +1168,7 @@ impl<'a> RemoveUnusedColumns<'a> {
                 ColumnBinding::new(get.table_index, index as u64),
                 0,
             );
-            let filter_expression = match self.table_filter_expression(filter, &column_ref)? {
+            let filter_expression = match table_filter_expression(self.optimizer, filter, &column_ref)? {
                 Some(expression) if !expression.is_scalar() => expression,
                 _ => column_ref,
             };
@@ -1285,8 +1285,7 @@ impl<'a> RemoveUnusedColumns<'a> {
                         "RemoveUnusedColumns - a filter on an extracted field has no expression",
                     ));
                 }
-                let mut predicate = self
-                    .table_filter_expression(&filter, column)?
+                let mut predicate = table_filter_expression(self.optimizer, &filter, column)?
                     .ok_or_else(|| Error::internal("RemoveUnusedColumns - lost a table filter"))?;
                 let shared = self.shared.borrow();
                 Rewriter {
@@ -1367,91 +1366,6 @@ impl<'a> RemoveUnusedColumns<'a> {
             };
         }
     }
-
-    /// The expression of a table filter over `column` (DuckDB's `TableFilter::ToExpression`).
-    /// A filter that is no predicate ([`is_predicate`]) stands for its column references
-    /// only; `None` if it has none.
-    fn table_filter_expression(
-        &self,
-        filter: &TableFilter,
-        column: &Expression,
-    ) -> Result<Option<Expression>> {
-        Ok(match filter {
-            TableFilter::ConstantComparison { op, constant } => Some(Expression::comparison(
-                comparison_type(*op),
-                column.clone(),
-                Expression::constant(constant.clone()),
-            )),
-            TableFilter::IsNull | TableFilter::IsNotNull => Some(Expression::operator(
-                if matches!(filter, TableFilter::IsNull) {
-                    ExpressionType::OperatorIsNull
-                } else {
-                    ExpressionType::OperatorIsNotNull
-                },
-                LogicalType::BOOLEAN,
-                vec![column.clone()],
-            )),
-            TableFilter::In(values) => {
-                let mut children = Vec::with_capacity(values.len() + 1);
-                children.push(column.clone());
-                children.extend(values.iter().cloned().map(Expression::constant));
-                Some(Expression::operator(
-                    ExpressionType::CompareIn,
-                    LogicalType::BOOLEAN,
-                    children,
-                ))
-            }
-            TableFilter::Or(children) | TableFilter::And(children) => {
-                let mut expressions = Vec::with_capacity(children.len());
-                for child in children {
-                    if let Some(expression) = self.table_filter_expression(child, column)? {
-                        expressions.push(expression);
-                    }
-                }
-                let expression_type = if matches!(filter, TableFilter::Or(_)) {
-                    ExpressionType::ConjunctionOr
-                } else {
-                    ExpressionType::ConjunctionAnd
-                };
-                (!expressions.is_empty()).then(|| Expression::conjunction(expression_type, expressions))
-            }
-            TableFilter::StructExtract {
-                child_index,
-                child_filter,
-                ..
-            } => {
-                let extract = self.optimizer.bind_scalar_function(
-                    "struct_extract_at",
-                    vec![
-                        column.clone(),
-                        Expression::constant(Value::bigint(*child_index as i64 + 1)),
-                    ],
-                )?;
-                self.table_filter_expression(child_filter, &extract)?
-            }
-            TableFilter::Optional(child) => match child {
-                Some(child) => self.table_filter_expression(child, column)?,
-                None => None,
-            },
-            TableFilter::SelectivityOptional(optional) => {
-                self.table_filter_expression(&optional.child, column)?
-            }
-            TableFilter::Dynamic(data) => data.get().map(|_| column.clone()),
-            TableFilter::Expression(expression_filter) => {
-                if expression_filter.is_bloom_filter() {
-                    None
-                } else if let Some(expression_filter) =
-                    expression_filter.as_any().downcast_ref::<ExpressionTableFilter>()
-                {
-                    let mut expression = expression_filter.expression.clone();
-                    replace_references(&mut expression, column);
-                    Some(expression)
-                } else {
-                    Some(column.clone())
-                }
-            }
-        })
-    }
 }
 
 /// The filters on the fields of a column that became columns of their own.
@@ -1463,9 +1377,94 @@ struct FieldFilters {
     pruning: Vec<(u64, TableFilter)>,
 }
 
+/// The expression of a table filter over `column` (DuckDB's `TableFilter::ToExpression`).
+/// A filter that is no predicate ([`is_predicate`]) stands for its column references
+/// only; `None` if it has none.
+pub fn table_filter_expression(
+    optimizer: &Optimizer,
+    filter: &TableFilter,
+    column: &Expression,
+) -> Result<Option<Expression>> {
+    Ok(match filter {
+        TableFilter::ConstantComparison { op, constant } => Some(Expression::comparison(
+            comparison_type(*op),
+            column.clone(),
+            Expression::constant(constant.clone()),
+        )),
+        TableFilter::IsNull | TableFilter::IsNotNull => Some(Expression::operator(
+            if matches!(filter, TableFilter::IsNull) {
+                ExpressionType::OperatorIsNull
+            } else {
+                ExpressionType::OperatorIsNotNull
+            },
+            LogicalType::BOOLEAN,
+            vec![column.clone()],
+        )),
+        TableFilter::In(values) => {
+            let mut children = Vec::with_capacity(values.len() + 1);
+            children.push(column.clone());
+            children.extend(values.iter().cloned().map(Expression::constant));
+            Some(Expression::operator(
+                ExpressionType::CompareIn,
+                LogicalType::BOOLEAN,
+                children,
+            ))
+        }
+        TableFilter::Or(children) | TableFilter::And(children) => {
+            let mut expressions = Vec::with_capacity(children.len());
+            for child in children {
+                if let Some(expression) = table_filter_expression(optimizer, child, column)? {
+                    expressions.push(expression);
+                }
+            }
+            let expression_type = if matches!(filter, TableFilter::Or(_)) {
+                ExpressionType::ConjunctionOr
+            } else {
+                ExpressionType::ConjunctionAnd
+            };
+            (!expressions.is_empty()).then(|| Expression::conjunction(expression_type, expressions))
+        }
+        TableFilter::StructExtract {
+            child_index,
+            child_filter,
+            ..
+        } => {
+            let extract = optimizer.bind_scalar_function(
+                "struct_extract_at",
+                vec![
+                    column.clone(),
+                    Expression::constant(Value::bigint(*child_index as i64 + 1)),
+                ],
+            )?;
+            table_filter_expression(optimizer, child_filter, &extract)?
+        }
+        TableFilter::Optional(child) => match child {
+            Some(child) => table_filter_expression(optimizer, child, column)?,
+            None => None,
+        },
+        TableFilter::SelectivityOptional(optional) => {
+            table_filter_expression(optimizer, &optional.child, column)?
+        }
+        TableFilter::Dynamic(data) => data.get().map(|_| column.clone()),
+        TableFilter::Expression(expression_filter) => {
+            if expression_filter.is_bloom_filter() {
+                None
+            } else if let Some(expression_filter) =
+                expression_filter.as_any().downcast_ref::<ExpressionTableFilter>()
+            {
+                let mut expression = expression_filter.expression.clone();
+                replace_references(&mut expression, column);
+                Some(expression)
+            } else {
+                Some(column.clone())
+            }
+        }
+    })
+}
+
 /// Whether a table filter is a predicate every row must satisfy, with an expression of its
 /// own (unlike the filters made during execution).
-fn is_predicate(filter: &TableFilter) -> bool {
+pub fn is_predicate(filter: &TableFilter) -> bool {
     match filter {
         TableFilter::ConstantComparison { .. }
         | TableFilter::IsNull

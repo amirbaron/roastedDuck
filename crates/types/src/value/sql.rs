@@ -12,11 +12,14 @@ impl Value {
 
     /// DuckDB's `Value::ToSQLString`, including exceptions from VARCHAR conversion.
     pub fn try_to_sql_string(&self) -> Result<ByteString> {
+        let ty = self.logical_type();
         if self.is_null() {
-            return Ok("NULL".into());
+            return Ok(match ty.id() {
+                LogicalTypeId::SqlNull => "NULL".into(),
+                _ => format!("NULL::{ty}"),
+            });
         }
         let text = || self.to_varchar_bytes();
-        let ty = self.logical_type();
         Ok(match ty.id() {
             LogicalTypeId::Uuid
             | LogicalTypeId::Date
@@ -122,7 +125,7 @@ impl Value {
     /// struct. Inferring a common element type would lose numeric widths.
     fn variant_payload_sql(&self) -> Result<ByteString> {
         if self.is_null() {
-            return Ok("NULL".into());
+            return Ok("NULL::VARIANT".into());
         }
         let ty = self.logical_type();
         match ty.id() {

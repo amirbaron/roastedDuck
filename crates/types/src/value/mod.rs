@@ -879,6 +879,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sql_text_of_null_has_its_type() {
+        for (ty, text) in [
+            (LogicalType::SQLNULL, "NULL"),
+            (LogicalType::INTEGER, "NULL::INTEGER"),
+            (LogicalType::array(LogicalType::FLOAT, 2), "NULL::FLOAT[2]"),
+        ] {
+            assert_eq!(Value::null(ty).try_to_sql_string().unwrap(), text);
+        }
+    }
+
+    #[test]
     fn byte_varchar_construction_validates_without_changing_storage_bytes() {
         for bytes in [b"".as_slice(), b"ascii", b"a\0b", "café🦆".as_bytes()] {
             let value = Value::try_varchar(bytes).unwrap();
