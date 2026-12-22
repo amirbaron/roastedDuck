@@ -923,15 +923,16 @@ fn escape_set() -> ScalarFunctionSet {
 
 /// DuckDB 2.0.1's `StringSplitter::Split`; `find(start)` returns the offset (in the whole
 /// input, so that a regex's anchors see the original context) and size of the next
-/// delimiter at or after `start`. An empty string split by an empty delimiter has no parts.
+/// delimiter at or after `start`, and `emit` takes each part. An empty string split by an
+/// empty delimiter has no parts.
 fn split(
     input: &[u8],
     delimiter: &[u8],
-    parts: &mut StringLists,
     mut find: impl FnMut(usize) -> Option<(usize, usize)>,
-) {
+    mut emit: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
     if input.is_empty() && delimiter.is_empty() {
-        return;
+        return Ok(());
     }
     let mut start = 0;
     while start < input.len() {
@@ -948,10 +949,10 @@ fn split(
                 break;
             }
         }
-        parts.push(&input[start..position]);
+        emit(&input[start..position])?;
         start = position + size;
     }
-    parts.push(&input[start..]);
+    emit(&input[start..])
 }
 
 /// Runs a splitter over (string, delimiter) rows (DuckDB's `StringSplitExecutor`), which adds
@@ -992,14 +993,17 @@ fn split_set() -> ScalarFunctionSet {
         LogicalType::list(varchar()),
         |args, _, result| {
             split_executor(args, result, |input, delimiter, parts| {
-                split(input, delimiter, parts, |start| {
+                let find = |start| {
                     if delimiter.is_empty() {
                         return Some((start, 0));
                     }
                     crate::scalar::string::contains::find(&input[start..], delimiter)
                         .map(|position| (start + position, delimiter.len()))
-                });
-                Ok(())
+                };
+                split(input, delimiter, find, |part| {
+                    parts.push(part);
+                    Ok(())
+                })
             })
         },
     );
@@ -1009,12 +1013,18 @@ fn split_set() -> ScalarFunctionSet {
     set
 }
 
-fn regex_split(input: &[u8], delimiter: &[u8], regex: &Regex, parts: &mut StringLists) {
-    split(input, delimiter, parts, |start| {
+fn regex_split(input: &[u8], delimiter: &[u8], regex: &Regex, parts: &mut StringLists) -> Result<()> {
+    let find = |start| {
         regex
             .find_at(input, start)
             .map(|found| (found.start(), found.len()))
-    });
+    };
+    split(input, delimiter, find, |part| {
+        // `\C` can split a multi-byte character
+        util::verify_result(part)?;
+        parts.push(part);
+        Ok(())
+    })
 }
 
 fn split_regex_set() -> ScalarFunctionSet {
@@ -1028,16 +1038,14 @@ fn split_regex_set() -> ScalarFunctionSet {
                 let (data, constant) = prepare(state)?;
                 if let Some(regex) = constant {
                     return split_executor(args, result, |input, delimiter, parts| {
-                        regex_split(input, delimiter, regex, parts);
-                        Ok(())
+                        regex_split(input, delimiter, regex, parts)
                     });
                 }
                 // 2.0.1 compiles a non-constant delimiter with the call's options.
                 let mut cache = PatternCache::default();
                 let options = data.options;
                 split_executor(args, result, |input, delimiter, parts| {
-                    regex_split(input, delimiter, cache.get(delimiter, options, false)?, parts);
-                    Ok(())
+                    regex_split(input, delimiter, cache.get(delimiter, options, false)?, parts)
                 })
             },
         )
