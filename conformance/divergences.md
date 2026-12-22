@@ -388,6 +388,13 @@ Where roastedDuck differs from the avro extension of DuckDB 2.0.1:
 - Some error messages differ: an empty file is an `Incorrect Avro container file magic number`,
   in DuckDB an empty message.
 
+## Azure requests
+
+A scan of one Parquet file sends three `HEAD` requests, where DuckDB 2.0.1 sends four: DuckDB
+opens the file twice for the scan. `test/sql/azure.test` of the azure extension expects the exact
+number. `scripts/azure-tests/upstream_cloud.py` checks the rest of that file in a copy that
+expects three.
+
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 
 For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or

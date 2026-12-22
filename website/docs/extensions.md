@@ -120,7 +120,9 @@ SELECT count(*) FROM 'az://container/events/*.parquet';
 ```
 
 Azure secrets also accept `PROVIDER credential_chain` (environment, workload
-identity, managed identity and Azure CLI) and `PROVIDER service_principal`.
+identity, managed identity and Azure CLI), `PROVIDER managed_identity`,
+`PROVIDER service_principal` and `PROVIDER access_token`. `**` in a path matches any
+number of directories, on `az://` and `abfss://` alike.
 
 ## PostgreSQL
 
@@ -155,7 +157,7 @@ PostgreSQL 17, STS/SSO, metadata and proxy fixtures:
 | Extension | Original test files | Pass on both engines | Other verdicts |
 | --- | ---: | ---: | --- |
 | icu | 63 | 63 | none |
-| azure | 27 | 27 | none |
+| azure | 30 | 29 | one expects one more `HEAD` request than roastedDuck sends |
 | aws | 21 | 20 | one credential-refresh test fails the same way on both |
 | postgres_scanner | 152 | 145 | seven skip on both: missing PostGIS, RDS, OAuth-service and concurrency prerequisites |
 | httpfs | 132 | 116 | 8 disabled upstream or setup-only; 3 with the same non-pass on both; 1 out of memory only on DuckDB; 4 expect an install from a missing repository to fail |

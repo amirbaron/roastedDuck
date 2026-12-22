@@ -1,12 +1,14 @@
-# azure: DuckDB 1.5.6 contract
+# azure: DuckDB 2.0.1 contract
 
 Implementation: roastedDuck's compatible implementation.
 
-Upstream: https://github.com/duckdb/duckdb-azure/tree/003214c96d0caa39d5c3e27a9e1976a0692c7d37
+Upstream: https://github.com/duckdb/duckdb-azure/tree/bf93a0af8f28fff67c0084c438d20124fd810948
 
-Pin is taken from DuckDB v1.5.6 `.github/config/extensions/azure.cmake`.
-The adjacent `upstream.json` inventories 27 original SQL files and all
-source hashes. Sources/archives are retained under `.context/artifacts/popular-extensions/`.
+Pin is taken from DuckDB v2.0.1 `.github/config/extensions/azure.cmake`.
+The adjacent `upstream.json` inventories 30 original SQL files and all
+source hashes; `scripts/update-extension-pin.py` writes it. What changed since the pin of
+DuckDB 1.5.6, and how it was checked, is in `docs/v2.0-extensions.md`. The checkpoints
+below are from November and describe DuckDB 1.5.6.
 
 ## Surface
 
@@ -14,7 +16,7 @@ Blob and ADLS filesystems for az://, azure://, abfss:// and abfs://; read/range/
 
 ## Acceptance
 
-Run unchanged upstream SQL against C++ DuckDB 1.5.6 and Rust. Keep missing-service
+Run unchanged upstream SQL against C++ DuckDB 2.0.1 and Rust. Keep missing-service
 prerequisites explicit; skips do not qualify a feature. Add differential controls
 for auth, scope, cancellation, transactions and errors where applicable. Use local emulator/disposable-service
 integration in addition to protocol fixtures, as authorized by the owner on
@@ -24,7 +26,8 @@ No new C/C++ dependencies, binary adapters, default-off gates or public plugin A
 
 ## Status
 
-All 27 unchanged original SQL files pass locally on both engines. Blob, ADLS and
+All 30 original SQL files pass locally on both engines, one of them with an expected
+difference in the number of requests. Blob, ADLS and
 identity-provider implementations are present in normal builds. Broader core,
 platform and release qualification remains pending; see the checkpoints below.
 
