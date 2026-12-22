@@ -321,8 +321,8 @@ impl PegTransformer {
         let choice = parse_result.list()?.choice(0)?;
         let mut result = QualifiedName::default();
         match &choice.kind {
-            ParseResultKind::Identifier(identifier) => result.name = identifier.as_ref().into(),
-            ParseResultKind::String { text, .. } => result.name = text.as_ref().into(),
+            ParseResultKind::Identifier(identifier) => result.name = (*identifier).into(),
+            ParseResultKind::String { text, .. } => result.name = (*text).into(),
             _ => {}
         }
         Ok(result)

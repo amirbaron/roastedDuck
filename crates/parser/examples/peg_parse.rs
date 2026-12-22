@@ -15,14 +15,13 @@ use roastedduck_parser::peg::parse_result::{ParseResult, ParseResultArena, Parse
 fn print_tree(result: &ParseResult, indent: usize, out: &mut String) {
     let pad = "  ".repeat(indent);
     let rule = if result.rule.is_some() { "*" } else { "" };
-    let collapsed = if result.collapsed.get() { " (collapsed)" } else { "" };
     let _ = write!(
         out,
-        "{pad}{}{rule} {:?} @{:?}+{:?}{collapsed}",
+        "{pad}{}{rule} {:?} @{:?}+{:?}",
         result.name,
         result.result_type(),
-        result.offset,
-        result.length
+        result.offset(),
+        result.length()
     );
     match &result.kind {
         ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {

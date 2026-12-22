@@ -360,9 +360,18 @@ fn is_quoted(text: &str) -> bool {
 }
 
 /// `IdentifierMatcher::UnquoteIdentifier`.
-fn unquote_identifier(text: &str) -> String {
+fn unquote_identifier(text: &str) -> Cow<'_, str> {
     let delimiter = &text[..1];
-    text[1..text.len() - 1].replace(&delimiter.repeat(2), delimiter)
+    unescape(&text[1..text.len() - 1], &delimiter.repeat(2), delimiter)
+}
+
+/// `text` with every `doubled` delimiter as one.
+fn unescape<'t>(text: &'t str, doubled: &str, delimiter: &str) -> Cow<'t, str> {
+    if text.contains(doubled) {
+        text.replace(doubled, delimiter).into()
+    } else {
+        text.into()
+    }
 }
 
 /// `IdentifierMatcher::IsSingleQuoted`.
@@ -423,11 +432,11 @@ fn is_single_quoted_string_literal(token: &MatcherToken, prefix_len: usize) -> b
 }
 
 /// `StringLiteralMatcher::StripStringLiteral`.
-fn strip_string_literal(token: &MatcherToken, prefix_len: usize) -> String {
+fn strip_string_literal(token: &MatcherToken, prefix_len: usize) -> Cow<'_, str> {
     if let Some(delimiter_length) = dollar_quote_delimiter_length(token) {
-        return token.text[delimiter_length..token.text.len() - delimiter_length].to_owned();
+        return token.text[delimiter_length..token.text.len() - delimiter_length].into();
     }
-    token.text[prefix_len..token.text.len() - 1].replace("''", "'")
+    unescape(&token.text[prefix_len..token.text.len() - 1], "''", "'")
 }
 
 /// `DottedNameMatcher::IsDottedName`: two or more labels separated by single dots, each
@@ -573,14 +582,14 @@ pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> R
             };
             let path_literal = is_single_quoted(&token.text) && supports_string_literal(*suggestion_type);
             let text = if is_quoted(&token.text) {
-                Cow::Owned(unquote_identifier(&token.text))
+                unquote_identifier(&token.text)
             } else if path_literal {
                 if *reserved {
                     // the reserved rule does not unwrap path literals, it only avoids folding
                     Cow::Borrowed(token.text.as_str())
                 } else {
                     // a single-quoted token in a table or file-name position is a path
-                    Cow::Owned(token.text[1..token.text.len() - 1].replace("''", "'"))
+                    unescape(&token.text[1..token.text.len() - 1], "''", "'")
                 }
             } else {
                 input.case_mode.fold(Cow::Borrowed(&token.text))
@@ -588,7 +597,7 @@ pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> R
             Ok(MatcherResult::Success(Some(leaf(
                 arena,
                 matcher,
-                ParseResultKind::Identifier(text),
+                ParseResultKind::Identifier(arena.alloc_text(text)),
                 token,
             ))))
         }
@@ -645,7 +654,7 @@ pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> R
             let mut stripped = if input.arena.is_some() {
                 strip_string_literal(token, prefix_len)
             } else {
-                String::new()
+                Cow::default()
             };
             let mut end_offset = token.offset + token.length;
             if allows_continuation {
@@ -662,7 +671,7 @@ pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> R
                         break;
                     }
                     if input.arena.is_some() {
-                        stripped.push_str(&strip_string_literal(next, next_prefix));
+                        stripped.to_mut().push_str(&strip_string_literal(next, next_prefix));
                     }
                     end_offset = next.offset + next.length;
                     input.advance();
@@ -675,7 +684,7 @@ pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> R
                 arena,
                 matcher,
                 ParseResultKind::String {
-                    text: stripped.into(),
+                    text: arena.alloc_text(stripped),
                     string_type,
                 },
                 token.offset,
@@ -735,7 +744,7 @@ pub fn match_atomic<'t>(matcher: &Matcher, input: &mut AtomicInput<'_, 't>) -> R
             Ok(MatcherResult::Success(Some(leaf_at(
                 arena,
                 matcher,
-                ParseResultKind::Identifier(text),
+                ParseResultKind::Identifier(arena.alloc_text(text)),
                 start_offset,
                 end_offset - start_offset,
             ))))

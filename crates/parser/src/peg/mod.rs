@@ -239,6 +239,8 @@ fn match_top_level_statement(
             Some(token.length),
         ));
     };
+    // The cache of a large statement is as big as its tree, and only the matcher needs it.
+    drop(ctx);
     // The transformer recurses along the parse tree (up to `max_expression_depth`): a
     // statement whose tree is deeper than the caller's stack holds is transformed on a
     // stack that fits it.
@@ -254,7 +256,7 @@ fn match_top_level_statement(
     };
     let terminator = list.list(1)?.choice(0)?;
     let terminator_offset = match &terminator.kind {
-        ParseResultKind::Repeat(children) => children.first().and_then(|child| child.offset),
+        ParseResultKind::Repeat(children) => children.first().and_then(|child| child.offset()),
         _ => None,
     };
     let mut transformer = transformer::PegTransformer::new(*options);
@@ -269,7 +271,7 @@ fn match_top_level_statement(
     if let SqlStatementKind::Prepare(prepare) = &mut statement.kind {
         prepare.statement.depth = statement.depth;
     }
-    if let Some(start) = parse_result.offset.or(statement_offset(&list)) {
+    if let Some(start) = parse_result.offset().or(statement_offset(&list)) {
         let end = terminator_offset.unwrap_or_else(|| tokens.end_offset());
         statement.location = start as u64;
         statement.length = end.saturating_sub(start) as u64;
@@ -286,7 +288,7 @@ enum Matched {
 }
 
 fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
-    list.optional(0).ok().flatten().and_then(|statement| statement.offset)
+    list.optional(0).ok().flatten().and_then(|statement| statement.offset())
 }
 
 /// Tokenizes normalized SQL once. The grammar and transformer see the current parser

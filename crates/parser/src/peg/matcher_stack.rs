@@ -16,7 +16,7 @@
 
 use roastedduck_common::Result;
 
-use super::compiled_grammar::CompiledGrammar;
+use super::compiled_grammar::{CompiledGrammar, RuleId};
 use super::matcher::{
     AtomicInput, IdentifierCaseMode, Matcher, MatcherId, MatcherKind, MatcherResult, MatcherSuggestion,
     SuggestionType, match_atomic,
@@ -177,13 +177,8 @@ impl PackratState {
             return (Self::default(), None);
         }
         if let Some(entry) = cache.get(packrat_key(matcher), position) {
-            ctx.max_token_index = ctx.max_token_index.max(entry.max_token_index_seen);
-            let result = if entry.success {
-                MatcherResult::Success(entry.result)
-            } else {
-                MatcherResult::Failure
-            };
-            return (Self::default(), Some((result, entry.token_index_after)));
+            ctx.max_token_index = ctx.max_token_index.max(entry.max_token_index_seen as usize);
+            return (Self::default(), Some((entry.result, entry.token_index_after as usize)));
         }
         (
             Self {
@@ -202,13 +197,9 @@ impl PackratState {
         let max_token_index_seen = self.max_token_index_before.max(ctx.max_token_index);
         if let Some(cache) = &mut ctx.packrat {
             let entry = PackratEntry {
-                success: result.is_success(),
-                token_index_after: end,
-                max_token_index_seen,
-                result: match result {
-                    MatcherResult::Success(result) => result,
-                    MatcherResult::Failure => None,
-                },
+                token_index_after: end as u32,
+                max_token_index_seen: max_token_index_seen as u32,
+                result,
             };
             cache.insert(packrat_key(matcher), before, entry);
         }
@@ -216,8 +207,8 @@ impl PackratState {
 }
 
 /// The cache key of a memoized matcher: its rule.
-fn packrat_key(matcher: &Matcher) -> u32 {
-    matcher.rule.map_or(u32::MAX, |rule| rule.0)
+fn packrat_key(matcher: &Matcher) -> Option<RuleId> {
+    matcher.rule
 }
 
 /// The kind-specific state of a frame.
@@ -547,7 +538,6 @@ fn resume<'t>(
                 && arena.is_some()
                 && let Some(collapsible) = find_collapsible_result(&results[frame.first_result..])
             {
-                collapsible.collapsed.set(true);
                 return Ok(Step::Complete(MatcherResult::Success(Some(collapsible)), frame.position));
             }
             let children = &results[frame.first_result..];

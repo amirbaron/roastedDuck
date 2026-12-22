@@ -559,11 +559,11 @@ fn named_type_expressions(members: Vec<(String, LogicalType)>) -> Result<Vec<Par
 /// An UNBOUND type without a location with the location of the rule that returned it
 /// (`SetResultLocation` of a rule returning the type expression).
 fn located_type(ty: LogicalType, parse_result: &ParseResult) -> LogicalType {
-    match (ty.info(), parse_result.offset) {
+    match (ty.info(), parse_result.offset()) {
         (Some(TypeInfo::Unbound(info)), Some(offset)) if info.query_location.is_none() => {
             let mut info = info.clone();
             info.query_location = Some(offset as u64);
-            info.query_location_length = parse_result.length.map_or(0, |length| length as u32);
+            info.query_location_length = parse_result.length().map_or(0, |length| length as u32);
             LogicalType::with_info(LogicalTypeId::Unbound, TypeInfo::Unbound(info))
         }
         _ => ty,

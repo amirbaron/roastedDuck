@@ -1010,7 +1010,7 @@ impl PegTransformer {
             let op = choice_keyword(term)?;
             let right: ParsedExpression = self.transform_child(tail_list, 1)?;
             let mut function = operator_function(&op, vec![expr, right]);
-            function.query_location = term.offset.map(|offset| offset as u64);
+            function.query_location = term.offset().map(|offset| offset as u64);
             expr = function;
         }
         Ok(expr)
