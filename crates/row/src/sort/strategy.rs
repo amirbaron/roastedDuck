@@ -218,7 +218,15 @@ impl SortStrategy {
                 Self::Hashed(hashed),
                 StrategyGlobalState::Hashed(global),
                 StrategyLocalState::Hashed(local),
-            ) => hashed.sink(chunk, global, local),
+            ) => {
+                let partition_columns: Vec<&Vector> = hashed
+                    .partition_columns
+                    .iter()
+                    .map(|&column| chunk.column(column))
+                    .collect();
+                let hashes = hash_columns(&partition_columns, chunk.len())?;
+                hashed.sink(chunk, hashes, global, local)
+            }
             (Self::Full(full), StrategyGlobalState::Full(global), StrategyLocalState::Full(local)) => {
                 full.sink(chunk, global, local)
             }
@@ -227,6 +235,24 @@ impl SortStrategy {
                 StrategyGlobalState::Natural(global),
                 StrategyLocalState::Natural(local),
             ) => natural.sink(chunk, global, local),
+            _ => Err(Self::mismatch()),
+        }
+    }
+
+    /// [`Self::sink`] for a caller that has the hashes of the partition columns.
+    pub fn sink_hashed(
+        &self,
+        chunk: &DataChunk,
+        hashes: Vector,
+        global: &StrategyGlobalState,
+        local: &mut StrategyLocalState,
+    ) -> Result<()> {
+        match (self, global, local) {
+            (
+                Self::Hashed(hashed),
+                StrategyGlobalState::Hashed(global),
+                StrategyLocalState::Hashed(local),
+            ) => hashed.sink(chunk, hashes, global, local),
             _ => Err(Self::mismatch()),
         }
     }
@@ -703,6 +729,7 @@ impl HashedSort {
     fn sink(
         &self,
         chunk: &DataChunk,
+        hashes: Vector,
         global: &HashedGlobalState,
         local: &mut HashedLocalState,
     ) -> Result<()> {
@@ -723,12 +750,6 @@ impl HashedSort {
         } else {
             chunk.clone()
         };
-        let partition_columns: Vec<&Vector> = self
-            .partition_columns
-            .iter()
-            .map(|&column| chunk.column(column))
-            .collect();
-        let hashes = hash_columns(&partition_columns, chunk.len())?;
         let mut columns = input.into_columns();
         columns.push(hashes);
         let payload = DataChunk::new(columns, chunk.len());

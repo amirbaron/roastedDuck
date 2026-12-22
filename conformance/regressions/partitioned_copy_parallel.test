@@ -1,0 +1,133 @@
+# name: conformance/regressions/partitioned_copy_parallel.test
+# description: A partitioned COPY writes its partitions on several threads
+# group: [regressions]
+
+require parquet
+
+statement ok
+SET threads=4
+
+statement ok
+CREATE TABLE s AS
+SELECT i AS id, i % 7 AS few, i % 300 AS many, 'k' || (i % 5) AS name,
+       CASE WHEN i % 4 = 0 THEN NULL ELSE i % 4 END AS nullable
+FROM range(200000) t(i)
+
+# a small flush threshold gives every partition several rounds
+foreach threshold 4096 1000000
+
+statement ok
+SET partitioned_write_flush_threshold={threshold}
+
+foreach key few many name nullable
+
+query I
+COPY (SELECT id, {key} FROM s) TO '{TEST_DIR}/{key}_{threshold}' (FORMAT parquet, PARTITION_BY ({key}))
+----
+200000
+
+query II
+SELECT count(*), count(*) FILTER (w.{key} IS DISTINCT FROM s.{key})
+FROM read_parquet('{TEST_DIR}/{key}_{threshold}/**/*.parquet', hive_partitioning=true) w JOIN s USING (id)
+----
+200000	0
+
+endloop
+
+# a key that is constant in every vector
+query I
+COPY (SELECT id, 'only' AS p FROM s) TO '{TEST_DIR}/constant_{threshold}' (FORMAT parquet, PARTITION_BY (p))
+----
+200000
+
+query III
+SELECT p, count(*), sum(id) FROM read_parquet('{TEST_DIR}/constant_{threshold}/**/*.parquet') GROUP BY p
+----
+only	200000	19999900000
+
+endloop
+
+# rows are ordered inside every file of an ordered write
+foreach threshold 4096 1000000
+
+statement ok
+SET partitioned_write_flush_threshold={threshold}
+
+query I
+COPY (SELECT id, few FROM s) TO '{TEST_DIR}/ordered_{threshold}'
+(FORMAT parquet, PARTITION_BY (few), ORDER_BY (id DESC))
+----
+200000
+
+query I
+SELECT count(*) FROM read_parquet('{TEST_DIR}/ordered_{threshold}/**/*.parquet')
+----
+200000
+
+endloop
+
+query I
+SELECT count(*) FROM (
+	SELECT id > lag(id) OVER (PARTITION BY filename ORDER BY file_row_number) AS wrong
+	FROM read_parquet('{TEST_DIR}/ordered_1000000/**/*.parquet', filename=true, file_row_number=true)
+) WHERE wrong
+----
+0
+
+# every file is returned
+query II
+COPY (SELECT id, few FROM s) TO '{TEST_DIR}/returned' (FORMAT parquet, PARTITION_BY (few), RETURN_FILES)
+----
+200000	<REGEX>:(.*few=\d/data_0.parquet){7}.*
+
+# an error in one of the inputs ends all writers
+statement error
+COPY (SELECT id, few, CASE WHEN id = 199999 THEN error('stop write') ELSE 1 END AS v FROM s)
+TO '{TEST_DIR}/failed' (FORMAT parquet, PARTITION_BY (few))
+----
+stop write
+
+# the producers of a join whose later stages wait for the earlier ones
+statement ok
+SET partitioned_write_flush_threshold=4096
+
+statement ok
+CREATE TABLE a AS SELECT i AS a FROM range(3000) t(i)
+
+statement ok
+CREATE TABLE b AS SELECT (i * 7919) % 3100 AS b, i AS n FROM range(3000) t(i)
+
+query I
+COPY (SELECT *, coalesce(a, b) % 3 AS p FROM a FULL JOIN b ON a >= b AND a <= b + 90)
+TO '{TEST_DIR}/range_join' (FORMAT parquet, PARTITION_BY (p))
+----
+<REGEX>:26[0-9]+
+
+query I
+SELECT (SELECT count(*) FROM read_parquet('{TEST_DIR}/range_join/**/*.parquet'))
+     = (SELECT count(*) FROM a FULL JOIN b ON a >= b AND a <= b + 90)
+----
+true
+
+query I
+COPY (SELECT s.id, b.n, coalesce(s.id, b.n) % 3 AS p FROM s ASOF FULL JOIN b ON s.few = b.n % 7 AND s.id >= b.b)
+TO '{TEST_DIR}/asof_join' (FORMAT parquet, PARTITION_BY (p))
+----
+<REGEX>:20[0-9]+
+
+query I
+SELECT (SELECT count(*) FROM read_parquet('{TEST_DIR}/asof_join/**/*.parquet'))
+     = (SELECT count(*) FROM s ASOF FULL JOIN b ON s.few = b.n % 7 AND s.id >= b.b)
+----
+true
+
+query I
+COPY (SELECT id, few, sum(id) OVER (PARTITION BY many ORDER BY id) AS total FROM s)
+TO '{TEST_DIR}/window' (FORMAT parquet, PARTITION_BY (few))
+----
+200000
+
+query II
+SELECT count(*), max(total) FROM read_parquet('{TEST_DIR}/window/**/*.parquet')
+----
+200000	66786733

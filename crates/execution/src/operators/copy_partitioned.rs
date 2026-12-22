@@ -1,193 +1,407 @@
 //! `COPY ... TO` with `PARTITION_BY` or `ORDER_BY` (DuckDB 2.0.1's `PartitionedCopy` in
 //! `physical_copy_to_file.cpp`).
 //!
-//! The input is buffered in flush generations: a generation is written once a sinking thread
-//! has appended `partitioned_write_flush_threshold` rows more than at the last check and the
-//! partitions are dense enough (rows per distinct partition at least twice the threshold;
-//! `PartitionedCopyState::ShouldInitiateFlush`), and at the end. A generation is split by
-//! partition, each partition sorted by `ORDER_BY`. A partition with at least a threshold of
-//! rows in the generation is cut into planned batches (`PartitionedCopyHashGroup::Plan`) and
-//! written as a run; a smaller one is buffered across generations (`DelayedPartitionBuffers`)
-//! until it reaches the threshold or the copy ends. Each run of an ordered copy starts a new
-//! file (`EnsureFreshPartitionFileForSortedRun`), as does reaching a rotation limit. Files are
-//! named per partition directory (hive `col=value` components or `PARTITION_PATH`), numbered
-//! per partition, and at most `partitioned_write_max_open_files` stay open.
+//! Threads buffer their rows in a flush [`Generation`], grouped by partition (`input.rs`).
+//! A generation is written once a thread has appended `partitioned_write_flush_threshold` rows
+//! more than at the last check and the partitions are dense enough (rows per distinct partition
+//! at least twice the threshold; `PartitionedCopyState::ShouldInitiateFlush`), and at the end.
+//! It then takes no more rows: every thread hands in its part with its next chunk, the last one
+//! puts the parts together into groups, and all threads work through the groups' [`Stage`]s
+//! before they go on sinking into the next generation.
+//!
+//! The rows of a group are cut into partitions and batches (`plan.rs`). A partition with at
+//! least a threshold of rows in the generation is written as a run: its batches are encoded by
+//! as many threads and written in order. A smaller one is buffered across generations
+//! ([`DelayedPartitions`]) until it reaches the threshold or the copy ends. Each run of an
+//! ordered copy starts a new file, as does reaching a rotation limit. Files are named per
+//! partition directory (hive `col=value` components or `PARTITION_PATH`), numbered per
+//! partition, and at most `partitioned_write_max_open_files` stay open (`files.rs`).
+//!
+//! While a generation is written the next one takes rows, but only until it is due to be
+//! written itself: then its threads block unless they can help with the current one.
 
-use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+mod files;
+mod input;
+mod key;
+mod plan;
 
-use roastedduck_buffer::BufferManager;
-use roastedduck_common::{ByteString, Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_planner::operator::CopyOverwriteMode;
-use roastedduck_types::kernels::scatter;
-use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
+use std::time::Duration;
 
+use roastedduck_common::{Error, Result};
+use roastedduck_function::copy::CopyBatch;
+use roastedduck_row::ColumnDataCollection;
+use roastedduck_row::sort::StrategyGlobalState;
+use roastedduck_storage::statistics::HyperLogLog;
+use roastedduck_types::{DataChunk, LogicalType};
+
+use super::batch_memory_manager::BlockableTasks;
 use super::copy_batch::{BatchAnalyzer, CopyBatchSlicer};
-use super::copy_to_file::{CopyGlobal, FileTarget, OpenFile, PhysicalCopyToFile, RawBatch, io_error};
+use super::copy_to_file::{CopyGlobal, FileTarget, PhysicalCopyToFile, Prepared, RawBatch};
 use crate::ExecutionContext;
-use crate::expression_executor::ExpressionExecutor;
+use files::{PartitionFiles, PartitionWrite};
+use input::{DirectRows, PartitionInput, SortingRows, into_columns};
+use key::{PartitionKey, sort_partitions};
+use plan::{PlannedPartition, RowColumns, RowRange, plan_partitions};
 
-/// The values of a partition, compared by their text with NULLs equal (`VectorOfValuesEquality`).
-#[derive(Clone, Debug)]
-struct PartitionKey {
-    text: Vec<Option<ByteString>>,
-    values: Vec<Value>,
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl PartitionKey {
-    fn new(values: Vec<Value>) -> Result<Self> {
-        let text = values
-            .iter()
-            .map(|value| {
-                if value.is_null() {
-                    Ok(None)
-                } else {
-                    value.to_varchar_bytes().map(Some)
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self { text, values })
-    }
-
-    /// `VectorOfValuesLess` (`DistinctLessThan`: NULL after every value).
-    fn compare(&self, other: &Self) -> Result<Ordering> {
-        for (left, right) in self.values.iter().zip(&other.values) {
-            let (lhs, rhs) = (Vector::constant(left)?, Vector::constant(right)?);
-            let ordering = roastedduck_row::compare_values(&lhs, 0, &rhs, 0)?;
-            if ordering.is_ne() {
-                return Ok(ordering);
-            }
-        }
-        Ok(self.values.len().cmp(&other.values.len()))
-    }
+/// What every step of a copy works with.
+#[derive(Clone, Copy)]
+struct CopyRun<'a> {
+    op: &'a PhysicalCopyToFile,
+    ctx: &'a ExecutionContext,
+    global: &'a CopyGlobal,
 }
 
-impl PartialEq for PartitionKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
-    }
-}
-
-impl Eq for PartitionKey {}
-
-impl std::hash::Hash for PartitionKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.text.hash(state);
-    }
+/// The threads that take part in a generation.
+#[derive(Debug, Default)]
+struct Members {
+    /// `locals` and `combined`.
+    joined: usize,
+    combined: usize,
+    /// No thread joins any more (`CloseInput`).
+    closed: bool,
 }
 
 /// The rows of one flush generation (`PartitionedCopyState`).
 #[derive(Debug)]
 struct Generation {
-    id: u64,
-    rows: RawBatch,
-    /// `next_flush_check`.
-    next_flush_check: u64,
-    /// The distinct partitions and rows seen (the `HyperLogLog`'s counts).
-    partitions: std::collections::HashSet<PartitionKey>,
-    total: u64,
+    members: Mutex<Members>,
+    /// The rows of the threads that keep partitions apart, once combined.
+    direct: Mutex<Vec<DirectRows>>,
+    /// Whether a thread met too many partitions for that: the rows are sorted.
+    sorted: AtomicBool,
+    sort: RwLock<StrategyGlobalState>,
+    next_flush_check: AtomicU64,
+    /// The rows and distinct partitions seen.
+    total: AtomicU64,
+    distinct: Mutex<HyperLogLog>,
+    /// Whether the generation is to be written before it takes more rows (`!CanSink`).
+    full: AtomicBool,
+    /// The work of the flush, set by the last thread to combine.
+    flush: OnceLock<Flush>,
 }
 
-/// What a partition writes to (`PartitionWriteInfo`).
-#[derive(Debug, Default)]
-struct PartitionWrite {
-    file: Option<OpenFile>,
+/// One thread's part of a generation.
+#[derive(Debug)]
+struct Member {
+    generation: Arc<Generation>,
+    rows: MemberRows,
+    append_count: u64,
+    distinct: HyperLogLog,
 }
 
-/// The mutable state of a partitioned copy.
-#[derive(Debug, Default)]
-struct PartitionedState {
-    generation: Option<Generation>,
-    next_generation: u64,
-    /// Partitions buffered across generations (`DelayedPartitionBuffers`), in arrival order.
-    delayed: Vec<(PartitionKey, RawBatch)>,
-    /// The partitions with a file state (`PartitionWriteManager::active_writes`), in the order
-    /// they were first written.
-    writes: Vec<(PartitionKey, PartitionWrite)>,
-    /// The offset of each partition's file (`previous_partitions`).
-    previous_partitions: HashMap<PartitionKey, u64>,
-    /// The next file offset without per-partition directories (`global_offset`).
-    global_offset: u64,
-    /// The directory of each partition and the partition of each directory
-    /// (`partition_directories`, `directory_partitions`).
-    partition_directories: HashMap<PartitionKey, ByteString>,
-    directory_partitions: HashMap<ByteString, PartitionKey>,
+#[derive(Debug)]
+enum MemberRows {
+    Direct(DirectRows),
+    Sorting(SortingRows),
 }
 
 /// One thread's part of a partitioned copy (`PartitionedCopyLocalState`).
 #[derive(Debug, Default)]
 pub struct PartitionedLocal {
-    generation: Option<u64>,
-    append_count: u64,
+    member: Option<Member>,
+}
+
+/// What the threads work on for a group, in this order (`PartitionedCopyStage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Sorts the group (`PREPARE_INPUT`).
+    Sort,
+    /// Merges the sorted runs of the group.
+    Materialize,
+    /// Cuts the rows into partitions and batches (`PLAN`).
+    Plan,
+    /// Encodes and writes the batches and buffers small partitions (`PREPARE`, `FLUSH`).
+    Write,
+    Done,
+}
+
+impl Stage {
+    fn next(self) -> Self {
+        match self {
+            Self::Sort => Self::Materialize,
+            Self::Materialize => Self::Plan,
+            Self::Plan => Self::Write,
+            Self::Write | Self::Done => Self::Done,
+        }
+    }
+}
+
+/// `PartitionedCopyTask`.
+#[derive(Clone, Copy, Debug)]
+struct Task {
+    group: usize,
+    stage: Stage,
+    index: usize,
+}
+
+/// What a finished task completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Finished {
+    Task,
+    Stage,
+    Flush,
+}
+
+/// Rows that are written together: one partition kept apart, or a hash group of the sort
+/// (`PartitionedCopyHashGroup`).
+#[derive(Debug)]
+struct Group {
+    /// The partition, or the sort's hash group.
+    source: GroupSource,
+    /// The rows in order. Direct rows have them from the start.
+    rows: Mutex<Option<Arc<ColumnDataCollection>>>,
+    chunks: usize,
+    plan: OnceLock<GroupPlan>,
+}
+
+#[derive(Debug)]
+enum GroupSource {
+    Partition(PartitionKey),
+    HashGroup(usize),
+}
+
+#[derive(Debug)]
+struct GroupPlan {
+    partitions: Vec<PlannedPartition>,
+    /// The run of each partition, if it is written now.
+    runs: Vec<Option<Run>>,
+    units: Vec<WriteUnit>,
+}
+
+/// A task of the `Write` stage.
+#[derive(Clone, Copy, Debug)]
+enum WriteUnit {
+    /// Encodes batch `batch` of a partition and writes what is next in order.
+    Batch { partition: usize, batch: usize },
+    /// Buffers the rows of a partition below the threshold.
+    Delay { partition: usize },
+}
+
+/// The batches of a partition on their way to its files.
+#[derive(Debug)]
+struct Run {
+    batches: usize,
+    state: Mutex<RunState>,
+}
+
+#[derive(Debug)]
+struct RunState {
+    /// Until the last batch is written.
+    write: Option<Arc<PartitionWrite>>,
+    /// Encoded batches that wait for the ones before them.
+    prepared: BTreeMap<usize, (BatchAnalyzer, Prepared)>,
+    next: usize,
+    /// Whether a thread is writing.
+    writing: bool,
+}
+
+/// The scheduling of a flush.
+#[derive(Debug)]
+struct Board {
+    /// The groups that have been started and are not finished.
+    active: VecDeque<ActiveGroup>,
+    /// The groups to start, largest last.
+    waiting: Vec<usize>,
+    failed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveGroup {
+    group: usize,
+    stage: Stage,
+    tasks: usize,
+    assigned: usize,
+    completed: usize,
+}
+
+/// The groups of a closed generation and the work left on them.
+#[derive(Debug)]
+struct Flush {
+    groups: Vec<Group>,
+    chunks_per_task: usize,
+    board: Mutex<Board>,
+    progress: Condvar,
+}
+
+/// The generations in use.
+#[derive(Debug, Default)]
+struct Schedule {
+    sinking: Option<Arc<Generation>>,
+    flushing: Option<Arc<Generation>>,
+}
+
+/// The threads that wait for room in the next generation.
+#[derive(Debug, Default)]
+struct WaitingSinks {
+    /// Counts what may let one of them go on (`flush_progress`).
+    progress: u64,
+    tasks: BlockableTasks,
+}
+
+/// Partitions buffered across generations (`DelayedPartitionBuffers`).
+#[derive(Debug, Default)]
+struct DelayedPartitions {
+    buffers: HashMap<PartitionKey, DelayedRows>,
+    /// The partitions still to be written at the end, the last one first.
+    drain: Vec<(PartitionKey, DelayedRows)>,
+}
+
+/// The buffered rows of a partition: the written columns, or sorted rows with every column of
+/// the sort for an ordered copy.
+#[derive(Debug)]
+struct DelayedRows {
+    rows: ColumnDataCollection,
+    /// The sorted runs they came in.
+    runs: usize,
+}
+
+/// How far the copy has come after its input ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinalizeStage {
+    Sinking,
+    /// Writes the last generation.
+    Flush,
+    /// Writes the buffered partitions.
+    Drain,
+    Done,
 }
 
 /// The state of a partitioned copy (`PartitionedCopy`).
 #[derive(Debug)]
 pub struct PartitionedCopy {
-    state: Mutex<PartitionedState>,
-    /// The columns written (`write_columns`) and their types (`write_types`).
-    write_columns: Vec<usize>,
-    write_types: Vec<LogicalType>,
-    raw_types: Vec<LogicalType>,
+    input: PartitionInput,
+    schedule: Mutex<Schedule>,
+    /// Whether `schedule.flushing` is set.
+    flushing: AtomicBool,
+    waiting: Mutex<WaitingSinks>,
+    delayed: Mutex<DelayedPartitions>,
+    files: PartitionFiles,
+    stage: Mutex<FinalizeStage>,
+    /// Whether the input has ended.
+    finalizing: AtomicBool,
+    /// The columns the format gets of rows kept apart by partition, and of sorted ones.
+    direct_columns: Arc<[usize]>,
+    sorted_columns: Arc<[usize]>,
     flush_threshold: u64,
-    max_open_files: u64,
-    buffer_manager: BufferManager,
-}
-
-/// Why a partition gets a new file (`FileCreationReason`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FileCreationReason {
-    First,
-    SortedRunBoundary,
-    Rotation,
 }
 
 impl PartitionedCopy {
-    #[allow(clippy::unnecessary_wraps, reason = "the sink states' constructors are fallible")]
     pub(super) fn new(op: &PhysicalCopyToFile, ctx: &ExecutionContext) -> Result<Self> {
-        let options = &op.options;
-        let mut write_columns = Vec::new();
-        let mut write_types = Vec::new();
-        for (index, ty) in options.expected_types.iter().enumerate() {
-            if options.write_partition_columns || !options.partition_columns.contains(&index) {
-                write_columns.push(index);
-                write_types.push(ty.clone());
-            }
-        }
+        let input = PartitionInput::new(&op.options, ctx)?;
         Ok(Self {
-            state: Mutex::new(PartitionedState::default()),
-            write_columns,
-            write_types,
-            raw_types: options.expected_types.clone(),
-            flush_threshold: options.partitioned_write_flush_threshold.max(1),
-            max_open_files: options.partitioned_write_max_open_files.max(1),
-            buffer_manager: ctx.env.buffer_manager.clone(),
+            schedule: Mutex::default(),
+            flushing: AtomicBool::new(false),
+            waiting: Mutex::default(),
+            delayed: Mutex::default(),
+            files: PartitionFiles::new(op.options.partitioned_write_max_open_files),
+            stage: Mutex::new(FinalizeStage::Sinking),
+            finalizing: AtomicBool::new(false),
+            direct_columns: (0..input.write_columns.len()).collect(),
+            sorted_columns: input.write_columns.as_slice().into(),
+            flush_threshold: op.options.partitioned_write_flush_threshold.max(1),
+            input,
         })
     }
 
     /// Drops the open writers, so that a failed copy can remove its files.
     pub(super) fn release_files(&mut self) {
-        let state = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        state.writes.clear();
+        *lock(&self.schedule) = Schedule::default();
+        self.files.release();
     }
 
-    fn new_batch(&self, types: &[LogicalType]) -> Result<RawBatch> {
-        RawBatch::new(self.buffer_manager.clone(), types.to_vec())
+    // Sinking.
+
+    /// How long a thread that cannot block sleeps before it looks for work again.
+    const POLL: Duration = Duration::from_micros(100);
+
+    /// Makes sure that the thread is a member of a generation that takes rows, helping to write
+    /// the current one while there is none (`TryPrepareSink`); `false` if the thread's task is
+    /// blocked until there may be one.
+    fn prepare_sink(&self, run: CopyRun<'_>, local: &mut PartitionedLocal) -> Result<bool> {
+        loop {
+            // What happens from here on is not missed.
+            let progress = lock(&self.waiting).progress;
+            if local.member.is_none() {
+                local.member = self.join()?;
+            }
+            let is_member = local.member.is_some();
+            if let Some(member) = &local.member
+                && !member.generation.full.load(Ordering::Acquire)
+            {
+                return Ok(true);
+            }
+            self.help_flush(run, local)?;
+            if is_member && local.member.is_none() {
+                // The thread's rows are being written: it can join the next generation.
+                continue;
+            }
+            let mut waiting = lock(&self.waiting);
+            if waiting.progress != progress {
+                continue;
+            }
+            if run.ctx.interrupt_state.can_block() {
+                waiting.tasks.block_sink(&run.ctx.interrupt_state);
+                return Ok(false);
+            }
+            drop(waiting);
+            run.ctx.check_interrupted()?;
+            std::thread::sleep(Self::POLL);
+        }
     }
 
-    /// The partition values of row `row` of `chunk`.
-    fn partition_key(op: &PhysicalCopyToFile, chunk: &DataChunk, row: usize) -> Result<PartitionKey> {
-        PartitionKey::new(
-            op.options
-                .partition_columns
-                .iter()
-                .map(|&column| chunk.column(column).get_value(row))
-                .collect(),
-        )
+    /// Threads that wait may go on (`NotifyFlushProgress`).
+    fn notify_progress(&self) {
+        let mut waiting = lock(&self.waiting);
+        waiting.progress += 1;
+        waiting.tasks.unblock_tasks();
     }
 
-    /// `PartitionedCopy::Sink`.
+    /// Joins the generation that takes rows, if there is one.
+    fn join(&self) -> Result<Option<Member>> {
+        let mut schedule = lock(&self.schedule);
+        let generation = match &schedule.sinking {
+            Some(generation) if generation.full.load(Ordering::Acquire) => return Ok(None),
+            Some(generation) => Arc::clone(generation),
+            None => {
+                let generation = Arc::new(Generation {
+                    members: Mutex::default(),
+                    direct: Mutex::default(),
+                    sorted: AtomicBool::new(!self.input.starts_direct()),
+                    sort: RwLock::new(self.input.sorted_state()?),
+                    next_flush_check: AtomicU64::new(self.flush_threshold),
+                    total: AtomicU64::new(0),
+                    distinct: Mutex::default(),
+                    full: AtomicBool::new(false),
+                    flush: OnceLock::new(),
+                });
+                schedule.sinking = Some(Arc::clone(&generation));
+                generation
+            }
+        };
+        lock(&generation.members).joined += 1;
+        drop(schedule);
+        let rows = if generation.sorted.load(Ordering::Relaxed) {
+            MemberRows::Sorting(self.input.sorting_rows())
+        } else {
+            MemberRows::Direct(self.input.direct_rows()?)
+        };
+        Ok(Some(Member {
+            generation,
+            rows,
+            append_count: 0,
+            distinct: HyperLogLog::default(),
+        }))
+    }
+
+    /// `PartitionedCopy::Sink`: `false` if the chunk could not be taken and is to be sunk again
+    /// once the thread's task is called back.
     pub(super) fn sink(
         &self,
         op: &PhysicalCopyToFile,
@@ -195,818 +409,864 @@ impl PartitionedCopy {
         global: &CopyGlobal,
         local: &mut PartitionedLocal,
         chunk: &DataChunk,
-    ) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.generation.is_none() {
-            let id = state.next_generation;
-            state.next_generation += 1;
-            state.generation = Some(Generation {
-                id,
-                rows: self.new_batch(&self.raw_types)?,
-                next_flush_check: self.flush_threshold,
-                partitions: std::collections::HashSet::new(),
-                total: 0,
-            });
+    ) -> Result<bool> {
+        let run = CopyRun { op, ctx, global };
+        if !self.prepare_sink(run, local)? {
+            return Ok(false);
         }
-        let generation = state
-            .generation
+        let member = local
+            .member
             .as_mut()
             .ok_or_else(|| Error::internal("partitioned COPY without a generation"))?;
-        if local.generation != Some(generation.id) {
-            local.generation = Some(generation.id);
-            local.append_count = 0;
+        self.append(member, chunk)?;
+        lock(&member.generation.distinct).merge(&member.distinct);
+        let count = chunk.len() as u64;
+        member.append_count += count;
+        member.generation.total.fetch_add(count, Ordering::Relaxed);
+        if self.should_flush(op, member) {
+            member.generation.full.store(true, Ordering::Release);
+            let generation = Arc::clone(&member.generation);
+            self.start_flush(run, &generation)?;
         }
-        generation.rows.append(chunk)?;
-        if !op.options.partition_columns.is_empty() {
-            for row in 0..chunk.len() {
-                generation.partitions.insert(Self::partition_key(op, chunk, row)?);
+        if self.flushing.load(Ordering::Acquire) {
+            self.help_flush(run, local)?;
+        }
+        Ok(true)
+    }
+
+    fn append(&self, member: &mut Member, chunk: &DataChunk) -> Result<()> {
+        if matches!(member.rows, MemberRows::Direct(_)) && member.generation.sorted.load(Ordering::Relaxed) {
+            self.start_sorting(member)?;
+        }
+        if let MemberRows::Direct(rows) = &mut member.rows {
+            if self.input.split_chunk(chunk, rows, &mut member.distinct)? {
+                return Ok(());
             }
+            member.generation.sorted.store(true, Ordering::Relaxed);
+            self.start_sorting(member)?;
         }
-        generation.total += chunk.len() as u64;
-        local.append_count += chunk.len() as u64;
-        // `ShouldInitiateFlush`.
-        if local.append_count < generation.next_flush_check {
-            return Ok(());
-        }
-        generation.next_flush_check += self.flush_threshold;
-        let flush = op.options.partition_columns.is_empty() || {
-            let unique = generation.partitions.len().max(1) as u64;
-            generation.total / unique >= 2 * self.flush_threshold
+        let MemberRows::Sorting(rows) = &mut member.rows else {
+            return Err(Error::internal("partitioned COPY without a sort"));
         };
-        if !flush {
-            return Ok(());
-        }
-        let generation = state
+        let sort = member
             .generation
-            .take()
-            .ok_or_else(|| Error::internal("partitioned COPY lost its generation"))?;
-        self.flush_generation(op, ctx, global, &mut state, generation, false)
+            .sort
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.input
+            .sort_chunk(chunk, &sort, rows, Some(&mut member.distinct))
     }
 
-    /// `PartitionedCopy::Combine` / `FinishSink`: nothing is left in the thread.
-    #[allow(
-        clippy::unused_self,
-        clippy::unnecessary_wraps,
-        reason = "the same signature as the other COPY modes' combine"
-    )]
+    /// Hands the rows the thread kept apart to the sort.
+    fn start_sorting(&self, member: &mut Member) -> Result<()> {
+        let mut sorting = self.input.sorting_rows();
+        if let MemberRows::Direct(direct) =
+            std::mem::replace(&mut member.rows, MemberRows::Sorting(self.input.sorting_rows()))
+        {
+            let sort = member
+                .generation
+                .sort
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.input.sort_direct_rows(direct, &sort, &mut sorting)?;
+        }
+        member.rows = MemberRows::Sorting(sorting);
+        Ok(())
+    }
+
+    /// `ShouldInitiateFlush`.
+    fn should_flush(&self, op: &PhysicalCopyToFile, member: &Member) -> bool {
+        let generation = &member.generation;
+        let expected = generation.next_flush_check.load(Ordering::Relaxed);
+        if member.append_count < expected {
+            return false;
+        }
+        // Only one thread moves the next check on.
+        if generation
+            .next_flush_check
+            .compare_exchange(
+                expected,
+                expected + self.flush_threshold,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        if op.options.partition_columns.is_empty() {
+            // The implicit partition is always dense enough.
+            return true;
+        }
+        let partitions = lock(&generation.distinct).count().max(1);
+        generation.total.load(Ordering::Relaxed) / partitions >= 2 * self.flush_threshold
+    }
+
+    /// `InitializeFlush`: writes the generation next, unless another one is being written.
+    fn start_flush(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
+        let complete = {
+            let mut schedule = lock(&self.schedule);
+            if schedule.flushing.is_some()
+                || !schedule
+                    .sinking
+                    .as_ref()
+                    .is_some_and(|sinking| Arc::ptr_eq(sinking, generation))
+            {
+                return Ok(());
+            }
+            schedule.flushing = schedule.sinking.take();
+            self.flushing.store(true, Ordering::Release);
+            let mut members = lock(&generation.members);
+            members.closed = true;
+            members.combined == members.joined
+        };
+        if complete {
+            self.prepare_flush(run, generation)?;
+        }
+        Ok(())
+    }
+
+    /// Hands in the thread's part of the generation being written, and works on what there is
+    /// to do.
+    fn help_flush(&self, run: CopyRun<'_>, local: &mut PartitionedLocal) -> Result<()> {
+        let Some(flushing) = lock(&self.schedule).flushing.clone() else {
+            return Ok(());
+        };
+        if local
+            .member
+            .as_ref()
+            .is_some_and(|member| Arc::ptr_eq(&member.generation, &flushing))
+        {
+            self.combine_member(run, local)?;
+        }
+        self.work(run, &flushing, false)
+    }
+
+    /// `PartitionedCopy::Combine`.
+    fn combine_member(&self, run: CopyRun<'_>, local: &mut PartitionedLocal) -> Result<()> {
+        let Some(mut member) = local.member.take() else {
+            return Ok(());
+        };
+        if member.generation.sorted.load(Ordering::Relaxed) && matches!(member.rows, MemberRows::Direct(_)) {
+            self.start_sorting(&mut member)?;
+        }
+        let Member { generation, rows, .. } = member;
+        match rows {
+            MemberRows::Direct(rows) => lock(&generation.direct).push(rows),
+            MemberRows::Sorting(rows) => {
+                let sort = generation.sort.read().unwrap_or_else(PoisonError::into_inner);
+                self.input.strategy().combine(&sort, rows.state)?;
+            }
+        }
+        let complete = {
+            let mut members = lock(&generation.members);
+            members.combined += 1;
+            members.closed && members.combined == members.joined
+        };
+        if complete {
+            self.prepare_flush(run, &generation)?;
+        }
+        Ok(())
+    }
+
+    /// `PartitionedCopy::Combine` at the end of a thread's input.
     pub(super) fn combine(
-        &self,
-        _: &PhysicalCopyToFile,
-        _: &ExecutionContext,
-        _: &CopyGlobal,
-        local: &mut PartitionedLocal,
-    ) -> Result<()> {
-        local.generation = None;
-        local.append_count = 0;
-        Ok(())
-    }
-
-    /// `PartitionedCopy::Finalize`: writes the last generation and the buffered partitions,
-    /// then completes every file.
-    pub(super) fn finalize(&self, op: &PhysicalCopyToFile, ctx: &ExecutionContext, global: &CopyGlobal) -> Result<()> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(generation) = state.generation.take() {
-            self.flush_generation(op, ctx, global, &mut state, generation, true)?;
-        }
-        // `DrainDelayedPartitions`: in partition order.
-        while let Some(index) = Self::next_delayed(&state.delayed)? {
-            let (key, rows) = state.delayed.remove(index);
-            self.flush_partition_collection(op, global, &mut state, &key, rows)?;
-            self.try_finalize_partition_write(op, global, &mut state, &key)?;
-        }
-        // `FinalizeActiveWrites`.
-        let writes = std::mem::take(&mut state.writes);
-        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, write) in writes {
-            if let Some(file) = write.file {
-                op.finish_file(&mut inner, &file)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// `DelayedPartitionBuffers::TakeNext`: the smallest buffered partition.
-    fn next_delayed(delayed: &[(PartitionKey, RawBatch)]) -> Result<Option<usize>> {
-        let mut next: Option<usize> = None;
-        for (index, (key, _)) in delayed.iter().enumerate() {
-            match next {
-                Some(best) if key.compare(&delayed[best].0)? != Ordering::Less => {}
-                _ => next = Some(index),
-            }
-        }
-        Ok(next)
-    }
-
-    /// Writes a generation: its partitions in order, each sorted, as planned runs or into the
-    /// delayed buffers.
-    fn flush_generation(
         &self,
         op: &PhysicalCopyToFile,
         ctx: &ExecutionContext,
         global: &CopyGlobal,
-        state: &mut PartitionedState,
-        mut generation: Generation,
-        finalizing: bool,
+        local: &mut PartitionedLocal,
     ) -> Result<()> {
-        let _ = ctx;
-        generation.rows.finish_append();
-        let mut partitions = self.split_partitions(op, &generation.rows)?;
-        drop(generation);
-        // The order the groups are flushed in; DuckDB's hash bins give their own.
-        let mut keys: Vec<(PartitionKey, RawBatch)> = Vec::with_capacity(partitions.len());
-        for (key, rows) in partitions.drain(..) {
-            keys.push((key, rows));
-        }
-        let mut sort_error = None;
-        keys.sort_by(|a, b| {
-            a.0.compare(&b.0).unwrap_or_else(|error| {
-                sort_error.get_or_insert(error);
-                Ordering::Equal
-            })
-        });
-        if let Some(error) = sort_error {
-            return Err(error);
-        }
-        for (key, mut rows) in keys {
-            rows.finish_append();
-            if !op.options.order_columns.is_empty() {
-                rows = self.sort_rows(op, rows)?;
+        let run = CopyRun { op, ctx, global };
+        self.combine_member(run, local)?;
+        self.help_flush(run, local)
+    }
+
+    // Flushing.
+
+    /// Puts the threads' parts of a closed generation together into groups
+    /// (`FinalizeState`, `CreateTaskList`).
+    fn prepare_flush(&self, run: CopyRun<'_>, generation: &Generation) -> Result<()> {
+        let direct = std::mem::take(&mut *lock(&generation.direct));
+        let mut groups = Vec::new();
+        if generation.sorted.load(Ordering::Relaxed) {
+            let mut sort = generation.sort.write().unwrap_or_else(PoisonError::into_inner);
+            if !direct.is_empty() {
+                // Threads that ended before another one met too many partitions.
+                let mut sorting = self.input.sorting_rows();
+                for rows in direct {
+                    self.input.sort_direct_rows(rows, &sort, &mut sorting)?;
+                }
+                self.input.strategy().combine(&sort, sorting.state)?;
             }
-            let has_delayed = state.delayed.iter().any(|(delayed, _)| *delayed == key);
-            let count = rows.count() as u64;
-            if count >= self.flush_threshold && !has_delayed {
-                self.flush_planned_run(op, global, state, &key, &rows)?;
-            } else {
-                // `BufferOrTakeReadyPartition`.
-                let ready = if let Some(index) = state.delayed.iter().position(|(delayed, _)| *delayed == key) {
-                    let buffered = &mut state.delayed[index].1;
-                    Self::append_rows(buffered, &rows)?;
-                    buffered.finish_append();
-                    buffered.count() as u64 >= self.flush_threshold
-                } else {
-                    let ready = count >= self.flush_threshold;
-                    state.delayed.push((key.clone(), rows));
-                    ready
-                };
-                if ready && let Some(index) = state.delayed.iter().position(|(delayed, _)| *delayed == key) {
-                    let (key, rows) = state.delayed.remove(index);
-                    self.flush_partition_collection(op, global, state, &key, rows)?;
+            self.input.strategy().finalize(&mut sort)?;
+            for (index, group) in self.input.strategy().hash_groups(&sort).into_iter().enumerate() {
+                if group.count > 0 {
+                    groups.push(Group {
+                        source: GroupSource::HashGroup(index),
+                        rows: Mutex::default(),
+                        chunks: group.chunks,
+                        plan: OnceLock::new(),
+                    });
                 }
             }
-            if finalizing {
-                self.try_finalize_partition_write(op, global, state, &key)?;
+        } else {
+            let mut index: HashMap<PartitionKey, usize> = HashMap::new();
+            let mut partitions: Vec<(PartitionKey, ColumnDataCollection)> = Vec::new();
+            for (key, rows) in direct.into_iter().flat_map(DirectRows::finish) {
+                if let Some(&partition) = index.get(&key) {
+                    partitions[partition].1.combine(rows)?;
+                } else {
+                    index.insert(key.clone(), partitions.len());
+                    partitions.push((key, rows));
+                }
             }
+            groups.extend(partitions.into_iter().map(|(key, rows)| Group {
+                source: GroupSource::Partition(key),
+                chunks: rows.chunk_count(),
+                rows: Mutex::new(Some(Arc::new(rows))),
+                plan: OnceLock::new(),
+            }));
         }
+        // Split the largest group over the threads, but with many small groups a task per group
+        // keeps the threads on different groups.
+        let threads = lock(&generation.members)
+            .joined
+            .clamp(1, run.ctx.env.threads().max(1));
+        let largest = groups.iter().map(|group| group.chunks).max().unwrap_or(0);
+        let total: usize = groups.iter().map(|group| group.chunks).sum();
+        let chunks_per_task = largest.div_ceil(threads).max(total.div_ceil(threads * 4)).max(1);
+        let mut waiting: Vec<usize> = (0..groups.len()).rev().collect();
+        waiting.sort_by_key(|&group| groups[group].chunks);
+        let flush = Flush {
+            groups,
+            chunks_per_task,
+            board: Mutex::new(Board {
+                active: VecDeque::new(),
+                waiting,
+                failed: false,
+            }),
+            progress: Condvar::new(),
+        };
+        generation
+            .flush
+            .set(flush)
+            .map_err(|_| Error::internal("partitioned COPY flushes a generation twice"))?;
+        self.notify_progress();
         Ok(())
     }
 
-    /// `TryFinalizePartitionWrite`: at the end, a partition without buffered rows is done.
-    #[allow(clippy::unused_self, reason = "a step of the partitioned copy, as in C++")]
-    fn try_finalize_partition_write(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-    ) -> Result<()> {
-        if state.generation.is_some() || state.delayed.iter().any(|(delayed, _)| delayed == key) {
-            return Ok(());
-        }
-        let Some(index) = state.writes.iter().position(|(write, _)| write == key) else {
+    /// Works on the tasks of a flush until none is left, or with `wait` until all are done.
+    /// Without `wait`, a flush that is not prepared yet, or whose tasks others are working on,
+    /// is left to them.
+    fn work(&self, run: CopyRun<'_>, generation: &Arc<Generation>, wait: bool) -> Result<()> {
+        let Some(flush) = generation.flush.get() else {
             return Ok(());
         };
-        let (key, write) = state.writes.remove(index);
-        if Self::per_partition_offsets(op) {
-            *state.previous_partitions.entry(key).or_insert(0) += 1;
-        }
-        if let Some(file) = write.file {
-            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            op.finish_file(&mut inner, &file)?;
-        }
-        Ok(())
-    }
-
-    /// Appends the rows of `source` to `target`.
-    fn append_rows(target: &mut RawBatch, source: &RawBatch) -> Result<()> {
-        let mut scan = source.collection.initialize_scan();
-        while let Some(chunk) = source.collection.scan(&mut scan)? {
-            target.append(&chunk)?;
-        }
-        Ok(())
-    }
-
-    /// The rows of a generation by partition (one group per partition).
-    fn split_partitions(&self, op: &PhysicalCopyToFile, rows: &RawBatch) -> Result<Vec<(PartitionKey, RawBatch)>> {
-        let mut partitions: Vec<(PartitionKey, RawBatch)> = Vec::new();
-        let mut index: HashMap<PartitionKey, usize> = HashMap::new();
-        let mut scan = rows.collection.initialize_scan();
-        while let Some(chunk) = rows.collection.scan(&mut scan)? {
-            if op.options.partition_columns.is_empty() {
-                if partitions.is_empty() {
-                    partitions.push((PartitionKey::new(Vec::new())?, self.new_batch(&self.raw_types)?));
+        while let Some(task) = flush.next_task(run.ctx, wait)? {
+            let result = run
+                .ctx
+                .check_interrupted()
+                .and_then(|()| self.execute_task(run, generation, flush, task));
+            let next_tasks = match result {
+                Ok(next_tasks) => next_tasks,
+                Err(error) => {
+                    flush.fail();
+                    self.notify_progress();
+                    return Err(error);
                 }
-                partitions[0].1.append(&chunk)?;
-                continue;
-            }
-            let mut rows_per_key: Vec<(usize, Vec<u32>)> = Vec::new();
-            let mut chunk_slots: HashMap<usize, usize> = HashMap::new();
-            for row in 0..chunk.len() {
-                let key = Self::partition_key(op, &chunk, row)?;
-                let partition = if let Some(&partition) = index.get(&key) {
-                    partition
-                } else {
-                    partitions.push((key.clone(), self.new_batch(&self.raw_types)?));
-                    index.insert(key, partitions.len() - 1);
-                    partitions.len() - 1
-                };
-                let slot = *chunk_slots.entry(partition).or_insert_with(|| {
-                    rows_per_key.push((partition, Vec::new()));
-                    rows_per_key.len() - 1
-                });
-                rows_per_key[slot].1.push(row as u32);
-            }
-            for (partition, selected) in rows_per_key {
-                let count = selected.len();
-                let sel = SelectionVector::new(selected);
-                let columns: Vec<Vector> = chunk.columns().iter().map(|column| column.slice(&sel)).collect();
-                partitions[partition].1.append(&DataChunk::new(columns, count))?;
-            }
-        }
-        Ok(partitions)
-    }
-
-    /// Sorts the rows of a partition by `ORDER_BY` (`SortPartitionCollection`).
-    fn sort_rows(&self, op: &PhysicalCopyToFile, mut rows: RawBatch) -> Result<RawBatch> {
-        rows.finish_append();
-        let expressions: Vec<roastedduck_planner::Expression> = op
-            .options
-            .order_columns
-            .iter()
-            .map(|order| order.expression.clone())
-            .collect();
-        let mut executor = ExpressionExecutor::new(expressions);
-        let mut chunks = Vec::new();
-        let mut keys: Vec<DataChunk> = Vec::new();
-        let mut scan = rows.collection.initialize_scan();
-        while let Some(chunk) = rows.collection.scan(&mut scan)? {
-            let mut key = DataChunk::default();
-            executor.execute(&chunk, &mut key)?;
-            let flat: Vec<Vector> = key.columns().iter().map(|column| column.flattened(chunk.len())).collect();
-            keys.push(DataChunk::new(flat, chunk.len()));
-            chunks.push(chunk);
-        }
-        let mut formats = Vec::with_capacity(keys.len());
-        for key in &keys {
-            let mut columns = Vec::with_capacity(key.column_count());
-            for column in key.columns() {
-                columns.push(roastedduck_row::VectorFormat::new(column, key.len())?);
-            }
-            formats.push(columns);
-        }
-        let mut positions: Vec<(u32, u32)> = Vec::with_capacity(rows.count());
-        for (chunk_index, chunk) in chunks.iter().enumerate() {
-            for row in 0..chunk.len() {
-                positions.push((chunk_index as u32, row as u32));
-            }
-        }
-        let orders = &op.options.order_columns;
-        positions.sort_by(|&(lc, lr), &(rc, rr)| {
-            for (term, order) in orders.iter().enumerate() {
-                let (lhs, rhs) = (&formats[lc as usize][term], &formats[rc as usize][term]);
-                let (lnull, rnull) = (
-                    roastedduck_row::format_row_is_null(lhs, lr as usize),
-                    roastedduck_row::format_row_is_null(rhs, rr as usize),
-                );
-                let ordering = match (lnull, rnull) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => {
-                        if order.nulls_first {
-                            Ordering::Less
-                        } else {
-                            Ordering::Greater
-                        }
-                    }
-                    (false, true) => {
-                        if order.nulls_first {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Less
-                        }
-                    }
-                    (false, false) => {
-                        let ordering = roastedduck_row::compare_format_rows(lhs, lr as usize, rhs, rr as usize);
-                        if order.descending { ordering.reverse() } else { ordering }
-                    }
-                };
-                if ordering.is_ne() {
-                    return ordering;
-                }
-            }
-            Ordering::Equal
-        });
-        drop(formats);
-        let mut sorted = self.new_batch(&self.raw_types)?;
-        for run in positions.chunks(STANDARD_VECTOR_SIZE) {
-            // Gather the run chunk by chunk, keeping the sorted order.
-            let mut columns: Vec<Vector> = self
-                .raw_types
-                .iter()
-                .map(|ty| Vector::flat(ty.clone(), run.len()))
-                .collect();
-            // The rows of one source chunk are gathered together.
-            let mut out_rows: Vec<u32> = (0..).take(run.len()).collect();
-            out_rows.sort_by_key(|&out_row| run[out_row as usize].0);
-            for part in out_rows.chunk_by(|&a, &b| run[a as usize].0 == run[b as usize].0) {
-                let chunk = &chunks[run[part[0] as usize].0 as usize];
-                let rows: Vec<u32> = part.iter().map(|&out_row| run[out_row as usize].1).collect();
-                let rows = SelectionVector::new(rows);
-                for (column, source) in columns.iter_mut().zip(chunk.columns()) {
-                    scatter(&source.slice(&rows), column, part)?;
-                }
-            }
-            sorted.append(&DataChunk::new(columns, run.len()))?;
-        }
-        sorted.finish_append();
-        Ok(sorted)
-    }
-
-    /// The written columns of a chunk of raw rows (`ProjectToWriteColumns`).
-    fn project(&self, chunk: &DataChunk) -> DataChunk {
-        DataChunk::new(
-            self.write_columns
-                .iter()
-                .map(|&column| chunk.column(column).clone())
-                .collect(),
-            chunk.len(),
-        )
-    }
-
-    /// `PartitionedCopyHashGroup::Plan` and the PREPARE and FLUSH stages for a partition with a
-    /// threshold of rows: its rows cut into batches by the row and byte limits, each batch a
-    /// chunk-aligned run of rows, written as one sorted run.
-    fn flush_planned_run(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-        rows: &RawBatch,
-    ) -> Result<()> {
-        let (batch_size, batch_size_bytes) = (op.options.batch_size, op.options.batch_size_bytes);
-        let mut slicer = CopyBatchSlicer::new(&self.write_types, batch_size_bytes)?;
-        let fixed_row_size = slicer.fixed_row_size();
-        let mut batches: Vec<RawBatch> = Vec::new();
-        let mut current = self.new_batch(&self.write_types)?;
-        let mut batch_rows = 0u64;
-        let mut batch_bytes = 0u64;
-        let limit_reached = |rows: u64, bytes: u64| {
-            BatchAnalyzer::new(rows, bytes, batch_size, batch_size_bytes).meets_flush_criteria()
-        };
-        let mut scan = rows.collection.initialize_scan();
-        while let Some(chunk) = rows.collection.scan(&mut scan)? {
-            let chunk = self.project(&chunk);
-            let chunk_rows = chunk.len();
-            if chunk_rows == 0 {
-                continue;
-            }
-            let row_sizes: Option<Vec<usize>> = if batch_size_bytes.is_some() {
-                Some(match fixed_row_size {
-                    Some(size) => vec![size; chunk_rows],
-                    None => slicer.compute_row_sizes(&chunk)?.to_vec(),
-                })
-            } else {
-                None
             };
-            let chunk_bytes: u64 = row_sizes.as_ref().map_or(0, |sizes| sizes.iter().map(|&s| s as u64).sum());
-            let mut row = 0;
-            while row < chunk_rows {
-                let run_rows = chunk_rows - row;
-                let crosses = batch_size_bytes.is_some_and(|limit| {
-                    run_rows > 1 && batch_bytes + chunk_bytes * run_rows as u64 / chunk_rows as u64 >= limit
-                });
-                let start = row;
-                if crosses && let Some(sizes) = &row_sizes {
-                    // Take rows by their size until a limit is reached.
-                    while row < chunk_rows {
-                        batch_bytes += sizes[row] as u64;
-                        batch_rows += 1;
-                        row += 1;
-                        if limit_reached(batch_rows, batch_bytes) {
-                            break;
-                        }
-                    }
-                } else {
-                    batch_rows += run_rows as u64;
-                    batch_bytes += chunk_bytes * run_rows as u64 / chunk_rows as u64;
-                    row = chunk_rows;
-                }
-                Self::append_range(&mut current, &chunk, start, row)?;
-                if limit_reached(batch_rows, batch_bytes) {
-                    current.finish_append();
-                    batches.push(std::mem::replace(&mut current, self.new_batch(&self.write_types)?));
-                    batch_rows = 0;
-                    batch_bytes = 0;
-                }
+            match flush.finish_task(task, next_tasks) {
+                Finished::Task => {}
+                Finished::Stage => self.notify_progress(),
+                Finished::Flush => self.finish_flush(run, generation)?,
             }
         }
-        if batch_rows > 0 {
-            current.finish_append();
-            batches.push(current);
-        }
-        if batches.is_empty() {
-            return Ok(());
-        }
-        // `FlushPreparedPartitionRun`.
-        self.ensure_fresh_file_for_sorted_run(op, global, state, key)?;
-        for batch in batches {
-            self.ensure_fresh_file_for_rotation(op, global, state, key)?;
-            self.flush_partition_batch(op, global, state, key, batch)?;
+        if flush.groups.is_empty() {
+            self.finish_flush(run, generation)?;
         }
         Ok(())
     }
 
-    /// Appends rows `[start, end)` of `chunk` to `batch`.
-    fn append_range(batch: &mut RawBatch, chunk: &DataChunk, start: usize, end: usize) -> Result<()> {
-        if start == 0 && end == chunk.len() {
-            return batch.append(chunk);
+    /// The generation is written: its memory goes, and the next one is written if it is full.
+    fn finish_flush(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
+        let next = {
+            let mut schedule = lock(&self.schedule);
+            if !schedule
+                .flushing
+                .as_ref()
+                .is_some_and(|flushing| Arc::ptr_eq(flushing, generation))
+            {
+                return Ok(());
+            }
+            schedule.flushing = None;
+            self.flushing.store(false, Ordering::Release);
+            schedule.sinking.clone()
+        };
+        if let Some(next) = next
+            && next.full.load(Ordering::Acquire)
+        {
+            self.start_flush(run, &next)?;
         }
-        let sel = SelectionVector::new((start as u32..end as u32).collect::<Vec<u32>>());
-        let columns: Vec<Vector> = chunk.columns().iter().map(|column| column.slice(&sel)).collect();
-        batch.append(&DataChunk::new(columns, end - start))
+        self.notify_progress();
+        Ok(())
     }
 
-    /// `FlushPartitionCollection` / `FlushDelayedPartitionRun`: the buffered rows of a
-    /// partition, sorted again, re-batched with the slicer and written as one run.
-    fn flush_partition_collection(
+    /// Runs a task; returns the number of tasks of the group's next stage, which counts when
+    /// the task completes the stage.
+    fn execute_task(
         &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
+        run: CopyRun<'_>,
+        generation: &Generation,
+        flush: &Flush,
+        task: Task,
+    ) -> Result<usize> {
+        let group = &flush.groups[task.group];
+        match (task.stage, &group.source) {
+            (Stage::Sort, &GroupSource::HashGroup(index)) => {
+                let sort = generation.sort.read().unwrap_or_else(PoisonError::into_inner);
+                self.input.strategy().sort_column_data(&sort, index)?;
+                Ok(group.chunks.div_ceil(flush.chunks_per_task))
+            }
+            (Stage::Materialize, &GroupSource::HashGroup(index)) => {
+                let sort = generation.sort.read().unwrap_or_else(PoisonError::into_inner);
+                self.input.strategy().materialize_column_data(&sort, index)?;
+                Ok(1)
+            }
+            (Stage::Plan, source) => {
+                let plan = match source {
+                    GroupSource::Partition(key) => self.plan_direct_group(run, group, key)?,
+                    &GroupSource::HashGroup(index) => {
+                        let sort = generation.sort.read().unwrap_or_else(PoisonError::into_inner);
+                        let rows = self
+                            .input
+                            .strategy()
+                            .get_column_data(&sort, index)?
+                            .ok_or_else(|| Error::internal("partitioned COPY lost the rows of a group"))?;
+                        drop(sort);
+                        self.plan_sorted_group(run, group, into_columns(rows)?)?
+                    }
+                };
+                let units = plan.units.len();
+                group
+                    .plan
+                    .set(plan)
+                    .map_err(|_| Error::internal("partitioned COPY plans a group twice"))?;
+                Ok(units)
+            }
+            (Stage::Write, _) => {
+                self.write_unit(run, group, task.index)?;
+                Ok(0)
+            }
+            _ => Err(Error::internal("invalid stage of a partitioned COPY")),
+        }
+    }
+
+    fn plan_direct_group(&self, run: CopyRun<'_>, group: &Group, key: &PartitionKey) -> Result<GroupPlan> {
+        let rows = group.shared_rows()?;
+        let columns = RowColumns {
+            written: &self.direct_columns,
+            partition: &[],
+        };
+        let partitions = plan_partitions(&run.op.options, &rows, columns, Some(key))?;
+        Ok(self.plan_writes(partitions))
+    }
+
+    fn plan_sorted_group(
+        &self,
+        run: CopyRun<'_>,
+        group: &Group,
+        rows: ColumnDataCollection,
+    ) -> Result<GroupPlan> {
+        let options = &run.op.options;
+        let columns = RowColumns {
+            written: &self.sorted_columns,
+            partition: &options.partition_columns,
+        };
+        // An ordered copy without partitions has one, without values.
+        let key = if options.partition_columns.is_empty() {
+            Some(PartitionKey::new(Vec::new())?)
+        } else {
+            None
+        };
+        let partitions = plan_partitions(options, &rows, columns, key.as_ref())?;
+        *lock(&group.rows) = Some(Arc::new(rows));
+        Ok(self.plan_writes(partitions))
+    }
+
+    /// Decides which partitions are written now, and which are buffered (`RegisterBatch`,
+    /// `FinalizeBatching`).
+    fn plan_writes(&self, partitions: Vec<PlannedPartition>) -> GroupPlan {
+        let mut runs = Vec::with_capacity(partitions.len());
+        let mut units = Vec::new();
+        let delayed = lock(&self.delayed);
+        for (index, partition) in partitions.iter().enumerate() {
+            if partition.rows as u64 >= self.flush_threshold && !delayed.buffers.contains_key(&partition.key)
+            {
+                runs.push(Some(Run {
+                    batches: partition.batches.len(),
+                    state: Mutex::new(RunState {
+                        write: Some(self.files.acquire(&partition.key)),
+                        prepared: BTreeMap::new(),
+                        next: 0,
+                        writing: false,
+                    }),
+                }));
+                units.extend((0..partition.batches.len()).map(|batch| WriteUnit::Batch {
+                    partition: index,
+                    batch,
+                }));
+            } else {
+                runs.push(None);
+                units.push(WriteUnit::Delay { partition: index });
+            }
+        }
+        GroupPlan {
+            partitions,
+            runs,
+            units,
+        }
+    }
+
+    fn write_unit(&self, run: CopyRun<'_>, group: &Group, unit: usize) -> Result<()> {
+        let plan = group
+            .plan
+            .get()
+            .ok_or_else(|| Error::internal("partitioned COPY writes a group without a plan"))?;
+        match plan.units[unit] {
+            WriteUnit::Batch { partition, batch } => {
+                let columns = match group.source {
+                    GroupSource::Partition(_) => &self.direct_columns,
+                    GroupSource::HashGroup(_) => &self.sorted_columns,
+                };
+                let planned = plan.partitions[partition].batches[batch];
+                let rows = RowRange::new(group.shared_rows()?, Arc::clone(columns), planned);
+                let state = plan.runs[partition]
+                    .as_ref()
+                    .ok_or_else(|| Error::internal("partitioned COPY writes a delayed partition"))?;
+                self.write_batch(
+                    run,
+                    &plan.partitions[partition].key,
+                    state,
+                    batch,
+                    rows.size_in_bytes(planned),
+                    rows,
+                )
+            }
+            WriteUnit::Delay { partition } => {
+                let planned = &plan.partitions[partition];
+                let rows = self.delayed_rows(group, planned)?;
+                match self.buffer_or_take_ready(&planned.key, rows)? {
+                    Some(ready) => self.write_delayed_partition(run, &planned.key, ready),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Encodes batch `index` of a run, then writes the batches that are next in order unless
+    /// another thread is doing so (`PreparePartitionBatch`, `FlushPreparedPartitionRun`).
+    fn write_batch(
+        &self,
+        run: CopyRun<'_>,
         key: &PartitionKey,
-        mut rows: RawBatch,
+        writes: &Run,
+        index: usize,
+        bytes: u64,
+        batch: impl CopyBatch + 'static,
     ) -> Result<()> {
-        rows.finish_append();
-        if rows.count() == 0 {
+        let write = lock(&writes.state)
+            .write
+            .clone()
+            .ok_or_else(|| Error::internal("partitioned COPY without a partition to write"))?;
+        if !run.op.can_prepare(run.global) {
+            // Batches are encoded against the state of a file: open the first one.
+            self.files.open(run, key, &write)?;
+        }
+        let prepared = run
+            .op
+            .prepare_batch(run.global, batch, bytes, FileTarget::Partition)?;
+        let mut state = lock(&writes.state);
+        state.prepared.insert(index, prepared);
+        if state.writing {
             return Ok(());
         }
-        if !op.options.order_columns.is_empty() {
-            rows = self.sort_rows(op, rows)?;
+        state.writing = true;
+        loop {
+            let next = state.next;
+            let Some(batch) = state.prepared.remove(&next) else {
+                break;
+            };
+            state.next += 1;
+            drop(state);
+            self.files.write_batch(run, key, &write, next == 0, batch)?;
+            state = lock(&writes.state);
         }
-        self.ensure_fresh_file_for_sorted_run(op, global, state, key)?;
-        let (batch_size, batch_size_bytes) = (op.options.batch_size, op.options.batch_size_bytes);
-        let mut slicer = CopyBatchSlicer::new(&self.write_types, batch_size_bytes)?;
-        let mut batch = self.new_batch(&self.write_types)?;
-        let mut scan = rows.collection.initialize_scan();
-        while let Some(chunk) = rows.collection.scan(&mut scan)? {
-            let chunk = self.project(&chunk);
+        state.writing = false;
+        if state.next == writes.batches {
+            state.write = None;
+            drop(state);
+            drop(write);
+            self.try_finish_partition(run, key)?;
+        }
+        Ok(())
+    }
+
+    /// At the end, a partition that is written is complete.
+    fn try_finish_partition(&self, run: CopyRun<'_>, key: &PartitionKey) -> Result<()> {
+        if self.finalizing.load(Ordering::Relaxed) && lock(&self.schedule).sinking.is_none() {
+            self.files.finish_partition(run, key)?;
+        }
+        Ok(())
+    }
+
+    // Partitions buffered across generations.
+
+    /// The types and columns of buffered rows: an ordered copy sorts them again.
+    fn delayed_schema(&self) -> (&[LogicalType], bool) {
+        if self.input.starts_direct() {
+            (&self.input.write_types, false)
+        } else {
+            (&self.input.sorted_types, true)
+        }
+    }
+
+    /// The rows of a planned partition, to be buffered.
+    fn delayed_rows(&self, group: &Group, partition: &PlannedPartition) -> Result<ColumnDataCollection> {
+        if matches!(group.source, GroupSource::Partition(_)) {
+            // The group is this partition.
+            let rows = lock(&group.rows).take().and_then(Arc::into_inner);
+            return rows.ok_or_else(|| Error::internal("partitioned COPY shares a delayed partition"));
+        }
+        let (types, keeps_sort_columns) = self.delayed_schema();
+        let columns: Arc<[usize]> = if keeps_sort_columns {
+            (0..types.len()).collect()
+        } else {
+            Arc::clone(&self.sorted_columns)
+        };
+        let mut result = self.input.new_rows(types)?;
+        let rows = group.shared_rows()?;
+        for &batch in &partition.batches {
+            RowRange::new(Arc::clone(&rows), Arc::clone(&columns), batch)
+                .scan(None, &mut |chunk| result.append(chunk))?;
+        }
+        result.finish_append();
+        Ok(result.collection)
+    }
+
+    /// `BufferOrTakeReady`: adds rows to a buffered partition; the partition if it reached the
+    /// threshold.
+    fn buffer_or_take_ready(
+        &self,
+        key: &PartitionKey,
+        rows: ColumnDataCollection,
+    ) -> Result<Option<DelayedRows>> {
+        let mut delayed = lock(&self.delayed);
+        let count = if let Some(buffered) = delayed.buffers.get_mut(key) {
+            buffered.rows.combine(rows)?;
+            buffered.runs += 1;
+            buffered.rows.count()
+        } else {
+            let count = rows.count();
+            delayed.buffers.insert(key.clone(), DelayedRows { rows, runs: 1 });
+            count
+        };
+        Ok(if count as u64 >= self.flush_threshold {
+            delayed.buffers.remove(key)
+        } else {
+            None
+        })
+    }
+
+    /// `FlushPartitionCollection` / `FlushDelayedPartitionRun`: writes the buffered rows of a
+    /// partition as one run.
+    fn write_delayed_partition(
+        &self,
+        run: CopyRun<'_>,
+        key: &PartitionKey,
+        delayed: DelayedRows,
+    ) -> Result<()> {
+        let options = &run.op.options;
+        let (_, sorted) = self.delayed_schema();
+        let rows = if sorted && delayed.runs > 1 {
+            self.input.sort_partition(&delayed.rows)?
+        } else {
+            delayed.rows
+        };
+        let rows = Arc::new(rows);
+        let columns = if sorted {
+            &self.sorted_columns
+        } else {
+            &self.direct_columns
+        };
+        let writes = |batches| Run {
+            batches,
+            state: Mutex::new(RunState {
+                write: Some(self.files.acquire(key)),
+                prepared: BTreeMap::new(),
+                next: 0,
+                writing: false,
+            }),
+        };
+        if options.batch_size_bytes.is_none() {
+            let row_columns = RowColumns {
+                written: columns,
+                partition: &[],
+            };
+            for partition in plan_partitions(options, &rows, row_columns, Some(key))? {
+                let writes = writes(partition.batches.len());
+                for (index, &batch) in partition.batches.iter().enumerate() {
+                    let range = RowRange::new(Arc::clone(&rows), Arc::clone(columns), batch);
+                    self.write_batch(run, key, &writes, index, range.size_in_bytes(batch), range)?;
+                }
+            }
+            return Ok(());
+        }
+        // With a byte limit the rows are cut by the size of the batch they are copied to.
+        let batches = self.slice_batches(run, &rows, columns)?;
+        let writes = writes(batches.len());
+        for (index, batch) in batches.into_iter().enumerate() {
+            let bytes = batch.collection.size_in_bytes() as u64;
+            self.write_batch(run, key, &writes, index, bytes, batch)?;
+        }
+        Ok(())
+    }
+
+    /// Copies rows to batches of at most the limits' rows and bytes (`CopyBatchSlicer`).
+    fn slice_batches(
+        &self,
+        run: CopyRun<'_>,
+        rows: &ColumnDataCollection,
+        columns: &[usize],
+    ) -> Result<Vec<RawBatch>> {
+        let options = &run.op.options;
+        let mut slicer = CopyBatchSlicer::new(&self.input.write_types, options.batch_size_bytes)?;
+        let mut batches = Vec::new();
+        let mut batch = self.input.new_rows(&self.input.write_types)?;
+        let mut scan = rows.initialize_scan_columns(columns)?;
+        while let Some(chunk) = rows.scan(&mut scan)? {
             let mut offset = 0;
             while offset < chunk.len() {
-                let slice = slicer.slice(&chunk, &mut offset, batch.count(), batch.collection.size_in_bytes() as u64)?;
+                let bytes = batch.collection.size_in_bytes() as u64;
+                let slice = slicer.slice(&chunk, &mut offset, batch.count(), bytes)?;
                 batch.append(slice.as_ref().unwrap_or(&chunk))?;
                 let analyzer = BatchAnalyzer::new(
                     batch.count() as u64,
                     batch.collection.size_in_bytes() as u64,
-                    batch_size,
-                    batch_size_bytes,
+                    options.batch_size,
+                    options.batch_size_bytes,
                 );
                 if analyzer.meets_flush_criteria() {
-                    let full = std::mem::replace(&mut batch, self.new_batch(&self.write_types)?);
-                    self.ensure_fresh_file_for_rotation(op, global, state, key)?;
-                    self.flush_partition_batch(op, global, state, key, full)?;
+                    batch.finish_append();
+                    let next = self.input.new_rows(&self.input.write_types)?;
+                    batches.push(std::mem::replace(&mut batch, next));
                 }
             }
         }
         batch.finish_append();
         if batch.count() > 0 {
-            self.ensure_fresh_file_for_rotation(op, global, state, key)?;
-            self.flush_partition_batch(op, global, state, key, batch)?;
+            batches.push(batch);
         }
-        Ok(())
+        Ok(batches)
     }
 
-    /// Prepares a batch and writes it to the partition's file (`PreparePartitionBatch`,
-    /// `FlushPreparedPartitionBatch`).
-    fn flush_partition_batch(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-        batch: RawBatch,
-    ) -> Result<()> {
-        let index = self.request_partition_file(op, global, state, key, FileCreationReason::First)?;
-        let file = state.writes[index]
-            .1
-            .file
-            .as_mut()
-            .ok_or_else(|| Error::internal("partition without an open file"))?;
-        let mut batch = batch;
-        batch.finish_append();
-        let (analyzer, prepared) = op.prepare_batch(global, batch, FileTarget::Partition(file))?;
-        let file = state.writes[index]
-            .1
-            .file
-            .as_mut()
-            .ok_or_else(|| Error::internal("partition without an open file"))?;
-        op.flush_batch(global, FileTarget::Partition(file), analyzer, prepared, "PhysicalCopyToFile")
+    // The end of the copy.
+
+    /// `PartitionedCopy::Finalize`: every thread has combined; the last generation and the
+    /// buffered partitions are written in finalize stages ([`Self::finalize_tasks`]).
+    pub(super) fn finalize(&self) {
+        self.finalizing.store(true, Ordering::Relaxed);
+        *lock(&self.stage) = FinalizeStage::Flush;
     }
 
-    /// `EnsureFreshPartitionFileForSortedRun`: an ordered copy starts each sorted run in a
-    /// new file, unless the current file holds no batch yet.
-    fn ensure_fresh_file_for_sorted_run(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-    ) -> Result<()> {
-        if op.options.order_columns.is_empty() {
-            return Ok(());
-        }
-        self.ensure_fresh_file(op, global, state, key, FileCreationReason::SortedRunBoundary)
-    }
-
-    /// `EnsureFreshPartitionFileForRotation`.
-    fn ensure_fresh_file_for_rotation(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-    ) -> Result<()> {
-        if !op.options.rotates() {
-            return Ok(());
-        }
-        self.ensure_fresh_file(op, global, state, key, FileCreationReason::Rotation)
-    }
-
-    /// `EnsureFreshPartitionFile`.
-    fn ensure_fresh_file(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-        reason: FileCreationReason,
-    ) -> Result<()> {
-        let Some(index) = state.writes.iter().position(|(write, _)| write == key) else {
-            return Ok(());
-        };
-        let Some(file) = state.writes[index].1.file.as_ref() else {
-            return Ok(());
-        };
-        let fresh = match reason {
-            FileCreationReason::SortedRunBoundary => file.num_batches > 0,
-            FileCreationReason::Rotation => op.rotate_now(file)?,
-            FileCreationReason::First => false,
-        };
-        if !fresh {
-            return Ok(());
-        }
-        let old = state.writes[index].1.file.take();
-        self.request_partition_file(op, global, state, key, reason)?;
-        if let Some(old) = old {
-            let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            op.finish_file(&mut inner, &old)?;
-        }
-        Ok(())
-    }
-
-    /// `UsePerPartitionFileOffsets`: every partition has a directory of its own.
-    fn per_partition_offsets(op: &PhysicalCopyToFile) -> bool {
-        op.options.hive_file_pattern || op.options.partition_path.is_some()
-    }
-
-    /// `e.g. "year=2024, month=NULL"` (`PartitionValuesToString`).
-    fn partition_values_text(op: &PhysicalCopyToFile, key: &PartitionKey) -> Result<String> {
-        let mut result = String::new();
-        for (i, (column, value)) in op.options.partition_columns.iter().zip(&key.values).enumerate() {
-            if i > 0 {
-                result.push_str(", ");
-            }
-            let text = if value.is_null() {
-                "NULL".to_owned()
-            } else {
-                value.to_varchar()?
+    /// The generation to write at the end, if one is left.
+    fn last_flush(&self, run: CopyRun<'_>) -> Result<Option<Arc<Generation>>> {
+        loop {
+            let (flushing, sinking) = {
+                let schedule = lock(&self.schedule);
+                (schedule.flushing.clone(), schedule.sinking.clone())
             };
-            result.push_str(&String::from_utf8_lossy(&op.options.names[*column]));
-            result.push('=');
-            result.push_str(&text);
-        }
-        Ok(result)
-    }
-
-    /// `BuildDirectory`: the partition's directory below the COPY target, its new directories
-    /// and its path relative to the target.
-    #[allow(clippy::unused_self, reason = "a step of the partitioned copy, as in C++")]
-    fn build_directory(
-        &self,
-        op: &PhysicalCopyToFile,
-        key: &PartitionKey,
-    ) -> Result<(ByteString, Vec<ByteString>, Option<ByteString>)> {
-        let mut path = op.trimmed_path();
-        let mut directories = Vec::new();
-        if let Some(expression) = &op.options.partition_path {
-            let types: Vec<LogicalType> = op
-                .options
-                .partition_columns
-                .iter()
-                .map(|&column| op.options.expected_types[column].clone())
-                .collect();
-            let mut columns = Vec::with_capacity(key.values.len());
-            for (value, ty) in key.values.iter().zip(&types) {
-                let mut vector = Vector::flat(ty.clone(), 1);
-                vector.set_value(0, value)?;
-                columns.push(vector);
-            }
-            let input = DataChunk::new(columns, 1);
-            let mut executor = ExpressionExecutor::new(vec![expression.clone()]);
-            let mut output = DataChunk::default();
-            executor.execute(&input, &mut output)?;
-            let value = output.column(0).get_value(0);
-            if value.is_null() {
-                return Err(Error::invalid_input(format!(
-                    "PARTITION_PATH evaluated to NULL for partition {}",
-                    Self::partition_values_text(op, key)?
-                )));
-            }
-            let relative = value.to_varchar_bytes()?;
-            if relative.starts_with(b"/") || roastedduck_function::file_system::is_remote_file(&relative) {
-                return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                    "PARTITION_PATH must be relative to the COPY target, but got \"{relative}\""
-                )));
-            }
-            let mut components = Vec::new();
-            for component in relative.split(|&byte| byte == b'/' || byte == b'\\') {
-                if component.is_empty() || component == b"." {
-                    continue;
-                }
-                if component == b".." {
-                    return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                        "PARTITION_PATH cannot contain \"..\", but got \"{relative}\""
-                    )));
-                }
-                components.push(ByteString::from(component));
-                path = roastedduck_common::path::join_path(&path, component)?.into();
-                directories.push(path.clone());
-            }
-            if components.is_empty() {
-                return Err(Error::invalid_input(format!(
-                    "PARTITION_PATH evaluated to an empty path for partition {}",
-                    Self::partition_values_text(op, key)?
-                )));
-            }
-            let relative_path = ByteString::join(&components, b"/");
-            return Ok((path, directories, Some(relative_path)));
-        }
-        if op.options.hive_file_pattern {
-            for (column, value) in op.options.partition_columns.iter().zip(&key.values) {
-                let component = roastedduck_functions::scalar::string::path_join::hive_partition_component_bytes(
-                    &op.options.names[*column],
-                    value,
-                )?;
-                path = roastedduck_common::path::join_path(&path, component.as_ref())?.into();
-                directories.push(path.clone());
-            }
-        }
-        Ok((path, directories, None))
-    }
-
-    /// `RequestPartitionFileState`: opens the partition's file if it has none; returns the
-    /// partition's index in `writes`.
-    fn request_partition_file(
-        &self,
-        op: &PhysicalCopyToFile,
-        global: &CopyGlobal,
-        state: &mut PartitionedState,
-        key: &PartitionKey,
-        reason: FileCreationReason,
-    ) -> Result<usize> {
-        // `PartitionWriteManager::Acquire`.
-        let index = if let Some(index) = state.writes.iter().position(|(write, _)| write == key) {
-            index
-        } else {
-            state.writes.push((key.clone(), PartitionWrite::default()));
-            state.writes.len() - 1
-        };
-        if state.writes[index].1.file.is_some() {
-            return Ok(index);
-        }
-        let (directory, directories, relative) = self.build_directory(op, key)?;
-        if let Some(relative) = relative {
-            // `ClaimDirectory`.
-            let claimed = state.partition_directories.get(key).is_some_and(|dir| *dir == relative);
-            if !claimed {
-                if let Some(owner) = state.directory_partitions.get(&relative) {
-                    return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                        "PARTITION_PATH puts partitions ({}) and ({}) in the same directory \"{relative}\"",
-                        Self::partition_values_text(op, owner)?,
-                        Self::partition_values_text(op, key)?
-                    )));
-                }
-                state.directory_partitions.insert(relative.clone(), key.clone());
-                state.partition_directories.insert(key.clone(), relative);
-            }
-        }
-        // `ReserveFileState`: evict an inactive file when too many are open.
-        let mut index = index;
-        if state.writes.len() as u64 >= self.max_open_files
-            && let Some(evict) = state.writes.iter().position(|(write, entry)| write != key && entry.file.is_some())
-        {
-            let (evicted_key, evicted) = state.writes.remove(evict);
-            if Self::per_partition_offsets(op) {
-                *state.previous_partitions.entry(evicted_key).or_insert(0) += 1;
-            }
-            if let Some(file) = evicted.file {
-                let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-                op.finish_file(&mut inner, &file)?;
-            }
-            if evict < index {
-                index -= 1;
-            }
-        }
-        let offset = if Self::per_partition_offsets(op) {
-            if matches!(
-                reason,
-                FileCreationReason::SortedRunBoundary | FileCreationReason::Rotation
-            ) {
-                *state.previous_partitions.entry(key.clone()).or_insert(0) += 1;
-            }
-            state.previous_partitions.get(key).copied().unwrap_or(0)
-        } else {
-            let offset = state.global_offset;
-            state.global_offset += 1;
-            offset
-        };
-        let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        for dir in &directories {
-            create_dir(&mut inner, dir)?;
-        }
-        let mut full_path = op
-            .options
-            .filename_pattern
-            .create_filename(&directory, &op.options.file_extension, offset)?;
-        if op.options.overwrite_mode == CopyOverwriteMode::Append {
-            while roastedduck_function::file_system::native_path(&full_path)?.exists() {
-                if !op.options.filename_pattern.has_uuid() {
+            if let Some(generation) = flushing {
+                let Some(flush) = generation.flush.get() else {
                     return Err(Error::internal(
-                        "CopyOverwriteMode::COPY_APPEND without {uuid} - and file exists",
+                        "partitioned COPY ends before every thread has combined",
                     ));
+                };
+                if !flush.groups.is_empty() {
+                    return Ok(Some(generation));
                 }
-                full_path = op
-                    .options
-                    .filename_pattern
-                    .create_filename(&directory, &op.options.file_extension, offset)?;
+                self.finish_flush(run, &generation)?;
+            } else if let Some(generation) = sinking {
+                self.start_flush(run, &generation)?;
+            } else {
+                return Ok(None);
             }
         }
-        // The partition's values as text (`partition_keys`).
-        let partition_keys = if op.options.partition_columns.is_empty() {
-            Value::default()
-        } else {
-            let mut entries = Vec::with_capacity(key.values.len());
-            for (column, value) in op.options.partition_columns.iter().zip(&key.values) {
-                let text = if value.is_null() {
-                    Value::null(LogicalType::VARCHAR)
-                } else {
-                    Value::varchar(value.to_varchar()?)
-                };
-                entries.push((Value::try_varchar(&op.options.names[*column])?, text));
+    }
+
+    /// The tasks of the next finalize stage, 0 once the copy is complete.
+    pub(super) fn finalize_tasks(
+        &self,
+        op: &PhysicalCopyToFile,
+        ctx: &ExecutionContext,
+        global: &CopyGlobal,
+    ) -> Result<usize> {
+        let threads = ctx.env.threads().max(1);
+        let mut stage = lock(&self.stage);
+        let run = CopyRun { op, ctx, global };
+        if *stage == FinalizeStage::Flush {
+            if let Some(generation) = self.last_flush(run)? {
+                let chunks: usize = generation
+                    .flush
+                    .get()
+                    .map_or(0, |flush| flush.groups.iter().map(|group| group.chunks).sum());
+                return Ok(chunks.clamp(1, threads));
             }
-            Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, entries)
-        };
-        let file = op.open_file(&mut inner, full_path, partition_keys)?;
-        state.writes[index].1.file = Some(file);
-        Ok(index)
+            *stage = FinalizeStage::Drain;
+            // `TakeNext`: in partition order.
+            let mut delayed = lock(&self.delayed);
+            delayed.drain = std::mem::take(&mut delayed.buffers).into_iter().collect();
+            sort_partitions(&mut delayed.drain, |(key, _)| key)?;
+            delayed.drain.reverse();
+            if !delayed.drain.is_empty() {
+                return Ok(delayed.drain.len().min(threads));
+            }
+        }
+        if *stage == FinalizeStage::Drain {
+            *stage = FinalizeStage::Done;
+            self.files.finish_all(run)?;
+        }
+        Ok(0)
+    }
+
+    /// The files a complete copy returns, in the order of their partitions.
+    pub(super) fn returned_files(&self) -> Result<Vec<usize>> {
+        self.files.returned_files()
+    }
+
+    /// A task of the current finalize stage (`PartitionedCopyFinalizeTask`).
+    pub(super) fn execute_finalize_task(
+        &self,
+        op: &PhysicalCopyToFile,
+        ctx: &ExecutionContext,
+        global: &CopyGlobal,
+    ) -> Result<()> {
+        let run = CopyRun { op, ctx, global };
+        let stage = *lock(&self.stage);
+        if stage == FinalizeStage::Flush {
+            let flushing = lock(&self.schedule).flushing.clone();
+            return flushing.map_or(Ok(()), |generation| self.work(run, &generation, true));
+        }
+        // `DrainDelayedPartitions`.
+        loop {
+            ctx.check_interrupted()?;
+            let next = lock(&self.delayed).drain.pop();
+            let Some((key, rows)) = next else {
+                return Ok(());
+            };
+            self.write_delayed_partition(run, &key, rows)?;
+        }
     }
 }
 
-/// Creates a directory once (`CopyDirectoryManager::EnsureDirectory`).
-fn create_dir(inner: &mut super::copy_to_file::CopyInner, path: &[u8]) -> Result<()> {
-    let created = &mut inner.seen_directories;
-    if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
-        if !created.iter().any(|p| p.as_bytes() == path) {
-            if !fs.is_dir(path)? {
-                fs.mkdir(path)?;
+impl Group {
+    fn shared_rows(&self) -> Result<Arc<ColumnDataCollection>> {
+        lock(&self.rows)
+            .clone()
+            .ok_or_else(|| Error::internal("partitioned COPY lost the rows of a group"))
+    }
+
+    /// The first stage and its number of tasks.
+    fn first_stage(&self, chunks_per_task: usize) -> (Stage, usize) {
+        match self.source {
+            GroupSource::Partition(_) => (Stage::Plan, 1),
+            GroupSource::HashGroup(_) => (Stage::Sort, self.chunks.div_ceil(chunks_per_task)),
+        }
+    }
+}
+
+impl Flush {
+    /// How long a thread waits for the tasks of others before it looks for an interrupt.
+    const WAIT: Duration = Duration::from_millis(50);
+
+    /// The next task (`TryAssignTask`): of a group that is being worked on, else of the largest
+    /// group not started. With `wait`, `None` means that the flush is complete.
+    fn next_task(&self, ctx: &ExecutionContext, wait: bool) -> Result<Option<Task>> {
+        let mut board = lock(&self.board);
+        loop {
+            if board.failed {
+                return Ok(None);
             }
-            created.push(path.into());
+            if let Some(active) = board
+                .active
+                .iter_mut()
+                .find(|active| active.assigned < active.tasks)
+            {
+                let index = active.assigned;
+                active.assigned += 1;
+                return Ok(Some(Task {
+                    group: active.group,
+                    stage: active.stage,
+                    index,
+                }));
+            }
+            if let Some(group) = board.waiting.pop() {
+                let (stage, tasks) = self.groups[group].first_stage(self.chunks_per_task);
+                board.active.push_back(ActiveGroup {
+                    group,
+                    stage,
+                    tasks,
+                    assigned: 0,
+                    completed: 0,
+                });
+                continue;
+            }
+            if !wait || board.active.is_empty() {
+                return Ok(None);
+            }
+            board = self
+                .progress
+                .wait_timeout(board, Self::WAIT)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            ctx.check_interrupted()?;
         }
-        return Ok(());
     }
-    if created.iter().any(|existing| existing.as_bytes() == path) {
-        return Ok(());
-    }
-    let native = roastedduck_function::file_system::native_path(path)?;
-    if !native.is_dir() {
-        // build_directory supplies every prefix, so a successful mkdir
-        // tells us precisely which directories this statement owns.
-        match std::fs::create_dir(&native) {
-            Ok(()) => inner.owned_directories.push(native),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && native.is_dir() => {}
-            Err(error) => return Err(io_error(roastedduck_common::byte_format!(
-                "Failed to create directory \"{path}\": {error}"
-            ))),
+
+    /// Counts a finished task; the last one of a stage starts the group's next stage, with
+    /// `next_tasks` tasks.
+    fn finish_task(&self, task: Task, next_tasks: usize) -> Finished {
+        let mut board = lock(&self.board);
+        let Some(position) = board.active.iter().position(|active| active.group == task.group) else {
+            return Finished::Task;
+        };
+        let active = &mut board.active[position];
+        active.completed += 1;
+        if active.completed < active.tasks {
+            return Finished::Task;
+        }
+        active.stage = active.stage.next();
+        active.tasks = next_tasks;
+        active.assigned = 0;
+        active.completed = 0;
+        if active.stage == Stage::Done || next_tasks == 0 {
+            board.active.remove(position);
+            // The rows of the group are written or buffered.
+            lock(&self.groups[task.group].rows).take();
+        }
+        let complete = board.active.is_empty() && board.waiting.is_empty();
+        drop(board);
+        self.progress.notify_all();
+        if complete {
+            Finished::Flush
+        } else {
+            Finished::Stage
         }
     }
-    created.push(path.into());
-    Ok(())
+
+    /// A task failed: nobody waits for it.
+    fn fail(&self) {
+        lock(&self.board).failed = true;
+        self.progress.notify_all();
+    }
 }
