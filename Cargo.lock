@@ -2668,6 +2668,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "roastedduck-quack"
+version = "2.0.1"
+dependencies = [
+ "openssl",
+ "roastedduck-common",
+ "roastedduck-serde",
+ "roastedduck-storage",
+ "roastedduck-types",
+]
+
+[[package]]
 name = "roastedduck-row"
 version = "2.0.1"
 dependencies = [
