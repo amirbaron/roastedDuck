@@ -16,7 +16,7 @@
 | icu | `LOAD icu;` | Collations such as `COLLATE de`, time zones, calendars and ICU date functions |
 | postgres_scanner | `LOAD postgres;` | `ATTACH ... (TYPE postgres)`, `postgres_scan`, `postgres_query`, `postgres_execute`, writes and DDL, pooling, RDS IAM and OAuth tokens |
 | fts | `LOAD fts;` | Full-text indexes, BM25 ranking, and phrase, fuzzy, pattern and Boolean searches |
-| vss | `LOAD vss;` | In-memory HNSW vector indexes |
+| vss | `LOAD vss;` | HNSW indexes for nearest-neighbor searches and joins |
 
 All of them are compiled into normal builds. No extra package, downloaded
 extension binary, extension repository or writable extension cache is needed, and
@@ -252,10 +252,11 @@ roastedDuck and DuckDB 2.0.1 can open, search and change each other's FTS databa
 
 ### Vector search
 
-Start with an in-memory database (`roastedDuck :memory:`):
+Run this against a new database:
 
 ```sql
--- Run against :memory:. Persisted HNSW creation is not implemented.
+-- Run against a new database. A database file also needs:
+-- SET hnsw_enable_experimental_persistence = true;
 LOAD vss;
 CREATE TABLE items(id INTEGER PRIMARY KEY, embedding FLOAT[3]);
 INSERT INTO items VALUES (1, [1, 0, 0]), (2, [0, 1, 0]), (3, [0, 0, 1]);
@@ -271,24 +272,29 @@ LIMIT 1;
 -- DROP INDEX items_hnsw;
 ```
 
-Use fixed-size `FLOAT[N]`, not an unconstrained list or `DOUBLE[N]`. Index metrics
-are `l2sq` (default), `cosine`, and `ip`; use the matching SQL distance expression
-in `ORDER BY ... LIMIT`. HNSW is approximate. Increasing `hnsw_ef_search` can
-improve recall at greater query cost; 200 is the measured acceptance profile,
-not the default and not a per-query accuracy guarantee. Set it on each connection.
+The column must have the type `FLOAT[N]`, not a list or `DOUBLE[N]`. The metrics are `l2sq` (the
+default), `cosine` and `ip`. A query uses the index if it orders by the distance function of that metric
+and has a `LIMIT`. HNSW is approximate: a higher `hnsw_ef_search` finds more of the true neighbors and
+takes longer. It is a setting of the connection.
 
-`EXPLAIN` exposes an eligible HNSW scan. `EXPLAIN ANALYZE` uses a `TABLE_SCAN`
-profiler label with the actual `HNSW Index` attribute. Transaction-local writes
-may require an explicitly reported exact fallback. `pragma_hnsw_index_info()`
-reports actual graph metadata; `hnsw_compact_index` reclaims deleted graph nodes.
-The `vss_join` and `vss_match` macros are also available.
+The index is also used for searches with a filter, for `min_by`, and for joins that look up the
+neighbors of every row:
 
-HNSW creation currently requires an in-memory database. Setting
-`hnsw_enable_experimental_persistence=true` does not implement persistence.
-Persist source vectors elsewhere and rebuild the in-memory graph on startup.
-Databases containing C++ HNSW indexes can be read with those indexes left unbound;
-this does not provide accelerated access to their persisted graphs. Unsupported
-mutation/checkpoint binding is rejected.
+```sql
+SELECT id FROM items WHERE id > 1 ORDER BY array_cosine_distance(embedding, [1, 0, 0]::FLOAT[3]) LIMIT 1;
+SELECT min_by(id, array_cosine_distance(embedding, [1, 0, 0]::FLOAT[3]), 2) FROM items;
+SELECT a.id, b.id FROM items a, LATERAL (
+    SELECT id FROM items i ORDER BY array_cosine_distance(i.embedding, a.embedding) LIMIT 2) b;
+```
+
+`EXPLAIN` shows `Hnsw Index Scan` or `Hnsw Index Join` when the index is used. Rows that the transaction
+itself added are not in the index yet; they are compared one by one. `pragma_hnsw_index_info()` describes
+the indexes, and `PRAGMA hnsw_compact_index('name')` removes deleted rows from one. The macros `vss_join`
+and `vss_match` are there too.
+
+An index in a database file needs `SET hnsw_enable_experimental_persistence = true`, as in DuckDB.
+roastedDuck and DuckDB 2.0.1 can open, search and change each other's indexes. The whole index is
+loaded into memory when it is first used, and a changed index is written again as a whole at a checkpoint.
 
 ### Python application startup
 
@@ -316,7 +322,7 @@ qualification of every client package or platform.
 | --- | --- |
 | Function or HNSW index type is missing | Run `LOAD fts` or `LOAD vss`; check the engine came from a source build containing these implementations. |
 | `INSTALL ... FROM ...` or `VERSION ...` is rejected | Use the bundled name with `LOAD`; upgrade roastedDuck to update it. |
-| Persistent HNSW creation is rejected | Open `:memory:` and rebuild the graph there. FTS can use a persistent file. |
+| Persistent HNSW creation is rejected | `SET hnsw_enable_experimental_persistence = true` first. |
 | FTS results omit new documents | Create the index with `incremental=true`, or rebuild it with `overwrite=true`. |
 | HNSW query does not use the index | Check fixed FLOAT dimension, matching distance metric, ORDER BY/LIMIT shape and EXPLAIN. |
 | A `.duckdb_extension` C++ file is rejected | These are roastedDuck's compatible implementations; C++ extension binaries are not used. The stable C bridge is separate. |

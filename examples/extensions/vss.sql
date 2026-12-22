@@ -1,4 +1,5 @@
--- Run against :memory:. Persisted HNSW creation is not implemented.
+-- Run against a new database. A database file also needs:
+-- SET hnsw_enable_experimental_persistence = true;
 LOAD vss;
 CREATE TABLE items(id INTEGER PRIMARY KEY, embedding FLOAT[3]);
 INSERT INTO items VALUES (1, [1, 0, 0]), (2, [0, 1, 0]), (3, [0, 0, 1]);

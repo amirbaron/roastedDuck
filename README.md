@@ -143,9 +143,8 @@ LOAD vss;
 ```
 
 FTS provides BM25 ranking, incremental indexes, and phrase, typo-tolerant, pattern and Boolean
-searches. Its indexes are ordinary tables that DuckDB can use too. VSS provides Rust HNSW indexes, vector-search rewrites,
-join/match macros, settings, and index maintenance. HNSW is **in-memory only**;
-persisted C++ HNSW indexes remain opaque when their databases are opened.
+searches. VSS provides HNSW indexes for nearest-neighbor searches and joins. DuckDB 2.0.1 can use
+the indexes of both in the same database file, and roastedDuck those of DuckDB.
 
 They are bundled: no separate repository, package, or binary download is needed.
 See the [loading and application guide](website/docs/extensions.md),
