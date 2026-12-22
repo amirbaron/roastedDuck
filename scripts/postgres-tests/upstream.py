@@ -51,6 +51,7 @@ def main():
     parser.add_argument('--file',action='append')
     parser.add_argument('--all',action='store_true')
     parser.add_argument('--slow',action='store_true',help='Enable POSTGRES_TEST_SLOW for an explicitly selected cohort')
+    parser.add_argument('--locale',default='C',help='Locale of the databases: what is pushed down depends on how they order strings and map case')
     parser.add_argument('--duckdb-source',type=Path,help='Pinned DuckDB 2.0.1 source for unchanged TPCH/TPCDS expected-result files')
     args=parser.parse_args()
     if args.all and args.file:
@@ -92,7 +93,7 @@ def main():
     report={}
     explicit_uri_fixture='test/sql/storage/attach_secret.test' in files
     with Cluster(out/'cluster',fixed_port=5432 if explicit_uri_fixture else None,
-                 password='postgres' if explicit_uri_fixture else PASSWORD,
+                 password='postgres' if explicit_uri_fixture else PASSWORD,locale=args.locale,
                  checkpoint_role='test/sql/storage/attach_checkpoint.test' in files) as cluster:
         seed(cluster,args.source,args.oracle,out,args.dataset_extensions)
         env=dict(cluster.environment,POSTGRES_TEST_DATABASE_AVAILABLE='1',
