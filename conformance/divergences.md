@@ -339,6 +339,25 @@ above: an install step that has nothing to install cannot fail for want of a
 repository. Evidence:
 `.context/artifacts/popular-extensions/qv-fable-1/d-regression-1/autoload/`.
 
+## Excel workbooks
+
+Where roastedDuck differs from the excel extension of DuckDB 2.0.1:
+
+- A control character in a string is written as `_x0001_`, the form Excel uses. DuckDB writes
+  the character itself, which XML forbids, so no program can open the workbook. Neither
+  engine turns `_x0001_` back into the character when reading.
+- Dates in a workbook with the 1904 date system are read correctly. DuckDB ignores the flag and
+  returns dates four years too early.
+- A string with leading or trailing whitespace is marked `xml:space="preserve"`. Without the
+  mark, which DuckDB leaves out, a program may drop the whitespace.
+- `NULL` for `sheet` or `range` is a Binder Error. DuckDB raises an internal error.
+- An invalid shared string index is an IO Error. DuckDB reports `unordered_map::at: key not
+  found`.
+- XML errors have no line and column.
+- A cell whose style names an undefined custom number format is read as a number. DuckDB skips
+  the style, which shifts the styles after it.
+- The relationship namespace of `xl/workbook.xml` may have any prefix. DuckDB only finds `r:id`.
+
 ## Statement verification and debug settings of DuckDB 2.0.1
 
 DuckDB 2.0.1 replaced 1.5.6's query verification: `PRAGMA enable_verification`,

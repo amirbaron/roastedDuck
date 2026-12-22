@@ -73,11 +73,17 @@ to read into a table with a fixed schema. `read_xlsx` also accepts
 `normalize_names`. An explicit range includes blank rows by default. An inferred
 range stops at the first empty row by default.
 
-Export creates one worksheet. Use `SHEET` to name it and `SHEET_ROW_LIMIT` to
-control the row limit. Import supports Office Open XML (`.xlsx`) and uses the
-cached results of formulas. A worksheet XML part can be up to 128 MiB and five
-million XML nodes. `text` is an alias for `excel_text`, which uses a Rust
-spreadsheet number formatter. Some format strings render differently from DuckDB.
+Export creates a workbook with one worksheet. Use `SHEET` to name it and
+`SHEET_ROW_LIMIT` to control the row limit. `MODE 'append'` adds a sheet to an
+existing workbook and `MODE 'replace'` replaces one; both keep the other sheets:
+
+```sql
+COPY refunds TO 'report.xlsx' (FORMAT XLSX, HEADER true, SHEET 'Refunds', MODE 'append');
+```
+
+Import supports Office Open XML (`.xlsx`) and uses the cached results of formulas.
+`text` is an alias for `excel_text`, which uses a Rust spreadsheet number
+formatter. Some format strings render differently from DuckDB.
 
 ## Remote files
 
