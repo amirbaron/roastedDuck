@@ -10,7 +10,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::{Aux, Repr, StringHeap, Vector};
-use crate::TypeInfo;
+use crate::{LogicalType, TypeInfo};
 
 /// Shared ownership of external memory attached to a vector.
 #[derive(Clone)]
@@ -25,6 +25,25 @@ impl fmt::Debug for KeepAlive {
 }
 
 impl Vector {
+    /// A flat STRUCT vector of `capacity` rows whose fields are `children`, or a flat ARRAY
+    /// vector whose only child holds the elements: a reader that has the children allocates
+    /// nothing for them.
+    pub fn flat_with_children(ty: LogicalType, children: Vec<Self>, capacity: usize) -> Self {
+        let mut vector = Self::flat(ty, 0);
+        let storage = vector.storage_mut();
+        storage.capacity = capacity;
+        match &mut storage.aux {
+            Aux::Struct(slots) if slots.len() == children.len() => *slots = children,
+            Aux::Array(slot) => {
+                if let Some(child) = children.into_iter().next() {
+                    **slot = child;
+                }
+            }
+            _ => debug_assert!(false, "a STRUCT with its fields or an ARRAY with its elements"),
+        }
+        vector
+    }
+
     /// The raw bytes of the data buffer, `capacity() * width` long.
     ///
     /// Dictionary vectors expose their child's buffer (index it through [`Vector::sel`]);

@@ -108,6 +108,10 @@ impl ShreddedVariant for Shredded {
         roastedduck_types::variant_vector::extract(&self.resolved, path, count)
     }
 
+    fn components(&self) -> Option<(&Vector, &Vector)> {
+        Some((&self.pool, &self.tree))
+    }
+
     fn primitive(&self) -> Option<&Vector> {
         if self.tree.logical_type().id() != LogicalTypeId::Struct {
             return Some(&self.tree);

@@ -113,6 +113,17 @@ impl<'a> BinaryDeserializer<'a> {
         decode_signed(bytes, bits).ok_or_else(corrupt_varint)
     }
 
+    /// The bytes of a `ReadDataPtr` of `len` bytes, which the stored length must match.
+    fn data_property(&mut self, len: usize) -> Result<&'a [u8]> {
+        let stored = self.read_unsigned(64)?;
+        if stored != len as u64 {
+            return Err(Error::serialization(format!(
+                "Tried to read blob of {len} size, but only {stored} elements are available"
+            )));
+        }
+        self.read_bytes(len)
+    }
+
     fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut array = [0u8; N];
         array.copy_from_slice(self.read_bytes(N)?);
@@ -252,12 +263,11 @@ impl Deserializer for BinaryDeserializer<'_> {
     }
 
     fn read_data(&mut self, len: usize) -> Result<Vec<u8>> {
-        let stored = self.read_unsigned(64)?;
-        if stored != len as u64 {
-            return Err(Error::serialization(format!(
-                "Tried to read blob of {len} size, but only {stored} elements are available"
-            )));
-        }
-        self.read_bytes(len).map(<[u8]>::to_vec)
+        self.data_property(len).map(<[u8]>::to_vec)
+    }
+
+    fn read_data_into(&mut self, buffer: &mut [u8]) -> Result<()> {
+        buffer.copy_from_slice(self.data_property(buffer.len())?);
+        Ok(())
     }
 }
