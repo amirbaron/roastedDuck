@@ -51,7 +51,6 @@ class Roastedduck < Formula
     <<~EOS
       httpfs, aws, azure, icu, postgres_scanner, fts, vss, excel and avro are bundled.
       Load them by name, for example LOAD httpfs; or LOAD postgres;.
-      HNSW indexes currently require an in-memory database.
       This preview targets DuckDB 1.5.6. It is independently maintained.
     EOS
   end
@@ -98,7 +97,7 @@ class Roastedduck < Formula
     assert_match "fts-ok", output
     assert_match "vss-ok", output
     assert_match "avro-ok", output
-    assert_match "HNSW_INDEX_SCAN", output
+    assert_match "Hnsw Index Scan", output
     assert_match "extensions-ok", output
     assert_match "icu-ok", output
     assert_match "secret-ok", output

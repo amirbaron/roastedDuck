@@ -2,7 +2,7 @@
 //! bound yet (DuckDB's `UnboundIndex`).
 //!
 //! Binding needs the binder of a connection, so it happens the first time a connection
-//! changes the table (`TableIndexList::Bind`). Stored ART buffers are restored lazily,
+//! changes the table (`TableIndexList::Bind`). Stored buffers are restored lazily,
 //! then buffered WAL mutations are applied in order. Until binding, original storage
 //! stays available for retries and checkpoint serialization.
 
@@ -14,8 +14,8 @@ use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use super::art::ArtStorageInfo;
-use super::fixed_size_allocator::IndexBufferWriter;
-use super::{Art, IndexAppendMode, IndexConstraintType};
+use super::fixed_size_allocator::{BufferLoader, BufferPointer, IndexBufferWriter};
+use super::{BoundIndex, IndexAppendMode, IndexConstraintType};
 
 /// The stored data of an unbound index.
 #[derive(Debug)]
@@ -58,6 +58,20 @@ pub fn persist_wal_index(
     }
     writer.flush()?;
     Ok(stored)
+}
+
+#[derive(Debug)]
+struct WalBuffers(Vec<Vec<u8>>);
+
+impl BufferLoader for WalBuffers {
+    fn load(&self, pointer: BufferPointer, allocation_size: usize) -> Result<Vec<u8>> {
+        usize::try_from(pointer.block_id)
+            .ok()
+            .and_then(|position| self.0.get(position))
+            .filter(|bytes| bytes.len() == allocation_size)
+            .cloned()
+            .ok_or_else(|| Error::serialization("index WAL allocation size mismatch"))
+    }
 }
 
 /// An index mutation retained while its key expressions are unbound.
@@ -212,7 +226,7 @@ impl UnboundIndex {
 
     /// Replay against a newly restored tree. Keep the original buffers on failure,
     /// since the binder discards that partial tree and may retry from storage.
-    pub fn apply_buffered_replays(&self, index: &mut Art, types: &[LogicalType]) -> Result<()> {
+    pub fn apply_buffered_replays(&self, index: &mut BoundIndex, types: &[LogicalType]) -> Result<()> {
         let replays = self.replays.lock().unwrap_or_else(PoisonError::into_inner);
         for replay in replays.iter() {
             let mut columns = types
@@ -234,6 +248,27 @@ impl UnboundIndex {
             }
         }
         Ok(())
+    }
+
+    /// The buffers of the WAL as if they were in a file, each at the block of its number. A
+    /// read-only database cannot write them to its file.
+    pub fn wal_storage(&self) -> Option<(ArtStorageInfo, Arc<dyn BufferLoader>)> {
+        let UnboundIndexStorage::Wal(info, buffers) = &*self.storage() else {
+            return None;
+        };
+        let mut info = info.clone();
+        let mut stored = Vec::new();
+        for (allocator, buffers) in info.allocator_infos.iter_mut().zip(buffers) {
+            allocator.block_pointers.clear();
+            for bytes in buffers {
+                allocator.block_pointers.push(BufferPointer {
+                    block_id: stored.len() as i64,
+                    offset: 0,
+                });
+                stored.push(bytes.clone());
+            }
+        }
+        Some((info, Arc::new(WalBuffers(stored))))
     }
 
     /// Whether the buffers are the WAL's, not written to the database file yet.

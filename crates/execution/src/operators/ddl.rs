@@ -16,10 +16,13 @@ use roastedduck_catalog::{
     TableEntry, ViewEntry,
 };
 use roastedduck_common::{Error, Result};
+use roastedduck_function::FunctionClient;
 use roastedduck_planner::{ClientContext, Expression, ExpressionKind};
 use roastedduck_storage::TableFilter;
-use roastedduck_storage::index::IndexConstraintType;
 use roastedduck_storage::index::art::{Art, IndexKeyExecutor, IndexKeyExpressions, IndexScanPredicate};
+use roastedduck_storage::index::{
+    BoundIndex, BuildOptions, IndexConstraintType, IndexTypeRegistry, SecondaryIndexSpec,
+};
 use roastedduck_storage::storage_info::StorageVersion;
 use roastedduck_storage::{ColumnDefinition, DataTable, TableIoManager, Transaction};
 use roastedduck_types::compare::CompareOp;
@@ -769,9 +772,7 @@ impl IndexKeyExecutor for IndexExpressionExecutor {
 #[derive(Debug)]
 pub struct CreateIndexAction {
     pub catalog: Arc<Catalog>,
-    /// Compiled-in secondary factories belonging to this database.
-    pub index_types: Option<Arc<roastedduck_storage::index::IndexTypeRegistry>>,
-    pub settings: Option<Arc<dyn roastedduck_function::SettingsSource>>,
+    pub client: Arc<FunctionClient>,
     pub info: CreateInfo,
     pub table: Arc<CatalogEntry>,
     /// The key expressions over the table's physical columns.
@@ -781,12 +782,7 @@ pub struct CreateIndexAction {
 /// An empty ART of index `index` over `storage` whose keys are `expressions` over the
 /// table's physical columns (`IndexType::create_instance` of the ART).
 fn index_art(storage: &DataTable, index: &CreateIndexInfo, expressions: &[Expression]) -> Result<Art> {
-    let constraint = match index.constraint_type {
-        AstIndexConstraintType::Unique => IndexConstraintType::Unique,
-        AstIndexConstraintType::Primary => IndexConstraintType::Primary,
-        AstIndexConstraintType::Foreign => IndexConstraintType::Foreign,
-        AstIndexConstraintType::None => IndexConstraintType::None,
-    };
+    let constraint = index_constraint(index);
     let references: Option<Vec<usize>> = expressions
         .iter()
         .map(|expression| match &expression.kind {
@@ -813,6 +809,73 @@ fn index_art(storage: &DataTable, index: &CreateIndexInfo, expressions: &[Expres
     )
 }
 
+/// The index types of this database besides the ART.
+fn index_types(client: &FunctionClient) -> Option<Arc<IndexTypeRegistry>> {
+    client
+        .object_cache()
+        .and_then(|cache| IndexTypeRegistry::from_cache(&cache))
+}
+
+fn build_options(client: &FunctionClient) -> BuildOptions {
+    BuildOptions {
+        scheduler: client.scheduler(),
+        interrupt: client.interrupt_flag(),
+    }
+}
+
+/// What a secondary index of index `index` over `storage` is made from. Its keys are
+/// `expressions` over the table's physical columns.
+fn secondary_index_spec(
+    storage: &DataTable,
+    index: &CreateIndexInfo,
+    expressions: &[Expression],
+) -> Result<SecondaryIndexSpec> {
+    let references: Option<Vec<usize>> = expressions
+        .iter()
+        .map(|expression| match &expression.kind {
+            ExpressionKind::Reference(reference) => usize::try_from(reference.index).ok(),
+            _ => None,
+        })
+        .collect();
+    let key_expressions = if references.is_some() {
+        IndexKeyExpressions::Columns(expressions.iter().map(Expression::name).collect())
+    } else {
+        IndexKeyExpressions::Custom(Arc::new(IndexExpressionExecutor::new(expressions)))
+    };
+    let column_ids = references.map_or_else(
+        || {
+            index
+                .column_ids
+                .iter()
+                .map(|&column| usize::try_from(column).map_err(|_| Error::binder("invalid index column")))
+                .collect::<Result<Vec<_>>>()
+        },
+        Ok,
+    )?;
+    Ok(SecondaryIndexSpec {
+        name: index.name.clone(),
+        constraint: index_constraint(index),
+        column_ids,
+        key_types: expressions
+            .iter()
+            .map(|expression| expression.return_type.clone())
+            .collect(),
+        expressions: key_expressions,
+        options: index.options.clone(),
+        blocks: storage.index_blocks(),
+        estimated_rows: storage.total_rows() as usize,
+    })
+}
+
+fn index_constraint(index: &CreateIndexInfo) -> IndexConstraintType {
+    match index.constraint_type {
+        AstIndexConstraintType::Unique => IndexConstraintType::Unique,
+        AstIndexConstraintType::Primary => IndexConstraintType::Primary,
+        AstIndexConstraintType::Foreign => IndexConstraintType::Foreign,
+        AstIndexConstraintType::None => IndexConstraintType::None,
+    }
+}
+
 /// Binds the indexes of table `entry` that were read from storage and not bound yet,
 /// building each from the table's rows (DuckDB's `DataTableInfo::BindIndexes` with
 /// `IndexBinder::BindIndex`). Called before a statement changes the table.
@@ -823,7 +886,8 @@ pub fn bind_table_indexes(client: &Arc<ClientContext>, entry: &Arc<CatalogEntry>
 /// Internal binding policy: reading rows does not require decoding every index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexBindIntent {
-    Read,
+    /// A read that uses the indexes of one type.
+    Read(&'static str),
     Mutation,
     Checkpoint,
 }
@@ -842,14 +906,17 @@ pub fn bind_table_indexes_with_intent(
     };
     // DuckDB binds its stored indexes before a statement changes the table and before
     // an explicit checkpoint (a read marks them where it would try an index scan).
-    if intent != IndexBindIntent::Read {
+    if !matches!(intent, IndexBindIntent::Read(_)) {
         storage.indexes().mark_bound();
     }
     if !storage.indexes().has_unbound() {
         return Ok(());
     }
     storage.indexes().bind_matching(
-        &|unbound| intent != IndexBindIntent::Read || unbound.index_type().eq_ignore_ascii_case("ART"),
+        &|unbound| match intent {
+            IndexBindIntent::Read(index_type) => unbound.index_type().eq_ignore_ascii_case(index_type),
+            IndexBindIntent::Mutation | IndexBindIntent::Checkpoint => true,
+        },
         &mut |unbound| {
         let Some(info) = unbound.create_info().downcast_ref::<CreateInfo>() else {
             return Err(Error::internal("unbound index without a CreateInfo"));
@@ -857,8 +924,11 @@ pub fn bind_table_indexes_with_intent(
         let CreateInfoKind::Index(index) = &info.kind else {
             return Err(Error::internal("unbound index without a CreateIndexInfo"));
         };
-        if !unbound.index_type().eq_ignore_ascii_case("ART") {
-            if intent == IndexBindIntent::Checkpoint || unbound.index_type().eq_ignore_ascii_case("HNSW") {
+        let secondary = !unbound.index_type().eq_ignore_ascii_case("ART");
+        let registry = index_types(&client.function_client)
+            .filter(|registry| registry.contains(unbound.index_type()));
+        if secondary && registry.is_none() {
+            if intent == IndexBindIntent::Checkpoint {
                 return Err(Error::not_implemented(roastedduck_common::byte_format!(
                     "Cannot bind persisted index '{}' of type '{}'; the index remains unbound.",
                     unbound.name(), unbound.index_type()
@@ -878,14 +948,21 @@ pub fn bind_table_indexes_with_intent(
         // The keys are copied, walked, evaluated and dropped on the stack they take.
         let stack = roastedduck_planner::PlanDepth::of_expressions(&expressions).stack_size();
         roastedduck_common::stack::grow_to(stack, move || {
-            let mut art = index_art(storage, index, &expressions)?;
+            let mut bound = match registry {
+                Some(registry) if secondary => {
+                    let spec = secondary_index_spec(storage, index, &expressions)?;
+                    registry.create(unbound.index_type(), spec)?
+                }
+                _ => index_art(storage, index, &expressions)?.into(),
+            };
             // The index holds the latest committed rows, like the stored one plus the
             // replayed changes (`ApplyBufferedReplays`).
-            if !storage.restore_unbound_index(&mut art, unbound)? {
-                storage.build_index(&Transaction::system(), &mut art, false)?;
+            if !storage.restore_unbound_index(&mut bound, unbound)? {
+                let options = build_options(&client.function_client);
+                storage.build_bound_index(&Transaction::system(), &mut bound, false, &options)?;
             }
             drop(expressions);
-            Ok(art)
+            Ok(bound)
         })
     })
 }
@@ -895,9 +972,7 @@ impl CreateIndexAction {
     /// `IF NOT EXISTS`. DuckDB checks before it plans the build (`CreatePlan(LogicalCreateIndex
     /// &)`) and again when the build finishes (`PhysicalCreateIndex::Finalize`).
     pub fn exists(&self, transaction: &Transaction) -> Result<bool> {
-        let CreateInfoKind::Index(index) = &self.info.kind else {
-            return Err(Error::internal("expected an index"));
-        };
+        let index = self.index()?;
         if self
             .catalog
             .get_entry(transaction, CatalogType::Index, &self.info.schema, &index.name)
@@ -913,17 +988,9 @@ impl CreateIndexAction {
             index.name
         )))
     }
-}
 
-impl DdlAction for CreateIndexAction {
-    fn execute(&self, transaction: &Transaction) -> Result<()> {
-        let CreateInfoKind::Index(index) = &self.info.kind else {
-            return Err(Error::internal("expected an index"));
-        };
-        if self.exists(transaction)? {
-            return Ok(());
-        }
-        let schema = &self.info.schema;
+    /// Fails if the statement is wrong. DuckDB finds out when it plans the build.
+    pub fn check(&self) -> Result<()> {
         if self
             .expressions
             .iter()
@@ -933,86 +1000,71 @@ impl DdlAction for CreateIndexAction {
                 "Index keys cannot contain expressions with side effects.",
             ));
         }
-        let secondary =
-            !index.index_type_name.is_empty() && !index.index_type_name.eq_ignore_ascii_case("ART");
-        if secondary
-            && !self
-                .index_types
-                .as_ref()
-                .is_some_and(|types| types.contains(&index.index_type_name))
-        {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Unknown index type: {}",
-                index.index_type_name
-            )));
+        let index = self.index()?;
+        if !is_secondary(index) {
+            return Ok(());
         }
-        let EntryKind::Table(table) = &self.table.kind else {
-            return Err(Error::binder("Indexes can only be created on DuckDB tables."));
-        };
-        let storage = table
-            .storage
-            .clone()
-            .ok_or_else(|| Error::binder("Indexes can only be created on DuckDB tables."))?;
-        let bound = if secondary {
-            use roastedduck_storage::index::SecondaryIndexSpec;
-            let registry = self
-                .index_types
-                .as_ref()
-                .ok_or_else(|| Error::internal("missing index type registry"))?;
-            let references: Option<Vec<usize>> = self
-                .expressions
-                .iter()
-                .map(|expression| match &expression.kind {
-                    ExpressionKind::Reference(reference) => usize::try_from(reference.index).ok(),
-                    _ => None,
-                })
-                .collect();
-            let plain_columns = references.is_some();
-            let columns = references.map_or_else(
-                || {
-                    index
-                        .column_ids
-                        .iter()
-                        .map(|&column| {
-                            usize::try_from(column).map_err(|_| Error::binder("invalid index column"))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                },
-                Ok,
-            )?;
-            registry.create_with_settings(
+        let registry = index_types(&self.client)
+            .filter(|types| types.contains(&index.index_type_name))
+            .ok_or_else(|| {
+                Error::binder(roastedduck_common::byte_format!(
+                    "Unknown index type: {}",
+                    index.index_type_name
+                ))
+            })?;
+        registry.check(
+            &index.index_type_name,
+            &secondary_index_spec(self.storage()?, index, &self.expressions)?,
+            self.client.settings().as_deref(),
+        )
+    }
+
+    fn index(&self) -> Result<&CreateIndexInfo> {
+        match &self.info.kind {
+            CreateInfoKind::Index(index) => Ok(index),
+            _ => Err(Error::internal("expected an index")),
+        }
+    }
+
+    fn storage(&self) -> Result<&Arc<DataTable>> {
+        match &self.table.kind {
+            EntryKind::Table(table) => table.storage.as_ref(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::binder("Indexes can only be created on DuckDB tables."))
+    }
+
+    fn empty_index(&self) -> Result<BoundIndex> {
+        let (index, storage) = (self.index()?, self.storage()?);
+        if !is_secondary(index) {
+            return Ok(index_art(storage, index, &self.expressions)?.into());
+        }
+        index_types(&self.client)
+            .ok_or_else(|| Error::internal("missing index type registry"))?
+            .create(
                 &index.index_type_name,
-                SecondaryIndexSpec {
-                    name: index.name.clone(),
-                    constraint: match index.constraint_type {
-                        AstIndexConstraintType::None => IndexConstraintType::None,
-                        AstIndexConstraintType::Unique => IndexConstraintType::Unique,
-                        AstIndexConstraintType::Primary => IndexConstraintType::Primary,
-                        AstIndexConstraintType::Foreign => IndexConstraintType::Foreign,
-                    },
-                    column_ids: columns,
-                    key_types: self
-                        .expressions
-                        .iter()
-                        .map(|expression| expression.return_type.clone())
-                        .collect(),
-                    expressions: if plain_columns {
-                        IndexKeyExpressions::Columns(self.expressions.iter().map(Expression::name).collect())
-                    } else {
-                        IndexKeyExpressions::Custom(Arc::new(IndexExpressionExecutor::new(&self.expressions)))
-                    },
-                    options: index.options.clone(),
-                    persistent: storage.io().file_block_manager().is_some(),
-                },
-                self.settings.as_deref(),
-            )?
-        } else {
-            index_art(&storage, index, &self.expressions)?.into()
-        };
+                secondary_index_spec(storage, index, &self.expressions)?,
+            )
+    }
+}
+
+fn is_secondary(index: &CreateIndexInfo) -> bool {
+    !index.index_type_name.is_empty() && !index.index_type_name.eq_ignore_ascii_case("ART")
+}
+
+impl DdlAction for CreateIndexAction {
+    fn execute(&self, transaction: &Transaction) -> Result<()> {
+        let index = self.index()?;
+        if self.exists(transaction)? {
+            return Ok(());
+        }
+        let schema = &self.info.schema;
+        let storage = self.storage()?;
+        let bound = self.empty_index()?;
         let mut entry = self.catalog.new_entry(
             index.name.clone(),
             EntryKind::Index(IndexEntry {
-                info: (**index).clone(),
+                info: index.clone(),
                 schema: schema.clone(),
                 storage: Some(Arc::clone(storage.info())),
                 sql: self.info.sql.clone(),
@@ -1033,7 +1085,7 @@ impl DdlAction for CreateIndexAction {
             &entry.logical_dependencies,
         );
         let oid = entry.oid;
-        storage.create_catalog_index(transaction, bound, oid)?;
+        storage.create_catalog_index(transaction, bound, oid, &build_options(&self.client))?;
         let result = self
             .catalog
             .create_entry(transaction, schema, entry, self.info.on_conflict);

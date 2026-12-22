@@ -10,7 +10,8 @@ does not replace those terms or grant rights to third-party trademarks.
 | DuckDB Go client | Pinned in `go/upstream.json`; its MIT license is retained in each distributed source copy. |
 | Snowball stemmers and byte runtime | Pinned Snowball algorithms translated to Rust; [BSD-3-Clause notice](crates/snowball/LICENSE). Provenance and regeneration are recorded in [the crate](crates/snowball/README.md). |
 | DuckDB FTS indexing SQL and stopwords | Pinned `duckdb-fts` source; [retained MIT notice](crates/roastedduck/src/fts/LICENSE). |
-| DuckDB VSS table macros | Pinned `duckdb-vss` SQL; [retained MIT notice](crates/roastedduck/src/vss/LICENSE). The HNSW graph is independently implemented in Rust. |
+| DuckDB VSS table macros | Pinned `duckdb-vss` SQL; [retained MIT notice](crates/roastedduck/src/vss/LICENSE). |
+| HNSW graph and index file format | Rust port of parts of USearch 2.26.1, as vendored by the pinned `duckdb-vss` source; modified. [Apache 2.0](crates/hnsw/LICENSE) |
 | DuckDB Azure URL, option and secret semantics | Pinned `duckdb-azure` source; [retained MIT notice](crates/httpfs/src/azure/LICENSE). Storage requests and signing are implemented in Rust. |
 | DuckDB httpfs URL, option, secret and error semantics | Pinned `duckdb-httpfs` source; [retained MIT notice](crates/httpfs/src/LICENSE). HTTP, S3 and HuggingFace transport is implemented in Rust. |
 | DuckDB AWS secret and credential-chain semantics | Pinned `duckdb-aws` source; [retained MIT notice](crates/aws/src/LICENSE). Credential providers are implemented in Rust; the AWS SDK for C++ is not linked into the product. |

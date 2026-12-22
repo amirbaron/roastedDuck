@@ -664,9 +664,20 @@ impl DataTable {
         column_ids: Vec<StorageIndex>,
         filters: Option<&TableFilterSet>,
     ) -> Result<()> {
-        state.initialize(column_ids, filters);
+        self.initialize_local_scan(transaction, state, column_ids, filters)?;
         self.row_groups
-            .initialize_scan(&mut state.table_state, &state.column_ids, &mut state.filters)?;
+            .initialize_scan(&mut state.table_state, &state.column_ids, &mut state.filters)
+    }
+
+    /// Starts a scan of only the transaction's local rows.
+    pub fn initialize_local_scan(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        state: &mut TableScanState,
+        column_ids: Vec<StorageIndex>,
+        filters: Option<&TableFilterSet>,
+    ) -> Result<()> {
+        state.initialize(column_ids, filters);
         state.local_state = CollectionScanState::default();
         if let Some(local) = transaction.local_storage().storage(self) {
             let collection = local.collection();

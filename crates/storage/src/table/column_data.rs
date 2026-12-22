@@ -6,6 +6,8 @@
 //! child; LIST columns store cumulative `u64` end offsets plus a child column; STRUCT
 //! columns store one child per field; ARRAY columns store a child with `size` rows per row.
 
+mod array;
+
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -2180,7 +2182,10 @@ impl ColumnData {
         sel: &SelectionVector,
     ) -> Result<()> {
         let count = self.vector_count(vector_index);
-        if sel.len() < count && self.codec_select(state, count, result, sel)? {
+        if sel.len() < count
+            && (self.select_arrays(state, count, result, sel)?
+                || self.codec_select(state, count, result, sel)?)
+        {
             return Ok(());
         }
         self.scan(transaction, vector_index, state, result, count)?;
@@ -3155,6 +3160,7 @@ impl ColumnData {
                 }
                 Ok(())
             }
+            ColumnKind::Array { .. } if self.fetch_array(row, result, result_index)? => Ok(()),
             ColumnKind::List { .. }
             | ColumnKind::Struct { .. }
             | ColumnKind::Array { .. }

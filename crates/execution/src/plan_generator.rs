@@ -526,7 +526,7 @@ impl PlanGenerator {
             crate::operators::bind_table_indexes_with_intent(
                 &context.client,
                 table_entry,
-                crate::operators::IndexBindIntent::Read,
+                crate::operators::IndexBindIntent::Read("ART"),
             )?;
         }
         let explain = ScanExplainInfo {
@@ -1326,8 +1326,8 @@ impl PlanGenerator {
     }
 
     /// Plans `op` and records its estimated cardinality for the planned operators.
-    fn plan(&mut self, op: LogicalOperator) -> Result<PhysicalRef> {
-        let estimate = op.estimated_cardinality.unwrap_or(0);
+    fn plan(&mut self, mut op: LogicalOperator) -> Result<PhysicalRef> {
+        let estimate = op.estimate_cardinality();
         let changes = !self.external.is_empty()
             && (!op.repeatable_operator()
                 || matches!(&op.kind, LogicalKind::CteRef { cte_index, .. }
@@ -1832,10 +1832,7 @@ impl PlanGenerator {
                 let create = *create;
                 let context = self.context()?;
                 let action = CreateIndexAction {
-                    settings: context.client.function_client.settings(),
-                    index_types: context.client.function_client.object_cache().and_then(|cache| {
-                        roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache)
-                    }),
+                    client: Arc::clone(&context.client.function_client),
                     catalog: context.catalog(&create.info.catalog)?,
                     info: create.info,
                     table: create.table,
@@ -1847,6 +1844,7 @@ impl PlanGenerator {
                 if action.exists(&context.transaction)? {
                     Arc::new(PhysicalDummyScan::with_row(types, vec![Value::bigint(0)]))
                 } else {
+                    action.check()?;
                     self.ddl("CREATE_INDEX", types, Arc::new(action))?
                 }
             }

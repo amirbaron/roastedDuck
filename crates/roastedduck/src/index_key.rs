@@ -125,7 +125,7 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
             "index_key: table '{qualified}' is not a DuckDB table"
         ))
     })?;
-    bind_table_indexes_with_intent(&context, &found.entry, IndexBindIntent::Read)?;
+    bind_table_indexes_with_intent(&context, &found.entry, IndexBindIntent::Read("ART"))?;
     let indexes = storage.indexes().entries();
     let index = indexes
         .iter()

@@ -664,7 +664,7 @@ fn partial_persisted_mutation_converts_new_gates_and_preserves_other_keys() {
 #[test]
 fn unbound_replays_keep_physical_columns_ownership_order_and_retry_state() {
     use crate::index::unbound_index::BufferedIndexReplay;
-    use crate::index::{UnboundIndex, UnboundIndexStorage};
+    use crate::index::{BoundIndex, UnboundIndex, UnboundIndexStorage};
     use roastedduck_types::{DataChunk, Value, Vector};
 
     let unbound = UnboundIndex::new(
@@ -698,7 +698,7 @@ fn unbound_replays_keep_physical_columns_ownership_order_and_retry_state() {
     drop(chunk);
     assert!(unbound.has_buffered_replays());
     let make = || {
-        Art::new(
+        let art = Art::new(
             "idx",
             IndexConstraintType::Unique,
             vec![2],
@@ -706,8 +706,8 @@ fn unbound_replays_keep_physical_columns_ownership_order_and_retry_state() {
             IndexKeyExpressions::Columns(vec!["key".into()]),
             BufferManager::new(BufferManagerConfig::default()).unwrap(),
             262_136,
-        )
-        .unwrap()
+        );
+        BoundIndex::from(art.unwrap())
     };
     assert!(
         unbound
@@ -718,6 +718,7 @@ fn unbound_replays_keep_physical_columns_ownership_order_and_retry_state() {
     for _ in 0..2 {
         let mut restored = make();
         unbound.apply_buffered_replays(&mut restored, &types).unwrap();
+        let restored = restored.as_art().unwrap();
         let mut rows = BTreeSet::new();
         restored.full_scan(usize::MAX, &mut rows).unwrap();
         assert_eq!(rows, BTreeSet::from([19]));

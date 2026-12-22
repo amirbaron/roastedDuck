@@ -1,451 +1,252 @@
+use std::collections::HashSet;
+
 use super::*;
 
-fn exact(metric: Metric, vectors: &[(i64, Vec<f32>)], query: &[f32], k: usize) -> Vec<Neighbor> {
-    let mut results: Vec<_> = vectors
-        .iter()
-        .map(|(label, vector)| Neighbor {
-            label: *label,
-            distance: metric.distance(vector, query),
-        })
-        .collect();
-    results.sort_by(|left, right| {
-        distance_order(left.distance, right.distance).then(left.label.cmp(&right.label))
+/// Numbers in `-1..1` from a linear congruential generator.
+struct Numbers(u64);
+
+impl Numbers {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (self.0 >> 40) as f32 / (1 << 23) as f32 - 1.0
+    }
+
+    fn vectors(&mut self, rows: usize, dimensions: usize) -> Vec<f32> {
+        (0..rows * dimensions).map(|_| self.next()).collect()
+    }
+}
+
+fn index(dimensions: usize, metric: Metric) -> Result<Hnsw> {
+    Hnsw::new(Config::new(dimensions, metric))
+}
+
+fn built(vectors: &[f32], dimensions: usize, metric: Metric, threads: usize) -> Result<Hnsw> {
+    let keys: Vec<i64> = (0..(vectors.len() / dimensions) as i64).collect();
+    let build = index(dimensions, metric)?.build(&keys, vectors, threads)?;
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| build.run(&|| false));
+        }
     });
-    results.truncate(k);
-    results
+    Ok(build.finish())
 }
 
-fn generator(state: &mut u64) -> f32 {
-    *state = state
-        .wrapping_mul(6_364_136_223_846_793_005)
-        .wrapping_add(1_442_695_040_888_963_407);
-    ((*state >> 40) as u32) as f32 / 16_777_216.0 - 0.5
+fn saved(index: &Hnsw) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    index.save(&HashSet::new(), &mut |part| {
+        bytes.extend_from_slice(part);
+        Ok(())
+    })?;
+    Ok(bytes)
 }
 
-#[test]
-fn small_graph_matches_exhaustive_ground_truth_for_every_metric() -> Result<()> {
-    let vectors = vec![
-        (0, vec![1.0, 0.0, 0.0]),
-        (1, vec![0.0, 1.0, 0.0]),
-        (2, vec![0.0, 0.0, 1.0]),
-        (3, vec![-1.0, -1.0, 0.25]),
-        (4, vec![0.5, 0.5, 0.5]),
-        (5, vec![2.0, 1.0, -1.0]),
-        (6, vec![-0.25, 0.75, 0.125]),
-    ];
-    for metric in [Metric::L2Squared, Metric::Cosine, Metric::InnerProduct] {
-        let mut index = Hnsw::new(Config::new(3, metric))?;
-        index.insert_batch(&vectors)?;
-        for query in [
-            vec![1.0, 0.2, -0.3],
-            vec![0.4, 0.5, 0.6],
-            vec![-0.5, -0.25, 0.125],
-        ] {
-            for k in 1..=vectors.len() {
-                let found = index.search(&query, k, Some(vectors.len()))?;
-                let expected = exact(metric, &vectors, &query, k);
-                assert_eq!(
-                    found.neighbors.iter().map(|n| n.label).collect::<Vec<_>>(),
-                    expected.iter().map(|n| n.label).collect::<Vec<_>>()
-                );
-                for (actual, expected) in found.neighbors.iter().zip(expected) {
-                    assert!((actual.distance - expected.distance).abs() < 1e-12);
-                }
-                assert!(found.stats.distance_evaluations > 0);
-            }
-        }
-    }
-    Ok(())
+fn loaded(dimensions: usize, mut bytes: &[u8]) -> Result<Hnsw> {
+    let mut index = index(dimensions, Metric::L2Squared)?;
+    index.load(4, &mut |part| {
+        let (read, rest) = bytes
+            .split_at_checked(part.len())
+            .ok_or_else(|| Error::invalid_input("the index ends too early"))?;
+        part.copy_from_slice(read);
+        bytes = rest;
+        Ok(())
+    })?;
+    Ok(index)
 }
 
-#[test]
-fn batch_validation_is_atomic_including_rng_and_topology() -> Result<()> {
-    let config = Config::new(2, Metric::L2Squared);
-    let mut tested = Hnsw::new(config.clone())?;
-    let mut control = Hnsw::new(config)?;
-    tested.insert(1, &[1.0, 2.0])?;
-    control.insert(1, &[1.0, 2.0])?;
-    let baseline = tested.stats();
-    for batch in [
-        vec![(2, vec![1.0, 2.0]), (3, vec![1.0])],
-        vec![(2, vec![1.0, 2.0]), (1, vec![3.0, 4.0])],
-        vec![(2, vec![1.0, 2.0]), (2, vec![3.0, 4.0])],
-    ] {
-        assert!(tested.insert_batch(&batch).is_err());
-        assert_eq!(tested.stats(), baseline);
-        assert!(!tested.contains(2));
-    }
-    for label in 2..100 {
-        let vector = [label as f32, (label % 7) as f32];
-        tested.insert(label, &vector)?;
-        control.insert(label, &vector)?;
-    }
-    assert_eq!(tested.stats(), control.stats());
-    for (left, right) in tested.nodes.iter().zip(&control.nodes) {
-        assert_eq!(left.neighbors, right.neighbors);
-    }
-    Ok(())
+/// FNV-1a.
+fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
-#[test]
-fn tombstones_route_but_never_return_and_reinsert_is_a_new_node() -> Result<()> {
-    let mut config = Config::new(2, Metric::L2Squared);
-    config.m = 4;
-    config.m0 = 8;
-    let mut index = Hnsw::new(config)?;
-    for label in 0..200 {
-        index.insert(label, &[label as f32, (label % 3) as f32])?;
-    }
-    let original_entry = index
-        .entry_point
-        .ok_or_else(|| Error::internal("test graph has no entry"))?;
-    let removed_label = index.nodes[original_entry].label;
-    assert!(index.remove(removed_label));
-    assert!(!index.remove(removed_label));
-    assert!(index.vector(removed_label).is_none());
-    assert_eq!(index.entry_point, Some(original_entry));
-    let query = index.nodes[original_entry].vector.clone();
-    assert!(
-        index
-            .search(&query, 200, Some(200))?
-            .neighbors
-            .iter()
-            .all(|n| n.label != removed_label)
-    );
-    index.insert(removed_label, &[-1000.0, -1000.0])?;
-    let found = index.search(&[-1000.0, -1000.0], 1, Some(200))?;
-    assert_eq!(found.neighbors[0].label, removed_label);
-    assert_eq!(found.neighbors[0].distance.to_bits(), 0.0f64.to_bits());
-    assert_eq!(index.stats().deleted, 1);
-    assert_eq!(index.stats().count, 200);
-    assert!(!index.nodes[original_entry].active);
-    index.compact()?;
-    assert_eq!(index.stats().deleted, 0);
-    assert_eq!(index.nodes.len(), 200);
-    assert_eq!(
-        index.search(&[-1000.0, -1000.0], 1, Some(200))?.neighbors[0].label,
-        removed_label
-    );
-    assert_eq!(index.remove_batch(&(0..200).collect::<Vec<_>>()), 200);
-    assert!(index.search(&[0.0, 0.0], 10, None)?.neighbors.is_empty());
-    index.compact()?;
-    assert_eq!(index.stats().levels, 0);
-    assert_eq!(index.stats().deleted, 0);
-    index.insert(-1, &[0.25, 0.5])?;
-    assert_eq!(index.search(&[0.25, 0.5], 10, None)?.neighbors[0].label, -1);
-    Ok(())
+fn search(index: &Hnsw, query: &[f32], count: usize, allowed: impl FnMut(i64) -> bool) -> Result<Vec<i64>> {
+    let neighbors = index.search(query, count, 64, allowed)?;
+    assert!(neighbors.is_sorted_by(|left, right| left.distance <= right.distance));
+    Ok(neighbors.iter().map(|neighbor| neighbor.key).collect())
 }
 
-#[test]
-fn held_out_recall_uses_hierarchy_with_bounded_degrees() -> Result<()> {
-    for metric in [Metric::L2Squared, Metric::Cosine, Metric::InnerProduct] {
-        let config = Config::new(16, metric);
-        let mut random = 12345;
-        let vectors: Vec<_> = (0..1500)
-            .map(|label| (label, (0..16).map(|_| generator(&mut random)).collect::<Vec<_>>()))
+/// How many of the 10 nearest vectors a search finds, on average over the queries.
+fn recall(index: &Hnsw, vectors: &[f32], dimensions: usize, metric: Metric) -> Result<f64> {
+    let queries = Numbers(99).vectors(100, dimensions);
+    let mut found = 0;
+    for query in queries.chunks(dimensions) {
+        let mut exact: Vec<(f32, i64)> = vectors
+            .chunks(dimensions)
+            .zip(0..)
+            .filter(|(_, key)| index.contains(*key))
+            .map(|(vector, key)| (metric.distance(query, vector), key))
             .collect();
-        let queries: Vec<_> = (0..30)
-            .map(|_| (0..16).map(|_| generator(&mut random)).collect::<Vec<_>>())
-            .collect();
-        let mut index = Hnsw::new(config)?;
-        index.insert_batch(&vectors)?;
-        assert!(index.stats().levels > 1);
-        for node in &index.nodes {
-            for (level, neighbors) in node.neighbors.iter().enumerate() {
-                assert!(neighbors.len() <= index.max_connections(level));
-                let unique: HashSet<_> = neighbors.iter().collect();
-                assert_eq!(neighbors.len(), unique.len());
+        exact.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let exact: HashSet<i64> = exact.iter().take(10).map(|(_, key)| *key).collect();
+        let keys = search(index, query, 10, |_| true)?;
+        assert_eq!(keys.len(), 10);
+        found += keys.iter().filter(|key| exact.contains(key)).count();
+    }
+    Ok(found as f64 / 1000.0)
+}
+
+/// The hashes are those of the files `USearch` 2.26.1 saves after the same calls.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn the_saved_graph_is_that_of_usearch() -> Result<()> {
+    for (metric, dimensions, expected) in [
+        (Metric::L2Squared, 3, 0x5186_2256_2040_50ca),
+        (Metric::Cosine, 21, 0x3115_eaa5_7a7c_1c18),
+        (Metric::InnerProduct, 40, 0xbf7a_57c2_b517_040d),
+    ] {
+        let vectors = Numbers(1).vectors(700, dimensions);
+        let row = |row: usize| &vectors[row * dimensions..][..dimensions];
+        let mut index = index(dimensions, metric)?;
+        index.reserve(512, 3);
+        for key in 0..500 {
+            index.add(key as i64, row(key))?;
+        }
+        for key in (0..500).step_by(3) {
+            assert!(index.remove(key));
+        }
+        index.reserve(1024, 3);
+        for key in 500..700 {
+            index.add(key as i64, row(key))?;
+        }
+        assert_eq!(hash(&saved(&index)?), expected, "{metric:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_build_by_one_thread_equals_single_insertions() -> Result<()> {
+    let vectors = Numbers(2).vectors(1000, 8);
+    let build = built(&vectors, 8, Metric::Cosine, 1)?;
+    let mut single = index(8, Metric::Cosine)?;
+    single.reserve(1000, 1);
+    for (vector, key) in vectors.chunks(8).zip(0..) {
+        single.add(key, vector)?;
+    }
+    assert_eq!(hash(&saved(&build)?), hash(&saved(&single)?));
+    assert_eq!(build.stats(), single.stats());
+    Ok(())
+}
+
+#[test]
+fn searches_find_the_nearest_vectors() -> Result<()> {
+    for metric in [Metric::L2Squared, Metric::Cosine, Metric::InnerProduct] {
+        for threads in [1, 4] {
+            let vectors = Numbers(3).vectors(4000, 16);
+            let mut index = built(&vectors, 16, metric, threads)?;
+            let before = recall(&index, &vectors, 16, metric)?;
+            assert!(before > 0.93, "{metric:?} with {threads} threads: {before}");
+            for key in (0..4000).filter(|key| key % 4 != 0) {
+                assert!(index.remove(key));
+            }
+            index.compact();
+            assert_eq!(index.len(), 1000);
+            let after = recall(&index, &vectors, 16, metric)?;
+            assert!(
+                after > 0.8,
+                "{metric:?} with {threads} threads after removals: {after}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_saved_index_goes_on_like_the_original() -> Result<()> {
+    let vectors = Numbers(4).vectors(600, 5);
+    let mut original = built(&vectors[..2500], 5, Metric::InnerProduct, 1)?;
+    let mut hidden = Vec::new();
+    original.save(&(100..200).collect(), &mut |part| {
+        hidden.extend_from_slice(part);
+        Ok(())
+    })?;
+    for key in 100..200 {
+        original.remove(key);
+    }
+    let bytes = saved(&original)?;
+    assert_eq!(hash(&hidden), hash(&bytes));
+    let mut copy = loaded(5, &bytes)?;
+    assert_eq!(copy.config().metric, Metric::InnerProduct);
+    assert_eq!(copy.len(), 400);
+    assert_eq!(hash(&saved(&copy)?), hash(&bytes));
+    // The free slots are used in the order of the slots, so both graphs stay the same.
+    for index in [&mut original, &mut copy] {
+        for (vector, key) in vectors[2500..].chunks(5).zip(500..) {
+            index.add(key, vector)?;
+        }
+    }
+    assert_eq!(hash(&saved(&copy)?), hash(&saved(&original)?));
+    Ok(())
+}
+
+#[test]
+fn only_allowed_keys_are_found() -> Result<()> {
+    let vectors = Numbers(5).vectors(2000, 4);
+    let index = built(&vectors, 4, Metric::L2Squared, 1)?;
+    let keys = search(&index, &vectors[..4], 20, |key| key % 50 == 0)?;
+    assert_eq!(keys.len(), 20);
+    assert_eq!(keys[0], 0);
+    assert!(keys.iter().all(|key| key % 50 == 0));
+    assert_eq!(search(&index, &vectors[..4], 20, |_| false)?, []);
+    Ok(())
+}
+
+#[test]
+fn an_empty_index_can_be_used() -> Result<()> {
+    let mut index = index(3, Metric::L2Squared)?;
+    assert_eq!(search(&index, &[0.0; 3], 5, |_| true)?, []);
+    assert!(!index.remove(1));
+    index.compact();
+    assert_eq!(index.stats().max_level, 0);
+    assert_eq!(loaded(3, &saved(&index)?)?.len(), 0);
+
+    index.reserve(4, 1);
+    index.add(7, &[1.0; 3])?;
+    assert!(index.remove(7));
+    assert_eq!(search(&index, &[0.0; 3], 5, |_| true)?, []);
+    index.add(8, &[2.0; 3])?;
+    assert_eq!(search(&index, &[0.0; 3], 5, |_| true)?, [8]);
+    Ok(())
+}
+
+#[test]
+fn wrong_calls_are_errors() -> Result<()> {
+    let config = |m, m0| Config {
+        m,
+        m0,
+        ..Config::new(2, Metric::L2Squared)
+    };
+    assert!(Hnsw::new(config(1, 2)).is_err());
+    assert!(Hnsw::new(config(16, 8)).is_err());
+    assert!(Hnsw::new(config(16, usize::MAX)).is_err());
+
+    let mut index = index(2, Metric::L2Squared)?;
+    assert!(index.add(1, &[0.0; 2]).is_err(), "no room");
+    index.reserve(1, 1);
+    assert!(index.add(1, &[0.0; 3]).is_err(), "other dimensions");
+    index.add(1, &[0.0; 2])?;
+    assert!(index.add(1, &[0.0; 2]).is_err(), "the key exists");
+    assert!(index.add(2, &[0.0; 2]).is_err(), "no room left");
+    assert!(index.search(&[0.0; 3], 1, 64, |_| true).is_err());
+    Ok(())
+}
+
+/// Reading a damaged index is an error or gives an index that can be searched.
+#[test]
+fn damaged_bytes_are_no_crash() -> Result<()> {
+    let vectors = Numbers(6).vectors(60, 2);
+    let bytes = saved(&built(&vectors, 2, Metric::L2Squared, 1)?)?;
+    for length in (0..bytes.len()).step_by(7) {
+        assert!(loaded(2, &bytes[..length]).is_err());
+    }
+    for position in 0..bytes.len() {
+        for bit in [0, 3, 7] {
+            let mut damaged = bytes.clone();
+            damaged[position] ^= 1 << bit;
+            if let Ok(index) = loaded(2, &damaged) {
+                search(&index, &[0.5; 2], 10, |_| true)?;
             }
         }
-        let mut matched = 0;
-        let mut distances = 0;
-        for query in &queries {
-            let found = index.search(query, 10, Some(100))?;
-            let expected: HashSet<_> = exact(metric, &vectors, query, 10)
-                .into_iter()
-                .map(|n| n.label)
-                .collect();
-            matched += found
-                .neighbors
-                .iter()
-                .filter(|n| expected.contains(&n.label))
-                .count();
-            distances += found.stats.distance_evaluations;
-        }
-        assert!(matched >= 285, "{metric:?}: recall {}", matched as f64 / 300.0);
-        assert!(
-            distances < vectors.len() * queries.len(),
-            "graph traversal evaluated all rows for every query: {metric:?}"
-        );
     }
-    Ok(())
-}
-
-#[test]
-fn invalid_configuration_dimensions_and_search_boundaries() -> Result<()> {
-    for (dimensions, m, m0, construction, search) in [
-        (0, 16, 32, 128, 64),
-        (3, 1, 32, 128, 64),
-        (3, 16, 1, 128, 64),
-        (3, 16, 32, 0, 64),
-        (3, 16, 32, 128, 0),
-        (usize::MAX, 16, 32, 128, 64),
-        (3, usize::MAX, 32, 128, 64),
-    ] {
-        let mut config = Config::new(dimensions, Metric::L2Squared);
-        config.m = m;
-        config.m0 = m0;
-        config.ef_construction = construction;
-        config.ef_search = search;
-        assert!(Hnsw::new(config).is_err());
-    }
-    let mut index = Hnsw::new(Config::new(2, Metric::L2Squared))?;
-    assert!(index.insert(1, &[1.0]).is_err());
-    assert!(index.search(&[1.0], 1, None).is_err());
-    assert!(index.search(&[1.0, 2.0], 1, Some(0)).is_err());
-    assert!(index.search(&[1.0, 2.0], 1, None)?.neighbors.is_empty());
-    index.insert(1, &[1.0, 2.0])?;
-    assert!(index.insert(1, &[3.0, 4.0]).is_err());
-    assert!(index.search(&[1.0, 2.0], 0, None)?.neighbors.is_empty());
-    assert_eq!(index.search(&[1.0, 2.0], usize::MAX, None)?.neighbors.len(), 1);
-    index.clear();
-    assert_eq!(index.stats().count, 0);
-    assert_eq!(index.stats().capacity, 0);
-    Ok(())
-}
-
-#[test]
-fn nonfinite_inputs_have_deterministic_total_order_without_rejection() -> Result<()> {
-    assert_eq!(distance_order(f64::NAN, f64::INFINITY), Ordering::Greater);
-    assert_eq!(distance_order(-0.0, 0.0), Ordering::Equal);
-    let mut index = Hnsw::new(Config::new(1, Metric::L2Squared))?;
-    index.insert(0, &[0.0])?;
-    index.insert(1, &[f32::INFINITY])?;
-    index.insert(2, &[f32::NAN])?;
-    let results = index.search(&[0.0], 3, Some(3))?;
-    assert_eq!(
-        results.neighbors.iter().map(|n| n.label).collect::<Vec<_>>(),
-        vec![0, 1, 2]
-    );
-    assert!(results.neighbors[1].distance.is_infinite());
-    assert!(results.neighbors[2].distance.is_nan());
-    let mut cosine = Hnsw::new(Config::new(2, Metric::Cosine))?;
-    cosine.insert(0, &[0.0, 0.0])?;
-    assert_eq!(
-        cosine.search(&[1.0, 0.0], 1, None)?.neighbors[0]
-            .distance
-            .to_bits(),
-        2.0f64.to_bits()
-    );
-    Ok(())
-}
-
-#[test]
-fn duplicate_vectors_do_not_starve_later_labels() -> Result<()> {
-    let mut index = Hnsw::new(Config::new(3, Metric::L2Squared))?;
-    for label in 0..256 {
-        index.insert(label, &[1.0, 1.0, 1.0])?;
-    }
-    let found = index.search(&[1.0, 1.0, 1.0], 100, Some(200))?;
-    assert_eq!(found.neighbors.len(), 100);
-    assert!(
-        found
-            .neighbors
-            .iter()
-            .all(|n| n.distance.to_bits() == 0.0f64.to_bits())
-    );
-    index.remove_batch(&(0..200).collect::<Vec<_>>());
-    let found = index.search(&[1.0, 1.0, 1.0], 56, Some(256))?;
-    assert_eq!(found.neighbors.len(), 56);
-    assert!(found.neighbors.iter().all(|n| n.label >= 200));
-    Ok(())
-}
-
-#[test]
-fn cosine_matches_duckdb_zero_nonfinite_and_float_norm_conventions() {
-    // Pinned source: DuckDB 1.5.6 core_functions/array_kernels.hpp.
-    // Actual zero-vector oracle receipt:
-    // .context/artifacts/vss-fts/vss-oracle-probes-1/zero_cosine.stdout
-    // yields distance 2.0 and similarity -1.0. Additional cases exercise that
-    // same source arithmetic; their separate SQL oracle coverage is not implied.
-    for (left, right, expected) in [
-        ([0.0, 0.0], [1.0, 0.0], 2.0f64),
-        ([0.0, 0.0], [0.0, 0.0], 2.0),
-        ([1.0, 0.0], [1.0, 0.0], 0.0),
-        ([1.0, 0.0], [-1.0, 0.0], 2.0),
-        ([1.0, 0.0], [0.0, 1.0], 1.0),
-        ([f32::NAN, 0.0], [1.0, 0.0], 2.0),
-        ([f32::INFINITY, 0.0], [1.0, 0.0], 2.0),
-        ([f32::MAX, 0.0], [1.0, 0.0], 1.0),
-        ([f32::MAX, 0.0], [f32::MAX, 0.0], 2.0),
-    ] {
-        assert_eq!(
-            Metric::Cosine.distance(&left, &right).to_bits(),
-            expected.to_bits()
-        );
-    }
-}
-
-#[test]
-fn tied_candidates_follow_discovery_retention_not_label_order() -> Result<()> {
-    // Controlled reachable star: entry label 1 discovers labels 3, 0, 2 in that
-    // order. This deliberately differs from both ascending and descending IDs.
-    // Pinned candidate-buffer source and oracle evidence are recorded in
-    // .context/artifacts/vss-fts/tie-policy-probes/finding.md.
-    let mut index = Hnsw::new(Config::new(1, Metric::L2Squared))?;
-    for label in 0..4 {
-        index.insert(label, &[0.0])?;
-    }
-    index.entry_point = Some(1);
-    index.max_level = 0;
-    for (node_id, node) in index.nodes.iter_mut().enumerate() {
-        node.neighbors = vec![if node_id == 1 { vec![3, 0, 2] } else { vec![1] }];
-    }
-    // With room for every candidate, latest discovered ties come first.
-    assert_eq!(
-        index
-            .search(&[0.0], 3, Some(4))?
-            .neighbors
-            .iter()
-            .map(|n| n.label)
-            .collect::<Vec<_>>(),
-        vec![2, 0, 3]
-    );
-    // Once the bounded buffer is full, equal-radius successors are not admitted.
-    // This is why a larger search budget may change the tied candidate subset.
-    assert_eq!(
-        index
-            .search(&[0.0], 2, Some(2))?
-            .neighbors
-            .iter()
-            .map(|n| n.label)
-            .collect::<Vec<_>>(),
-        vec![3, 1]
-    );
-    // The entry remains available for routing but does not consume result space
-    // after removal: the next two live discoveries fill the bounded result heap.
-    assert!(index.remove(1));
-    assert_eq!(
-        index
-            .search(&[0.0], 2, Some(2))?
-            .neighbors
-            .iter()
-            .map(|n| n.label)
-            .collect::<Vec<_>>(),
-        vec![0, 3]
-    );
-    Ok(())
-}
-
-#[test]
-fn duplicate_labels_do_not_exhaust_the_diverse_neighbor_budget() -> Result<()> {
-    let mut index = Hnsw::new(Config::new(2, Metric::L2Squared))?;
-    index.insert(0, &[0.0, 0.0])?;
-    for label in 1..=8 {
-        index.insert(label, &[0.0, 0.0])?;
-    }
-    for (label, vector) in [
-        (9, [1.0, 0.0]),
-        (10, [0.0, 1.0]),
-        (11, [-1.0, 0.0]),
-        (12, [0.0, -1.0]),
-    ] {
-        index.insert(label, &vector)?;
-    }
-    let candidates: Vec<_> = (1..index.nodes.len())
-        .map(|node| Candidate {
-            node,
-            distance: Metric::L2Squared.distance(&[0.0, 0.0], &index.nodes[node].vector),
-        })
-        .collect();
-    let neighbors = index.select_neighbors(&candidates, 4, 0);
-    let directions: HashSet<_> = neighbors
-        .iter()
-        .map(|&node| {
-            index.nodes[node]
-                .vector
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert_eq!(neighbors.len(), 4);
-    assert_eq!(
-        directions.len(),
-        4,
-        "duplicate row labels must not consume distinct routing directions"
-    );
-    // When no distinct directions remain, fill with duplicate labels to retain
-    // graph connectivity; deduplication is not deletion of legitimate SQL rows.
-    let duplicate_neighbors = index.select_neighbors(&candidates[..8], 4, 0);
-    assert_eq!(duplicate_neighbors.len(), 4);
-    assert_eq!(
-        duplicate_neighbors.iter().copied().collect::<HashSet<_>>().len(),
-        4
-    );
-    Ok(())
-}
-
-#[test]
-fn query_expands_an_admitted_bridge_even_after_its_candidate_is_displaced() -> Result<()> {
-    let mut index = Hnsw::new(Config::new(1, Metric::L2Squared))?;
-    for (label, value) in [(0, 10.0), (1, 4.0), (2, 5.0), (3, 1.0), (4, 0.0)] {
-        index.insert(label, &[value])?;
-    }
-    index.entry_point = Some(0);
-    index.max_level = 0;
-    // Entry0 admits bridge2 first, then nearer1 displaces2 from the ef=1 heap.
-    // Only the already-admitted bridge2 reaches the even-nearer node3.
-    // Node4 is intentionally unreachable: returning it would reveal a full scan.
-    for (node, neighbors) in index
-        .nodes
-        .iter_mut()
-        .zip([vec![2, 1], vec![0], vec![0, 3], vec![2], vec![]])
-    {
-        node.neighbors = vec![neighbors];
-    }
-    let found = index.search(&[0.0], 1, Some(1))?;
-    assert_eq!(found.neighbors.len(), 1);
-    assert_eq!(found.neighbors[0].label, 3);
-    assert_eq!(found.stats.distance_evaluations, 4);
-    assert_eq!(found.stats.visited_nodes, 4);
-    assert_eq!(found.stats.expanded_nodes, 4);
-    // Index construction deliberately retains its prior radius-bounded search.
-    let built = index.search_layer(&[0.0], &[0], 1, 0, true, &mut SearchStats::default());
-    assert_eq!(built[0].node, 1);
-    Ok(())
-}
-
-#[test]
-fn inner_product_links_keep_geometric_directions_despite_large_norms() -> Result<()> {
-    let mut index = Hnsw::new(Config::new(2, Metric::InnerProduct))?;
-    for (label, vector) in [
-        (0, [1.0, 0.0]),
-        (1, [100.0, 0.0]),
-        (2, [90.0, 0.0]),
-        (3, [1.0, 1.0]),
-    ] {
-        index.insert(label, &vector)?;
-    }
-    let center = index.labels[&0];
-    let candidates: Vec<_> = [1, 2, 3]
-        .into_iter()
-        .map(|label| {
-            let node = index.labels[&label];
-            Candidate {
-                node,
-                distance: Metric::InnerProduct
-                    .distance(&index.nodes[center].vector, &index.nodes[node].vector),
-            }
-        })
-        .collect();
-    let neighbors = index.select_neighbors(&candidates, 2, center);
-    assert_eq!(neighbors, vec![index.labels[&1], index.labels[&3]]);
-    // Search still ranks by inner product, including the large-norm vectors.
-    let results = index.search(&[1.0, 0.0], 2, Some(4))?;
-    assert_eq!(
-        results.neighbors.iter().map(|n| n.label).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
     Ok(())
 }

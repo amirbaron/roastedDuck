@@ -1,6 +1,6 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
-//! pragma overload, recorded from the catalog of DuckDB 2.0.1 with FTS, ICU, JSON and Parquet
-//! loaded (`FunctionSignature`), and `getenv` of its shell.
+//! pragma overload, recorded from the catalog of DuckDB 2.0.1 with FTS, ICU, JSON, Parquet
+//! and VSS loaded (`FunctionSignature`), and `getenv` of its shell.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can
@@ -3640,6 +3640,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
         "VARCHAR\u{1}ANY",
         "name,value",
     ),
+    ("hnsw_compact_index", "pragma", "VARCHAR", "index_name/"),
     ("hour", "scalar", "DATE", "ts"),
     ("hour", "scalar", "INTERVAL", "ts"),
     ("hour", "scalar", "TIME", "ts"),

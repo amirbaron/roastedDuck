@@ -1,21 +1,33 @@
-//! roastedDuck's compatible HNSW storage implementation.
+//! `USING HNSW`: the index behind the vss extension (`HNSWIndex`).
 //!
-//! SQL validation follows the pinned VSS source (b833341, `hnsw_index_plan.cpp`).
-//! The graph itself is independent pure Rust. Persisted C++ HNSW remains unbound.
+//! The graph is in memory. Its stored form, a stream in [`linked_blocks`], is written when a
+//! checkpoint or the WAL needs it.
+
+mod linked_blocks;
+mod options;
 
 use std::any::Any;
 use std::collections::HashSet;
-use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use roastedduck_common::{ByteString, Error, Result, byte_format};
-use roastedduck_hnsw::{Config, Hnsw, Metric};
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value};
+use roastedduck_common::{CaseInsensitiveMap, Error, Result, byte_format};
+use roastedduck_function::SettingsSource;
+use roastedduck_hnsw::{Build, Config, Hnsw};
+use roastedduck_types::{DataChunk, Value, Vector};
 
-use super::{IndexConstraintType, IndexRemovalType, IndexType, SecondaryIndex, SecondaryIndexSpec};
+use self::linked_blocks::LinkedBlocks;
+use super::art::ArtStorageInfo;
+use super::{
+    BufferLoader, BuildOptions, IndexBufferWriter, IndexConstraintType, IndexRemovalType, IndexType,
+    SecondaryIndex, SecondaryIndexSpec,
+};
 
-pub use roastedduck_hnsw::{GraphStats, LevelStats, Neighbor, SearchResult, SearchStats};
+pub use roastedduck_hnsw::{LevelStats, Metric, Neighbor, Stats};
 
-/// Compiled-in factory; registration is owned by each database's VSS loader.
+const FAILED_TO_ADD: &str = "Failed to add to the HNSW index";
+
+/// Registered by each database that loads the vss extension.
 #[derive(Debug, Default)]
 pub struct HnswIndexType;
 
@@ -23,10 +35,12 @@ impl IndexType for HnswIndexType {
     fn name(&self) -> &'static str {
         "HNSW"
     }
+
     fn create(&self, spec: SecondaryIndexSpec) -> Result<Box<dyn SecondaryIndex>> {
         Ok(Box::new(HnswIndex::new(spec)?))
     }
-    fn persistence_error(&self, settings: Option<&dyn roastedduck_function::SettingsSource>) -> Error {
+
+    fn check(&self, spec: &SecondaryIndexSpec, settings: Option<&dyn SettingsSource>) -> Result<()> {
         let enabled = settings
             .and_then(|settings| {
                 settings
@@ -35,302 +49,423 @@ impl IndexType for HnswIndexType {
             })
             .and_then(|value| value.as_bool())
             .unwrap_or(false);
-        if enabled {
-            Error::not_implemented("Index type HNSW does not support persistent storage")
-        } else {
-            Error::binder(
+        if spec.blocks.is_some() && !enabled {
+            return Err(Error::binder(
                 "HNSW indexes can only be created in in-memory databases, or when the configuration option 'hnsw_enable_experimental_persistence' is set to true.",
-            )
+            ));
         }
+        options::parse_config(spec).map(drop)
     }
 }
 
-/// A graph and its table-key binding. Retired rows stay active in the graph until
-/// MVCC cleanup; fetch is authoritative for a querying transaction's visibility.
 #[derive(Debug)]
-pub struct HnswIndex {
-    spec: SecondaryIndexSpec,
-    graph: Hnsw,
+struct Graph {
+    index: Hnsw,
+    /// Rows of the graph whose deletion is committed, while an older transaction may see them.
     retired: HashSet<i64>,
 }
 
-impl HnswIndex {
-    /// Validate options/types before allocating graph storage or changing a table.
-    pub fn new(spec: SecondaryIndexSpec) -> Result<Self> {
-        if spec.persistent {
-            return Err(Error::not_implemented(
-                "Index type HNSW does not support persistent storage",
-            ));
+impl Graph {
+    fn remove(&mut self, rows: &[i64]) -> usize {
+        rows.iter()
+            .filter(|row| {
+                self.retired.remove(row);
+                self.index.remove(**row)
+            })
+            .count()
+    }
+}
+
+/// The searches of an index. Any number of them run at the same time, without the lock of the
+/// index entry.
+#[derive(Clone, Debug)]
+pub struct HnswSearcher(Arc<RwLock<Graph>>);
+
+impl HnswSearcher {
+    fn new(index: Hnsw) -> Self {
+        Self(Arc::new(RwLock::new(Graph {
+            index,
+            retired: HashSet::new(),
+        })))
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, Graph> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, Graph> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The vectors nearest to `query` among the rows that `allowed` accepts, nearest first.
+    /// The keys are row identifiers. Rows that the transaction does not see may be among them.
+    pub fn search(
+        &self,
+        query: &[f32],
+        limit: usize,
+        ef_search: Option<usize>,
+        allowed: impl FnMut(i64) -> bool,
+    ) -> Result<Vec<Neighbor>> {
+        let graph = self.read();
+        let ef_search = ef_search.unwrap_or(graph.index.config().ef_search);
+        graph.index.search(query, limit, ef_search, allowed)
+    }
+}
+
+/// The vectors of a new index, until all of them are known.
+#[derive(Debug, Default)]
+struct Staged {
+    rows: Vec<i64>,
+    vectors: Vec<f32>,
+}
+
+impl Staged {
+    fn retain(&mut self, dimensions: usize, keep: impl Fn(i64) -> bool) {
+        let mut kept = Self::default();
+        for (&row, vector) in self.rows.iter().zip(self.vectors.chunks_exact(dimensions)) {
+            if keep(row) {
+                kept.rows.push(row);
+                kept.vectors.extend_from_slice(vector);
+            }
         }
-        let config = Self::parse_config(&spec)?;
+        *self = kept;
+    }
+}
+
+#[derive(Debug)]
+pub struct HnswIndex {
+    spec: SecondaryIndexSpec,
+    config: Config,
+    graph: HnswSearcher,
+    staged: Option<Staged>,
+    /// For a database in a file.
+    blocks: Option<LinkedBlocks>,
+    /// Whether the graph differs from the one in `blocks`.
+    is_dirty: bool,
+}
+
+impl HnswIndex {
+    pub fn new(spec: SecondaryIndexSpec) -> Result<Self> {
+        let config = options::parse_config(&spec)?;
         if spec.constraint != IndexConstraintType::None {
             return Err(Error::not_implemented(
                 "HNSW indexes do not support unique or primary key constraints",
             ));
         }
+        let mut index = Hnsw::new(config.clone())?;
+        index.reserve(spec.estimated_rows.min(32), hardware_threads());
+        let blocks = spec.blocks.as_ref().map(LinkedBlocks::new).transpose()?;
         Ok(Self {
             spec,
-            graph: Hnsw::new(config)?,
-            retired: HashSet::new(),
+            config,
+            graph: HnswSearcher::new(index),
+            staged: None,
+            blocks,
+            is_dirty: false,
         })
     }
 
-    fn integer_option(value: &Value, name: &str, minimum: i32) -> Result<usize> {
-        if value.logical_type() != &LogicalType::INTEGER {
-            return Err(Error::binder(format!("HNSW index '{name}' must be an integer")));
-        }
-        let value = value
-            .as_i32()
-            .ok_or_else(|| Error::internal("Calling GetValueInternal on a value that is NULL"))?;
-        if value < minimum {
-            return Err(Error::binder(format!(
-                "HNSW index '{name}' must be at least {minimum}"
-            )));
-        }
-        Ok(value as usize)
+    pub fn searcher(&self) -> HnswSearcher {
+        self.graph.clone()
     }
 
-    fn parse_config(spec: &SecondaryIndexSpec) -> Result<Config> {
-        let mut metric = Metric::L2Squared;
-        let mut m = None;
-        let mut m0 = None;
-        let mut construction = None;
-        let mut search = None;
-        // Upstream validates options before the number/type of key expressions.
-        for (name, value) in spec.options.iter() {
-            if name.eq_ignore_ascii_case("metric") {
-                if value.logical_type() != &LogicalType::VARCHAR {
-                    return Err(Error::binder("HNSW index 'metric' must be a string"));
-                }
-                // GetValue<string>() uses Value::ToString, including typed NULL.
-                let value = value.to_varchar_bytes()?;
-                metric = if value.eq_ignore_ascii_case("l2sq") {
-                    Metric::L2Squared
-                } else if value.eq_ignore_ascii_case("cosine") {
-                    Metric::Cosine
-                } else if value.eq_ignore_ascii_case("ip") {
-                    Metric::InnerProduct
-                } else {
-                    // Confirmed by the official 1.5.6 oracle in
-                    // vss-oracle-probes-1/invalid_metric.stderr.
-                    return Err(Error::binder(
-                        "HNSW index 'metric' must be one of: 'ip', 'cosine', 'l2sq'",
-                    ));
-                };
-            } else if name.eq_ignore_ascii_case("ef_construction") {
-                construction = Some(Self::integer_option(value, "ef_construction", 1)?);
-            } else if name.eq_ignore_ascii_case("ef_search") {
-                search = Some(Self::integer_option(value, "ef_search", 1)?);
-            } else if name.eq_ignore_ascii_case("M") {
-                m = Some(Self::integer_option(value, "M", 2)?);
-            } else if name.eq_ignore_ascii_case("M0") {
-                m0 = Some(Self::integer_option(value, "M0", 2)?);
-            } else {
-                return Err(Error::binder(byte_format!(
-                    "Unknown option for HNSW index: '{name}'"
-                )));
-            }
-        }
-        if spec.key_types.len() != 1 {
-            return Err(Error::binder(
-                "HNSW indexes can only be created over a single column of keys.",
-            ));
-        }
-        let Some((child, dimensions)) = spec.key_types[0].array_child() else {
-            return Err(Error::binder("HNSW index keys must be of type FLOAT[N]"));
-        };
-        if child.id() != LogicalTypeId::Float {
-            return Err(Error::binder("HNSW index key type must be one of: 'FLOAT[N]'"));
-        }
-        let mut config = Config::new(dimensions as usize, metric);
-        if let Some(m) = m {
-            config.m = m;
-            config.m0 = m.checked_mul(2).ok_or_else(|| {
-                Error::invalid_input("HNSW configuration exceeds addressable allocation size")
-            })?;
-        }
-        if let Some(m0) = m0 {
-            config.m0 = m0;
-        }
-        if let Some(ef) = construction {
-            config.ef_construction = ef;
-        }
-        if let Some(ef) = search {
-            config.ef_search = ef;
-        }
-        config.validate()?;
-        Ok(config)
-    }
-
-    pub fn spec(&self) -> &SecondaryIndexSpec {
-        &self.spec
-    }
-    pub fn name(&self) -> &ByteString {
-        &self.spec.name
-    }
     pub fn dimensions(&self) -> usize {
-        self.graph.config().dimensions
-    }
-    pub fn metric(&self) -> &'static str {
-        match self.graph.config().metric {
-            Metric::L2Squared => "l2sq",
-            Metric::Cosine => "cosine",
-            Metric::InnerProduct => "ip",
-        }
-    }
-    pub fn config(&self) -> &Config {
-        self.graph.config()
-    }
-    pub fn contains(&self, label: i64) -> bool {
-        self.graph.contains(label)
-    }
-    pub fn is_retired(&self, label: i64) -> bool {
-        self.retired.contains(&label)
-    }
-    /// Includes retired rows still available to an older transaction.
-    pub fn searchable_count(&self) -> usize {
-        self.graph.len()
-    }
-    pub fn active_count(&self) -> usize {
-        self.graph.len() - self.retired.len()
-    }
-    pub fn retired_count(&self) -> usize {
-        self.retired.len()
+        self.config.dimensions
     }
 
-    /// Graph candidates only. The caller fetches through `DataTable`'s MVCC path,
-    /// applies residual predicates, and evaluates SQL scores with core functions.
-    /// Cosine navigation follows the calibrated FLOAT kernel clamp; the caller
-    /// still evaluates SQL scores with the engine's existing metric functions.
-    pub fn search(&self, query: &[f32], limit: usize, ef_override: Option<usize>) -> Result<SearchResult> {
-        self.graph.search(query, limit, ef_override)
+    /// A stored index keeps its metric, whatever its options say.
+    pub fn metric(&self) -> Metric {
+        self.graph.read().index.config().metric
     }
 
-    /// Actual graph allocation counts include old-visible retired nodes.
-    pub fn stats(&self) -> GraphStats {
-        self.graph.stats()
+    /// The numbers of `pragma_hnsw_index_info`.
+    pub fn stats(&self) -> Stats {
+        let graph = self.graph.read();
+        let mut stats = graph.index.stats();
+        stats.count -= graph.retired.len();
+        stats
     }
 
-    /// Fully removed labels are compacted; retired old-visible labels remain live
-    /// in the graph and are therefore retained automatically by its rebuild.
-    pub fn compact(&mut self) -> Result<()> {
-        if self.graph.stats().deleted == 0 {
-            return Ok(());
-        }
-        self.graph.compact()
+    pub fn compact(&mut self) {
+        self.is_dirty = true;
+        self.graph.write().index.compact();
     }
 
-    fn keys(&self, table_chunk: &DataChunk, row_ids: &[i64]) -> Result<Vec<(i64, Vec<f32>)>> {
+    /// The rows of a chunk that have a vector, and their vectors.
+    fn keys(&self, table_chunk: &DataChunk, row_ids: &[i64]) -> Result<Staged> {
         if table_chunk.len() != row_ids.len() {
             return Err(Error::internal(
                 "HNSW index row identifier count does not match input",
             ));
         }
         let keys = self.spec.execute_expressions(table_chunk)?;
-        if keys.column_count() != 1
-            || keys.len() != row_ids.len()
-            || keys.column(0).logical_type() != &self.spec.key_types[0]
-        {
+        if keys.column_count() != 1 || keys.column(0).logical_type() != &self.spec.key_types[0] {
             return Err(Error::internal(
                 "HNSW key executor returned an incompatible chunk",
             ));
         }
-        let arrays = keys.column(0).flattened(keys.len());
-        let child = arrays
-            .array_child()
-            .ok_or_else(|| Error::internal("HNSW array child is missing"))?;
-        let child = child.unified::<f32>();
-        let dimensions = self.dimensions();
-        let mut result = Vec::with_capacity(keys.len());
-        for (row, &label) in row_ids.iter().enumerate() {
-            if arrays.is_null(row) {
-                continue;
-            }
-            let offset = row * dimensions;
-            // The pinned Construct/build task checks the ARRAY validity, but does
-            // not inspect child validity: it passes raw FLOAT payloads to its graph.
-            // Preserve that mechanism, rather than adding a new NULL-element ban.
-            let mut vector = Vec::with_capacity(dimensions);
-            for coordinate in offset..offset + dimensions {
-                let slot = child.slot(coordinate);
-                vector.push(*child.values.get(slot).ok_or_else(|| {
-                    Error::internal("HNSW array payload is shorter than its declared shape")
-                })?);
-            }
-            result.push((label, vector));
-        }
-        Ok(result)
+        let mut staged = Staged::default();
+        vectors(
+            keys.column(0),
+            row_ids.len(),
+            self.config.dimensions,
+            &mut |row, vector| {
+                staged.rows.push(row_ids[row]);
+                staged.vectors.extend_from_slice(vector);
+            },
+        )?;
+        Ok(staged)
     }
+
+    fn insert(&mut self, keys: &Staged) -> Result<()> {
+        if keys.rows.is_empty() {
+            return Ok(());
+        }
+        self.is_dirty = true;
+        let mut graph = self.graph.write();
+        let size = graph.index.len() + keys.rows.len();
+        if size > graph.index.capacity() {
+            graph.index.reserve(size.next_power_of_two(), hardware_threads());
+        }
+        for (position, (vector, &row)) in keys
+            .vectors
+            .chunks_exact(self.config.dimensions)
+            .zip(&keys.rows)
+            .enumerate()
+        {
+            if let Err(error) = graph.index.add(row, vector) {
+                graph.remove(&keys.rows[..position]);
+                return Err(Error::internal(byte_format!(
+                    "{}: {}",
+                    FAILED_TO_ADD,
+                    error.raw_message_bytes()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `PersistToDisk`: brings the stored form up to date.
+    fn persist(&mut self) -> Result<&mut LinkedBlocks> {
+        let blocks = self
+            .blocks
+            .as_mut()
+            .ok_or_else(|| Error::internal("an HNSW index of an in-memory database is not stored"))?;
+        if self.is_dirty {
+            let graph = self.graph.read();
+            let mut writer = blocks.writer()?;
+            graph.index.save(&graph.retired, &mut |data| writer.write(data))?;
+            self.is_dirty = false;
+        }
+        Ok(blocks)
+    }
+}
+
+/// The threads an index is prepared for when no task says otherwise.
+fn hardware_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Calls `visit` with the row number and the coordinates of every vector that is not NULL.
+/// A NULL coordinate has the value its slot has, as in the extension.
+pub fn vectors(
+    column: &Vector,
+    count: usize,
+    dimensions: usize,
+    visit: &mut dyn FnMut(usize, &[f32]),
+) -> Result<()> {
+    let arrays = column.flattened(count);
+    let coordinates = coordinates(&arrays, count, dimensions)?;
+    for (row, vector) in coordinates
+        .values::<f32>()
+        .chunks_exact(dimensions)
+        .take(count)
+        .enumerate()
+    {
+        if !arrays.is_null(row) {
+            visit(row, vector);
+        }
+    }
+    Ok(())
+}
+
+/// The coordinates of `count` vectors, one vector after the other.
+pub fn coordinates(column: &Vector, count: usize, dimensions: usize) -> Result<Vector> {
+    let child = column
+        .flattened(count)
+        .array_child()
+        .ok_or_else(|| Error::internal("HNSW array child is missing"))?
+        .flattened(count * dimensions);
+    if child.values::<f32>().len() < count * dimensions {
+        return Err(Error::internal(
+            "HNSW array payload is shorter than its declared shape",
+        ));
+    }
+    Ok(child)
 }
 
 impl SecondaryIndex for HnswIndex {
     fn spec(&self) -> &SecondaryIndexSpec {
         &self.spec
     }
+
     fn type_name(&self) -> &'static str {
         "HNSW"
     }
+
+    fn begin_build(&mut self) {
+        self.staged = Some(Staged::default());
+    }
+
     fn append(&mut self, table_chunk: &DataChunk, row_ids: &[i64]) -> Result<()> {
         let keys = self.keys(table_chunk, row_ids)?;
-        self.graph.insert_batch(&keys)
-    }
-    fn revert_append(&mut self, _table_chunk: &DataChunk, row_ids: &[i64]) -> Result<usize> {
-        for row in row_ids {
-            self.retired.remove(row);
+        if let Some(staged) = &mut self.staged {
+            staged.rows.extend(keys.rows);
+            staged.vectors.extend(keys.vectors);
+            return Ok(());
         }
-        Ok(self.graph.remove_batch(row_ids))
+        self.insert(&keys)
     }
+
+    fn finish_build(&mut self, options: &BuildOptions) -> Result<()> {
+        let Some(staged) = self.staged.take() else {
+            return Ok(());
+        };
+        self.is_dirty = true;
+        let threads = options
+            .scheduler
+            .as_ref()
+            .map_or(1, |scheduler| scheduler.parallelism());
+        let mut graph = self.graph.write();
+        let index = std::mem::replace(&mut graph.index, Hnsw::new(self.config.clone())?);
+        let build = Arc::new(index.build(&staged.rows, &staged.vectors, threads)?);
+        drop(staged);
+        let link = |build: &Build, interrupt: Option<&AtomicBool>| {
+            build.run(&|| interrupt.is_some_and(|flag| flag.load(Ordering::Relaxed)));
+        };
+        match &options.scheduler {
+            Some(scheduler) if threads > 1 => {
+                let mut tasks = scheduler.task_group();
+                for _ in 0..threads {
+                    let (build, interrupt) = (Arc::clone(&build), options.interrupt.clone());
+                    tasks.schedule(Box::new(move || {
+                        link(&build, interrupt.as_deref());
+                        Ok(())
+                    }));
+                }
+                tasks.work_on_tasks()?;
+            }
+            _ => link(&build, options.interrupt.as_deref()),
+        }
+        graph.index = Arc::into_inner(build)
+            .ok_or_else(|| Error::internal("a finished HNSW build is still in use"))?
+            .finish();
+        Ok(())
+    }
+
+    fn revert_append(&mut self, _table_chunk: &DataChunk, row_ids: &[i64]) -> Result<usize> {
+        self.is_dirty = true;
+        Ok(self.graph.write().remove(row_ids))
+    }
+
     fn remove(&mut self, table_chunk: &DataChunk, row_ids: &[i64], removal: IndexRemovalType) -> Result<()> {
+        self.is_dirty |= removal != IndexRemovalType::DeletedRowsInUse;
         match removal {
             IndexRemovalType::MainIndex => {
-                for &row in row_ids {
-                    if self.graph.contains(row) {
-                        self.retired.insert(row);
-                    }
-                }
+                let graph = &mut *self.graph.write();
+                let present = row_ids.iter().filter(|row| graph.index.contains(**row));
+                graph.retired.extend(present);
             }
             IndexRemovalType::MainIndexOnly => {
-                for row in row_ids {
-                    self.retired.remove(row);
-                }
-                self.graph.remove_batch(row_ids);
+                self.graph.write().remove(row_ids);
             }
             IndexRemovalType::RevertMainIndex => {
+                let mut graph = self.graph.write();
                 for row in row_ids {
-                    self.retired.remove(row);
+                    graph.retired.remove(row);
                 }
             }
             IndexRemovalType::RevertMainIndexOnly => {
                 let mut keys = self.keys(table_chunk, row_ids)?;
-                keys.retain(|(label, _)| !self.graph.contains(*label));
-                self.graph.insert_batch(&keys)?;
+                keys.retain(self.config.dimensions, |row| {
+                    !self.graph.read().index.contains(row)
+                });
+                self.insert(&keys)?;
             }
             IndexRemovalType::DeletedRowsInUse => {
-                for &row in row_ids {
-                    if self.retired.remove(&row) {
-                        self.graph.remove(row);
+                let mut graph = self.graph.write();
+                for row in row_ids {
+                    if graph.retired.remove(row) {
+                        graph.index.remove(*row);
                     }
                 }
             }
         }
         Ok(())
     }
+
+    fn removes_by_value(&self, removal: IndexRemovalType) -> bool {
+        removal == IndexRemovalType::RevertMainIndexOnly
+    }
+
     fn empty_like(&self) -> Result<Box<dyn SecondaryIndex>> {
         Ok(Box::new(Self::new(self.spec.clone())?))
     }
-    fn compact(&mut self) -> Result<()> {
-        Self::compact(self)
-    }
+
     fn reset(&mut self) {
-        self.graph.clear();
-        self.retired.clear();
+        // A search that runs meanwhile keeps the old graph.
+        let index = self.graph.read().index.empty_like();
+        self.graph = HnswSearcher::new(index);
+        if let Some(blocks) = &mut self.blocks {
+            blocks.clear();
+        }
     }
+
     fn in_memory_size(&self) -> usize {
-        self.graph.stats().approx_memory_usage + self.retired.capacity() * (size_of::<i64>() + 1)
+        self.graph.read().index.stats().memory_usage
     }
+
+    fn load_from_storage(&mut self, info: &ArtStorageInfo, loader: Arc<dyn BufferLoader>) -> Result<()> {
+        let blocks = self
+            .blocks
+            .as_mut()
+            .ok_or_else(|| Error::internal("an HNSW index of an in-memory database is not stored"))?;
+        blocks.load(info, loader)?;
+        if !blocks.is_empty() {
+            let mut reader = blocks.reader();
+            self.graph
+                .write()
+                .index
+                .load(hardware_threads(), &mut |bytes| reader.read(bytes))?;
+        }
+        self.is_dirty = false;
+        Ok(())
+    }
+
+    fn serialize_to_disk(
+        &mut self,
+        _options: &CaseInsensitiveMap<Value>,
+        writer: &mut dyn IndexBufferWriter,
+        keep: &mut dyn FnMut(roastedduck_buffer::BlockId),
+    ) -> Result<ArtStorageInfo> {
+        let mut info = self.persist()?.serialize_to_disk(writer, keep)?;
+        info.name.clone_from(&self.spec.name);
+        Ok(info)
+    }
+
+    fn serialize_to_wal(
+        &mut self,
+        _options: &CaseInsensitiveMap<Value>,
+    ) -> Result<(ArtStorageInfo, Vec<Vec<Vec<u8>>>)> {
+        let (mut info, buffers) = self.persist()?.serialize_to_wal()?;
+        info.name.clone_from(&self.spec.name);
+        Ok((info, buffers))
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
