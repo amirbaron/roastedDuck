@@ -6,12 +6,14 @@ use roastedduck_postgres::TextResult;
 use roastedduck_postgres::pool::Lease;
 use roastedduck_storage::transaction::TransactionParticipant;
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use super::catalog::PgCatalog;
 use super::catalog::tables::TableSet;
 use super::connection::Connection;
+use super::row_id::RowTables;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Progress {
@@ -27,6 +29,8 @@ struct State {
     /// this transaction commits.
     signatures: Vec<(Arc<TableSet>, String)>,
     temporary_schema: Option<String>,
+    /// The tables behind the row ids of each relation that a statement has changed.
+    row_tables: HashMap<String, Arc<RowTables>>,
     /// Whether a statement changed the server's catalog.
     changed_catalog: bool,
 }
@@ -58,6 +62,7 @@ impl PgTransaction {
                 progress: Progress::NotStarted,
                 signatures: Vec::new(),
                 temporary_schema: None,
+                row_tables: HashMap::new(),
                 changed_catalog: false,
             }),
         })
@@ -73,6 +78,11 @@ impl PgTransaction {
 
     pub(super) fn client(&self) -> &Arc<FunctionClient> {
         self.connection.client()
+    }
+
+    pub(super) fn row_tables(&self, relation: &str) -> Arc<RowTables> {
+        let mut state = self.state();
+        state.row_tables.entry(relation.to_owned()).or_default().clone()
     }
 
     pub(super) fn is_started(&self) -> bool {

@@ -131,6 +131,9 @@ const QUERIES: &[&str] = &[
     "SELECT median(d) FROM {} WHERE id IN (4, 1)",
     "SELECT corr(1, id), regr_slope(id, 1), regr_count(id, si) FROM {}",
     "SELECT max(b), min(b), bit_or(i), count_if(i > 0), arg_max(s, i) FROM {}",
+    "SELECT count_if(b), count_if(i > 100) FROM {} WHERE id > 100",
+    "SELECT count_if(b), count_if(NOT b) FROM {} WHERE b IS NULL",
+    "SELECT count_if(b), count_if(b) FILTER (WHERE id > 1) FROM {}",
     "SELECT string_agg(s, '-' ORDER BY s DESC), list(i ORDER BY i NULLS FIRST) FROM {}",
     "SELECT array_agg('%'), any_value(NULL) FROM {}",
     "SELECT b, count(*) AS n FROM {} GROUP BY b ORDER BY b",
@@ -412,6 +415,98 @@ fn a_password_is_not_shown() {
         error.contains("\"host=127.0.0.1 port=1 password=redacted\"") && !error.contains("secret"),
         "{error}"
     );
+}
+
+/// A `/` that is not encoded, or a scheme that is not known, turns a password into something else.
+#[test]
+fn an_unclear_password_is_not_shown() {
+    let database = Database::open_in_memory().unwrap();
+    let mut connection = database.connect().unwrap();
+    for path in [
+        "postgres://u:secret/1@127.0.0.1:1/d",
+        "postgres://u:1/secret@127.0.0.1:1/d",
+        "postgres://u:1/a?user=secret@127.0.0.1:1/d",
+        "POSTGRES://u:secret@127.0.0.1:1/d",
+        " postgres://u:secret@127.0.0.1:1/d",
+        "postgress://u:secret@127.0.0.1:1/d?sslmode=disable",
+        "host=127.0.0.1 port=1 password=a secret",
+        "host=127.0.0.1 port=1 password=a secret=1",
+    ] {
+        let error = rows(&mut connection, &format!("ATTACH '{path}' AS c (TYPE postgres)")).unwrap_err();
+        assert!(!error.contains("secret"), "{path}: {error}");
+        run(
+            &mut connection,
+            &format!("CREATE OR REPLACE SECRET s (TYPE postgres, URI '{path}')"),
+        );
+        let error = rows(&mut connection, "ATTACH '' AS c (TYPE postgres, SECRET s)").unwrap_err();
+        assert!(!error.contains("secret"), "secret {path}: {error}");
+    }
+}
+
+/// The rows of a partitioned table, or of one that others inherit from, are in several tables
+/// at the server, and each of them has a first row on its first page.
+#[test]
+fn rows_of_other_partitions_do_not_change() {
+    let Some(server) = Server::start("partitions") else {
+        return;
+    };
+    let mut connection = server.attach();
+    let connection = &mut connection;
+    run(
+        connection,
+        "CREATE TABLE ids AS SELECT 1 AS id UNION ALL SELECT 5",
+    );
+    for setup in [
+        "CREATE TABLE e (id INTEGER, k INTEGER, s TEXT) PARTITION BY LIST (k);
+         CREATE TABLE e0 PARTITION OF e FOR VALUES IN (0);
+         CREATE TABLE e1 PARTITION OF e FOR VALUES IN (1);
+         CREATE TABLE e2 PARTITION OF e FOR VALUES IN (2);
+         INSERT INTO e SELECT i, i % 3, '-' FROM generate_series(1, 9) i",
+        "CREATE TABLE e (id INTEGER, k INTEGER, s TEXT);
+         CREATE TABLE e1 () INHERITS (e);
+         CREATE TABLE e2 () INHERITS (e);
+         INSERT INTO e SELECT i, 0, '-' FROM generate_series(1, 3) i;
+         INSERT INTO e1 SELECT i, 1, '-' FROM generate_series(4, 6) i;
+         INSERT INTO e2 SELECT i, 2, '-' FROM generate_series(7, 9) i",
+    ] {
+        for (change, expected) in [
+            (
+                "UPDATE p.e SET s = 'x' FROM ids WHERE e.id = ids.id",
+                "1x 2- 3- 4- 5x 6- 7- 8- 9-",
+            ),
+            (
+                // Some rows move to another partition, where there is one for them.
+                "UPDATE p.e SET k = (k + 1) % 3, s = 'x' FROM ids WHERE e.id = ids.id",
+                "1x 2- 3- 4- 5x 6- 7- 8- 9-",
+            ),
+            (
+                "DELETE FROM p.e USING ids WHERE e.id = ids.id",
+                "2- 3- 4- 6- 7- 8- 9-",
+            ),
+            (
+                "MERGE INTO p.e USING (SELECT unnest([1, 5, 6]) AS id) n ON e.id = n.id \
+                 WHEN MATCHED AND e.id = 6 THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'x'",
+                "1x 2- 3- 4- 5x 7- 8- 9-",
+            ),
+            (
+                "BEGIN; DELETE FROM p.e USING ids WHERE e.id = ids.id; \
+                 UPDATE p.e SET s = 'x' FROM (SELECT unnest([2, 9]) AS id) n WHERE e.id = n.id; COMMIT",
+                "2x 3- 4- 6- 7- 8- 9x",
+            ),
+        ] {
+            for statement in ["DROP TABLE IF EXISTS e CASCADE"]
+                .into_iter()
+                .chain(setup.split(';'))
+            {
+                let statement = statement.replace('\'', "''");
+                run(connection, &format!("CALL postgres_execute('p', '{statement}')"));
+            }
+            run(connection, "CALL postgres_clear_cache()");
+            run(connection, change);
+            let left = rows(connection, "SELECT id || s FROM p.e ORDER BY id").unwrap();
+            assert_eq!(left.join(" "), expected, "{change}\n{setup}");
+        }
+    }
 }
 
 /// A connection string can name several servers, and which kind of server it wants.

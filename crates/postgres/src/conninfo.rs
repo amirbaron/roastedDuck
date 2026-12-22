@@ -89,8 +89,22 @@ struct Field {
     place: Range<usize>,
 }
 
+impl Field {
+    fn is_known(&self) -> bool {
+        OPTIONS.contains(&self.key.as_str())
+    }
+
+    fn is_secret(&self) -> bool {
+        SECRETS.contains(&self.key.as_str())
+    }
+}
+
+fn is_uri(input: &str) -> bool {
+    input.starts_with("postgresql://") || input.starts_with("postgres://")
+}
+
 fn fields(input: &str) -> Result<Vec<Field>> {
-    if input.starts_with("postgresql://") || input.starts_with("postgres://") {
+    if is_uri(input) {
         uri_fields(input)
     } else {
         keyword_fields(input)
@@ -99,23 +113,43 @@ fn fields(input: &str) -> Result<Vec<Field>> {
 
 /// The options that a connection string has itself, in contrast to those of the environment.
 pub fn explicit(input: &str) -> Result<BTreeMap<String, String>> {
-    let values: BTreeMap<_, _> = fields(input)?
-        .into_iter()
-        .map(|field| (field.key, field.value))
-        .collect();
-    match values.keys().find(|key| !OPTIONS.contains(&key.as_str())) {
-        Some(key) => Err(invalid(format!("invalid connection option \"{key}\"\n"))),
-        None => Ok(values),
+    let fields = fields(input)?;
+    if let Some(unknown) = fields.iter().position(|field| !field.is_known()) {
+        let key = shown(&fields[unknown].key, &fields[..unknown]);
+        return Err(invalid(format!("invalid connection option \"{key}\"\n")));
     }
+    Ok(fields.into_iter().map(|field| (field.key, field.value)).collect())
+}
+
+/// A word that is no option, as an error may show it. It can be part of a password: one with a
+/// space that is not quoted, or in a URI that is not taken for one.
+fn shown<'a>(word: &'a str, before: &[Field]) -> &'a str {
+    let follows_secret = before.last().is_some_and(Field::is_secret);
+    if follows_secret || word.contains(['@', ':']) {
+        REDACTED
+    } else {
+        word
+    }
+}
+
+/// Whether it is clear what is a password in a connection string. It is not if it has mistakes,
+/// or an `@` behind the address of a URI: then a `/` or `?` is probably part of the password.
+pub fn is_clear(input: &str) -> bool {
+    let last = input.rfind('@').filter(|_| is_uri(input)).unwrap_or(0);
+    fields(input).is_ok_and(|fields| {
+        fields.iter().all(|field| {
+            let is_login = matches!(field.key.as_str(), "user" | "password");
+            field.is_known() && (is_login || field.place.start >= last)
+        })
+    })
 }
 
 /// A connection string as it may be shown: without passwords and other secrets.
 pub fn redacted(input: &str) -> Cow<'_, str> {
-    let Ok(mut fields) = fields(input) else {
-        // Nobody knows what is a password in it.
+    let Some(mut fields) = is_clear(input).then(|| fields(input).ok()).flatten() else {
         return REDACTED.into();
     };
-    fields.retain(|field| SECRETS.contains(&field.key.as_str()));
+    fields.retain(Field::is_secret);
     if fields.is_empty() {
         return input.into();
     }
@@ -144,7 +178,8 @@ fn keyword_fields(input: &str) -> Result<Vec<Field>> {
         while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
         if key.is_empty() || chars.next_if(|(_, c)| *c == '=').is_none() {
             return Err(invalid(format!(
-                "missing \"=\" after \"{key}\" in connection info string\n"
+                "missing \"=\" after \"{}\" in connection info string\n",
+                shown(&key, &result)
             )));
         }
         while chars.next_if(|(_, c)| c.is_whitespace()).is_some() {}
@@ -279,8 +314,45 @@ mod tests {
             ("postgres://u:a@b@h/d", "postgres://u:redacted@h/d"),
             ("postgres://u:p@h/d?password", "redacted"),
             ("p@ss", "redacted"),
+            // A `/` or `?` in a password that is not encoded, and schemes that are not known.
+            ("postgres://u@/d", "postgres://u@/d"),
+            ("postgres:///d?user=u", "postgres:///d?user=u"),
+            ("postgres://u:1/p@h/d", "redacted"),
+            ("postgres://u:p/a?t=b@h/d", "redacted"),
+            ("postgres://u:p/a?user=b@h/d", "redacted"),
+            ("POSTGRES://u:p@h/d", "redacted"),
+            ("postgress://u:p@h/d?sslmode=disable", "redacted"),
+            (" postgres://u:p@h/d", "redacted"),
+            ("password=a b=c", "redacted"),
         ] {
             assert_eq!(redacted(input), shown, "{input}");
+        }
+    }
+
+    #[test]
+    fn errors_do_not_show_passwords() {
+        for (input, shown) in [
+            ("usr=u", "invalid connection option \"usr\"\n"),
+            (
+                "host=h password=p usr",
+                "missing \"=\" after \"redacted\" in connection info string\n",
+            ),
+            ("mine", "missing \"=\" after \"mine\" in connection info string\n"),
+            ("password=a b=c", "invalid connection option \"redacted\"\n"),
+            (
+                "password=a b",
+                "missing \"=\" after \"redacted\" in connection info string\n",
+            ),
+            (
+                "POSTGRES://u:p@h/d",
+                "missing \"=\" after \"redacted\" in connection info string\n",
+            ),
+            (
+                "postgress://u:p@h/d?sslmode=disable",
+                "invalid connection option \"redacted\"\n",
+            ),
+        ] {
+            assert_eq!(explicit(input).unwrap_err().raw_message(), shown, "{input}");
         }
     }
 

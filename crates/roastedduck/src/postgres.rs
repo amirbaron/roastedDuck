@@ -22,6 +22,7 @@ pub(crate) mod pool;
 mod pushdown;
 mod query;
 mod reader;
+mod row_id;
 mod scan;
 pub(crate) mod secret_storage;
 pub(crate) mod settings;

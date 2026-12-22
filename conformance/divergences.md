@@ -539,6 +539,7 @@ same queries, but in these cases gets other rows from the server than it would m
 - `VARCHAR` to integer casts with a fraction or an exponent.
 - Whether a row of NULLs `IS NULL`: for a composite value of the server it is, for a STRUCT
   it is not.
+- `count_if` without any value, which is NULL. DuckDB gets 0 from the server.
 - `SMALLINT` arithmetic that overflows. It is an error here, and an `INTEGER` for the server.
 - Operands of set operations with different types, aliases for the columns of a table without one for the
   table, and a CTE with the name of a table that is used next to it.
@@ -549,7 +550,10 @@ In these cases both engines send the query, and the result can differ from that 
   overflow`, `bigint out of range`), where the result here is infinite or a larger type. The
   other way round, a sum of `DECIMAL(38)` that is too large is an error here only.
 - Of intervals that are equal, as `1 day` and `24:00:00`, any can stand for a group.
-- The last digits of `stddev`, `covar_pop`, `corr` and the like differ, as the formulas do.
+- The last digits of `stddev`, `covar_pop`, `corr` and the like differ, as the formulas do. `var_pop`
+  of a single `NaN` is `NaN` from the server, and 0 here.
+- In the totals of `GROUP BY ROLLUP` or `CUBE`, a constant with a type that is grouped by is NULL
+  from the server, and the constant here.
 
 **Scans and filters**
 
@@ -570,14 +574,18 @@ In these cases both engines send the query, and the result can differ from that 
 
 - An `INSERT` that is written as text has the time zone of a `TIMESTAMP WITH TIME ZONE`, and
   quotes for `nan` and `inf`. Lists of strings in a text `COPY` have quotes where they need them.
+- An `UPDATE` or `DELETE` that does not run at the server as a whole changes the right rows of a partitioned
+  table, and of one that other tables inherit from. DuckDB identifies a row by its `ctid` only, and also
+  changes the rows of other partitions with the same one.
 - `CREATE OR REPLACE TABLE t AS` with a query that reads `t` works.
 - Names that are words of Postgres' own grammar only are quoted.
 
 **Catalog and pool**
 
 - Passwords, tokens and other secrets of the string that `ATTACH` gets are shown as `redacted`: in the path
-  of `duckdb_databases()` and `PRAGMA database_list`, and in the error of a failed connection. DuckDB
-  shows them as they are. In its prompt, a part of a password that looks like `host=` can appear.
+  of `duckdb_databases()` and `PRAGMA database_list`, and in the error of a failed connection. If it is
+  not clear what a password is in it, because of a mistake or a `/` that is not encoded, nothing of it is
+  shown. DuckDB shows passwords as they are. In its prompt, a part of a password that looks like `host=` can appear.
 - A failed `ATTACH` makes one attempt to connect. DuckDB makes two, which is for a problem of OpenSSL
   that Rustls does not have.
 - After a rolled-back `CREATE` or `DROP`, the catalog is read again.

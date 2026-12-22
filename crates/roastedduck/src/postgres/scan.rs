@@ -22,6 +22,7 @@ use super::catalog::table::PgTable;
 use super::connection::{Connection, Prepared, ReadAs, lock};
 use super::filter::{self, Rules};
 use super::reader::{Cursor, ReadColumn};
+use super::row_id::RowTables;
 use super::settings::{self, QueryMode};
 use super::transaction::{PgTransaction, begin};
 use super::{identifier, literal};
@@ -235,8 +236,18 @@ impl ScanData {
                     .any(|column| column.postgres.annotation == Annotation::TextProtocolOnly)
     }
 
+    /// Where the row id is among the columns, if it is read. The table of each row is then
+    /// one more column at the end.
+    fn row_id(&self, columns: &[u64]) -> Option<usize> {
+        let is_read = self.emit_row_ids && matches!(self.source, Source::Table { .. });
+        is_read
+            .then(|| columns.iter().position(|id| *id == COLUMN_IDENTIFIER_ROW_ID))
+            .flatten()
+    }
+
     /// The types in which the scanned columns are read.
     fn read_columns(&self, columns: &[u64]) -> Result<Vec<ReadColumn>> {
+        let table = (LogicalType::BIGINT, PostgresType::annotated(Annotation::Standard));
         columns
             .iter()
             .map(|id| {
@@ -247,6 +258,7 @@ impl ScanData {
                     .map(|column| (column.logical_type.clone(), column.postgres.clone()))
                     .ok_or_else(|| Error::internal("Invalid Postgres projected column"))
             })
+            .chain(self.row_id(columns).map(|_| Ok(table)))
             .collect()
     }
 
@@ -258,8 +270,7 @@ impl ScanData {
         for (position, id) in columns.iter().enumerate() {
             changed |= *id != position as u64;
             let Some(column) = self.column(*id) else {
-                let is_table = matches!(self.source, Source::Table { .. });
-                let row_id = if self.emit_row_ids && is_table {
+                let row_id = if self.row_id(columns).is_some() {
                     "ctid"
                 } else {
                     "NULL"
@@ -271,6 +282,9 @@ impl ScanData {
             let cast = self.cast(column, text)?;
             changed |= !cast.is_empty();
             selection.push(identifier(&column.name) + cast);
+        }
+        if self.row_id(columns).is_some() {
+            selection.push("tableoid::BIGINT".into());
         }
         if selection.is_empty() {
             selection.push("NULL".into());
@@ -455,6 +469,8 @@ enum Output {
 struct Global {
     data: ScanData,
     columns: Vec<u64>,
+    /// Where the row id is, and the tables that the rows are from.
+    row_tables: Option<(usize, Arc<RowTables>)>,
     output: Output,
     // Dropped last: the cursors may read from it.
     main: Main,
@@ -524,9 +540,16 @@ impl Global {
                 snapshot,
             }
         };
+        let row_tables = match (&data.source, data.row_id(columns), &main) {
+            (Source::Table { relation, .. }, Some(column), Main::Transaction { transaction, .. }) => {
+                Some((column, transaction.row_tables(relation)))
+            }
+            _ => None,
+        };
         Ok(Self {
             data,
             columns: columns.to_vec(),
+            row_tables,
             output,
             main,
         })
@@ -612,6 +635,16 @@ impl Global {
     }
 
     fn next(&self, local: &mut Local) -> Result<Option<DataChunk>> {
+        let Some(chunk) = self.next_rows(local)? else {
+            return Ok(None);
+        };
+        Ok(Some(match &self.row_tables {
+            Some((column, tables)) => tables.complete(chunk, *column)?,
+            None => chunk,
+        }))
+    }
+
+    fn next_rows(&self, local: &mut Local) -> Result<Option<DataChunk>> {
         let tasks = match &self.output {
             Output::Command(changed) => {
                 let changed = changed.lock().unwrap_or_else(PoisonError::into_inner).take();

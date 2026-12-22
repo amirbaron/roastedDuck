@@ -4,7 +4,7 @@ use crate::secrets::KeyValueSecret;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::cast::ValueCast;
 use roastedduck_postgres::config::Parameters;
-use roastedduck_postgres::conninfo::{explicit, redacted};
+use roastedduck_postgres::conninfo::{explicit, is_clear, redacted};
 use roastedduck_postgres::pool::Factory;
 use roastedduck_postgres::{Driver, Session};
 use roastedduck_types::{LogicalType, Value};
@@ -368,8 +368,14 @@ impl Endpoint {
     }
 
     fn connect(&self, driver: &Driver) -> Result<Session> {
-        let parameters = Parameters::parse(&self.connection_string()?)?;
+        let connection_string = self.connection_string()?;
+        let parameters = Parameters::parse(&connection_string)?;
         driver.connect(&parameters).map_err(|error| match error.kind() {
+            // The error can have a part of the password that was taken for a host or a port.
+            ErrorKind::Io if !is_clear(&connection_string) => Error::new(
+                ErrorKind::Io,
+                "Unable to connect to Postgres: the connection string is not clear. A \"/\", \"?\" or \"@\" in a password has to be percent-encoded.",
+            ),
             ErrorKind::Io => Error::new(
                 ErrorKind::Io,
                 format!(

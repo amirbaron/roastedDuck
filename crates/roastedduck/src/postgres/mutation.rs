@@ -5,12 +5,14 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
 use roastedduck_postgres::types::type_sql;
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId as L, Vector};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use super::catalog::table::{ColumnDefault, PgColumn, PgTable};
 use super::connection::CopyIn;
 use super::copy::{self, CopyFormat, CopyRows};
+use super::row_id::RowTables;
 use super::transaction::PgTransaction;
 use super::{identifier, literal_bytes, short_identifier};
 
@@ -325,25 +327,14 @@ impl SqlValues {
     }
 }
 
-/// The page and the position in it of the rows, as the server writes them.
-fn row_positions(ids: &Vector, count: usize) -> Result<Vec<String>> {
-    let ids = ids.unified::<i64>();
-    (0..count)
-        .map(|row| {
-            let id = ids
-                .get(row)
-                .ok_or_else(|| Error::invalid_input("Postgres mutation requires a non-NULL CTID"))?;
-            Ok(format!("'({},{})'", id >> 16, id & 0xFFFF))
-        })
-        .collect()
-}
-
 #[derive(Debug)]
 pub(super) struct Delete {
     pg: Arc<PgTransaction>,
     relation: String,
+    tables: Arc<RowTables>,
     row_id: usize,
-    rows: String,
+    /// The positions of the rows to delete from each table.
+    rows: BTreeMap<i64, String>,
     count: u64,
 }
 
@@ -353,35 +344,36 @@ const MAX_ROWS_LENGTH: usize = 3000;
 impl Delete {
     pub fn new(pg: Arc<PgTransaction>, table: &PgTable, row_id: usize) -> Self {
         Self {
-            pg,
+            tables: pg.row_tables(&table.relation()),
             relation: format!("{}.{}", identifier(&table.schema), short_identifier(&table.name)),
             row_id,
-            rows: String::new(),
+            rows: BTreeMap::new(),
+            pg,
             count: 0,
         }
     }
 
-    fn flush(&mut self) -> Result<()> {
-        if !self.rows.is_empty() {
-            self.pg.query(&format!(
-                "DELETE FROM {} WHERE ctid IN ({})",
-                self.relation, self.rows
-            ))?;
-            self.rows.clear();
-        }
-        Ok(())
+    fn delete(&self, table: i64, rows: &str) -> Result<()> {
+        self.pg
+            .query(&format!(
+                "DELETE FROM {} WHERE ctid IN ({rows}) AND tableoid={table}",
+                self.relation
+            ))
+            .map(drop)
     }
 }
 
 impl TableMutation for Delete {
     fn sink(&mut self, chunk: &DataChunk) -> Result<()> {
-        for position in row_positions(chunk.column(self.row_id), chunk.len())? {
-            if !self.rows.is_empty() {
-                self.rows.push(',');
+        for (table, position) in self.tables.rows(chunk.column(self.row_id), chunk.len())? {
+            let rows = self.rows.entry(table).or_default();
+            if !rows.is_empty() {
+                rows.push(',');
             }
-            self.rows += &position;
-            if self.rows.len() > MAX_ROWS_LENGTH {
-                self.flush()?;
+            *rows += &position;
+            if rows.len() > MAX_ROWS_LENGTH {
+                let rows = std::mem::take(rows);
+                self.delete(table, &rows)?;
             }
         }
         self.count += chunk.len() as u64;
@@ -389,7 +381,11 @@ impl TableMutation for Delete {
     }
 
     fn finish(&mut self) -> Result<u64> {
-        self.flush()?;
+        for (table, rows) in std::mem::take(&mut self.rows) {
+            if !rows.is_empty() {
+                self.delete(table, &rows)?;
+            }
+        }
         Ok(self.count)
     }
 }
@@ -398,6 +394,7 @@ impl TableMutation for Delete {
 #[derive(Debug)]
 pub(super) struct Update {
     pg: Arc<PgTransaction>,
+    tables: Arc<RowTables>,
     sql: String,
     copy: CopyIn,
     rows: CopyRows,
@@ -428,7 +425,7 @@ impl Update {
             );
         }
         pg.query(&format!(
-            "CREATE LOCAL TEMPORARY TABLE {updates}({definitions}__page_id_string VARCHAR) ON COMMIT DROP;"
+            "CREATE LOCAL TEMPORARY TABLE {updates}({definitions}__page_id_string VARCHAR, __page_id_table BIGINT) ON COMMIT DROP;"
         ))?;
         let assignments: Vec<_> = columns
             .iter()
@@ -440,11 +437,12 @@ impl Update {
         let rows = CopyRows::new(CopyFormat::Text, pg.client())?;
         Ok(Self {
             sql: format!(
-                "UPDATE {} SET {} FROM {updates} WHERE {}.ctid=__page_id_string::TID",
+                "UPDATE {} SET {} FROM {updates} WHERE {name}.ctid={updates}.__page_id_string::TID AND {name}.tableoid={updates}.__page_id_table",
                 table.relation(),
                 assignments.join(", "),
-                identifier(&table.name)
+                name = identifier(&table.name)
             ),
+            tables: pg.row_tables(&table.relation()),
             copy: rows.statement(&updates, &[]),
             pg,
             rows,
@@ -465,13 +463,16 @@ impl TableMutation for Update {
             return Err(Error::internal("UPDATE without row identity"));
         };
         let mut positions = Vector::flat(LogicalType::VARCHAR, chunk.len());
-        for (row, position) in row_positions(ids, chunk.len())?.iter().enumerate() {
+        let mut tables = Vector::flat(LogicalType::VARCHAR, chunk.len());
+        for (row, (table, position)) in self.tables.rows(ids, chunk.len())?.iter().enumerate() {
             super::text::set_text(&mut positions, row, Some(position.as_bytes()));
+            super::text::set_text(&mut tables, row, Some(table.to_string().as_bytes()));
         }
         let mut prepared = self
             .rows
             .prepare(&values.iter().collect::<Vec<_>>(), chunk.len())?;
         prepared.push(positions);
+        prepared.push(tables);
         let rows = self
             .rows
             .encode(&prepared.iter().collect::<Vec<_>>(), 0..chunk.len())?;

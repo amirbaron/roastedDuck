@@ -104,7 +104,10 @@ impl<'q> Writer<'q> {
         };
         if matches!(name, "count_if" | "countif") {
             let condition = self.filter(argument)?;
-            return Ok(call.write("count", &format!("CASE WHEN {condition} THEN 1 END")));
+            let count = call.write("count", &format!("CASE WHEN {condition} THEN 1 END"));
+            // It is NULL, and not 0, without any value.
+            let values = call.write("count", &condition);
+            return Ok(format!("CASE WHEN {values} > 0 THEN {count} END"));
         }
         let ty = self.known_type(argument)?;
         let check = |is_supported: bool| {
