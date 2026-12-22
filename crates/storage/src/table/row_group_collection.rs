@@ -157,6 +157,9 @@ pub struct RowGroupCollection {
     /// The bytes of transient segments appends allocated, never reduced
     /// (`allocation_size`).
     allocation_size: AtomicU64,
+    /// Scans keep the tree they started with and walk it by position, so the rows at a
+    /// position never change: whatever drops or merges row groups installs a new tree
+    /// ([`Self::install_row_groups`]).
     row_groups: RwLock<Arc<RowGroupSegmentTree>>,
     stats: Mutex<TableStatistics>,
     append_mode: Mutex<RowGroupAppendMode>,
@@ -215,13 +218,6 @@ impl RowGroupCollection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Sets the row count and the next row id after a checkpoint replaced the row groups.
-    pub fn set_row_counts(&self, total_rows: u64, next_row_id: u64) {
-        debug_assert!(next_row_id >= total_rows);
-        self.total_rows.store(total_rows, Ordering::Release);
-        self.next_row_id.store(next_row_id, Ordering::Release);
     }
 
     /// Records where the table data is on disk (`FinalizeCheckpoint`).
@@ -290,8 +286,35 @@ impl RowGroupCollection {
         Arc::clone(&self.row_groups.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    fn set_row_groups(&self, row_groups: Arc<RowGroupSegmentTree>) {
-        *self.row_groups.write().unwrap_or_else(PoisonError::into_inner) = row_groups;
+    /// The row groups with the row id after their last row, which a scan starting now ends
+    /// at. Both are read together: the end of one tree would cut a scan of another short.
+    fn row_groups_and_end(&self) -> (Arc<RowGroupSegmentTree>, u64) {
+        let row_groups = self.row_groups.read().unwrap_or_else(PoisonError::into_inner);
+        let end = row_groups.base_row_id + self.next_row_id();
+        (Arc::clone(&row_groups), end)
+    }
+
+    /// Makes the collection consist of `nodes`, holding `total_rows` rows up to the row id
+    /// `next_row_id` relative to the base row id (`SetRowGroups`). Running scans keep the
+    /// row groups they started with. The caller holds off appends.
+    pub(crate) fn install_row_groups(
+        &self,
+        nodes: Vec<SegmentNode<RowGroup>>,
+        total_rows: u64,
+        next_row_id: u64,
+    ) {
+        debug_assert!(next_row_id >= total_rows);
+        let mut row_groups = self.row_groups.write().unwrap_or_else(PoisonError::into_inner);
+        self.total_rows.store(total_rows, Ordering::Release);
+        self.next_row_id.store(next_row_id, Ordering::Release);
+        let installed = RowGroupSegmentTree {
+            base_row_id: row_groups.base_row_id,
+            tree: SegmentTree::from(nodes),
+        };
+        let replaced = std::mem::replace(&mut *row_groups, Arc::new(installed));
+        drop(row_groups);
+        // Dropping the last handle frees every replaced row group: not under the lock.
+        drop(replaced);
     }
 
     pub fn row_group_count(&self) -> usize {
@@ -450,8 +473,8 @@ impl RowGroupCollection {
         column_ids: &[StorageIndex],
         filters: &mut ScanFilterInfo,
     ) -> Result<()> {
-        let row_groups = self.row_groups();
-        state.max_row = row_groups.base_row_id + self.next_row_id();
+        let (row_groups, end) = self.row_groups_and_end();
+        state.max_row = end;
         state.column_scans = RowGroup::column_scan_states(&self.types, column_ids, state.casts.as_ref())?;
         ColumnScanState::set_force_fetch_row_all(&mut state.column_scans, state.force_fetch_row);
         state.row_group = None;
@@ -567,9 +590,9 @@ impl RowGroupCollection {
         state: &ParallelCollectionScanState,
         order: Option<(&RowGroupOrderOptions, TransactionData)>,
     ) {
-        let row_groups = self.row_groups();
+        let (row_groups, end) = self.row_groups_and_end();
         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.max_row = row_groups.base_row_id + self.next_row_id();
+        inner.max_row = end;
         inner.order = order
             .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction));
         inner.row_groups = Some(row_groups);
@@ -962,7 +985,7 @@ impl RowGroupCollection {
             return Ok(());
         }
         let old_count = nodes.len();
-        let reverted = RowGroupSegmentTree::new(row_groups.base_row_id);
+        let mut reverted = Vec::with_capacity(old_count);
         let mut total_rows = 0;
         for node in nodes {
             if node.row_start >= new_end {
@@ -972,18 +995,15 @@ impl RowGroupCollection {
                 node.node.revert_append(new_end - node.row_start)?;
             }
             total_rows += node.node.count();
-            reverted.tree.push(node.row_start, node.node);
+            reverted.push(node);
         }
-        if reverted.tree.len() < old_count {
+        if reverted.len() < old_count {
             // The previous tail may be checkpointed. In particular, a
             // shredded VARIANT or GEOMETRY cannot take direct appends.
             self.set_append_mode(RowGroupAppendMode::SuggestNew);
         }
-        self.set_row_groups(Arc::new(reverted));
         // The rows before `new_end` stay, row-id gaps included.
-        self.total_rows.store(total_rows, Ordering::Release);
-        self.next_row_id
-            .store(new_end - row_groups.base_row_id, Ordering::Release);
+        self.install_row_groups(reverted, total_rows, new_end - row_groups.base_row_id);
         Ok(())
     }
 

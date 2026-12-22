@@ -1203,8 +1203,8 @@ pub fn finish_table_checkpoint(
                 node,
             });
         }
-        row_groups.tree().replace(nodes);
-        collection.set_row_counts(total_rows, next_row_id);
+        // The positions of the row groups change, which running scans must not see.
+        collection.install_row_groups(nodes, total_rows, next_row_id);
         if let Some(rebuilt) = data.rebuilt_indexes {
             table.install_rebuilt_indexes(rebuilt);
         }
@@ -1240,6 +1240,8 @@ pub fn finish_table_checkpoint(
             written.statistics,
         ));
     }
+    // Every row group keeps its position and rows, so running scans may go on with the
+    // written ones, and the data in memory they replace is freed.
     row_groups.tree().replace(nodes);
     Ok(())
 }
@@ -2021,8 +2023,7 @@ fn install_in_memory_checkpoint(
     } else {
         None
     };
-    tree.tree().replace(nodes);
-    collection.set_row_counts(checkpointed.total_rows, checkpointed.next_row_id);
+    collection.install_row_groups(nodes, checkpointed.total_rows, checkpointed.next_row_id);
     stats.columns = columns;
     collection.set_statistics(stats);
     if let Some(rebuilt) = rebuilt_indexes {

@@ -45,6 +45,15 @@ impl<T> Default for SegmentTree<T> {
     }
 }
 
+impl<T> From<Vec<SegmentNode<T>>> for SegmentTree<T> {
+    /// A tree of `nodes`, sorted by start row.
+    fn from(nodes: Vec<SegmentNode<T>>) -> Self {
+        Self {
+            nodes: RwLock::new(nodes),
+        }
+    }
+}
+
 impl<T: Segment> SegmentTree<T> {
     pub fn read(&self) -> RwLockReadGuard<'_, Vec<SegmentNode<T>>> {
         self.nodes.read().unwrap_or_else(PoisonError::into_inner)
@@ -114,7 +123,8 @@ impl<T: Segment> SegmentTree<T> {
         self.read().clone()
     }
 
-    /// Replaces all segments.
+    /// Replaces all segments. Readers walk the tree by position, so segments that others
+    /// may be reading must keep theirs.
     pub fn replace(&self, nodes: Vec<SegmentNode<T>>) {
         *self.write() = nodes;
     }
