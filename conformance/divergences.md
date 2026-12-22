@@ -388,9 +388,22 @@ with both engines; `scripts/quack-interop.py` names the ones it meets.
   runs. In DuckDB it does so once, and returns no rows after that.
 - The options in `duckdb_databases()` come in the order of the statement. DuckDB's order is that
   of a hash table.
-- A client tries again, up to three times in two seconds, when a server has too many connections:
-  if it closes a new one without an answer, or answers 429 or 503. DuckDB fails at once. A
-  statement only goes again if it cannot have run already.
+- A statement goes to the server once. If the connection breaks before the answer, it fails, and
+  may have run. DuckDB sends it again if the connection was in use before, so that an `INSERT` adds
+  its rows twice, and a `COMMIT` that worked is reported as failed. To need no second try, a client
+  opens a new connection shortly before the server would close an idle one.
+- Messages that make no difference when they arrive twice, such as those for a new connection, for
+  rows, or with numbered batches, go again up to three times in two seconds if the server closes the
+  connection without an answer, or answers 429 or 503. DuckDB fails at once after a 429 or 503.
+- `PREPARE` and `EXPLAIN` of an `INSERT` that the server runs as a whole insert its rows, in both
+  engines. The first `EXECUTE` returns the result of that. Each further one inserts the rows again,
+  but not in DuckDB.
+- `enable_external_access = false` also stops clients that pin a certificate. DuckDB checks the
+  setting for the others only.
+- The server refuses types that are nested more than about 2,000 levels deep. DuckDB's parser stops at
+  1,000 (`max_expression_depth`), and its server crashes from about 1,000 levels on.
+- Text from the other side that is not valid UTF-8 is an error. DuckDB finds it only when it stores
+  the text.
 
 These follow from the source of the extension:
 
@@ -407,8 +420,10 @@ These follow from the source of the extension:
 - Closing a connection that ran `CONNECT` with an address detaches the database it made for that.
 
 As in DuckDB, two statements that run at the same time over one attached server share a session
-there. The second ends the first, which fails with `superseded by a new query`. Attach the server
-twice to run both.
+there. The second waits until the first has its first rows, and then ends what is left of it. If the
+first was not done, it fails with `Result has been closed`, or with `No active data stream` if it was
+sending rows. DuckDB can also end it earlier, with `superseded by a new query`. Attach the server twice
+to run both.
 
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 

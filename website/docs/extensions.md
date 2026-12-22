@@ -171,8 +171,11 @@ CALL quack_serve('quack:0.0.0.0', allow_other_hostname = true, token = 'a long s
 fingerprint. No authority vouches for the certificate, so clients name the fingerprint:
 `ATTACH 'quack:db.example' AS shop (SSL_FINGERPRINT '...')`.
 
-Two statements that run at the same time over one attached server end each other. Attach the server
-once more for the second.
+If the connection breaks while a statement runs, the statement fails, but may have run at the server.
+It is not sent a second time.
+
+Of two statements that run at the same time over one attached server, the second can end the first.
+Attach the server once more for the second.
 
 ## Time zones and collations
 
