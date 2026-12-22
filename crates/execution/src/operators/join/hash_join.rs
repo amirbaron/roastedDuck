@@ -23,6 +23,7 @@ use roastedduck_row::{
 };
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Vector};
 
+use super::super::FilterState;
 use super::join_filter::{
     DeferredJoinFilters, JoinFilterInput, KeyMinMax, clear_join_filters, fill_prefix_range_filter, push_bloom_filter,
     push_prefix_range_filter, set_join_filters,
@@ -178,8 +179,9 @@ impl PhysicalHashJoin {
                 }
             }
         }
-        // A perfect hash probe bypasses residual evaluation.
-        let perfect_hash_candidate = residual.is_none()
+        // A perfect hash probe has no candidate pairs for a residual, but that of an INNER
+        // join can be evaluated on its output.
+        let perfect_hash_candidate = (residual.is_none() || join_type == JoinType::Inner)
             && conditions.first().is_some_and(|condition| {
                 is_perfect_hash_join_candidate(
                     join_type,
@@ -225,8 +227,22 @@ impl PhysicalHashJoin {
         self
     }
 
+    /// The residual of an INNER join: a pair it rejects leaves nothing behind, so it is a
+    /// filter on the output, which gathers the build columns once.
+    fn output_filter(&self) -> Result<Option<FilterState>> {
+        self.residual
+            .as_ref()
+            .filter(|_| self.join_type == JoinType::Inner)
+            .map(FilterState::new)
+            .transpose()
+    }
+
     fn new_scan(&self) -> ScanStructure {
-        let residual = self.residual.as_ref().map(|expr| {
+        let pair_residual = self
+            .residual
+            .as_ref()
+            .filter(|_| self.join_type != JoinType::Inner);
+        let residual = pair_residual.map(|expr| {
             let mut types: Vec<_> = self
                 .lhs_output_columns
                 .iter()
@@ -304,7 +320,7 @@ impl PhysicalHashJoin {
             self.rhs_output_columns.clone(),
             self.single_join_error_on_multiple_rows,
         )?;
-        if self.residual.is_some() {
+        if self.residual.is_some() && self.join_type != JoinType::Inner {
             // Equal keys can give different ON results, even for SEMI/ANTI.
             table.keep_duplicate_keys();
         }
@@ -448,6 +464,9 @@ pub struct HashJoinGlobalSinkState {
     memory_context: TemporaryMemoryContext,
     /// The memory the probe side needs to spill its rows (`probe_side_requirement`).
     probe_side_requirement: usize,
+    /// Whether one partition of an external build holds so much of it that a frequent key
+    /// must be the reason (`KeysAreSkewed`).
+    keys_are_skewed: bool,
     /// Probe rows of partitions not built yet, for external joins (`probe_spill`).
     probe_spill: OnceLock<ProbeSpill>,
     /// Logs the join's events, if the query logs them.
@@ -493,6 +512,8 @@ struct TableFinalize {
     stage: AtomicUsize,
     /// How many tasks each stage has.
     tasks: AtomicUsize,
+    /// The chunks every insert task takes.
+    insert_tasks: Mutex<Vec<std::ops::Range<usize>>>,
     /// Whether an insert task created a chain longer than one entry.
     chains_longer_than_one: std::sync::atomic::AtomicBool,
     /// The join filters to push bloom and prefix-range filters into once the table is
@@ -512,6 +533,9 @@ const ENTRIES_PER_INIT_TASK: usize = 1 << 20;
 /// Below this many rows the table is built by one task, so chains keep their order
 /// (DuckDB's `PARALLEL_CONSTRUCT_THRESHOLD`).
 const PARALLEL_CONSTRUCT_THRESHOLD: usize = 1_048_576;
+/// The largest share of an external build one partition may have before one thread builds
+/// its pointer tables (DuckDB's `SKEW_SINGLE_THREADED_THRESHOLD`).
+const SKEW_SINGLE_THREADED_THRESHOLD: f64 = 0.33;
 
 /// One thread's build state (DuckDB's `HashJoinLocalSinkState`).
 #[derive(Debug)]
@@ -561,6 +585,7 @@ impl Sink for PhysicalHashJoin {
                 .register(&memory_context),
             memory_context,
             probe_side_requirement: 0,
+            keys_are_skewed: false,
             probe_spill: OnceLock::new(),
         })
     }
@@ -760,14 +785,20 @@ impl Sink for PhysicalHashJoin {
             }
             TableFinalize::INITIALIZE => {
                 let table = global.hash_table.read().unwrap_or_else(PoisonError::into_inner);
-                let chunks = table.data_collection().chunk_count();
                 // `verify_parallelism` finalizes in parallel whatever the size.
-                let tasks = if table.count() < PARALLEL_CONSTRUCT_THRESHOLD && !ctx.verify_parallelism() {
-                    1
+                let parallel = threads > 1
+                    && (table.count() >= PARALLEL_CONSTRUCT_THRESHOLD || ctx.verify_parallelism());
+                let tasks = if parallel {
+                    table.insert_tasks(threads)
                 } else {
-                    threads.min(chunks).max(1)
+                    std::iter::once(0..table.data_collection().chunk_count()).collect()
                 };
-                (TableFinalize::INSERT, tasks)
+                let count = tasks.len();
+                *finalize
+                    .insert_tasks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = tasks;
+                (TableFinalize::INSERT, count)
             }
             TableFinalize::INSERT => {
                 let mut table = global.hash_table.write().unwrap_or_else(PoisonError::into_inner);
@@ -810,10 +841,12 @@ impl Sink for PhysicalHashJoin {
                 table.initialize_pointer_table(task * per_task, (task + 1) * per_task);
             }
             TableFinalize::INSERT => {
-                let chunks = table.data_collection().chunk_count();
-                let per_task = chunks.div_ceil(tasks);
-                let range = (task * per_task).min(chunks)..((task + 1) * per_task).min(chunks);
-                if table.insert_chunks(range, tasks > 1)? {
+                let chunks = finalize
+                    .insert_tasks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)[task]
+                    .clone();
+                if table.insert_chunks(chunks, tasks > 1)? {
                     finalize.chains_longer_than_one.store(true, Ordering::Release);
                 }
             }
@@ -956,7 +989,9 @@ impl PhysicalHashJoin {
         let (total_size, max_partition_size, max_partition_count) = table.total_size_of(&locals);
         let max_partition_ht_size = max_partition_size + table.pointer_table_size(max_partition_count);
         // No point in repartitioning if one partition holds almost everything.
-        let very_very_skewed = max_partition_ht_size as f64 >= 0.8 * total_size as f64;
+        let skew = |partition_size: usize, total: usize| partition_size as f64 / total as f64;
+        let very_very_skewed = skew(max_partition_ht_size, total_size) >= 0.8;
+        global.keys_are_skewed = skew(max_partition_ht_size, total_size) > SKEW_SINGLE_THREADED_THRESHOLD;
         let reservation = usize::try_from(global.temporary_memory.reservation()).unwrap_or(usize::MAX);
         if !very_very_skewed && max_partition_ht_size + global.probe_side_requirement > reservation {
             let radix_bits_before = table.radix_bits();
@@ -992,6 +1027,10 @@ impl PhysicalHashJoin {
                 .map(TupleDataCollection::count);
             let (sizes, counts): (Vec<usize>, Vec<usize>) = (sizes.collect(), counts.collect());
             let (total_size, max_partition_size, max_partition_count) = table.total_size(&sizes, &counts);
+            global.keys_are_skewed = skew(
+                max_partition_size + table.pointer_table_size(max_partition_count),
+                total_size,
+            ) > SKEW_SINGLE_THREADED_THRESHOLD;
             global.probe_side_requirement = self.partitioning_space_requirement(ctx, table.radix_bits())?;
             let memory = &global.temporary_memory;
             memory.set_minimum_reservation(
@@ -1157,6 +1196,7 @@ impl PhysicalHashJoin {
 pub struct HashJoinProbeState {
     probe_executor: ExpressionExecutor,
     join_keys: DataChunk,
+    output_filter: Option<FilterState>,
     scan_structure: ScanStructure,
     probe_state: ProbeState,
     perfect_hash_join_state: PerfectHashJoinState,
@@ -1188,6 +1228,7 @@ impl Operator for PhysicalHashJoin {
         Ok(HashJoinProbeState {
             probe_executor: ExpressionExecutor::new(self.left_expressions()),
             join_keys: DataChunk::default(),
+            output_filter: self.output_filter()?,
             scan_structure: self.new_scan(),
             probe_state: ProbeState::default(),
             perfect_hash_join_state: PerfectHashJoinState::default(),
@@ -1235,6 +1276,7 @@ impl Operator for PhysicalHashJoin {
                 &mut state.perfect_hash_join_state,
                 output,
             )?;
+            filter_output(&mut state.output_filter, output)?;
             return Ok(OperatorResult::NeedMoreInput);
         }
         let external = global.external.load(Ordering::Acquire);
@@ -1260,6 +1302,15 @@ impl Operator for PhysicalHashJoin {
             state.scan_structure.is_null = true;
             return Ok(OperatorResult::NeedMoreInput);
         }
+        filter_output(&mut state.output_filter, output)?;
         Ok(OperatorResult::HaveMoreOutput)
+    }
+}
+
+/// Removes the pairs the residual of an INNER join rejects from its output.
+fn filter_output(filter: &mut Option<FilterState>, output: &mut DataChunk) -> Result<()> {
+    match filter {
+        Some(filter) if !output.is_empty() => filter.apply(&std::mem::take(output), output),
+        _ => Ok(()),
     }
 }

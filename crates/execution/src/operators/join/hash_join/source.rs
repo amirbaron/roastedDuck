@@ -16,8 +16,9 @@ use roastedduck_common::{Error, Result};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState, TupleDataCollection};
 use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
 
+use super::super::super::FilterState;
 use super::super::{construct_empty_join_result, empty_result_if_rhs_is_empty, propagates_build_side};
-use super::{HashJoinGlobalSinkState, PhysicalHashJoin};
+use super::{HashJoinGlobalSinkState, PhysicalHashJoin, filter_output};
 use crate::join_hashtable::{
     FullOuterScanState, JoinHashTable, ProbeState, ScanStructure, flatten_sequences,
 };
@@ -53,6 +54,7 @@ struct Progress {
     stage: Stage,
     build_next: usize,
     build_count: usize,
+    build_per_task: usize,
     build_done: usize,
     probe: Option<Arc<ProbeRound>>,
     probe_count: usize,
@@ -100,6 +102,7 @@ pub struct HashJoinLocalSourceState {
     probe_executor: Option<ExpressionExecutor>,
     probe_chunk: DataChunk,
     join_keys: DataChunk,
+    output_filter: Option<FilterState>,
     scan_structure: ScanStructure,
     probe_state: ProbeState,
     empty_ht_probe_in_progress: bool,
@@ -230,6 +233,14 @@ impl PhysicalHashJoin {
         let chunks = table.data_collection().chunk_count();
         progress.build_next = 0;
         progress.build_count = chunks;
+        progress.build_per_task = if global.verify_parallelism {
+            1
+        } else if sink.keys_are_skewed {
+            // One task: threads that insert the same key only wait for each other.
+            chunks.max(1)
+        } else {
+            CHUNKS_PER_TASK
+        };
         progress.build_done = 0;
         table.allocate_pointer_table()?;
         table.initialize_pointer_table(0, table.capacity());
@@ -292,8 +303,7 @@ impl PhysicalHashJoin {
             match progress.stage {
                 Stage::Build if progress.build_next != progress.build_count => {
                     let from = progress.build_next;
-                    let chunks = if global.verify_parallelism { 1 } else { CHUNKS_PER_TASK };
-                    progress.build_next = (from + chunks).min(progress.build_count);
+                    progress.build_next = (from + progress.build_per_task).min(progress.build_count);
                     local.task = Some(Task::Build(from..progress.build_next));
                     return Ok(true);
                 }
@@ -411,6 +421,7 @@ impl PhysicalHashJoin {
                 .scan_structure
                 .next(table, &local.join_keys, &lhs_output, &self.types, chunk)?;
             if !chunk.is_empty() || !local.scan_structure.pointers_exhausted() {
+                filter_output(&mut local.output_filter, chunk)?;
                 return Ok(true);
             }
         }
@@ -450,6 +461,7 @@ impl PhysicalHashJoin {
         local
             .scan_structure
             .next(table, &local.join_keys, &lhs_output, &self.types, chunk)?;
+        filter_output(&mut local.output_filter, chunk)?;
         Ok(true)
     }
 }
@@ -470,6 +482,7 @@ impl Source for PhysicalHashJoin {
                 stage: Stage::Init,
                 build_next: 0,
                 build_count: 0,
+                build_per_task: 0,
                 build_done: 0,
                 probe: None,
                 probe_count: 0,
@@ -488,6 +501,7 @@ impl Source for PhysicalHashJoin {
 
     fn local_source_state(&self, _: &ExecutionContext, _: &HashJoinGlobalSourceState) -> Result<Self::Local> {
         Ok(HashJoinLocalSourceState {
+            output_filter: self.output_filter()?,
             scan_structure: self.new_scan(),
             ..HashJoinLocalSourceState::default()
         })

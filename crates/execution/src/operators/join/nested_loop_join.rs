@@ -274,7 +274,12 @@ impl PhysicalOperator for PhysicalNestedLoopJoin {
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
+        super::comparison_join_params_with_predicate(
+            self.join_type,
+            &self.conditions,
+            self.predicate.as_ref(),
+            estimated_cardinality,
+        )
     }
 }
 

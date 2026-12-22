@@ -61,6 +61,27 @@ pub struct FilterState {
     selection: Vec<u32>,
 }
 
+impl FilterState {
+    pub(crate) fn new(predicate: &Expression) -> Result<Self> {
+        Ok(Self {
+            executor: ExpressionExecutor::try_new(vec![predicate.clone()])?,
+            selection: Vec::new(),
+        })
+    }
+
+    /// Puts the rows of `input` for which the predicate is true in `output`.
+    pub(crate) fn apply(&mut self, input: &DataChunk, output: &mut DataChunk) -> Result<()> {
+        let passed = self.executor.select(input, &mut self.selection)?;
+        if passed == input.len() {
+            output.set_columns(input.columns().to_vec(), passed);
+        } else {
+            let sel = SelectionVector::new(std::mem::take(&mut self.selection));
+            output.set_columns(Vector::slice_all(input.columns(), &sel), passed);
+        }
+        Ok(())
+    }
+}
+
 impl Operator for PhysicalFilter {
     type Global = ();
     type Local = FilterState;
@@ -70,10 +91,7 @@ impl Operator for PhysicalFilter {
     }
 
     fn local_operator_state(&self, _: &ExecutionContext, (): &()) -> Result<FilterState> {
-        Ok(FilterState {
-            executor: ExpressionExecutor::try_new(vec![self.predicate.clone()])?,
-            selection: Vec::new(),
-        })
+        FilterState::new(&self.predicate)
     }
 
     fn execute(
@@ -84,13 +102,7 @@ impl Operator for PhysicalFilter {
         (): &(),
         state: &mut FilterState,
     ) -> Result<OperatorResult> {
-        let passed = state.executor.select(input, &mut state.selection)?;
-        if passed == input.len() {
-            output.set_columns(input.columns().to_vec(), passed);
-        } else {
-            let sel = SelectionVector::new(std::mem::take(&mut state.selection));
-            output.set_columns(Vector::slice_all(input.columns(), &sel), passed);
-        }
+        state.apply(input, output)?;
         Ok(OperatorResult::NeedMoreInput)
     }
 }
