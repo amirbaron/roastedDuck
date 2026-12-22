@@ -371,6 +371,23 @@ They differ where DuckDB's text is garbage or it fails:
 - A format that DuckDB fails on is an Invalid Input Error. There it is an internal error, after
   which the database cannot be used. Formats over 65,535 bytes are rejected too.
 
+## Avro files
+
+Where roastedDuck differs from the avro extension of DuckDB 2.0.1:
+
+- `COPY ... TO` also writes `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` and `UINTEGER` (as
+  `int` or `long`) and `TIMESTAMP_S` (as `timestamp-micros`). DuckDB raises a Not implemented Error.
+- `TIMESTAMP_MS` is written correctly. DuckDB writes the milliseconds under a schema that says
+  microseconds, so 2024 becomes January 1970.
+- `METADATA` cannot set `avro.schema` or `avro.codec`, which would make the file unreadable.
+- `FIELD_IDS` entries without `__duckdb_field_id` are accepted. DuckDB raises an internal error.
+- A decimal with more digits than its precision is an error when read. DuckDB returns garbage.
+- The logical types `local-timestamp-micros` and `local-timestamp-nanos` can be read.
+- Schemas over 64 KB can be read. DuckDB never finishes reading the header.
+- The files of a partitioned write are named like `data_0.avro`, in DuckDB `data_0.`.
+- Some error messages differ: an empty file is an `Incorrect Avro container file magic number`,
+  in DuckDB an empty message.
+
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 
 For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or

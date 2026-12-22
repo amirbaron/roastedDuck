@@ -8,7 +8,7 @@
 
 | Extension | Load with | Provides |
 | --- | --- | --- |
-| avro | `LOAD avro;` | `read_avro` and Avro `COPY ... TO` |
+| avro | `LOAD avro;` | `read_avro`, `avro_metadata` and Avro `COPY ... TO` |
 | excel | `LOAD excel;` | XLSX import, export and number formatting |
 | httpfs | `LOAD httpfs;` | HTTP(S), S3, R2, GCS and HuggingFace (`hf://`) reads; S3 writes and globbing; HTTP and S3 secrets; metadata and connection caching |
 | aws | `LOAD aws;` | `PROVIDER credential_chain` for S3 secrets: environment, profiles, processes, SSO, STS assume-role, web identity, container and instance metadata; `load_aws_credentials` |
@@ -40,18 +40,29 @@ COPY (SELECT 1 AS id, 'open' AS status) TO 'events.avro' (FORMAT AVRO);
 SELECT * FROM read_avro('events.avro', filename=true);
 ```
 
-`read_avro` accepts file paths, globs and lists of paths. Use `LOAD httpfs`
-for HTTP and S3 paths. The reader uses the embedded schema, flattens top-level
-records into SQL columns and supports null, Deflate, Snappy, LZMA and Zstandard
-blocks. The first file supplies the output schema. Later files match columns by
-name, so field order can differ. Hive partitions, `filename` and `file_index`
-are available.
+`read_avro` takes a path, a glob or a list of paths. Load `httpfs` for HTTP and S3 paths.
+The fields of a top-level record become columns. The first file gives the columns of the
+result, and later files match them by name. `union_by_name`, `schema`, `filename`, Hive
+partitions and `allow_empty` work as in the Parquet reader. Recursive schemas are not supported.
 
-Write with `COPY ... TO`, using optional `ROOT_NAME`, `FIELD_IDS` and
-`METADATA`. Writes use uncompressed Avro blocks. Read into an existing table
-with `INSERT INTO target SELECT * FROM read_avro(...)`. Recursive schemas,
-`union_by_name`, separate reader schemas and `COPY ... FROM` are outside the
-DuckDB 1.5.6 Avro contract. [DuckDB 1.5 Avro reference](https://duckdb.org/docs/1.5/core_extensions/avro).
+```sql
+-- the schema and other metadata of a file
+FROM avro_metadata('events.avro');
+
+COPY events TO 'events.avro' (
+    FORMAT avro,
+    CODEC 'zstandard',
+    ROOT_NAME 'event',
+    METADATA {'origin': 'checkout'}
+);
+```
+
+`COPY ... TO` writes uncompressed blocks unless `CODEC` is `deflate`, `snappy`, `bzip2`, `lzma`
+or `zstandard`. The reader accepts all of them. Other options are `ROOT_NAME`, `FIELD_IDS`,
+`METADATA`, `SANITIZE_FIELD_NAMES` and `PARTITION_BY`. `COPY ... FROM` does not read Avro: use
+`INSERT INTO target SELECT * FROM read_avro(...)`.
+
+[DuckDB's Avro documentation](https://duckdb.org/docs/current/core_extensions/avro).
 
 ## Excel workbooks
 
