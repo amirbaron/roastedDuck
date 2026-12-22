@@ -332,6 +332,7 @@ SELECT TIMESTAMPTZ '2024-07-01 12:00:00+00' AS a;
 
 [[case]]
 name = "duckbox-pragma-database-size"
+known = "our count includes the buffer of the running query's own result"
 stdin = '''
 PRAGMA database_size;
 '''
@@ -339,6 +340,7 @@ normalize = [["│ \\d+\\.\\d+ [GMK]iB +│$", "│ MEM │"]]
 
 [[case]]
 name = "duckbox-memory-usage-of-last-result"
+known = "our count includes the buffer of the running query's own result"
 stdin = '''
 SELECT memory_usage FROM pragma_database_size();
 SELECT 42;

@@ -268,13 +268,16 @@ fn bind_explain(scope: &mut BindScope<'_>, explain: &mut ExplainStatement) -> Re
             "EXPLAIN (SQL) supports SELECT, VALUES, WITH, INSERT, UPDATE, DELETE and MERGE INTO statements only",
         ));
     }
+    let config =
+        roastedduck_function::text_renderer_config(scope.binder.context.function_client.settings().as_deref());
+    explain
+        .explain_format
+        .check_presenter(config.presenter.is_some())?;
     let bound = bind_statement(scope, &mut explain.statement)?;
-    // The unoptimized plan is rendered only for a plain EXPLAIN (2.0.1 renders it only when
-    // it is shown).
-    let logical_plan_unopt = if explain.explain_type == roastedduck_ast::ExplainType::ExplainStandard {
-        let config = roastedduck_function::text_renderer_config(
-            scope.binder.context.function_client.settings().as_deref(),
-        );
+    // The unoptimized plan is rendered only when it is shown.
+    let logical_plan_unopt = if explain.explain_type == roastedduck_ast::ExplainType::ExplainStandard
+        && !explain.explain_format.renders_single_plan()
+    {
         bound.plan.to_explain_string(explain.explain_format, &config)?
     } else {
         roastedduck_common::ByteString::new()

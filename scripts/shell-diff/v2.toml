@@ -83,6 +83,7 @@ stdin = ".nonsense\n"
 
 [[case]]
 name = "v2-tables"
+known = "the order of tables and views, which the query leaves open"
 args = ["-no-init", "-agent"]
 stdin = "create table t(a int primary key,b varchar); create view v as select a from t;\n.tables\n"
 

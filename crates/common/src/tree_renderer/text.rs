@@ -5,6 +5,8 @@
 //! counts only, so plain `EXPLAIN` plans stay light), and under `EXPLAIN ANALYZE` cheap
 //! operators can be condensed (`expand_all = false`).
 
+use std::sync::Arc;
+
 use crate::ByteString;
 
 use super::{RenderTree, RenderTreeNode, unicode};
@@ -14,6 +16,8 @@ use super::{RenderTree, RenderTreeNode, unicode};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeRenderType {
     Layout,
+    /// The title of a box that is not an operator, such as the summary of a profile.
+    Header,
     NodeName,
     NodeNameScan,
     NodeNameJoin,
@@ -41,6 +45,26 @@ pub struct TextTreeRendererConfig {
     pub expand_all: bool,
     /// Operator names as they are (`HASH_JOIN`) rather than title-cased (`Hash Join`).
     pub upper_case_operators: bool,
+    /// Shows plans in the client's own formats, if it has any.
+    pub presenter: Option<Arc<dyn PlanPresenter>>,
+}
+
+/// The formats a client adds to those of the engine (DuckDB's `ProfilerExtension`s). The
+/// shell colors plans and opens them in a browser this way.
+pub trait PlanPresenter: std::fmt::Debug + Send + Sync {
+    /// The value `EXPLAIN` returns for a plan or profile (`shell_explain_printer`).
+    fn console_text(&self, plan: &RenderedText) -> ByteString;
+
+    /// Writes the profile of a query that finished to the client's error stream
+    /// (`query_tree` with `enable_profiling`).
+    fn print_profile(&self, profile: &RenderedText);
+
+    /// The query as the page of its profile shows it.
+    fn format_sql(&self, sql: &str) -> String;
+
+    /// Opens the page of a plan or profile (`web`). The client reports a failure itself, as
+    /// the statement did not fail.
+    fn open_page(&self, page: &[u8]);
 }
 
 impl Default for TextTreeRendererConfig {
@@ -52,6 +76,7 @@ impl Default for TextTreeRendererConfig {
             decimal_separator: b'.',
             expand_all: true,
             upper_case_operators: false,
+            presenter: None,
         }
     }
 }
@@ -74,6 +99,13 @@ impl RenderedText {
             out.push_bytes(text);
         }
         out
+    }
+
+    /// Adds `other` below this text.
+    pub fn append(&mut self, other: Self) {
+        self.spans.extend(other.spans);
+        self.hidden_content |= other.hidden_content;
+        self.max_render_width = self.max_render_width.max(other.max_render_width);
     }
 }
 

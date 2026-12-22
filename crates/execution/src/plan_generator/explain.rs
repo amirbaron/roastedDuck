@@ -238,7 +238,14 @@ impl PlanGenerator {
         child: LogicalOperator,
         types: Vec<LogicalType>,
     ) -> Result<PhysicalRef> {
-        let logical_plan_opt = child.to_explain_string(explain_format, &client_renderer_config())?;
+        let analyze = explain_type == ExplainType::ExplainAnalyze;
+        let single_plan = explain_format.renders_single_plan();
+        // The optimized plan is rendered only when it is shown.
+        let logical_plan_opt = if analyze || single_plan {
+            roastedduck_common::ByteString::new()
+        } else {
+            child.to_explain_string(explain_format, &client_renderer_config())?
+        };
         let mut child = child;
         if let roastedduck_planner::LogicalKind::Execute { .. } = &child.kind
             && let Some(prepared) = child.children.pop()
@@ -250,7 +257,7 @@ impl PlanGenerator {
             Some(name) => Arc::new(PhysicalUtility { name }),
             None => self.plan(child)?,
         };
-        if explain_type == ExplainType::ExplainAnalyze {
+        if analyze {
             return Ok(Arc::new(PhysicalExplainAnalyze::new(types, explain_format, plan)));
         }
         let physical_plan = render_physical_plan(
@@ -264,6 +271,7 @@ impl PlanGenerator {
             .as_ref()
             .map_or(ExplainOutput::default(), |context| context.explain_output);
         let rows: Vec<(&str, roastedduck_common::ByteString)> = match output {
+            _ if single_plan => vec![("physical_plan", physical_plan)],
             ExplainOutput::OptimizedOnly => vec![("logical_opt", logical_plan_opt)],
             ExplainOutput::PhysicalOnly => vec![("physical_plan", physical_plan)],
             ExplainOutput::All => vec![

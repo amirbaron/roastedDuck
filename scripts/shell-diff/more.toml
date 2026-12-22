@@ -242,4 +242,5 @@ stdin = "PRAGMA database_list;\n"
 
 [[case]]
 name = "pragma-functions"
+known = "the reference has the function of a demo extension linked in"
 stdin = "PRAGMA functions;\n"

@@ -210,7 +210,7 @@ fn set_storage_version(shell: &mut Shell, args: &[ByteString]) -> MetadataResult
 
 /// `SetColorScheme<mode>`.
 fn set_color_scheme(shell: &mut Shell, mode: HighlightMode) -> MetadataResult {
-    shell.state.highlight_mode = mode;
+    shell.state.highlight_mode.set(mode);
     highlight::toggle_mode(mode);
     MetadataResult::Success
 }

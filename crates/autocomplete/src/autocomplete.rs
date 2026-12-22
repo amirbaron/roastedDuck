@@ -160,9 +160,8 @@ fn compute_suggestions(
     let mut results = Vec::new();
     for mut result in top_n_distances(scores, suggestion_count, 999) {
         let lower_result = result.to_ascii_lowercase();
-        // DuckDB compares the length of the text here (not the number of results):
-        // longer texts are only accepted if they start with the prefix.
-        if result.len() > fuzzy_suggestion_count && !lower_result.starts_with(lower_prefix.as_bytes()) {
+        // Beyond this number, only texts that start with the prefix are suggested.
+        if results.len() > fuzzy_suggestion_count && !lower_result.starts_with(lower_prefix.as_bytes()) {
             break;
         }
         let Some(&index) = matches.get(&lower_result) else {

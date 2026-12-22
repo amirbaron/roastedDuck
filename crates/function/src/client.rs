@@ -204,6 +204,10 @@ pub trait SettingsSource: Send + Sync + std::fmt::Debug {
     }
     /// Every option with its current value.
     fn settings(&self) -> Vec<SettingInfo>;
+    /// What shows plans in the client's own formats, if it has any.
+    fn plan_presenter(&self) -> Option<Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>> {
+        None
+    }
 }
 
 /// Applies one `profiling_renderer_settings` entry to the text renderer's options
@@ -252,8 +256,11 @@ pub fn text_renderer_config(
     settings: Option<&dyn SettingsSource>,
 ) -> roastedduck_common::tree_renderer::TextTreeRendererConfig {
     let mut config = roastedduck_common::tree_renderer::TextTreeRendererConfig::default();
-    let Some(map) = settings.and_then(|settings| settings.current_setting("profiling_renderer_settings").ok())
-    else {
+    let Some(settings) = settings else {
+        return config;
+    };
+    config.presenter = settings.plan_presenter();
+    let Ok(map) = settings.current_setting("profiling_renderer_settings") else {
         return config;
     };
     for entry in map.children().unwrap_or_default() {

@@ -1881,6 +1881,10 @@ impl SettingsSnapshot {
 }
 
 impl roastedduck_function::SettingsSource for SettingsSnapshot {
+    fn plan_presenter(&self) -> Option<std::sync::Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>> {
+        self.settings.profiler.presenter.clone()
+    }
+
     fn check_lock(&self, name: &str) -> Result<()> {
         self.settings.check_lock(name)
     }

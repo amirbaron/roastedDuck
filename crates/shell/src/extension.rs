@@ -20,9 +20,13 @@ use crate::state::LastResult;
 /// `ShellExtension::Load`).
 pub const DUCKDB_API_CLI: &str = "cli";
 
-/// `ShellExtension::Load`: registers `getenv` and adds the replacement scan of `_`; the
-/// extension then shows as loaded.
-pub fn load_shell_extension(db: &Database, conn: &mut Connection, last_result: &LastResult) -> Result<()> {
+/// `ShellExtension::Load`: registers `getenv`, adds the replacement scan of `_` and frees
+/// results that are not read. The extension then shows as loaded.
+pub fn load_shell_extension(
+    db: &Database,
+    conn: &mut Connection,
+    last_result: &Arc<LastResult>,
+) -> Result<()> {
     let getenv = ScalarFunction::new(
         "getenv",
         vec![LogicalType::VARCHAR],
@@ -59,6 +63,10 @@ pub fn load_shell_extension(db: &Database, conn: &mut Connection, last_result: &
         conn.create_scalar_function_set(getenv_set)?;
         conn.create_table_function_set(history_table())
     })?;
+    let bound = Arc::clone(last_result);
+    conn.set_planner_hook(roastedduck::PlannerHook(Arc::new(move || {
+        bound.release_unreferenced();
+    })));
     let last_result = Arc::clone(last_result);
     db.add_replacement_scan(ReplacementScan(Arc::new(
         move |input: &ReplacementScanInput<'_>| shell_scan_last_result(input, &last_result),
@@ -113,7 +121,7 @@ fn shell_scan_last_result(
     if input.table_name != b"_" {
         return Ok(None);
     }
-    let Some(scanned) = last_result.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+    let Some(scanned) = last_result.reference() else {
         return Err(roastedduck::Error::binder(
             "Failed to query last result \"_\": no result available",
         ));

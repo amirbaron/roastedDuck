@@ -3019,6 +3019,7 @@ impl Database {
         temp_catalog.set_io(Arc::clone(temp_storage.io()))?;
         let mut connection = Connection {
             query_deadline: None,
+            planner_hook: None,
             base_deadline: None,
             shares_interrupt: false,
             synced_globals: GlobalSettings::default(),
@@ -3405,6 +3406,17 @@ impl StatementIterator<'_> {
     }
 }
 
+/// What a client does whenever its connection has bound a statement (DuckDB's
+/// `post_bind_function` of a `PlannerExtension`).
+#[derive(Clone)]
+pub struct PlannerHook(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for PlannerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlannerHook")
+    }
+}
+
 /// A connection to a database (DuckDB's `Connection` and `ClientContext`). Each
 /// connection is used by one thread at a time; open one connection per thread for
 /// concurrency.
@@ -3422,6 +3434,8 @@ pub struct Connection {
     /// When the running query runs out of time (`max_execution_time`, DuckDB's
     /// `ClientContext::query_deadline`).
     query_deadline: Option<std::time::Instant>,
+    /// Runs when a statement is bound, before it is optimized (`PlannerExtension`).
+    planner_hook: Option<PlannerHook>,
     /// For an internal connection, the deadline of the query it runs for: its queries end
     /// there too (DuckDB 2.0.1's `QueryDeadlinePassed` through `base_context`).
     base_deadline: Option<std::time::Instant>,
@@ -3771,6 +3785,53 @@ impl Connection {
     /// C: `None` if profiling is off or the query was not profiled.
     pub fn profiling_result(&self) -> Option<Arc<crate::ProfileResult>> {
         self.profiler.result(&self.settings.profiler)
+    }
+
+    pub fn set_planner_hook(&mut self, hook: PlannerHook) {
+        self.planner_hook = Some(hook);
+    }
+
+    /// Lets the client show plans in formats of its own: `EXPLAIN (FORMAT WEB)`,
+    /// `shell_explain_printer`, and colors in the profiles `enable_profiling` prints.
+    pub fn set_plan_presenter(&mut self, presenter: Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>) {
+        self.settings.profiler.presenter = Some(presenter);
+    }
+
+    /// Has profiles leave out cheap operators (`expand_all` of `profiling_renderer_settings`).
+    pub fn fold_plans(&mut self) {
+        self.settings
+            .profiler
+            .renderer_settings
+            .insert("expand_all".to_owned(), Value::boolean(false));
+    }
+
+    /// The format `enable_profiling` has profiles written in.
+    pub fn profiler_print_format(&self) -> roastedduck_ast::ExplainFormat {
+        self.settings.profiler.print_format
+    }
+
+    /// Whether the latest query was profiled, by `EXPLAIN ANALYZE` or by `enable_profiling`.
+    pub fn profiled_latest_query(&self) -> bool {
+        self.profiler.profiled_latest()
+    }
+
+    /// The latest profile as a tree with every operator in full, if there is one.
+    pub fn last_profile_tree(&self) -> Option<roastedduck_common::tree_renderer::RenderedText> {
+        let mut config = self.settings.profiler.text_renderer();
+        config.expand_all = true;
+        Some(self.profiler.last_profile()?.query_tree(&config))
+    }
+
+    /// Opens the page of the latest profile through the client's presenter; false if there
+    /// is no profile.
+    pub fn open_last_profile(&self) -> Result<bool> {
+        let Some(profile) = self.profiler.last_profile() else {
+            return Ok(false);
+        };
+        let format = roastedduck_ast::ExplainFormat::Web;
+        format.check_presenter(self.settings.profiler.presenter.is_some())?;
+        profile.to_string(format, &self.settings.profiler.profile_options())?;
+        Ok(true)
     }
 
     /// The settings results are converted for clients with, such as their Arrow form
@@ -7045,6 +7106,9 @@ impl Connection {
         types: Vec<LogicalType>,
         mode: RunMode,
     ) -> Result<StatementRun> {
+        if let Some(PlannerHook(hook)) = &self.planner_hook {
+            hook();
+        }
         let transaction = self.transactions.current();
         let client = self.client_context(transaction);
         let mut optimizer_config = self.settings.optimizer_config();

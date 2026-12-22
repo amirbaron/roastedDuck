@@ -1,9 +1,15 @@
 //! The query's text in the HTML profile (`QueryProfiler::GetQuerySQL` and the SQL
 //! highlighting of DuckDB's `HTMLTreeRenderer`).
 
+use roastedduck_common::tree_renderer::PlanPresenter;
+
 /// The query a profile is of, without the `EXPLAIN ANALYZE` around it, highlighted as HTML.
-pub(super) fn to_html(query: &[u8]) -> String {
-    let sql = strip_explain_prefix(&String::from_utf8_lossy(query));
+/// A client that has a formatter for SQL lays it out.
+pub(super) fn to_html(query: &[u8], presenter: Option<&dyn PlanPresenter>) -> String {
+    let mut sql = strip_explain_prefix(&String::from_utf8_lossy(query));
+    if let Some(presenter) = presenter {
+        sql = presenter.format_sql(&sql);
+    }
     highlight_sql(&sql)
 }
 

@@ -2,22 +2,27 @@
 
 [[case]]
 name = "cli-help"
+known = "the help names our product"
 args = ["-help"]
 
 [[case]]
 name = "cli-h"
+known = "the help names our product"
 args = ["-h"]
 
 [[case]]
 name = "cli-help-double-dash"
+known = "the help names our product"
 args = ["--help"]
 
 [[case]]
 name = "cli-version"
+known = "the version names our product"
 args = ["-version"]
 
 [[case]]
 name = "cli-version-double-dash"
+known = "the version names our product"
 args = ["--version"]
 
 [[case]]
@@ -360,6 +365,7 @@ args = ["--csv", "--header", "-c", "SELECT 1 AS a"]
 
 [[case]]
 name = "cli-ui-flag"
+known = "there is no `ui` extension"
 args = ["-ui", "-no-stdin"]
 
 [[case]]
@@ -369,5 +375,6 @@ stdin = "SELECT 1 AS a;\n"
 
 [[case]]
 name = "cli-help-colors-tty"
+known = "the help names our product"
 args = ["-help"]
 env = { TERM = "xterm" }

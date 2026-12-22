@@ -21,6 +21,8 @@ pub fn renderer_kind(format: ExplainFormat) -> RendererKind {
         ExplainFormat::Mermaid => RendererKind::Mermaid,
         ExplainFormat::Compact => RendererKind::Compact,
         ExplainFormat::NoOutput => RendererKind::NoOutput,
+        ExplainFormat::ShellExplainPrinter => RendererKind::Console,
+        ExplainFormat::Web => RendererKind::Web,
         ExplainFormat::Default
         | ExplainFormat::Text
         | ExplainFormat::QueryTree
