@@ -20,6 +20,7 @@ use std::sync::{Mutex, PoisonError};
 use roastedduck_buffer::BufferManager;
 use roastedduck_common::{ByteString, Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::operator::CopyOverwriteMode;
+use roastedduck_types::kernels::scatter;
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
 use super::copy_batch::{BatchAnalyzer, CopyBatchSlicer};
@@ -512,10 +513,15 @@ impl PartitionedCopy {
                 .iter()
                 .map(|ty| Vector::flat(ty.clone(), run.len()))
                 .collect();
-            for (out_row, &(chunk_index, row)) in run.iter().enumerate() {
-                let chunk = &chunks[chunk_index as usize];
+            // The rows of one source chunk are gathered together.
+            let mut out_rows: Vec<u32> = (0..).take(run.len()).collect();
+            out_rows.sort_by_key(|&out_row| run[out_row as usize].0);
+            for part in out_rows.chunk_by(|&a, &b| run[a as usize].0 == run[b as usize].0) {
+                let chunk = &chunks[run[part[0] as usize].0 as usize];
+                let rows: Vec<u32> = part.iter().map(|&out_row| run[out_row as usize].1).collect();
+                let rows = SelectionVector::new(rows);
                 for (column, source) in columns.iter_mut().zip(chunk.columns()) {
-                    column.set_value(out_row, &source.get_value(row as usize))?;
+                    scatter(&source.slice(&rows), column, part)?;
                 }
             }
             sorted.append(&DataChunk::new(columns, run.len()))?;

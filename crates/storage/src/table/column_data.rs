@@ -30,6 +30,7 @@ use crate::table_filter::TableFilter;
 use crate::transaction::TransactionData;
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet, CastParameters};
 use roastedduck_types::ColumnIndex;
+use roastedduck_types::vector_ops::copy_rows;
 
 impl Segment for ColumnSegment {
     fn row_count(&self) -> u64 {
@@ -160,9 +161,7 @@ impl PushedDownCast {
         if result_offset == 0 {
             *result = casted;
         } else {
-            for row in 0..scanned {
-                result.set_value(result_offset + row, &casted.get_value(row))?;
-            }
+            copy_rows(&casted, 0, scanned, result, result_offset)?;
         }
         Ok(scanned)
     }
@@ -1926,9 +1925,7 @@ impl ColumnData {
         if result_offset == 0 {
             *result = values;
         } else {
-            for row in 0..scanned {
-                result.set_value(result_offset + row, &values.get_value(row))?;
-            }
+            copy_rows(&values, 0, scanned, result, result_offset)?;
         }
         state.offset_in_column += count as u64;
         Ok(scanned)
@@ -1969,9 +1966,7 @@ impl ColumnData {
             if result_offset == 0 {
                 *result = variants;
             } else {
-                for row in 0..scanned {
-                    result.set_value(result_offset + row, &variants.get_value(row))?;
-                }
+                copy_rows(&variants, 0, scanned, result, result_offset)?;
             }
             state.offset_in_column += count as u64;
             return Ok(scanned);
@@ -1995,9 +1990,7 @@ impl ColumnData {
             }
             None if result_offset == 0 => *result = extracted,
             None => {
-                for row in 0..scanned {
-                    result.set_value(result_offset + row, &extracted.get_value(row))?;
-                }
+                copy_rows(&extracted, 0, scanned, result, result_offset)?;
             }
         }
         Ok(scanned)

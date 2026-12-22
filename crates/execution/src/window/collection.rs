@@ -8,6 +8,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, NativeType, PhysicalType, StringT, Vector, VectorKind};
 
 use roastedduck_types::compare::SqlOrd;
+use roastedduck_types::vector_ops::copy_rows;
 
 use super::mask::WindowMask;
 
@@ -55,10 +56,7 @@ pub(crate) fn copy_into(source: &Vector, count: usize, target: &mut Vector, offs
             target.add_heap_references(source);
         }
         PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => {
-            // Nested values are copied value by value until a nested copy kernel exists.
-            for row in 0..count {
-                target.set_value(offset + row, &source.get_value(row))?;
-            }
+            copy_rows(source, 0, count, target, offset)?;
         }
         other => {
             return Err(Error::internal(format!(
@@ -89,7 +87,7 @@ fn distinct<T>(a: Option<T>, b: Option<T>, eq: impl Fn(T, T) -> bool) -> bool {
 
 /// ORs into `flags[i]` whether row `i` of `column` is distinct from the row before it; the
 /// row before row 0 is `previous` (if any).
-fn mark_column(
+pub(crate) fn mark_column(
     column: &Vector,
     count: usize,
     previous: Option<(&Vector, usize)>,

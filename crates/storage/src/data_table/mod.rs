@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_buffer::{BlockManager, BufferManager};
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::checkpoint::pointers::PersistentCollectionData;
@@ -1537,9 +1538,7 @@ fn append_rows(target: &mut DataChunk, source: &DataChunk) -> Result<()> {
         if vector.row_capacity() < total {
             vector.resize(total);
         }
-        for row in 0..source.len() {
-            vector.set_value(base + row, &source.column(index).get_value(row))?;
-        }
+        copy_rows(source.column(index), 0, source.len(), vector, base)?;
     }
     target.set_len(total);
     Ok(())
