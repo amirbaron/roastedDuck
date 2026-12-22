@@ -1,295 +1,291 @@
 #!/usr/bin/env python3
-"""Real FTS database interoperability between DuckDB 1.5.6 and roastedDuck.
+"""Compare the fts extension of roastedDuck with DuckDB's official one.
 
-All processes run serially. Raw SQL/stdout/stderr and structured comparisons are
-retained beneath a new output directory. This supplements, not replaces, the
-unchanged upstream SQL tests and the full Snowball differential corpus.
+  definitions  the tables, views, macros, indexes and triggers of an index, for random options
+  search       every kind of search over random documents, also with wrong arguments
+  exchange     an index made by one engine, searched and changed in turns by both
+
+Each case is a script of SQL that both engines run. Their output and errors must be equal. Usage:
+  python3 scripts/fts-compatibility.py --oracle duckdb --extensions DIR --roastedduck CLI --out DIR
+"""
+import argparse
+import json
+from pathlib import Path
+import random
+import subprocess
+
+STEMS = ['quack', 'bark', 'swim', 'run', 'data', 'base', 'catalog', 'connect', 'duck', 'fox', 'the', 'and', 'of', 'be',
+         'naïve', 'café', 'Straße', 'über', 'привет', '東京', 'กขค', '2024', '3.14', "o'neil", 'x', '🦆', 'e-mail']
+ENDINGS = ['', '', '', 'ing', 's', 'ed', 'er', 'ion', 'ions', '!', ',', '.', '_', '-', '?', '*', '\u0301']
+SCHEMA = "schema_name LIKE 'fts\\_%' ESCAPE '\\'"
+CATALOG = f"""
+SELECT table_name, column_name, data_type, is_nullable FROM duckdb_columns() WHERE {SCHEMA} ORDER BY ALL;
+SELECT table_name, sql FROM duckdb_tables() WHERE {SCHEMA} ORDER BY ALL;
+SELECT view_name, sql FROM duckdb_views() WHERE {SCHEMA} ORDER BY ALL;
+SELECT index_name, table_name, sql FROM duckdb_indexes() WHERE {SCHEMA} ORDER BY ALL;
+SELECT function_name, function_type, parameters, parameter_types, macro_definition FROM duckdb_functions()
+    WHERE {SCHEMA} ORDER BY ALL;
+SELECT * EXCLUDE (database_name, database_oid, schema_oid, trigger_oid) FROM duckdb_triggers() ORDER BY trigger_name;
 """
 
-import argparse
-import hashlib
-import json
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import sys
 
-
-PIN = "6814ec9a7d5fd63500176507262b0dbf7cea0095"
-SOURCE_HASHES = {
-    "extension/fts/fts_extension.cpp": "6ac62b9c5e8818a383735d0a16ee56f408641325ae6ee1f47c1acff3dd2adf5f",
-    "extension/fts/fts_indexing.cpp": "80cf42878121f59a28b9d7e8f96b48a83b5da09e6889abd97c29cb0e2925977a",
-}
-
-
-def digest(path):
-    hasher = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            hasher.update(block)
-    return hasher.hexdigest()
-
-
-def literal(value):
+def quote(value):
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def decode_results(raw):
-    """Parse the CLI's consecutive JSON arrays without changing string bytes.
-
-    Numbers remain textual tokens so floating-point rounding in Python cannot
-    conceal a difference. SQL strings, including embedded NUL, remain exact.
-    """
-    decoder = json.JSONDecoder(parse_float=lambda value: {"$number": value},
-                               parse_int=lambda value: {"$integer": value})
-    remaining = raw.decode("utf-8", errors="strict").strip()
-    result = []
-    while remaining:
-        value, end = decoder.raw_decode(remaining)
-        if not isinstance(value, list):
-            raise ValueError("CLI result is not a JSON row array")
-        result.append(value)
-        remaining = remaining[end:].strip()
-    return result
+def boolean(value):
+    return 'true' if value else 'false'
 
 
-CREATE_SQL = """
-CREATE TABLE documents(id VARCHAR PRIMARY KEY, title VARCHAR, body VARCHAR);
-INSERT INTO documents VALUES
- ('doc1', 'Running ducks', 'The duck runs beside a café. Running, running!'),
- ('doc2', 'Quiet cats', 'A cat sleeps; ducks swim and cafés open.'),
- ('doc3', 'Connections', 'Connected connections connect searchable documents.'),
- ('doc4', '', ''), ('doc5', NULL, NULL),
- ('doc6', 'QUÁCKING', 'QUÁCKING+BÁRKING+999 and naïve façade'),
- ('doc7', 'Repeated repeated', 'ducks ducks ducks swimming');
-PRAGMA create_fts_index('documents', 'id', 'title', 'body');
-CREATE SCHEMA archive;
-CREATE TABLE archive.documents(id VARCHAR, title VARCHAR, body VARCHAR);
-INSERT INTO archive.documents SELECT * FROM main.documents;
-CREATE TABLE archive.stop_words(sw VARCHAR);
-INSERT INTO archive.stop_words VALUES ('duck'), ('The'), ('and');
-PRAGMA create_fts_index('archive.documents', 'id', 'title', 'body',
- stemmer='none', stopwords='archive.stop_words', lower=false, strip_accents=false);
-CHECKPOINT;
+def text(chooser, longest):
+    return ' '.join(chooser.choice(STEMS) + chooser.choice(ENDINGS) for _ in range(chooser.randint(0, longest)))
+
+
+def documents(chooser, first, count):
+    rows = []
+    for number in range(first, first + count):
+        title = 'NULL' if chooser.random() < 0.1 else quote(text(chooser, 4))
+        rows.append(f"({number}, {title}, {quote(text(chooser, 14))})")
+    return 'INSERT INTO documents VALUES ' + ', '.join(rows) + ';'
+
+
+def options(chooser, **fixed):
+    chosen = {}
+    if chooser.random() < 0.5:
+        chosen['stemmer'] = quote(chooser.choice(['none', 'english', 'german', 'porter', 'russian']))
+    if chooser.random() < 0.4:
+        chosen['stopwords'] = quote(chooser.choice(['none', 'english', 'words']))
+    if chooser.random() < 0.3:
+        chosen['tokenizer'] = "'opensearch_standard'"
+    elif chooser.random() < 0.3:
+        chosen['ignore'] = quote(chooser.choice(['[^a-z]+', "[0-9!']+", '']))
+    if 'tokenizer' not in chosen and chooser.random() < 0.3:
+        chosen['strip_accents'] = boolean(chooser.random() < 0.5)
+    for name in ['lower', 'incremental', 'cluster_terms', 'layered_search']:
+        if chooser.random() < 0.5:
+            chosen[name] = boolean(chooser.random() < 0.7)
+    chosen.update(fixed)
+    return ''.join(f', {name} = {value}' for name, value in chosen.items())
+
+
+def setup(chooser, index_options, count=60):
+    return f"""CREATE TABLE documents(id INTEGER PRIMARY KEY, title VARCHAR, body VARCHAR);
+CREATE TABLE words(sw VARCHAR); INSERT INTO words VALUES ('duck'), ('swim'), ('2024'), ('duck');
+{documents(chooser, 0, count)}
+PRAGMA create_fts_index('documents', 'id', 'title', 'body'{index_options});
 """
 
 
-def snapshots():
-    result = [
-        ("columns", """SELECT schema_name, table_name, column_name, column_index,
-            data_type, is_nullable FROM duckdb_columns()
-            WHERE schema_name IN ('fts_main_documents','fts_archive_documents')
-            ORDER BY schema_name, table_name, column_index"""),
-        ("macros", """SELECT schema_name, function_name, parameters, parameter_types,
-            macro_definition FROM duckdb_functions()
-            WHERE schema_name IN ('fts_main_documents','fts_archive_documents')
-            ORDER BY schema_name, function_name"""),
-    ]
-    for schema, source in [("fts_main_documents", "main.documents"),
-                           ("fts_archive_documents", "archive.documents")]:
-        for table in ["stopwords", "docs", "fields", "terms", "dict", "stats"]:
-            result.append((schema + "." + table,
-                           f"SELECT to_json(t)::VARCHAR AS payload FROM {schema}.{table} t ORDER BY payload"))
-        result.append((schema + ".tokenize",
-                       f"SELECT {schema}.tokenize(' QUÁCKING+running café 999 ') AS tokens"))
-        for query, options, label in [
-            ("ducks running", "", "rank"),
-            ("ducks ducks", "", "repeated"),
-            ("quacking", "", "accent"),
-            ("zzzznomatch", "", "missing"),
-            ("", "", "empty"),
-            ("ducks running", ", conjunctive := true", "conjunctive"),
-            ("ducks running", ", fields := 'title', k := 1.8, b := 0.4", "fields"),
-        ]:
-            result.append((schema + "." + label, f"""SELECT id, score::VARCHAR AS score
-                FROM (SELECT id, {schema}.match_bm25(id, {literal(query)}{options}) AS score
-                      FROM {source}) q ORDER BY score DESC NULLS LAST, id"""))
-        result.append((schema + ".null",
-                       f"SELECT {schema}.match_bm25('doc1', NULL)::VARCHAR AS score"))
-    return result
+def scoring(chooser, scale=1.0):
+    chosen = []
+    if chooser.random() < 0.3 * scale:
+        chosen.append(f"field_weights := MAP {{'{chooser.choice(['title', 'body'] * 5 + ['oops'])}': "
+                      f"{chooser.choice(['2.0', '0.0', '0.5', '3.0', '-1.0'])}}}")
+    if chooser.random() < 0.3 * scale:
+        chosen.append(f"field_b := MAP {{'{chooser.choice(['title', 'body'])}': {chooser.choice(['0.2', '1.0', '1.5'])}}}")
+    if chooser.random() < 0.3 * scale:
+        chosen.append(f"scoring_model := '{chooser.choice(['bm25f'] * 3 + ['best_fields'] * 6 + ['wrong'])}'")
+    if chooser.random() < 0.2 * scale:
+        chosen.append(f"tie_breaker := {chooser.choice(['0.3', '0.0', '0.0', '2.0'])}")
+    if chooser.random() < 0.2 * scale:
+        chosen.append(f"k := {chooser.choice(['0.5', '2'])}")
+    if chooser.random() < 0.2 * scale:
+        chosen.append(f"b := {chooser.choice(['0.1', '0.9', '0'])}")
+    return chosen
 
 
-class Harness:
+def fields(chooser):
+    return [f"fields := '{chooser.choice(['title', 'body', 'title,body', 'body, title', 'title', 'body', 'nothing'])}'"] \
+        if chooser.random() < 0.3 else []
+
+
+def pattern(chooser, mode):
+    word = chooser.choice(STEMS[:12]).lower()
+    if mode == 'wildcard':
+        return chooser.choice([word[:3] + '*', '*' + word[1:4] + '*', word[:2] + '?' + word[3:], '\\*' + word, '*', word])
+    return chooser.choice([word[:3] + '.*', '.*' + word[1:4] + '.*', word[:2] + '[a-z]+', word + 's?', '(' + word + ')',
+                           word[:2] + '.{0,4}', '^' + word, word + '|x', '.', '[', word])
+
+
+MODES = ['standard', 'standard', 'autocomplete', 'phrase', 'near', 'autocomplete', 'phrase', 'phrase_prefix', 'near', 'wildcard', 'regex', 'unknown']
+
+
+def layered_arguments(chooser):
+    mode = chooser.choice(MODES)
+    query = pattern(chooser, mode) if mode in ('wildcard', 'regex') else text(chooser, 3)
+    arguments = fields(chooser) + scoring(chooser)
+    if mode != 'standard':
+        arguments.append(f"query_mode := '{mode}'")
+    if mode == 'near' or chooser.random() < 0.05:
+        arguments.append(f'near_distance := {chooser.choice([0, 1, 3, 10, -1])}')
+    for name in ['enable_prefix', 'enable_substring', 'enable_fuzzy', 'enable_short_fuzzy', 'expand_exact_terms']:
+        if chooser.random() < 0.15:
+            arguments.append(f'{name} := {boolean(chooser.random() < 0.5)}')
+    if chooser.random() < 0.3:
+        arguments.append(f'max_df_ratio := {chooser.choice([1.0, 0.5])}')
+    if chooser.random() < 0.1:
+        arguments.append(f'term_limit := {chooser.choice([1, 3])}')
+    return [quote(query), *arguments]
+
+
+def node(chooser, depth):
+    if depth == 0 or chooser.random() < 0.4:
+        mode = chooser.choice(MODES[:-1])
+        leaf = {'query': pattern(chooser, mode) if mode in ('wildcard', 'regex') else text(chooser, 2) or 'duck'}
+        if mode != 'standard':
+            leaf['query_mode'] = mode
+        if mode == 'near':
+            leaf['near_distance'] = chooser.choice([0, 2, 10])
+        if chooser.random() < 0.3:
+            leaf['fields'] = [chooser.choice(['title', 'body'])]
+        if chooser.random() < 0.3:
+            leaf['boost'] = chooser.choice([2.0, 0.5, 3])
+        return leaf
+    group = {}
+    for key, chance in [('must', 0.5), ('should', 0.6), ('must_not', 0.3)]:
+        if chooser.random() < chance:
+            group[key] = [node(chooser, depth - 1) for _ in range(chooser.randint(1, 2))]
+    if 'should' in group and chooser.random() < 0.3:
+        group['minimum_should_match'] = chooser.choice([0, 1, 2])
+    if chooser.random() < 0.05:
+        group['oops'] = 1
+    return group
+
+
+def searches(chooser, count, layered):
+    result = []
+    for _ in range(count):
+        kind = chooser.choice(['match', 'analyze', 'search', 'search', 'scalar', 'query']) if layered else \
+            chooser.choice(['match', 'match', 'match', 'analyze'])
+        if kind == 'analyze':
+            result.append(f'SELECT * FROM fts_main_documents.analyze_text({quote(text(chooser, 6))}) ORDER BY position;')
+            continue
+        if kind == 'match':
+            arguments = [quote(text(chooser, 4)), *fields(chooser), *scoring(chooser)]
+            if chooser.random() < 0.3:
+                arguments.append(f'conjunctive := {boolean(chooser.random() < 0.8)}')
+        elif kind == 'query':
+            arguments = [quote(json.dumps(node(chooser, 2), ensure_ascii=False)) + '::JSON', *scoring(chooser, 0.5)]
+        else:
+            arguments = layered_arguments(chooser)
+        name = {'match': 'match_bm25', 'scalar': 'match_layered_bm25', 'search': 'search_layered_bm25',
+                'query': 'search_layered_bm25_query'}[kind]
+        if kind in ('search', 'query'):
+            # Scores that differ in the last bit rank equal documents in any order.
+            limit = chooser.choice([', top_k := 5', ', top_k := NULL', ''])
+            columns = 'max(rank), count(*)' if 'NULL' not in limit else 'docname'
+            result.append(f"SELECT {columns}, round(score, 10) AS score FROM fts_main_documents.{name}"
+                          f"({', '.join(arguments)}{limit}) GROUP BY ALL ORDER BY ALL;")
+        else:
+            result.append(f"SELECT * FROM (SELECT id, round(fts_main_documents.{name}(id, {', '.join(arguments)}), 10) "
+                          'AS score FROM documents) WHERE score IS NOT NULL ORDER BY id;')
+    return '\n'.join(result)
+
+
+def contents(layered, clustered):
+    """All rows of an incremental index."""
+    tables = ['fields', 'docs', 'dict', 'terms', 'stats', 'stopwords', 'index_metadata']
+    if layered:
+        tables += ['raw_dict', 'term_stats', 'term_stats_by_len', 'term_grams', 'term_prefixes', 'raw_term_grams']
+    elif clustered:
+        tables.append('__terms_storage')
+    return '\n'.join(f'SELECT {quote(name)}, * FROM fts_main_documents.{name} ORDER BY ALL;' for name in tables)
+
+
+class Engines:
     def __init__(self, args):
-        self.args = args
-        self.out = args.out
-        self.records = []
-        self.failures = []
-        self.counter = 0
-        self.empty_init = self.out / "empty.duckdbrc"
-        self.empty_init.write_text("")
-        self.environment = os.environ.copy()
-        self.environment["TMPDIR"] = str(self.out / "tmp")
-        (self.out / "tmp").mkdir()
-        self.extension_dir = self.out / "extensions"
-        data = args.fts_extension.read_bytes()
-        footer = data[-512:]
-        fields = [footer[i * 32:(i + 1) * 32].rstrip(b"\0").decode("ascii") for i in range(8)]
-        if fields[4] != PIN[:7] or fields[5] != "v1.5.6" or fields[3] != "CPP":
-            raise ValueError(f"Wrong pinned oracle extension footer: {fields}")
-        extension = self.extension_dir / fields[5] / fields[6] / "fts.duckdb_extension"
-        extension.parent.mkdir(parents=True)
-        shutil.copyfile(args.fts_extension, extension)
-        self.identity = {
-            "mode": "ORACLE_FIXTURE_SELF_TEST" if args.oracle_only else "CROSS_ENGINE",
-            "upstream_pin": PIN,
-            "oracle": {"path": str(args.oracle_cli), "sha256": digest(args.oracle_cli)},
-            "rust": None if args.oracle_only else {"path": str(args.rust_cli), "sha256": digest(args.rust_cli)},
-            "fts_extension": {"path": str(args.fts_extension), "sha256": digest(args.fts_extension), "footer": fields},
-            "source_files": {},
+        extensions = quote(args.extensions)
+        self.commands = {
+            'duckdb': ([args.oracle, '-unsigned'], f'SET extension_directories=[{extensions}]; LOAD fts;'),
+            'roastedduck': ([args.roastedduck], 'LOAD json; LOAD fts;'),
         }
-        if not args.oracle_only and self.identity["oracle"]["sha256"] == self.identity["rust"]["sha256"]:
-            raise ValueError("Oracle and Rust executables are identical; use --oracle-only for fixture calibration")
-        for name, expected in SOURCE_HASHES.items():
-            actual = digest(args.upstream_source / name)
-            if actual != expected:
-                raise ValueError(f"Source hash does not match pinned FTS revision: {name}")
-            self.identity["source_files"][name] = actual
-        self.identity["upstream_tests"] = [
-            {"path": str(path.relative_to(args.upstream_source)), "sha256": digest(path)}
-            for path in sorted((args.upstream_source / "test/sql/fts").glob("*.test*"))
-        ]
-        if len(self.identity["upstream_tests"]) != 10:
-            raise ValueError("Expected all ten pinned upstream FTS SQL tests")
+        self.out = args.out
+        self.failures = 0
 
-    def save(self):
-        (self.out / "verification.json").write_text(json.dumps({
-            "identity": self.identity, "records": self.records, "failures": self.failures,
-            "passed": not self.failures,
-            "acceptance_scope": "oracle fixture validation only; no Rust acceptance" if self.args.oracle_only
-                                else "bidirectional FTS persisted-index interoperability; not complete extension acceptance",
-        }, ensure_ascii=False, indent=2) + "\n")
+    def run(self, engine, sql, database=':memory:'):
+        command, load = self.commands[engine]
+        limits = "SET memory_limit='2GB'; SET threads=4;"
+        done = subprocess.run([*command, '-no-agent', '-csv', '-init', '/dev/null', str(database)],
+                              input=f'{load} {limits}\n{sql}', capture_output=True, text=True, timeout=600)
+        return done.returncode, done.stdout, done.stderr
 
-    def run(self, engine, label, database, sql, *, autoload=False, readonly=False):
-        self.counter += 1
-        prefix = self.out / f"{self.counter:03d}-{engine}-{label}"
-        oracle = engine == "oracle" or self.args.oracle_only
-        cli = self.args.oracle_cli if oracle else self.args.rust_cli
-        setup = (f"SET extension_directory={literal(self.extension_dir)};\n"
-                 "SET autoinstall_known_extensions=false;\nSET autoload_known_extensions=true;\nSET threads=1;\n")
-        if not autoload:
-            setup += f"LOAD {literal(self.args.fts_extension)};\n" if oracle else "LOAD fts;\n"
-        query = (setup + sql + "\n").encode("utf-8")
-        prefix.with_suffix(".sql").write_bytes(query)
-        command = [str(cli), "-json", "-batch", "-bail", "-init", str(self.empty_init)]
-        if readonly:
-            command.append("-readonly")
-        command.append(str(database))
-        try:
-            completed = subprocess.run(command, input=query, capture_output=True,
-                                       cwd=self.out, env=self.environment, timeout=self.args.timeout)
-            status, stdout, stderr = completed.returncode, completed.stdout, completed.stderr
-        except subprocess.TimeoutExpired as error:
-            status, stdout, stderr = "timeout", error.stdout or b"", error.stderr or b""
-        prefix.with_suffix(".stdout").write_bytes(stdout)
-        prefix.with_suffix(".stderr").write_bytes(stderr)
-        record = {"engine": engine, "label": label, "database": str(database),
-                  "status": status, "autoload": autoload, "readonly": readonly,
-                  "raw_prefix": prefix.name}
-        self.records.append(record)
-        if status != 0:
-            self.failures.append({"stage": label, "engine": engine, "reason": "CLI execution failed"})
-            self.save()
-            raise RuntimeError(f"{engine} {label} failed; see {prefix}.stderr")
-        try:
-            rows = decode_results(stdout)
-        except (ValueError, UnicodeError) as error:
-            self.failures.append({"stage": label, "engine": engine, "reason": str(error)})
-            self.save()
-            raise
-        record["results"] = rows
-        self.save()
-        return rows
+    def compare(self, name, sql, results):
+        expected, actual = results
+        if expected == actual:
+            return
+        self.failures += 1
+        base = self.out / name
+        base.with_suffix('.sql').write_text(sql)
+        base.with_suffix('.duckdb.txt').write_text(''.join(map(str, expected)))
+        base.with_suffix('.roastedduck.txt').write_text(''.join(map(str, actual)))
+        print(f'{name}: the engines differ, see {base}.*')
 
-    def compare(self, label, expected, actual):
-        if expected != actual:
-            self.failures.append({"stage": label, "reason": "exact structured result mismatch",
-                                  "expected": expected, "actual": actual})
-        self.save()
+    def both(self, name, sql):
+        results = [self.run(engine, sql) for engine in self.commands]
+        self.compare(name, sql, results)
+        return results[0]
 
-    def snapshot(self, engine, label, database, *, autoload=False, attached=False):
-        queries = snapshots()
-        # One tagged JSON row per query makes empty result sets and CLI formatting
-        # independent of one another, without normalizing any returned SQL values.
-        sql = "\n".join(f"SELECT {literal(name)} AS section, (SELECT to_json(list(t))::VARCHAR "
-                         f"FROM ({query}) t) AS payload;" for name, query in queries)
-        if attached:
-            sql = f"ATTACH {literal(database)} AS fixture (READ_ONLY); USE fixture;\n" + sql
-        return self.run(engine, label, ":memory:" if attached else database, sql,
-                        autoload=autoload, readonly=not attached)
 
-    def direction(self, creator, reader):
-        database = self.out / f"created-by-{creator}.duckdb"
-        self.run(creator, "create", database, CREATE_SQL)
-        before = digest(database)
-        baseline = self.snapshot(creator, "creator-reopen", database)
-        for autoload, attached, label in [(False, False, "reader-reopen"),
-                                          (True, False, "reader-autoload"),
-                                          (False, True, "reader-attach")]:
-            actual = self.snapshot(reader, label, database, autoload=autoload, attached=attached)
-            self.compare(f"{creator}-to-{reader}-{label}", baseline, actual)
-        if digest(database) != before:
-            self.failures.append({"stage": f"{creator}-read-only", "reason": "read-only probes changed database bytes"})
-        edited = self.out / f"created-by-{creator}-rebuilt-by-{reader}.duckdb"
-        shutil.copyfile(database, edited)
-        self.run(reader, "rebuild", edited, """
-            INSERT INTO documents VALUES ('doc8', 'Fresh ducks', 'Running duck additions');
-            PRAGMA create_fts_index('documents', 'id', 'title', 'body', overwrite=true);
-            CHECKPOINT;
-        """)
-        rebuilt = self.snapshot(reader, "rebuilt-reader", edited)
-        reopened = self.snapshot(creator, "rebuilt-creator", edited)
-        self.compare(f"{creator}-to-{reader}-rebuild-return", rebuilt, reopened)
-        self.run(reader, "drop", edited,
-                 "PRAGMA drop_fts_index('documents'); PRAGMA drop_fts_index('archive.documents'); CHECKPOINT;")
-        self.run(creator, "dropped-reopen", edited,
-                 "SELECT schema_name FROM duckdb_schemas() WHERE schema_name LIKE 'fts_%' ORDER BY schema_name;",
-                 readonly=True)
-        # Some CLI versions emit no bytes for an empty row set; count explicitly.
-        count = self.run(creator, "dropped-count", edited,
-                         "SELECT count(*)::VARCHAR AS remaining FROM duckdb_schemas() WHERE schema_name LIKE 'fts_%';",
-                         readonly=True)
-        self.compare(f"{creator}-to-{reader}-drop", [[{"remaining": "0"}]], count)
-        self.save()
+def exchange(engines, chooser, name, creator, other):
+    layered = chooser.random() < 0.6
+    clustered = chooser.random() < 0.5
+    index_options = options(chooser, incremental='true', layered_search=boolean(layered), cluster_terms=boolean(clustered))
+    database = engines.out / f'{name}.db'
+    engines.run(creator, f"ATTACH {quote(database)} AS made (STORAGE_VERSION 'v2.0.0'); USE made;\n"
+                + setup(chooser, index_options))
+    next_id = 60
+    for turn, engine in enumerate([other, creator, other]):
+        deleted = f'id % 7 = {turn}' if chooser.random() < 0.7 else f'id < {turn * 5}'
+        change = f'DELETE FROM documents WHERE {deleted};\n{documents(chooser, next_id, 12)}'
+        next_id += 12
+        # The same change by both engines, on copies of the file.
+        copies = {}
+        for writer in engines.commands:
+            copies[writer] = engines.out / f'{name}-{turn}-{writer}.db'
+            copies[writer].write_bytes(database.read_bytes())
+            engines.run(writer, change, copies[writer])
+        read = contents(layered, clustered) + CATALOG + searches(chooser, 6, layered)
+        results = [engines.run(reader, read, copies[writer]) for reader in engines.commands for writer in engines.commands]
+        for number, result in enumerate(results[1:]):
+            engines.compare(f'{name}-{turn}-{number}', change + read, (results[0], result))
+        database.write_bytes(copies[engine].read_bytes())
+        for copy in copies.values():
+            copy.unlink()
+    # What `other` leaves after it drops the index, `creator` must see too.
+    left = f'{CATALOG}SELECT count(*) FROM documents;'
+    dropped = engines.run(other, f"PRAGMA drop_fts_index('documents');\n{left}", database)
+    engines.compare(name + '-drop', left, (dropped, engines.run(creator, left, database)))
+    database.unlink()
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--oracle-cli", required=True, type=Path)
-    parser.add_argument("--rust-cli", type=Path)
-    parser.add_argument("--fts-extension", required=True, type=Path)
-    parser.add_argument("--upstream-source", required=True, type=Path)
-    parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--timeout", type=int, default=120)
-    parser.add_argument("--oracle-only", action="store_true", help="Validate fixtures using C++ in both roles; never grants Rust acceptance")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name in ['oracle', 'extensions', 'roastedduck', 'out']:
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--cases', type=int, default=20, help='of each kind')
+    parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--kinds', default='definitions,search,exchange')
     args = parser.parse_args()
-    if not args.oracle_only and args.rust_cli is None:
-        parser.error("--rust-cli is required unless --oracle-only is specified")
-    for name in ["oracle_cli", "rust_cli", "fts_extension", "upstream_source", "out"]:
-        value = getattr(args, name)
-        if value is not None:
-            setattr(args, name, value.resolve())
-    args.out.mkdir(parents=True, exist_ok=False)
-    harness = Harness(args)
-    try:
-        identity_sql = "SELECT version() AS engine_version; SELECT extension_version FROM duckdb_extensions() WHERE extension_name='fts' AND loaded;"
-        oracle = harness.run("oracle", "identity", ":memory:", identity_sql)
-        harness.compare("oracle-version", [[{"engine_version": "v1.5.6"}], [{"extension_version": PIN[:7]}]], oracle)
-        if harness.failures:
-            raise RuntimeError("Oracle identity did not match the pinned version")
-        harness.run("rust", "identity", ":memory:", identity_sql)
-        harness.direction("oracle", "rust")
-        harness.direction("rust", "oracle")
-    except Exception as error:
-        if not harness.failures:
-            harness.failures.append({"stage": "harness", "reason": repr(error)})
-        print(str(error), file=sys.stderr)
-    harness.save()
-    print(json.dumps({"passed": not harness.failures, "mode": harness.identity["mode"],
-                      "records": len(harness.records), "report": str(args.out / "verification.json")}))
-    return 1 if harness.failures else 0
+    args.out.mkdir(parents=True)
+    engines = Engines(args)
+    for kind in args.kinds.split(','):
+        errors = 0
+        for case in range(args.seed, args.seed + args.cases):
+            chooser = random.Random(f'{kind}{case}')
+            name = f'{kind}-{case}'
+            if kind == 'definitions':
+                engines.both(name, setup(chooser, options(chooser), 5) + CATALOG)
+            elif kind == 'search':
+                layered = chooser.random() < 0.8
+                index_options = options(chooser, layered_search=boolean(layered))
+                sql = setup(chooser, index_options) + searches(chooser, 40, layered)
+                errors += engines.both(name, sql)[2].count('Error')
+            else:
+                exchange(engines, chooser, name, *chooser.sample(list(engines.commands), 2))
+        print(f'{kind}: {args.cases} cases' + (f', {errors} of the searches fail in DuckDB' if errors else ''))
+    print(f'{engines.failures} differences')
+    raise SystemExit(engines.failures != 0)
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == '__main__':
+    main()
