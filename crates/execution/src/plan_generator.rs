@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::operators::{
-    MergeIntoOperator, PhysicalMergeActionSource, PhysicalMergeInto, PhysicalPartitionedAggregate, PhysicalPerfectHashAggregate,
-    SharedAppend,
+    MergeIntoOperator, PhysicalMergeActionSource, PhysicalMergeInto, PhysicalPartitionedAggregate,
+    PhysicalPerfectHashAggregate, SharedAppend,
 };
 use roastedduck_ast::MergeActionType;
 use roastedduck_ast::{JoinType, OrderByNullType, OrderType};
@@ -124,7 +124,10 @@ pub fn create_physical_plan_with(mut op: LogicalOperator, context: &PlanContext)
     };
     let mut root = generator.plan(op)?;
     if context.debug_verify_vector.verifies_operators() {
-        let estimate = generator.estimates.get(&explain::operator_key(root.as_ref())).copied();
+        let estimate = generator
+            .estimates
+            .get(&explain::operator_key(root.as_ref()))
+            .copied();
         root = Arc::new(crate::operators::PhysicalVerifyVector::new(
             root,
             context.debug_verify_vector,
@@ -551,7 +554,10 @@ impl PlanGenerator {
                 .column_ids
                 .iter()
                 .enumerate()
-                .filter(|(_, column)| column.is_row_id_column() || column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER)
+                .filter(|(_, column)| {
+                    column.is_row_id_column()
+                        || column.index == roastedduck_storage::COLUMN_IDENTIFIER_ROW_NUMBER
+                })
                 .map(|(position, _)| position)
                 .collect(),
             sample_method: get
@@ -1461,9 +1467,10 @@ impl PlanGenerator {
                 let definition = self.plan(definition)?;
                 // Plan the definition first. The consumers use its ordering
                 // and batch capabilities when choosing LIMIT and insert sinks.
-                let (threads, preserve) = self.context.as_ref().map_or((1, true), |ctx| {
-                    (ctx.threads, ctx.preserve_insertion_order)
-                });
+                let (threads, preserve) = self
+                    .context
+                    .as_ref()
+                    .map_or((1, true), |ctx| (ctx.threads, ctx.preserve_insertion_order));
                 let ordered = order_preservation::preserve_insertion_order(definition.as_ref(), preserve);
                 let order = if ordered {
                     order_preservation::order_preservation_recursive(definition.as_ref())
@@ -1613,9 +1620,11 @@ impl PlanGenerator {
         let plan: PhysicalRef = match kind {
             LogicalKind::DummyScan { .. } => Arc::new(PhysicalDummyScan::new(types)),
             LogicalKind::EmptyResult { .. } => Arc::new(PhysicalColumnDataScan::empty_result(types)),
-            LogicalKind::ChunkGet { collection, column_ids, .. } => {
-                Arc::new(PhysicalColumnDataScan::projected(types, collection,column_ids))
-            }
+            LogicalKind::ChunkGet {
+                collection,
+                column_ids,
+                ..
+            } => Arc::new(PhysicalColumnDataScan::projected(types, collection, column_ids)),
             LogicalKind::Get(get) if get.is_native_table() => {
                 let entry = get
                     .table
@@ -1661,20 +1670,21 @@ impl PlanGenerator {
                 let context = self.context()?;
                 let info = *info;
                 let catalog = context.catalog(&info.catalog)?;
+                // Nothing is computed for a table that is there already: creating it does
+                // nothing or fails.
+                let exists = children.len() > 0
+                    && info.info.on_conflict != roastedduck_ast::OnCreateConflict::ReplaceOnConflict
+                    && catalog
+                        .lookup_entry(
+                            &context.client.function_client,
+                            &context.transaction,
+                            roastedduck_catalog::CatalogType::Table,
+                            &info.schema,
+                            &created_table(&info.info)?.table,
+                        )?
+                        .is_some();
+                let query = children.next().filter(|_| !exists);
                 if let Some(backend) = catalog.backend() {
-                    // Nothing is computed for a table that is there already: creating it
-                    // does nothing or fails.
-                    let exists = info.info.on_conflict != roastedduck_ast::OnCreateConflict::ReplaceOnConflict
-                        && backend
-                            .lookup(
-                                &context.client.function_client,
-                                &context.transaction,
-                                roastedduck_catalog::CatalogType::Table,
-                                &info.info.schema,
-                                &created_table(&info.info)?.table,
-                            )?
-                            .is_some();
-                    let query = children.next().filter(|_| !exists);
                     let plan = match &query {
                         Some(_) => backend.create_table_as_plan(&info.info)?,
                         None => None,
@@ -1727,7 +1737,7 @@ impl PlanGenerator {
                         io,
                         replaced,
                     });
-                    match children.next() {
+                    match query {
                         Some(query) => insert_operator(
                             context,
                             query,
@@ -1817,16 +1827,17 @@ impl PlanGenerator {
             LogicalKind::CreateIndex(create) => {
                 let create = *create;
                 let context = self.context()?;
-                let action = CreateIndexAction {
-                    settings: context.client.function_client.settings(),
-                    index_types: context.client.function_client.object_cache().and_then(|cache| {
-                        roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache)
-                    }),
-                    catalog: context.catalog(&create.info.catalog)?,
-                    info: create.info,
-                    table: create.table,
-                    expressions: create.expressions,
-                };
+                let action =
+                    CreateIndexAction {
+                        settings: context.client.function_client.settings(),
+                        index_types: context.client.function_client.object_cache().and_then(|cache| {
+                            roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache)
+                        }),
+                        catalog: context.catalog(&create.info.catalog)?,
+                        info: create.info,
+                        table: create.table,
+                        expressions: create.expressions,
+                    };
                 // An index that exists already is not built (`CreatePlan(LogicalCreateIndex
                 // &)`): with IF NOT EXISTS, the statement returns its dummy scan's row,
                 // whose count DuckDB leaves as allocated (0).
@@ -2044,7 +2055,10 @@ impl PlanGenerator {
                 let mut aggregates = expressions
                     .into_iter()
                     .map(|expression| match expression.kind {
-                        ExpressionKind::Aggregate(aggregate) => bind_sorted_aggregate(*aggregate, self.context.as_ref().map(|context| &*context.client)),
+                        ExpressionKind::Aggregate(aggregate) => bind_sorted_aggregate(
+                            *aggregate,
+                            self.context.as_ref().map(|context| &*context.client),
+                        ),
                         _ => Err(Error::internal(format!(
                             "non-aggregate {expression} in an aggregate operator"
                         ))),
@@ -2241,7 +2255,7 @@ impl PlanGenerator {
                         if !sample_options.is_percentage && system_rows.is_none() {
                             return Err(Error::parser(
                                 "Sample method Bernoulli cannot be used with a discrete sample count, either switch \
-                                 to reservoir sampling or use a sample_size"
+                                 to reservoir sampling or use a sample_size",
                             ));
                         }
                         let sample: PhysicalRef = Arc::new(PhysicalStreamingSample::new(
@@ -2957,7 +2971,9 @@ fn limited_distinct(
     offset: &BoundLimitNode,
 ) -> Option<PhysicalRef> {
     const THRESHOLD: u64 = 100_000;
-    let BoundLimitNode::ConstantValue(limit) = limit else { return None };
+    let BoundLimitNode::ConstantValue(limit) = limit else {
+        return None;
+    };
     let total = match offset {
         BoundLimitNode::Unset => *limit,
         BoundLimitNode::ConstantValue(offset) => limit.checked_add(*offset)?,

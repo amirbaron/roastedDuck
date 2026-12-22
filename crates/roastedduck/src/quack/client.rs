@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_function::FunctionClient;
-use roastedduck_function::cast::ValueCast;
+use roastedduck_function::cast::{CastFunctionSet, ValueCast};
 use roastedduck_function::logging::{ClientLogger, LogScope};
 use roastedduck_httpfs::{HttpLogger, LogResponse, PlainRequest};
 use roastedduck_planner::ClientContext;
@@ -22,7 +22,7 @@ use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use super::log::{self, Record};
 use super::secret::{self, Fallback};
-use super::{client_streams, settings};
+use super::{INTERRUPT_INTERVAL, client_streams, settings};
 use crate::database::DatabaseInstance;
 
 /// A query may run for long before the server has an answer
@@ -137,6 +137,44 @@ struct Channel {
 pub(super) struct ClientConnection {
     channel: Arc<Channel>,
     heartbeat: Heartbeat,
+    statements: Turns,
+}
+
+/// Lets one statement after another start. A new statement ends the last one at the server, even
+/// one that nobody has had the answer of yet: threads that bind at the same time, such as those
+/// that list the columns of views, would end each other's.
+#[derive(Debug, Default)]
+struct Turns {
+    is_taken: Mutex<bool>,
+    is_free: Condvar,
+}
+
+/// A turn, until it is dropped.
+struct Turn<'a>(&'a Turns);
+
+impl Turns {
+    fn take(&self, caller: &Caller) -> Result<Turn<'_>> {
+        let deadline = caller.patience.map(|patience| Instant::now() + patience);
+        let mut is_taken = self.is_taken.lock().unwrap_or_else(PoisonError::into_inner);
+        // What has to go out, such as a rollback, may end the statement that takes this long.
+        while *is_taken && deadline.is_none_or(|deadline| Instant::now() < deadline) {
+            caller.check()?;
+            is_taken = self
+                .is_free
+                .wait_timeout(is_taken, INTERRUPT_INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *is_taken = true;
+        Ok(Turn(self))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.0.is_taken.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        self.0.is_free.notify_one();
+    }
 }
 
 /// `QuackClient::ResolveClientId`.
@@ -152,7 +190,11 @@ pub(super) fn client_id(client: &FunctionClient, given: Option<&Value>) -> Resul
 /// `QuackClient::ResolveHeartbeatTimeout`.
 pub(super) fn heartbeat_timeout(client: &FunctionClient, given: Option<&Value>) -> Result<u64> {
     let given = match given {
-        Some(value) => Some(value.default_cast_as(&LogicalType::UBIGINT)?),
+        Some(value) => Some(
+            value
+                .try_cast_as(&CastFunctionSet::new(), &LogicalType::UBIGINT, false)
+                .map_err(|error| Error::invalid_input(error.raw_message()))?,
+        ),
         None => settings::client_setting(client, settings::DEFAULT_HEARTBEAT_TIMEOUT),
     };
     let seconds = given
@@ -275,6 +317,7 @@ impl ClientConnection {
         let heartbeat_timeout = settings::check_heartbeat_timeout(response.heartbeat_timeout_seconds)?;
         Ok(Arc::new(Self {
             heartbeat: Heartbeat::start(Arc::clone(&channel), heartbeat_timeout)?,
+            statements: Turns::default(),
             channel,
         }))
     }
@@ -316,6 +359,7 @@ impl ClientConnection {
         request: PrepareRequest,
     ) -> Result<PrepareResponse<Vec<DataChunk>>> {
         let query_uuid = request.query_uuid;
+        let _turn = self.statements.take(caller)?;
         let response = self.channel.request(caller, &Request::Prepare(request));
         if caller.check().is_err() {
             // The server does not know that nobody waits for the answer.

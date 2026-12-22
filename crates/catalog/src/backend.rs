@@ -114,10 +114,10 @@ pub trait RemoteServer: Send + Sync {
 #[doc(hidden)]
 pub trait TableBackend: std::fmt::Debug + Send + Sync {
     fn scan(&self, client: &Arc<FunctionClient>, transaction: &Transaction) -> Result<BackendScan>;
-    /// The size `duckdb_tables()` shows (`TableStorageInfo::cardinality`); `None` if the
-    /// provider does not say.
-    fn cardinality(&self) -> Option<u64> {
-        Some(0)
+    /// Whether the provider describes how the table is stored (`GetStorageInfo`): a size for
+    /// `duckdb_tables()` and the unique indexes that `ON CONFLICT` can refer to.
+    fn has_storage_info(&self) -> bool {
+        true
     }
     fn validate_insert(&self, returning: bool) -> Result<()> {
         if returning {

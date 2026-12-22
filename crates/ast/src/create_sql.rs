@@ -161,7 +161,11 @@ pub fn columns_to_sql(columns: &ColumnList, constraints: &[Constraint]) -> ByteS
         }
         out.push_bytes(write_optionally_quoted_bytes(&column.name));
         out.push(b' ');
-        out.push_bytes(logical_type_to_string(&column.logical_type));
+        // A generated column without a type is not bound yet.
+        let has_type = column.logical_type.id() != roastedduck_types::LogicalTypeId::Any;
+        if has_type {
+            out.push_bytes(logical_type_to_string(&column.logical_type));
+        }
         if let Some(roastedduck_types::TypeInfo::String(info)) = column.logical_type.info()
             && !info.collation.is_empty()
         {
@@ -169,9 +173,9 @@ pub fn columns_to_sql(columns: &ColumnList, constraints: &[Constraint]) -> ByteS
         }
         if column.category == TableColumnType::Generated {
             if let Some(expression) = &column.expression {
-                // The generated expression is wrapped in a cast to the column type.
+                // The generated expression is wrapped in a cast to the column type, if it has one.
                 let inner = match &expression.kind {
-                    ParsedExpressionKind::Cast(cast) => cast.child.as_ref(),
+                    ParsedExpressionKind::Cast(cast) if has_type => cast.child.as_ref(),
                     _ => expression.as_ref(),
                 };
                 let _ = write!(out, " GENERATED ALWAYS AS({inner})");

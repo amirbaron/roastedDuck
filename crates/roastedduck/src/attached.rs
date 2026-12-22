@@ -605,9 +605,15 @@ impl AttachOptions {
                 .iter()
                 .any(|name| ty.eq_ignore_ascii_case(name))
         };
-        let has_own_options = info.options.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case(b"type") && value.as_bytes().is_some_and(is_extension)
-        }) || extension_prefix(info.path.as_bytes()).is_some_and(is_extension);
+        let given_type = info
+            .options
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(b"type"));
+        let has_own_options = match given_type {
+            Some((_, value)) => value.as_bytes(),
+            None => extension_prefix(info.path.as_bytes()),
+        }
+        .is_some_and(is_extension);
         let mut options = Self {
             access: default_access,
             ..Self::default()
@@ -1426,7 +1432,9 @@ impl DatabaseManager {
                 .iter()
                 .chain(detached.iter())
                 .find(|database| {
-                    canonical_path(&database.path) == canonical_path(&path)
+                    // The path of a remote database is not a file.
+                    database.catalog.backend().is_none()
+                        && canonical_path(&database.path) == canonical_path(&path)
                         && !(database.read_only && options.read_only())
                         && !(on_conflict == OnCreateConflict::ReplaceOnConflict
                             && database.name().eq_ignore_ascii_case(name.as_bytes()))

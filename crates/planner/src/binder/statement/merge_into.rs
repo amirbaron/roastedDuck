@@ -652,7 +652,10 @@ fn do_update_set_qualify(
 
 /// The physical columns of each unique index of `table`, in index order.
 fn unique_index_columns(table: &TableEntry) -> Vec<HashSet<usize>> {
-    if table.backend.is_some() {
+    if let Some(backend) = &table.backend {
+        if !backend.has_storage_info() {
+            return Vec::new();
+        }
         return table
             .constraints
             .iter()

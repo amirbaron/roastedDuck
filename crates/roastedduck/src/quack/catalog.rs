@@ -564,7 +564,11 @@ impl CatalogBackend for QuackCatalog {
             CreateInfoKind::Macro(_) | CreateInfoKind::TableMacro(_) => return unsupported("CreateFunction"),
             CreateInfoKind::Sequence(_) => return unsupported("CreateSequence"),
             CreateInfoKind::Type(_) => return unsupported("CreateType"),
-            CreateInfoKind::Trigger(_) => return unsupported("CreateTrigger"),
+            CreateInfoKind::Trigger(_) => {
+                return Err(Error::not_implemented(
+                    "Triggers are not supported for this table type",
+                ));
+            }
             CreateInfoKind::Secret(_) => return unsupported("CreateSecret"),
         };
         self.write(client, transaction)?
@@ -713,8 +717,8 @@ impl TableBackend for QuackTable {
     }
 
     /// The table is stored on the server.
-    fn cardinality(&self) -> Option<u64> {
-        None
+    fn has_storage_info(&self) -> bool {
+        false
     }
 
     fn insert_plan(&self) -> Option<Box<dyn Any + Send + Sync>> {
@@ -744,5 +748,15 @@ impl TableBackend for QuackTable {
 
     fn validate_delete(&self, _returning: bool) -> Result<()> {
         Err(Error::not_implemented("PlanDelete not implemented yet"))
+    }
+
+    fn validate_merge(&self, returning: bool) -> Result<()> {
+        if returning {
+            return Err(Error::not_implemented(
+                "RETURNING clause not yet supported for MERGE INTO for database type \"quack\"",
+            ));
+        }
+        // The actions are checked one by one, and the scan for their rows fails.
+        Ok(())
     }
 }
