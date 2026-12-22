@@ -16,9 +16,9 @@ fn empty_slice_bound() -> ParsedExpression {
 /// An empty slice bound returned by a rule of its own, which takes the rule's location.
 fn located_empty_slice_bound(parse_result: &ParseResult) -> ParsedExpression {
     let mut bound = empty_slice_bound();
-    if let Some(offset) = parse_result.offset {
+    if let Some(offset) = parse_result.offset() {
         bound.query_location = Some(offset as u64);
-        bound.query_location_length = parse_result.length.map_or(0, |length| length as u32);
+        bound.query_location_length = parse_result.length().map_or(0, |length| length as u32);
     }
     bound
 }

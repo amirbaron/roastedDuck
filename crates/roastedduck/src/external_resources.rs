@@ -585,7 +585,7 @@ pub(crate) fn provision(
 }
 
 /// `Value::ToSQLString` as text.
-fn sql_literal(value: &Value) -> String {
+pub(crate) fn sql_literal(value: &Value) -> String {
     String::from_utf8_lossy(value.to_sql_string().as_bytes()).into_owned()
 }
 

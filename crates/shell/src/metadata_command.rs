@@ -16,7 +16,6 @@ use roastedduck::Result;
 
 use crate::highlight::{
     self, COLOR_INFO, ColorInfo, HighlightElementType, HighlightMode, PrintColor, PrintIntensity,
-    ShellHighlight,
 };
 use crate::linenoise;
 use crate::output::PrintOutput;
@@ -181,7 +180,7 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
                 roastedduck_common::byte_format!("{like} OR name LIKE {} ESCAPE '\\'", sql_string_bytes(arg));
         }
     }
-    shell.state.print("BEGIN TRANSACTION;\n");
+    shell.state.print_sql("BEGIN TRANSACTION;\n");
     shell.state.show_header = false;
     shell.state.n_err = 0;
     if like.is_empty() {
@@ -198,7 +197,7 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
         for row in 0..result.row_count() {
             let schema = value_to_string(&result.value(0, row));
             let create_schema = format!("CREATE SCHEMA IF NOT EXISTS {};", sql_identifier(&schema));
-            shell.state.print(format!("{create_schema};\n"));
+            shell.state.print_sql(format!("{create_schema};\n"));
         }
     }
     shell.run_schema_dump_query(&roastedduck_common::byte_format!(
@@ -208,11 +207,12 @@ fn dump_table<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataR
     shell.run_table_dump_query(&roastedduck_common::byte_format!(
         "SELECT sql FROM sqlite_schema WHERE ({like}) AND sql NOT NULL  AND type IN ('index','trigger','view')"
     ));
-    shell.state.print(if shell.state.n_err > 0 {
+    let end = if shell.state.n_err > 0 {
         "ROLLBACK; -- due to errors\n"
     } else {
         "COMMIT;\n"
-    });
+    };
+    shell.state.print_sql(end);
     shell.state.show_header = saved_show_header;
     shell.state.shell_flags = saved_shell_flags;
     Ok(MetadataResult::Success)
@@ -306,14 +306,15 @@ fn toggle_highlight_errors<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Res
 }
 
 fn toggle_highlight_mode(shell: &mut Shell, args: &[String]) -> Result<MetadataResult> {
-    shell.state.highlight_mode = match args[1].as_str() {
+    let mode = match args[1].as_str() {
         "mixed" => HighlightMode::MixedMode,
         "dark" => HighlightMode::DarkMode,
         "light" => HighlightMode::LightMode,
         "auto" => HighlightMode::Automatic,
         _ => return Ok(MetadataResult::PrintUsage),
     };
-    highlight::toggle_mode(shell.state.highlight_mode);
+    shell.state.highlight_mode.set(mode);
+    highlight::toggle_mode(mode);
     Ok(MetadataResult::Success)
 }
 
@@ -336,7 +337,7 @@ fn show_help<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataRe
             return Ok(MetadataResult::Success);
         }
         if pattern.eq_ignore_ascii_case("shortcuts") {
-            let highlighter = ShellHighlight::new(&state.out);
+            let highlighter = state.highlighter();
             let mut current_category: Option<&str> = None;
             for entry in linenoise::shell_shortcuts() {
                 if current_category != Some(entry.category) {
@@ -366,6 +367,17 @@ fn show_help<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataRe
 
 fn render_last_result(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
     shell.render_last_result()
+}
+
+/// `OpenProfileWeb`.
+fn open_profile_web(shell: &mut Shell, _args: &[String]) -> Result<MetadataResult> {
+    if shell.state.safe_mode {
+        shell
+            .state
+            .print_err(".web cannot be used in -safe mode\n");
+        return Ok(MetadataResult::Fail);
+    }
+    shell.open_profile_in_browser()
 }
 
 fn toggle_log<S: AsRef<[u8]>>(shell: &mut Shell, args: &[S]) -> Result<MetadataResult> {
@@ -906,7 +918,7 @@ fn display_colors(shell: &mut Shell, args: &[String]) -> Result<MetadataResult> 
         }
         luminosity(a.2) < luminosity(b.2)
     });
-    let highlighter = ShellHighlight::new(&shell.state.out);
+    let highlighter = shell.state.highlighter();
     for (_, code, info) in color_list {
         highlighter.print_text_colored(
             info.color_name,
@@ -1049,7 +1061,7 @@ const fn command(
 }
 
 /// `metadata_commands`, in DuckDB's order.
-pub static METADATA_COMMANDS: [MetadataCommand; 72] = [
+pub static METADATA_COMMANDS: [MetadataCommand; 73] = [
     command("about", 0, Some(show_about), "", "Show information about DuckDB", 0, Some("")),
     command(
         "auto_format", 2, Some(toggle_auto_format), "on|off",
@@ -1368,7 +1380,7 @@ pub static METADATA_COMMANDS: [MetadataCommand; 72] = [
         1,
         Some(render_last_result),
         "",
-        "Render the last result without truncating",
+        "Render the last result in full (after EXPLAIN ANALYZE: the full, expanded query tree)",
         0,
         Some(""),
     ),
@@ -1747,6 +1759,15 @@ pub static METADATA_COMMANDS: [MetadataCommand; 72] = [
         Some(""),
     ),
     command(
+        "web",
+        1,
+        Some(open_profile_web),
+        "",
+        "Open the last query profile (EXPLAIN ANALYZE) in a web browser",
+        0,
+        Some(""),
+    ),
+    command(
         "width",
         0,
         Some(set_widths),
@@ -1842,7 +1863,7 @@ pub fn print_help(state: &ShellState, pattern: Option<&[u8]>) -> usize {
         .map(|info| info.command_name.len() + info.first_part.len() + MIN_SPACING)
         .max()
         .unwrap_or(0);
-    let highlighter = ShellHighlight::new(&state.out);
+    let highlighter = state.highlighter();
     for info in &print_info_list {
         let lhs_size = info.command_name.len() + info.first_part.len();
         let spaces = if info.second_part.is_empty() {

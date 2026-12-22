@@ -95,7 +95,7 @@ def main():
         for engine in (['cpp','rust'] if args.engine=='both' else [args.engine]):
             tls.engine=plain.engine=engine;directory=out/engine;directory.mkdir();(directory/'secrets').mkdir();(directory/'extensions').mkdir()
             platform=subprocess.check_output([str(args.oracle.resolve()),'-batch','-noheader','-csv','-init','/dev/null',':memory:','PRAGMA platform;'],text=True).strip()
-            install=directory/'extensions'/'v1.5.6'/platform;install.mkdir(parents=True)
+            install=directory/'extensions'/'v2.0.1'/platform;install.mkdir(parents=True)
             for extension in args.extensions.glob('*.duckdb_extension'):(install/extension.name).symlink_to(extension.resolve())
             env={k:v for k,v in os.environ.items() if not k.startswith(('AWS_','DUCKDB_','SLT_','RDS_','PG','DYLD_')) and k.lower() not in ['https_proxy','http_proxy','all_proxy','no_proxy']}
             endpoint=f'http://127.0.0.1:{plain.server_port}'

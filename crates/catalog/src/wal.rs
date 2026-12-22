@@ -8,7 +8,7 @@ use roastedduck_ast::{
     AlterInfo, CreateInfo, ParseInfo, QualifiedName, SchemaKey,
 };
 use roastedduck_storage::index::IndexId;
-use roastedduck_common::{ CaseInsensitiveMap, Error, Result};
+use roastedduck_common::{CaseInsensitiveMap, Result};
 use roastedduck_serde::{SerializeObject, Serializer};
 use roastedduck_storage::checkpoint::pointers::serialize_index_storage_info;
 use roastedduck_storage::index::art::ArtStorageInfo;
@@ -67,12 +67,7 @@ fn serialize_index(
         };
         return Ok((info, Vec::new()));
     };
-    let mut state = entry.lock();
-    state
-        .index
-        .as_art_mut()
-        .ok_or_else(|| Error::not_implemented("Persistence of secondary indexes is not supported"))?
-        .serialize_to_wal(&options)
+    entry.lock().index.serialize_to_wal(&options)
 }
 
 /// Writes the storage of an index (`index_storage_info` and `index_storage`).

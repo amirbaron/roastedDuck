@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use roastedduck_common::Result;
 use roastedduck_types::{DataChunk, LogicalType};
 
-use crate::operator::{ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::operator::{
+    ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
+};
 use crate::{ExecutionContext, Source, SourceResult};
 
 /// Scans materialised chunks (DuckDB's `PhysicalColumnDataScan`), e.g. for `VALUES`.
@@ -62,6 +64,9 @@ impl PhysicalOperator for PhysicalColumnDataScan {
     fn parallel_source(&self) -> bool {
         true
     }
+    fn supports_partitioning(&self, partition: &OperatorPartitionInfo) -> bool {
+        !self.empty_result && !partition.requires_partition_columns()
+    }
 
     fn explain_name(&self) -> String {
         if self.empty_result {
@@ -85,14 +90,15 @@ impl PhysicalOperator for PhysicalColumnDataScan {
 impl Source for PhysicalColumnDataScan {
     /// Index of the next chunk to hand out; threads claim chunks atomically.
     type Global = AtomicUsize;
-    type Local = ();
+    /// The chunk this thread read last: its batch index.
+    type Local = usize;
 
     fn global_source_state(&self, _: &ExecutionContext, _: Option<&SinkState>) -> Result<AtomicUsize> {
         Ok(AtomicUsize::new(0))
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, _: &AtomicUsize) -> Result<()> {
-        Ok(())
+    fn local_source_state(&self, _: &ExecutionContext, _: &AtomicUsize) -> Result<usize> {
+        Ok(0)
     }
 
     fn get_data(
@@ -100,9 +106,10 @@ impl Source for PhysicalColumnDataScan {
         _: &ExecutionContext,
         chunk: &mut DataChunk,
         next: &AtomicUsize,
-        (): &mut (),
+        batch_index: &mut usize,
     ) -> Result<SourceResult> {
         let index = next.fetch_add(1, Ordering::Relaxed);
+        *batch_index = index;
         if let Some(source) = self.chunks.get(index) {
             let columns = if let Some(ids) = &self.column_ids {
                 ids.iter().map(|&id| source.column(id as usize).clone()).collect()
@@ -115,6 +122,18 @@ impl Source for PhysicalColumnDataScan {
             SourceResult::HaveMoreOutput
         } else {
             SourceResult::Finished
+        })
+    }
+
+    fn partition_data(
+        &self,
+        _: &AtomicUsize,
+        batch_index: &usize,
+        _: &OperatorPartitionInfo,
+    ) -> Result<OperatorPartitionData> {
+        Ok(OperatorPartitionData {
+            batch_index: *batch_index as u64,
+            partition_data: Vec::new(),
         })
     }
 

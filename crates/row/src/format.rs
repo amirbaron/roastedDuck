@@ -6,6 +6,7 @@
 //! STRUCT vector is read correctly without flattening it.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{
@@ -78,6 +79,7 @@ pub(crate) enum FormatKind {
 #[derive(Debug)]
 pub struct VectorFormat<'a> {
     pub(crate) kind: FormatKind,
+    pub(crate) physical: PhysicalType,
     pub(crate) vector: &'a Vector,
     data: &'a [u8],
     pub(crate) sel: SlotMap<'a>,
@@ -118,6 +120,7 @@ impl<'a> VectorFormat<'a> {
         let kind = format_kind(vector)?;
         let mut format = Self {
             kind,
+            physical: vector.logical_type().physical_type(),
             vector,
             data: vector.data_bytes(),
             sel,
@@ -176,6 +179,13 @@ impl<'a> VectorFormat<'a> {
     #[inline]
     pub(crate) fn slot_bytes(&self, slot: usize, width: usize) -> &'a [u8] {
         &self.data[slot * width..(slot + 1) * width]
+    }
+
+    /// The bytes of the fixed-width rows `rows`, if they follow each other and none is NULL.
+    #[inline]
+    pub(crate) fn run(&self, rows: Range<usize>, width: usize) -> Option<&'a [u8]> {
+        (matches!(self.sel, SlotMap::Identity) && self.all_valid())
+            .then(|| &self.data[rows.start * width..rows.end * width])
     }
 
     /// Pointer to the data of slot 0 of a fixed-width vector: slot `slot` is

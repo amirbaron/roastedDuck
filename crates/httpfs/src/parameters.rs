@@ -1,14 +1,15 @@
 //! How the requests for one URL are sent: the settings of the connection and the HTTP secret
 //! that covers the URL (`HTTPFSParams` and `HTTPParametersInitializer`).
+use std::sync::Arc;
 use std::time::Duration;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::external_file_cache::CacheValidationMode;
 use roastedduck_function::{FunctionClient, SettingsSource};
 use roastedduck_types::Value;
-use ureq::unversioned::resolver::Resolver;
 use ureq::unversioned::transport::{Connector as _, TcpConnector};
 
+use crate::certificates::{self, Bundle, Certificates};
 use crate::retry::Policy;
 use crate::{HTTP_SECRET_RESOLVER_KEY, HttpSecretResolver, io_error, openssl_tls, proxy, transport};
 
@@ -86,6 +87,9 @@ pub(crate) struct Route {
     pub httplib: bool,
     /// `ca_cert_file`.
     pub ca: String,
+    /// Whether the client opens the certificate file itself, past the file system of the
+    /// database and what its settings allow.
+    pub opens_certificates: bool,
     /// Whether the connection is kept after a request (`http_keep_alive` and
     /// `httpfs_connection_caching`).
     pub keep: bool,
@@ -108,25 +112,36 @@ impl Route {
     /// How long an idle connection is kept, as curl does.
     const MOST_IDLE: Duration = Duration::from_secs(118);
 
-    /// What makes the TLS sessions of these connections.
-    pub(crate) fn tls(&self) -> Result<openssl_tls::TlsConnector> {
-        if !self.ca.is_empty() {
-            roastedduck_function::file_system::verify_can_access_file(&self.ca)?;
+    /// The certificates that a server's certificate has to come from.
+    pub(crate) fn bundle(&self, certificates: &Certificates) -> Result<Bundle> {
+        if !self.verify {
+            Ok(None)
+        } else if self.opens_certificates {
+            certificates::unrestricted_bundle(&self.ca)
+        } else {
+            certificates.bundle(&self.ca)
         }
-        let native_roots = !self.httplib || self.ca.is_empty();
-        Ok(openssl_tls::TlsConnector::new(
-            self.ca.clone(),
-            self.verify,
-            native_roots,
-        ))
     }
 
-    pub(crate) fn agent(&self) -> Result<ureq::Agent> {
-        self.agent_with_resolver(proxy::RequestResolver)
+    /// Fails if a client cannot be set up for a URL with TLS because of its certificates.
+    pub(crate) fn verify_certificates(&self, certificates: &Certificates) -> Result<()> {
+        if self.opens_certificates {
+            return Ok(());
+        }
+        let bundle = self.bundle(certificates)?;
+        if !self.httplib && bundle.is_some_and(|bundle| bundle.is_empty()) {
+            return Err(refused_curl_option(40309));
+        }
+        Ok(())
     }
 
-    pub(crate) fn agent_with_resolver(&self, resolver: impl Resolver) -> Result<ureq::Agent> {
-        let tls = self.tls()?;
+    /// What makes the TLS sessions of these connections.
+    pub(crate) fn tls(&self, certificates: &Arc<Certificates>) -> openssl_tls::TlsConnector {
+        openssl_tls::TlsConnector::new(self.clone(), Arc::clone(certificates))
+    }
+
+    pub(crate) fn agent(&self, certificates: &Arc<Certificates>) -> Result<ureq::Agent> {
+        let tls = self.tls(certificates);
         let idle = if self.keep { transport::MOST_AUTOMATIC } else { 0 };
         let mut config = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -153,6 +168,9 @@ impl Route {
                 .chain(TcpConnector::default())
                 .chain(tls)
                 .chain(transport::NewConnection);
+        let resolver = proxy::RequestResolver {
+            knows_localhost: !self.httplib,
+        };
         Ok(ureq::Agent::with_parts(config.build(), connector, resolver))
     }
 }
@@ -162,11 +180,15 @@ const LONGEST_CURL_OPTION: usize = 8_000_000;
 
 fn verify_curl_option(option: u32, value: &str) -> Result<()> {
     if value.len() > LONGEST_CURL_OPTION {
-        return Err(io_error(format!(
-            "Failed to set curl option {option}: A libcurl function was given a bad argument"
-        )));
+        return Err(refused_curl_option(option));
     }
     Ok(())
+}
+
+fn refused_curl_option(option: u32) -> Error {
+    io_error(format!(
+        "Failed to set curl option {option}: A libcurl function was given a bad argument"
+    ))
 }
 
 #[derive(Clone)]
@@ -339,6 +361,7 @@ impl Parameters {
                 verify,
                 httplib,
                 ca: settings.text("ca_cert_file"),
+                opens_certificates: false,
                 keep: settings.boolean("http_keep_alive", true)
                     && settings.boolean("httpfs_connection_caching", true),
                 proxy: Proxy::parse(&settings.text("http_proxy"))?,

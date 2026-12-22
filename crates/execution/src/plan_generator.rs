@@ -529,7 +529,7 @@ impl PlanGenerator {
             crate::operators::bind_table_indexes_with_intent(
                 &context.client,
                 table_entry,
-                crate::operators::IndexBindIntent::Read,
+                crate::operators::IndexBindIntent::Read("ART"),
             )?;
         }
         let explain = ScanExplainInfo {
@@ -628,7 +628,8 @@ impl PlanGenerator {
         ))
     }
 
-    /// `DELETE`: the single expression references the row id column of the input.
+    /// `DELETE`: the first expression references the row id column of the input, the others
+    /// the columns to return.
     fn plan_delete(
         &self,
         delete: &LogicalDelete,
@@ -655,6 +656,16 @@ impl PlanGenerator {
             Some(ExpressionKind::Reference(reference)) => reference.index as usize,
             _ => return Err(Error::internal("DELETE without a row id reference")),
         };
+        let return_columns = delete
+            .return_columns
+            .iter()
+            .map(
+                |&column| match expressions.get(column as usize).map(|e| &e.kind) {
+                    Some(ExpressionKind::Reference(reference)) => Ok(reference.index),
+                    _ => Err(Error::internal("DELETE without a reference to a returned column")),
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
         let constraints = table_constraints(
             &context.transaction,
             &context.catalogs,
@@ -670,6 +681,7 @@ impl PlanGenerator {
                 row_id_index,
                 delete.return_chunk,
             )
+            .with_return_columns(&return_columns)?
             .returning_row_id()
             .with_constraints(constraints),
         ))
@@ -1290,8 +1302,8 @@ impl PlanGenerator {
     }
 
     /// Plans `op` and records its estimated cardinality for the planned operators.
-    fn plan(&mut self, op: LogicalOperator) -> Result<PhysicalRef> {
-        let estimate = op.estimated_cardinality.unwrap_or(0);
+    fn plan(&mut self, mut op: LogicalOperator) -> Result<PhysicalRef> {
+        let estimate = op.estimate_cardinality();
         let changes = !self.external.is_empty()
             && (!op.repeatable_operator()
                 || matches!(&op.kind, LogicalKind::CteRef { cte_index, .. }
@@ -1813,23 +1825,20 @@ impl PlanGenerator {
             LogicalKind::CreateIndex(create) => {
                 let create = *create;
                 let context = self.context()?;
-                let action =
-                    CreateIndexAction {
-                        settings: context.client.function_client.settings(),
-                        index_types: context.client.function_client.object_cache().and_then(|cache| {
-                            roastedduck_storage::index::IndexTypeRegistry::from_cache(&cache)
-                        }),
-                        catalog: context.catalog(&create.info.catalog)?,
-                        info: create.info,
-                        table: create.table,
-                        expressions: create.expressions,
-                    };
+                let action = CreateIndexAction {
+                    client: Arc::clone(&context.client.function_client),
+                    catalog: context.catalog(&create.info.catalog)?,
+                    info: create.info,
+                    table: create.table,
+                    expressions: create.expressions,
+                };
                 // An index that exists already is not built (`CreatePlan(LogicalCreateIndex
                 // &)`): with IF NOT EXISTS, the statement returns its dummy scan's row,
                 // whose count DuckDB leaves as allocated (0).
                 if action.exists(&context.transaction)? {
                     Arc::new(PhysicalDummyScan::with_row(types, vec![Value::bigint(0)]))
                 } else {
+                    action.check()?;
                     self.ddl("CREATE_INDEX", types, Arc::new(action))?
                 }
             }

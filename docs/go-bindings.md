@@ -1,10 +1,23 @@
 # Go client parity
 
-Current verification (November 4, 2026): source2253 signed Mac2268/Linux2255 engines pass the pinned full Go root suite with Arrow:652 named cases per engine on macOS arm64, Linux arm64 and Linux x86_64. Independent typed checkpoint/nonempty-WAL consumers verify four journeys per platform. Linux review2443 verifies actual image selection, all case starts/completions, two automatic examples and immutable persistence snapshots. Use `duckdb_use_lib` with the explicit signed Rust C API image; the default upstream prebuilt C++ engine remains excluded. Final release composition and coupled performance acceptance are still pending. Earlier discoveries below retain their original historical scope. See [current verification](current-source-verification.md) and [release exceptions](release-known-exceptions.md).
+The Go client of DuckDB 2.0.1 is duckdb-go `v2.20001.0` (commit
+`89c10c4492f565539f007305ccd6fabda357bbbb`), pinned in
+[`go/upstream.json`](../go/upstream.json). It is used unchanged: built with the `duckdb_use_lib`
+tag, it links our C library instead of DuckDB's prebuilt one.
 
-Pin duckdb-go v2.10506.0 (commit addeaeb4ad0a9040c4f8dd70757e17e3852d5881),
-the matching DuckDB1.5.6 client. Source archive SHA256:
-dffa8d880adf55cf7c8cff5ed901e2be6dff50ff048d93532ed5695851dcea54.
+On macOS arm64 all 1,007 cases of its test suite, Arrow included, pass with our library and with
+DuckDB's (2026-12-22). Linux has not been run at 2.0.1 yet. The suite found two bugs, now fixed: rows
+of a failed appender flush were kept, and the warning about `logging_storage` went to the new
+log storage instead of the old one.
+
+    python3 scripts/go-tests/build.py --source <client> --go <go> --library <library> \
+        --shared-cache <cache> --out <new directory>
+    python3 scripts/go-tests/run.py --build <that directory> --go <go> --out <new directory>
+
+Everything below was written for DuckDB 1.5.6 and client v2.10506.0; its counts and hashes are of
+that version. See [current verification](current-source-verification.md) and
+[release exceptions](release-known-exceptions.md).
+
 The public API includes database/sql, Appender, Arrow, scalar/table UDFs, replacement
 scans, logging, profiling, types, cancellation and errors. Inventory the complete pinned
 source/tests before claiming coverage. Preserve its license and unchanged controls.

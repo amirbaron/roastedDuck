@@ -35,7 +35,6 @@ fn credential_provider_contract() {
         "validation-none",
         "process",
         "empty-region-precedence",
-        "legacy-profile",
         "nested-runtime",
         "config-error-before-unknown",
         "unknown-before-config",
@@ -89,31 +88,31 @@ fn credential_probe() {
     let expected = match case.as_str() {
         "env-first" => {
             request.chain = "env;config".into();
-            request.profile = Some("fixture".into());
+            request.profile = "fixture".into();
+            request.profile_only = true;
             "environment-key"
         }
         "config-first" => {
             request.chain = "config;env".into();
-            request.profile = Some("fixture".into());
+            request.profile = "fixture".into();
+            request.profile_only = true;
             "profile-key"
         }
         "explicit-profile" => {
-            request.profile = Some("fixture".into());
+            request.profile = "fixture".into();
+            request.profile_only = true;
             "profile-key"
         }
         "default-chain" | "empty-region-precedence" | "nested-runtime" => "environment-key",
         "process" => {
             request.chain = "process".into();
-            request.profile = Some("process".into());
+            request.profile = "process".into();
+            request.profile_only = true;
             "process-key"
         }
-        "legacy-profile" => {
-            request.legacy = true;
-            request.profile = Some("fixture".into());
-            "profile-key"
-        }
         "config-error-before-unknown" | "unknown-before-config" => {
-            request.profile = Some("missing".into());
+            request.profile = "missing".into();
+            request.profile_only = true;
             request.chain = if case == "config-error-before-unknown" {
                 "config;unknown"
             } else {
@@ -129,7 +128,8 @@ fn credential_probe() {
             return;
         }
         "missing-later-profile" | "missing-default-profile" | "validation-none" => {
-            request.profile = Some("missing".into());
+            request.profile = "missing".into();
+            request.profile_only = true;
             if case == "missing-later-profile" {
                 request.chain = "env;config".into();
             }
@@ -158,7 +158,8 @@ fn credential_probe() {
         resolve(&request).unwrap()
     };
     if case == "empty-region-precedence" {
-        assert_eq!(resolution.region, "default-region");
+        assert_eq!(roastedduck_aws::default_region(""), "default-region");
+        assert_eq!(roastedduck_aws::default_region("fixture"), "profile-region");
     }
     let credentials = resolution.credentials.unwrap();
     assert!(credentials.access_key == expected);

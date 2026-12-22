@@ -21,6 +21,8 @@ pub fn renderer_kind(format: ExplainFormat) -> RendererKind {
         ExplainFormat::Mermaid => RendererKind::Mermaid,
         ExplainFormat::Compact => RendererKind::Compact,
         ExplainFormat::NoOutput => RendererKind::NoOutput,
+        ExplainFormat::ShellExplainPrinter => RendererKind::Console,
+        ExplainFormat::Web => RendererKind::Web,
         ExplainFormat::Default
         | ExplainFormat::Text
         | ExplainFormat::QueryTree
@@ -195,7 +197,10 @@ impl LogicalOperator {
                 result.insert("Table Index".to_owned(), table_index.to_string());
             }
             LogicalKind::Get(get) => {
-                if let Some(explain) = &get.function.static_explain {
+                // An operator of an extension only shows its parameters once it is planned.
+                if let Some(explain) = &get.function.static_explain
+                    && !get.function.in_out
+                {
                     for (key, value) in explain(get.bind_data.as_deref()) {
                         result.insert(key, value);
                     }

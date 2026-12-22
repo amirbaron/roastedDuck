@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 
+from adapt import add_static_extension_loader
 from prepare import digest
 
 
@@ -149,6 +150,7 @@ def main():
         target = package / item['path']
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(client / item['path'], target)
+    add_static_extension_loader(package)
     frameworks = []
     minimums = {}
     env = dict(os.environ, TMPDIR=str(temporary))

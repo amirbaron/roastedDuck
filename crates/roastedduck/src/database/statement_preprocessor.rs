@@ -69,7 +69,13 @@ impl Connection {
                     let query = if crate::fts::is_pragma(&name) {
                         let transaction = self.transactions.current();
                         let context = self.client_context(transaction);
-                        Some(crate::fts::pragma_query(&context, &name, &parameters)?)
+                        let json_is_loaded = self.database.extension_is_loaded("json");
+                        Some(crate::fts::pragma_query(
+                            &context,
+                            &name,
+                            &parameters,
+                            json_is_loaded,
+                        )?)
                     } else if instance.has_extension_pragma(&name) {
                         Some(
                             instance

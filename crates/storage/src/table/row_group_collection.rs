@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::chunk_info::{InsertedScanType, ScanOptions, UpdateScanType};
@@ -726,6 +726,42 @@ impl RowGroupCollection {
         }
         result.set_len(count);
         Ok(())
+    }
+
+    /// The rows `row_ids`, deleted or not, if they are a good part of one vector and in order: one
+    /// scan is then faster than a read for each of them.
+    pub(crate) fn fetch_part_of_vector(
+        &self,
+        columns: &[usize],
+        row_ids: &[i64],
+    ) -> Result<Option<DataChunk>> {
+        let (Some(&first), Some(&last)) = (row_ids.first(), row_ids.last()) else {
+            return Ok(None);
+        };
+        if row_ids.len() < STANDARD_VECTOR_SIZE / 8 || !row_ids.is_sorted_by(|row, next| row < next) {
+            return Ok(None);
+        }
+        let row_groups = self.row_groups();
+        let Some(node) = row_groups
+            .tree
+            .index_of(first as u64)
+            .and_then(|index| row_groups.tree.get(index))
+        else {
+            return Ok(None);
+        };
+        let (first, last) = (first as u64 - node.row_start, last as u64 - node.row_start);
+        let vector_index = first / VECTOR_SIZE;
+        if last / VECTOR_SIZE != vector_index || last >= node.node.count() {
+            return Ok(None);
+        }
+        let start = node.row_start + vector_index * VECTOR_SIZE;
+        let rows: Vec<u32> = row_ids.iter().map(|&row| (row as u64 - start) as u32).collect();
+        let rows = SelectionVector::new(rows);
+        let columns = columns
+            .iter()
+            .map(|&column| node.node.select_committed(column, vector_index as usize, &rows))
+            .collect::<Result<_>>()?;
+        Ok(Some(DataChunk::new(columns, row_ids.len())))
     }
 
     /// Positions of committed-deleted rows retained by an index-build snapshot.

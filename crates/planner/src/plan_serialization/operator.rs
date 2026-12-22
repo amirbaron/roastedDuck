@@ -171,6 +171,7 @@ impl PlanReader<'_> {
                 table_index,
                 bound_constraints,
                 return_chunk,
+                return_columns: d.read_property_with_default(204, "return_columns")?,
             })));
         }
         let columns = d

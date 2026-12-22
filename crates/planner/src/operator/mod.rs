@@ -1080,7 +1080,8 @@ pub struct LogicalInsert {
     pub return_chunk: bool,
 }
 
-/// `DELETE` (DuckDB's `LogicalDelete`); `expressions` holds the row id reference.
+/// `DELETE` (DuckDB's `LogicalDelete`); `expressions` holds the row id reference, then
+/// the columns `RETURNING` reads.
 #[derive(Clone, Debug)]
 pub struct LogicalDelete {
     pub table: Arc<roastedduck_catalog::CatalogEntry>,
@@ -1090,6 +1091,9 @@ pub struct LogicalDelete {
     pub table_index: u64,
     pub bound_constraints: Vec<BoundConstraint>,
     pub return_chunk: bool,
+    /// The expression of each physical column with `RETURNING`: the scan passes the deleted
+    /// rows on. Empty in plans of older clients, whose rows are fetched by row id.
+    pub return_columns: Vec<u64>,
 }
 
 /// `UPDATE` (DuckDB's `LogicalUpdate`); `expressions` holds the new value of each column
@@ -1924,6 +1928,19 @@ impl LogicalOperator {
         };
     }
 
+    /// Whether the operator outputs as many types as bindings, once the types of its children
+    /// are resolved. Collecting the bindings here would walk the tree below every operator.
+    fn has_type_per_binding(&self) -> bool {
+        match &self.kind {
+            LogicalKind::SetOperation { column_count, .. } | LogicalKind::RecursiveCte { column_count, .. } => {
+                self.types.len() as u64 == *column_count
+            }
+            LogicalKind::EmptyResult { bindings, .. } => self.types.len() == bindings.len(),
+            // The others derive both from the same lists.
+            _ => true,
+        }
+    }
+
     /// Resolves the output types of the whole tree, children first (DuckDB's
     /// `ResolveOperatorTypes`).
     pub fn resolve_operator_types(&mut self) -> Result<()> {
@@ -1940,7 +1957,7 @@ impl LogicalOperator {
             child.resolve_operator_types()?;
         }
         self.resolve_types();
-        if self.types.len() != self.column_bindings().len() {
+        if !self.has_type_per_binding() {
             return Err(Error::internal(format!(
                 "{} has {} types but {} column bindings",
                 self.operator_type().name(),

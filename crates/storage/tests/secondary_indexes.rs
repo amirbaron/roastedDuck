@@ -9,8 +9,8 @@ use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManage
 use roastedduck_common::{Error, Result};
 use roastedduck_function::ObjectCache;
 use roastedduck_storage::index::{
-    BoundIndex, IndexConstraintType, IndexKeyExpressions, IndexRemovalType, IndexType, IndexTypeRegistry,
-    SecondaryIndex, SecondaryIndexSpec,
+    BoundIndex, IndexBlocks, IndexConstraintType, IndexKeyExpressions, IndexRemovalType, IndexType,
+    IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec,
 };
 use roastedduck_storage::table::StorageIndex;
 use roastedduck_storage::{
@@ -93,9 +93,6 @@ impl SecondaryIndex for RowIndex {
             removals: Vec::new(),
         }))
     }
-    fn compact(&mut self) -> Result<()> {
-        Ok(())
-    }
     fn reset(&mut self) {
         self.rows.clear();
         self.retired.clear();
@@ -141,7 +138,8 @@ fn spec(name: &str, reject: Option<i32>) -> SecondaryIndexSpec {
         key_types: vec![LogicalType::INTEGER],
         expressions: IndexKeyExpressions::Columns(vec!["i".into()]),
         options,
-        persistent: false,
+        blocks: None,
+        estimated_rows: 0,
     }
 }
 fn registry() -> IndexTypeRegistry {
@@ -209,8 +207,11 @@ fn registry_is_database_owned_and_rejects_replacement() {
     );
     assert!(first.register(Arc::new(RowIndexType)).is_err());
     let mut persistent = spec("persisted", None);
-    persistent.persistent = true;
-    assert!(first.create("row_test", persistent).is_err());
+    persistent.blocks = Some(IndexBlocks {
+        buffer_manager: BufferManager::new(BufferManagerConfig::default()).unwrap(),
+        block_size: 262_144,
+    });
+    assert!(first.check("row_test", &persistent, None).is_err());
 }
 
 #[test]

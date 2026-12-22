@@ -14,32 +14,22 @@
 //! At an `END_OF_INPUT_AUTOCOMPLETE` token, lists and repeats collect what could follow
 //! instead of matching.
 
-use std::collections::{HashMap, HashSet};
-
 use roastedduck_common::Result;
 
-use super::compiled_grammar::CompiledGrammar;
+use super::compiled_grammar::{CompiledGrammar, RuleId};
 use super::matcher::{
     AtomicInput, IdentifierCaseMode, Matcher, MatcherId, MatcherKind, MatcherResult, MatcherSuggestion,
     SuggestionType, match_atomic,
 };
-use super::parse_result::{ParseResult, ParseResultKind, ParseResultRef};
+use super::packrat::{PackratCache, PackratEntry};
+use super::parse_result::{ParseResult, ParseResultArena, ParseResultKind, ParseResultRef};
 use super::tokenizer::{MatcherToken, TokenType};
 
 /// Whether matching builds parse results (DuckDB's `MatchMode`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatchMode {
-    BuildParseResult,
+#[derive(Clone, Copy, Debug)]
+pub enum MatchMode<'t> {
+    BuildParseResult(&'t ParseResultArena<'t>),
     RecognizeOnly,
-}
-
-/// One packrat cache entry (DuckDB's `ParserPackratEntry`).
-#[derive(Clone, Debug)]
-struct PackratEntry {
-    success: bool,
-    token_index_after: usize,
-    max_token_index_seen: usize,
-    result: Option<ParseResultRef>,
 }
 
 /// The shared state of one match (DuckDB's `MatchContext`).
@@ -50,28 +40,36 @@ pub struct MatchContext<'t> {
     /// The furthest token index any matcher reached.
     pub max_token_index: usize,
     pub case_mode: IdentifierCaseMode,
-    pub mode: MatchMode,
+    pub mode: MatchMode<'t>,
     /// The packrat cache, if enabled.
-    packrat: Option<HashMap<(u32, usize), PackratEntry>>,
+    packrat: Option<PackratCache<'t>>,
     /// The token types the identifiers matched assign (`SetPreviousTokenType`), if collected.
     pub token_types: Option<Vec<crate::peg::tokenizer::TokenType>>,
 }
 
 impl<'t> MatchContext<'t> {
-    pub fn new(tokens: &'t [MatcherToken], mode: MatchMode, case_mode: IdentifierCaseMode, packrat: bool) -> Self {
+    pub fn new(
+        tokens: &'t [MatcherToken],
+        mode: MatchMode<'t>,
+        case_mode: IdentifierCaseMode,
+        packrat: bool,
+    ) -> Self {
         Self {
             tokens,
             suggestions: Vec::new(),
             max_token_index: 0,
             case_mode,
             mode,
-            packrat: packrat.then(HashMap::new),
+            packrat: packrat.then(PackratCache::default),
             token_types: None,
         }
     }
 
-    fn build(&self) -> bool {
-        self.mode == MatchMode::BuildParseResult
+    const fn arena(&self) -> Option<&'t ParseResultArena<'t>> {
+        match self.mode {
+            MatchMode::BuildParseResult(arena) => Some(arena),
+            MatchMode::RecognizeOnly => None,
+        }
     }
 
     fn at_autocomplete_cursor(&self, position: usize) -> bool {
@@ -86,7 +84,7 @@ impl<'t> MatchContext<'t> {
 }
 
 /// The matchers that added suggestions through a state (`MatchState::added_suggestions`).
-type AddedSuggestions = HashSet<MatcherId>;
+type AddedSuggestions = Vec<MatcherId>;
 
 /// `Matcher::AddSuggestion`: a matcher adds its suggestions once per state.
 fn add_suggestion(
@@ -95,9 +93,10 @@ fn add_suggestion(
     ctx: &mut MatchContext<'_>,
     added: &mut AddedSuggestions,
 ) -> SuggestionType {
-    if !added.insert(id) {
+    if added.contains(&id) {
         return SuggestionType::Mandatory;
     }
+    added.push(id);
     add_suggestion_internal(grammar, id, ctx, added)
 }
 
@@ -166,23 +165,20 @@ struct PackratState {
 
 impl PackratState {
     /// `TryLoadCachedResult`: the cached outcome and end position, if any.
-    fn load(matcher: &Matcher, ctx: &mut MatchContext<'_>, position: usize) -> (Self, Option<(MatcherResult, usize)>) {
+    fn load<'t>(
+        matcher: &Matcher,
+        ctx: &mut MatchContext<'t>,
+        position: usize,
+    ) -> (Self, Option<(MatcherResult<'t>, usize)>) {
         let Some(cache) = &ctx.packrat else {
             return (Self::default(), None);
         };
         if !matcher.packrat_memoized {
             return (Self::default(), None);
         }
-        let key = (packrat_key(matcher), position);
-        if let Some(entry) = cache.get(&key) {
-            let entry = entry.clone();
-            ctx.max_token_index = ctx.max_token_index.max(entry.max_token_index_seen);
-            let result = if entry.success {
-                MatcherResult::Success(entry.result)
-            } else {
-                MatcherResult::Failure
-            };
-            return (Self::default(), Some((result, entry.token_index_after)));
+        if let Some(entry) = cache.get(packrat_key(matcher), position) {
+            ctx.max_token_index = ctx.max_token_index.max(entry.max_token_index_seen as usize);
+            return (Self::default(), Some((entry.result, entry.token_index_after as usize)));
         }
         (
             Self {
@@ -194,29 +190,25 @@ impl PackratState {
     }
 
     /// `StoreResult`.
-    fn store(self, matcher: &Matcher, ctx: &mut MatchContext<'_>, result: &MatcherResult, end: usize) {
+    fn store<'t>(self, matcher: &Matcher, ctx: &mut MatchContext<'t>, result: MatcherResult<'t>, end: usize) {
         let Some(before) = self.token_index_before else {
             return;
         };
         let max_token_index_seen = self.max_token_index_before.max(ctx.max_token_index);
         if let Some(cache) = &mut ctx.packrat {
             let entry = PackratEntry {
-                success: result.is_success(),
-                token_index_after: end,
-                max_token_index_seen,
-                result: match result {
-                    MatcherResult::Success(result) => result.clone(),
-                    MatcherResult::Failure => None,
-                },
+                token_index_after: end as u32,
+                max_token_index_seen: max_token_index_seen as u32,
+                result,
             };
-            cache.entry((packrat_key(matcher), before)).or_insert(entry);
+            cache.insert(packrat_key(matcher), before, entry);
         }
     }
 }
 
 /// The cache key of a memoized matcher: its rule.
-fn packrat_key(matcher: &Matcher) -> u32 {
-    matcher.rule.map_or(u32::MAX, |rule| rule.0)
+fn packrat_key(matcher: &Matcher) -> Option<RuleId> {
+    matcher.rule
 }
 
 /// The kind-specific state of a frame.
@@ -225,7 +217,6 @@ enum FrameState {
     List {
         /// The list's cursor (`list_state`).
         position: usize,
-        results: Vec<ParseResultRef>,
         child_index: usize,
         saved_suggestion_size: usize,
         start_offset: Option<usize>,
@@ -242,7 +233,6 @@ enum FrameState {
     Repeat {
         /// The repetitions' cursor (`repeat_state`).
         position: usize,
-        results: Vec<ParseResultRef>,
         matched_once: bool,
         start_offset: Option<usize>,
     },
@@ -256,49 +246,57 @@ struct Frame {
     /// end of the match on success.
     position: usize,
     packrat: PackratState,
+    /// Where the results of its children start on the stack of results.
+    first_result: usize,
     state: FrameState,
 }
 
 /// What a frame wants next.
-enum Step {
+enum Step<'t> {
     /// Match `matcher` at `position`.
     Child(MatcherId, usize),
     /// The frame is done: its result and its input state's position.
-    Complete(MatcherResult, usize),
+    Complete(MatcherResult<'t>, usize),
 }
 
 /// `MatchStack::Execute`: matches `root` at `position`; returns the result and the
 /// position after it (the start position on failure).
-pub fn execute(
+pub fn execute<'t>(
     grammar: &CompiledGrammar,
     root: MatcherId,
-    ctx: &mut MatchContext<'_>,
+    ctx: &mut MatchContext<'t>,
     position: usize,
-) -> Result<(MatcherResult, usize)> {
+) -> Result<(MatcherResult<'t>, usize)> {
+    if let Some(cache) = &mut ctx.packrat {
+        cache.start_at(position);
+    }
     let matcher = grammar.matcher(root);
     if matcher.is_atomic() {
         return execute_atomic(grammar, root, ctx, position);
     }
     let mut frames: Vec<Frame> = Vec::with_capacity(64);
-    if let Some(immediate) = push_frame(grammar, root, ctx, position, &mut frames) {
+    // the children that the frames have matched so far
+    let mut results: Vec<ParseResultRef<'t>> = Vec::with_capacity(64);
+    if let Some(immediate) = push_frame(grammar, root, ctx, position, &mut frames, 0) {
         return Ok(immediate);
     }
-    let mut child_result: Option<(MatcherResult, usize)> = None;
+    let mut child_result: Option<(MatcherResult<'t>, usize)> = None;
     loop {
         let Some(frame) = frames.last_mut() else {
             return Err(roastedduck_common::Error::internal("match stack completed without a result"));
         };
-        let step = resume(grammar, frame, ctx, child_result.take())?;
+        let step = resume(grammar, frame, ctx, &mut results, child_result.take())?;
         match step {
             Step::Child(child, child_position) => {
-                child_result = invoke_child(grammar, child, ctx, child_position, &mut frames)?;
+                child_result = invoke_child(grammar, child, ctx, child_position, &mut frames, results.len())?;
             }
             Step::Complete(result, end) => {
                 let Some(frame) = frames.pop() else {
                     unreachable!("a frame was just resumed");
                 };
                 let matcher = grammar.matcher(frame.matcher);
-                frame.packrat.store(matcher, ctx, &result, end);
+                frame.packrat.store(matcher, ctx, result, end);
+                results.truncate(frame.first_result);
                 if frames.is_empty() {
                     return Ok((result, end));
                 }
@@ -309,47 +307,48 @@ pub fn execute(
 }
 
 /// `ExecuteAtomicMatcher`.
-fn execute_atomic(
+fn execute_atomic<'t>(
     grammar: &CompiledGrammar,
     id: MatcherId,
-    ctx: &mut MatchContext<'_>,
+    ctx: &mut MatchContext<'t>,
     position: usize,
-) -> Result<(MatcherResult, usize)> {
+) -> Result<(MatcherResult<'t>, usize)> {
     let matcher = grammar.matcher(id);
     let (packrat, cached) = PackratState::load(matcher, ctx, position);
     if let Some(cached) = cached {
         return Ok(cached);
     }
-    let build = ctx.build();
+    let arena = ctx.arena();
     let mut input = AtomicInput {
         tokens: ctx.tokens,
         position,
         max_token_index: &mut ctx.max_token_index,
-        build_parse_result: build,
+        arena,
         case_mode: ctx.case_mode,
         token_types: ctx.token_types.as_deref_mut(),
     };
     let result = match_atomic(matcher, &mut input)?;
     let end = if result.is_success() { input.position } else { position };
-    packrat.store(matcher, ctx, &result, end);
+    packrat.store(matcher, ctx, result, end);
     Ok((result, end))
 }
 
 /// Starts matching `child` at `position` for the frame on top: atomic matchers run at
 /// once, structural ones that certainly cannot match fail (or, for optionals, match
 /// nothing) without a frame, others get a frame unless the packrat cache knows the result.
-fn invoke_child(
+fn invoke_child<'t>(
     grammar: &CompiledGrammar,
     child: MatcherId,
-    ctx: &mut MatchContext<'_>,
+    ctx: &mut MatchContext<'t>,
     position: usize,
     frames: &mut Vec<Frame>,
-) -> Result<Option<(MatcherResult, usize)>> {
+    first_result: usize,
+) -> Result<Option<(MatcherResult<'t>, usize)>> {
     let matcher = grammar.matcher(child);
     if !matcher.structural && matcher.is_atomic() {
         return execute_atomic(grammar, child, ctx, position).map(Some);
     }
-    if ctx.build() {
+    if let Some(arena) = ctx.arena() {
         let token = ctx.token(position);
         if let MatcherKind::Optional(inner) = matcher.kind
             && matcher.structural
@@ -358,23 +357,27 @@ fn invoke_child(
             let mut result = ParseResult::new(ParseResultKind::Optional(None), None, None);
             result.rule = matcher.rule;
             result.name = matcher.name;
-            return Ok(Some((MatcherResult::Success(Some(ParseResultRef::new(result))), position)));
+            return Ok(Some((
+                MatcherResult::Success(Some(arena.alloc(result))),
+                position,
+            )));
         }
         if !matcher.first_set.might_match(token) {
             return Ok(Some((MatcherResult::Failure, position)));
         }
     }
-    Ok(push_frame(grammar, child, ctx, position, frames))
+    Ok(push_frame(grammar, child, ctx, position, frames, first_result))
 }
 
 /// `PushFrame`: a new frame for `id`, or the cached result.
-fn push_frame(
+fn push_frame<'t>(
     grammar: &CompiledGrammar,
     id: MatcherId,
-    ctx: &mut MatchContext<'_>,
+    ctx: &mut MatchContext<'t>,
     position: usize,
     frames: &mut Vec<Frame>,
-) -> Option<(MatcherResult, usize)> {
+    first_result: usize,
+) -> Option<(MatcherResult<'t>, usize)> {
     let matcher = grammar.matcher(id);
     let (packrat, cached) = PackratState::load(matcher, ctx, position);
     if cached.is_some() {
@@ -386,7 +389,6 @@ fn push_frame(
             suppress_suggestions, ..
         } => FrameState::List {
             position,
-            results: Vec::new(),
             child_index: 0,
             saved_suggestion_size: if *suppress_suggestions { ctx.suggestions.len() } else { 0 },
             start_offset,
@@ -399,7 +401,9 @@ fn push_frame(
             // a keyword choice only tries the alternative the current token spells
             let selected = literal_children.as_ref().map(|children| {
                 let literal_id = ctx.token(position).map_or(0, |token| token.literal.literal_id);
-                children.get(&literal_id).copied().unwrap_or(matchers.len())
+                children
+                    .binary_search_by_key(&literal_id, |(literal, _)| *literal)
+                    .map_or(matchers.len(), |found| children[found].1)
             });
             FrameState::Choice {
                 child_index: selected.unwrap_or(0),
@@ -410,7 +414,6 @@ fn push_frame(
         MatcherKind::Optional(_) => FrameState::Optional { start_offset },
         MatcherKind::Repeat(_) => FrameState::Repeat {
             position,
-            results: Vec::new(),
             matched_once: false,
             start_offset,
         },
@@ -423,6 +426,7 @@ fn push_frame(
         matcher: id,
         position,
         packrat,
+        first_result,
         state,
     });
     None
@@ -430,29 +434,29 @@ fn push_frame(
 
 /// A result for `matcher` (`AllocateParseResult`): named after its rule, or after `name`
 /// when it has none.
-fn allocate(
+fn allocate<'t>(
+    arena: Option<&'t ParseResultArena<'t>>,
     matcher: &Matcher,
-    kind: ParseResultKind,
+    kind: impl FnOnce(&'t ParseResultArena<'t>) -> ParseResultKind<'t>,
     offset: Option<usize>,
     name: &'static str,
-    build: bool,
-) -> MatcherResult {
-    if !build {
+) -> MatcherResult<'t> {
+    let Some(arena) = arena else {
         return MatcherResult::Success(None);
-    }
-    let mut result = ParseResult::composite(kind, offset);
+    };
+    let mut result = ParseResult::composite(kind(arena), offset);
     result.name = name;
     if let Some(rule) = matcher.rule {
         result.rule = Some(rule);
         result.name = matcher.name;
     }
-    MatcherResult::Success(Some(ParseResultRef::new(result)))
+    MatcherResult::Success(Some(arena.alloc(result)))
 }
 
 /// `FindCollapsibleResult`: the only child with a result, if it has a rule of its own.
-fn find_collapsible_result(results: &[ParseResultRef]) -> Option<ParseResultRef> {
-    let mut collapsible: Option<&ParseResultRef> = None;
-    for child in results {
+fn find_collapsible_result<'t>(results: &[ParseResultRef<'t>]) -> Option<ParseResultRef<'t>> {
+    let mut collapsible: Option<ParseResultRef<'t>> = None;
+    for &child in results {
         // an optional that matched nothing carries no value
         if matches!(child.kind, ParseResultKind::Optional(None)) {
             continue;
@@ -462,24 +466,24 @@ fn find_collapsible_result(results: &[ParseResultRef]) -> Option<ParseResultRef>
         }
         collapsible = Some(child);
     }
-    collapsible.filter(|child| child.rule.is_some()).cloned()
+    collapsible.filter(|child| child.rule.is_some())
 }
 
 /// Resumes the frame on top of the stack with the result of the child it asked for.
 #[allow(clippy::too_many_lines, reason = "one state machine per frame kind, like DuckDB's")]
 #[allow(clippy::unnecessary_wraps, reason = "the frame kinds share the signature of the fallible steps")]
-fn resume(
+fn resume<'t>(
     grammar: &CompiledGrammar,
     frame: &mut Frame,
-    ctx: &mut MatchContext<'_>,
-    child_result: Option<(MatcherResult, usize)>,
-) -> Result<Step> {
+    ctx: &mut MatchContext<'t>,
+    results: &mut Vec<ParseResultRef<'t>>,
+    child_result: Option<(MatcherResult<'t>, usize)>,
+) -> Result<Step<'t>> {
     let matcher = grammar.matcher(frame.matcher);
-    let build = ctx.build();
+    let arena = ctx.arena();
     match &mut frame.state {
         FrameState::List {
             position,
-            results,
             child_index,
             saved_suggestion_size,
             start_offset,
@@ -531,15 +535,16 @@ fn resume(
                 ctx.suggestions.truncate(*saved_suggestion_size);
             }
             if matcher.collapsible
-                && build
-                && let Some(collapsible) = find_collapsible_result(results)
+                && arena.is_some()
+                && let Some(collapsible) = find_collapsible_result(&results[frame.first_result..])
             {
-                collapsible.collapsed.set(true);
                 return Ok(Step::Complete(MatcherResult::Success(Some(collapsible)), frame.position));
             }
-            let children = std::mem::take(results);
+            let children = &results[frame.first_result..];
+            let kind =
+                |arena: &'t ParseResultArena<'t>| ParseResultKind::List(arena.alloc_children(children));
             Ok(Step::Complete(
-                allocate(matcher, ParseResultKind::List(children), *start_offset, matcher.name, build),
+                allocate(arena, matcher, kind, *start_offset, matcher.name),
                 frame.position,
             ))
         }
@@ -559,16 +564,9 @@ fn resume(
                             match result {
                                 Some(result) => {
                                     let name = result.name;
-                                    allocate(
-                                        matcher,
-                                        ParseResultKind::Choice {
-                                            result,
-                                            selected: *child_index,
-                                        },
-                                        *start_offset,
-                                        name,
-                                        build,
-                                    )
+                                    let selected = *child_index;
+                                    let kind = |_: &_| ParseResultKind::Choice { result, selected };
+                                    allocate(arena, matcher, kind, *start_offset, name)
                                 }
                                 None => MatcherResult::Success(None),
                             },
@@ -583,7 +581,7 @@ fn resume(
                     }
                 }
             }
-            if !*single_child && build {
+            if !*single_child && arena.is_some() {
                 let token = ctx.token(frame.position);
                 while *child_index < matchers.len() {
                     let child = grammar.matcher(matchers[*child_index]);
@@ -607,7 +605,7 @@ fn resume(
             };
             match result {
                 MatcherResult::Failure => Ok(Step::Complete(
-                    allocate(matcher, ParseResultKind::Optional(None), None, "", build),
+                    allocate(arena, matcher, |_| ParseResultKind::Optional(None), None, ""),
                     frame.position,
                 )),
                 MatcherResult::Success(result) => {
@@ -616,13 +614,8 @@ fn resume(
                         match result {
                             Some(result) => {
                                 let name = result.name;
-                                allocate(
-                                    matcher,
-                                    ParseResultKind::Optional(Some(result)),
-                                    *start_offset,
-                                    name,
-                                    build,
-                                )
+                                let kind = |_: &_| ParseResultKind::Optional(Some(result));
+                                allocate(arena, matcher, kind, *start_offset, name)
                             }
                             None => MatcherResult::Success(None),
                         },
@@ -633,7 +626,6 @@ fn resume(
         }
         FrameState::Repeat {
             position,
-            results,
             matched_once,
             start_offset,
         } => {
@@ -644,9 +636,12 @@ fn resume(
                 match result {
                     MatcherResult::Failure => {
                         if *matched_once {
-                            let children = std::mem::take(results);
+                            let children = &results[frame.first_result..];
+                            let kind = |arena: &'t ParseResultArena<'t>| {
+                                ParseResultKind::Repeat(arena.alloc_children(children))
+                            };
                             return Ok(Step::Complete(
-                                allocate(matcher, ParseResultKind::Repeat(children), *start_offset, "", build),
+                                allocate(arena, matcher, kind, *start_offset, ""),
                                 frame.position,
                             ));
                         }
@@ -662,9 +657,12 @@ fn resume(
                         if ctx.at_autocomplete_cursor(*position) {
                             let mut added = AddedSuggestions::new();
                             add_suggestion(grammar, child, ctx, &mut added);
-                            let children = std::mem::take(results);
+                            let children = &results[frame.first_result..];
+                            let kind = |arena: &'t ParseResultArena<'t>| {
+                                ParseResultKind::Repeat(arena.alloc_children(children))
+                            };
                             return Ok(Step::Complete(
-                                allocate(matcher, ParseResultKind::Repeat(children), *start_offset, "", build),
+                                allocate(arena, matcher, kind, *start_offset, ""),
                                 frame.position,
                             ));
                         }

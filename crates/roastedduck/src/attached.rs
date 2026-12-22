@@ -599,6 +599,9 @@ pub(crate) struct AttachOptions {
     pub encryption_cipher: roastedduck_crypto::CipherType,
     /// `DEBUG_ENCRYPTION_VERSION`; `None` when not given.
     pub encryption_version: roastedduck_crypto::EncryptionVersion,
+    /// What is wrong with the options for files. The storages of other systems have their own, and
+    /// a file is not refused before its name is checked.
+    pub storage_error: Option<Error>,
 }
 
 impl AttachOptions {
@@ -607,24 +610,8 @@ impl AttachOptions {
         self.access == AccessMode::ReadOnly
     }
 
-    /// The options of an `ATTACH` statement (`AttachOptions::AttachOptions` and
-    /// `StorageOptions::Initialize`).
+    /// The options of an `ATTACH` statement (`AttachOptions::AttachOptions`).
     pub fn from_info(info: &AttachInfo, default_access: AccessMode) -> Result<Self> {
-        // The storages of other systems check the options that are theirs.
-        let is_extension = |ty: &[u8]| {
-            [&b"postgres"[..], b"postgres_scanner", b"quack"]
-                .iter()
-                .any(|name| ty.eq_ignore_ascii_case(name))
-        };
-        let given_type = info
-            .options
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(b"type"));
-        let has_own_options = match given_type {
-            Some((_, value)) => value.as_bytes(),
-            None => extension_prefix(info.path.as_bytes()),
-        }
-        .is_some_and(is_extension);
         let mut options = Self {
             access: default_access,
             ..Self::default()
@@ -685,94 +672,101 @@ impl AttachOptions {
                     }
                     options.vacuum_rebuild_indexes = Some(threshold);
                 }
-                b"compress" => {
-                    options.compress = Some(value_as_bool(value)?);
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                b"storage_version" => {
-                    options.storage_version = Some(value.clone());
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                b"io_mode" => {
-                    use roastedduck_storage::database_io::FileIoMode;
-                    let mode = value.to_varchar_bytes()?;
-                    options.file_io.mode = match mode.to_ascii_uppercase().as_slice() {
-                        b"BUFFERED_IO" => FileIoMode::Buffered,
-                        b"DIRECT_IO" => FileIoMode::Direct,
-                        b"MMAP" => FileIoMode::Mmap,
-                        _ => {
-                            return Err(Error::binder(byte_format!(
-                                "Unrecognized IO_MODE \"{mode}\". Valid values are 'BUFFERED_IO', 'MMAP', or 'DIRECT_IO'."
-                            )));
-                        }
-                    };
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                b"mmap_reserve_size" => {
-                    let text = value.to_varchar()?;
-                    let bytes = roastedduck_buffer::parse_memory_limit(&text)?;
-                    if bytes > i64::MAX as u64 {
-                        return Err(Error::binder(byte_format!(
-                            "MMAP_RESERVE_SIZE \"{text}\" is out of range"
-                        )));
+                lower => {
+                    let result = options.storage_option(lower, value);
+                    if !lower.starts_with(b"encryption_") {
+                        options.kept.push((lower.into(), value.clone()));
                     }
-                    options.file_io.mmap_reserve_size = Some(bytes);
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                b"block_size" => {
-                    options.block_size = Some(value.clone());
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                b"row_group_size" => {
-                    options.row_group_size = Some(value.clone());
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                b"encryption_key" => {
-                    // `StorageOptions::Initialize` checks the key before anything is opened.
-                    if value.logical_type().id() != LogicalTypeId::Varchar {
-                        return Err(Error::binder(byte_format!(
-                            "\"{}\" is not a valid key. A key must be of type VARCHAR",
-                            value.to_varchar()?
-                        )));
-                    }
-                    if value.to_varchar()?.is_empty() {
-                        return Err(Error::binder("Not a valid key. A key cannot be empty"));
-                    }
-                    let blob = roastedduck_function::cast::ValueCast::default_cast_as(
-                        value,
-                        &roastedduck_types::LogicalType::BLOB,
-                    )?;
-                    let key = blob.as_bytes().unwrap_or_default().to_vec();
-                    options.encryption_key = Some(roastedduck_crypto::UserKey::new(key));
-                }
-                b"encryption_cipher" => {
-                    // `EncryptionTypes::StringToCipher`.
-                    let name = value.to_varchar()?;
-                    let cipher = roastedduck_crypto::CipherType::from_name(&name)?;
-                    if !matches!(
-                        cipher,
-                        roastedduck_crypto::CipherType::Gcm | roastedduck_crypto::CipherType::Ctr
-                    ) {
-                        return Err(Error::binder(byte_format!(
-                            "\"{name}\" is not a valid cipher. Try 'GCM' or 'CTR'."
-                        )));
-                    }
-                    options.encryption_cipher = cipher;
-                }
-                b"debug_encryption_version" => {
-                    options.encryption_version =
-                        roastedduck_crypto::EncryptionVersion::from_name(&value.to_varchar()?)?;
-                    options.kept.push((name.to_ascii_lowercase(), value.clone()));
-                }
-                _ if has_own_options => options.kept.push((name.to_ascii_lowercase(), value.clone())),
-                other => {
-                    return Err(Error::binder(byte_format!(
-                        "Unrecognized option for attach \"{other}\""
-                    )));
+                    options.storage_error = options.storage_error.take().or(result.err());
                 }
             }
         }
         Ok(options)
+    }
+
+    /// Reads an option for DuckDB files (`StorageOptions::Initialize`).
+    fn storage_option(&mut self, name: &[u8], value: &Value) -> Result<()> {
+        match name {
+            b"compress" => {
+                self.compress = Some(value_as_bool(value)?);
+            }
+            b"storage_version" => {
+                self.storage_version = Some(value.clone());
+            }
+            b"io_mode" => {
+                use roastedduck_storage::database_io::FileIoMode;
+                let mode = value.to_varchar_bytes()?;
+                self.file_io.mode = match mode.to_ascii_uppercase().as_slice() {
+                    b"BUFFERED_IO" => FileIoMode::Buffered,
+                    b"DIRECT_IO" => FileIoMode::Direct,
+                    b"MMAP" => FileIoMode::Mmap,
+                    _ => {
+                        return Err(Error::binder(byte_format!(
+                            "Unrecognized IO_MODE \"{mode}\". Valid values are 'BUFFERED_IO', 'MMAP', or 'DIRECT_IO'."
+                        )));
+                    }
+                };
+            }
+            b"mmap_reserve_size" => {
+                let text = value.to_varchar()?;
+                let bytes = roastedduck_buffer::parse_memory_limit(&text)?;
+                if bytes > i64::MAX as u64 {
+                    return Err(Error::binder(byte_format!(
+                        "MMAP_RESERVE_SIZE \"{text}\" is out of range"
+                    )));
+                }
+                self.file_io.mmap_reserve_size = Some(bytes);
+            }
+            b"block_size" => {
+                self.block_size = Some(value.clone());
+            }
+            b"row_group_size" => {
+                self.row_group_size = Some(value.clone());
+            }
+            b"encryption_key" => {
+                // `StorageOptions::Initialize` checks the key before anything is opened.
+                if value.logical_type().id() != LogicalTypeId::Varchar {
+                    return Err(Error::binder(byte_format!(
+                        "\"{}\" is not a valid key. A key must be of type VARCHAR",
+                        value.to_varchar()?
+                    )));
+                }
+                if value.to_varchar()?.is_empty() {
+                    return Err(Error::binder("Not a valid key. A key cannot be empty"));
+                }
+                let blob = roastedduck_function::cast::ValueCast::default_cast_as(
+                    value,
+                    &roastedduck_types::LogicalType::BLOB,
+                )?;
+                let key = blob.as_bytes().unwrap_or_default().to_vec();
+                self.encryption_key = Some(roastedduck_crypto::UserKey::new(key));
+            }
+            b"encryption_cipher" => {
+                // `EncryptionTypes::StringToCipher`.
+                let name = value.to_varchar()?;
+                let cipher = roastedduck_crypto::CipherType::from_name(&name)?;
+                if !matches!(
+                    cipher,
+                    roastedduck_crypto::CipherType::Gcm | roastedduck_crypto::CipherType::Ctr
+                ) {
+                    return Err(Error::binder(byte_format!(
+                        "\"{name}\" is not a valid cipher. Try 'GCM' or 'CTR'."
+                    )));
+                }
+                self.encryption_cipher = cipher;
+            }
+            b"debug_encryption_version" => {
+                self.encryption_version =
+                    roastedduck_crypto::EncryptionVersion::from_name(&value.to_varchar()?)?;
+            }
+            _ => {
+                return Err(Error::binder(byte_format!(
+                    "Unrecognized option for attach \"{}\"",
+                    ByteString::from(name)
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1136,7 +1130,7 @@ impl DatabaseManager {
     }
 
     /// The name for a database of another system, or `None` when `IF NOT EXISTS` finds it taken.
-    fn new_remote_name(
+    pub(crate) fn new_remote_name(
         &self,
         info: &AttachInfo,
         path: &[u8],
@@ -1482,6 +1476,9 @@ impl DatabaseManager {
                     existing.name()
                 ),
             ));
+        }
+        if let Some(error) = &options.storage_error {
+            return Err(error.clone());
         }
         if let Some(existing) = name_taken {
             // `StorageOptions::Initialize` checks the options before the name is entered.

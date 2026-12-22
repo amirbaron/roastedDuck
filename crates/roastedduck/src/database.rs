@@ -23,6 +23,7 @@ use crate::{Config, MaterializedResult};
 
 mod active_query;
 mod appender;
+mod attach_aws;
 mod connect;
 mod prepared_statement;
 mod registration;
@@ -522,14 +523,14 @@ impl StaticExtension {
         }
         match self {
             Self::Postgres => crate::postgres::register(system)?,
-            Self::Aws => {
-                system.register_table_functions(crate::aws::legacy_function())?;
-            }
+            Self::Aws => crate::aws::register(system)?,
             // legacy_parser: the parser override and its option are registered by the database
             Self::Httpfs | Self::Azure | Self::LegacyParser => {}
             Self::Avro => crate::avro::register(system)?,
             Self::Fts => {
-                system.register_scalar_functions(crate::fts::stem_function())?;
+                for set in crate::fts::scalar_functions() {
+                    system.register_scalar_functions(set)?;
+                }
             }
             Self::Vss => crate::vss::register_catalog(system)?,
             Self::Quack => crate::quack::register(system)?,
@@ -1071,6 +1072,12 @@ impl DatabaseInstance {
             }
             if extension == StaticExtension::Aws {
                 self.secrets.register_aws_provider();
+                for option in crate::aws::options() {
+                    self.add_extension_option(option)?;
+                }
+                for resource in crate::aws::resource_types() {
+                    self.external_resource_types.add(resource)?;
+                }
             }
             if extension == StaticExtension::Httpfs {
                 self.register_http_file_system()?;
@@ -1408,13 +1415,17 @@ impl DatabaseInstance {
         unrecognized.push((name.to_owned(), value));
     }
 
-    /// Whether a loaded extension registers a parser override (DuckDB's
-    /// `ParserExtension::Register`; the `legacy_parser` extension's 1.5 parser).
-    fn has_parser_extension(&self) -> bool {
+    fn is_loaded(&self, extension: StaticExtension) -> bool {
         self.loaded_extensions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&StaticExtension::LegacyParser)
+            .contains(&extension)
+    }
+
+    /// Whether a loaded extension registers a parser override (DuckDB's
+    /// `ParserExtension::Register`; the `legacy_parser` extension's 1.5 parser).
+    fn has_parser_extension(&self) -> bool {
+        self.is_loaded(StaticExtension::LegacyParser)
     }
 
     /// The extension providing pragma `name`, if one is loaded.
@@ -2996,6 +3007,7 @@ impl Database {
         temp_catalog.set_io(Arc::clone(temp_storage.io()))?;
         let mut connection = Connection {
             query_deadline: None,
+            planner_hook: None,
             base_deadline: None,
             shares_interrupt: false,
             synced_globals: GlobalSettings::default(),
@@ -3071,16 +3083,6 @@ impl Database {
         Ok(true)
     }
 
-    pub(crate) fn set_extension_global_value(&self, name: &str, value: &Value) -> Result<()> {
-        let option = self
-            .instance
-            .extension_option(name)
-            .ok_or_else(|| Error::internal(format!("Missing extension option {name}")))?;
-        let value = value.default_cast_as(&option.input_type)?;
-        self.instance.set_extension_global(&option, Some(value));
-        Ok(())
-    }
-
     /// Resolve the effective database-wide flag even while the initial
     /// database is being opened, when there is no connection yet.
     fn global_flag(&self, name: &str, default: bool) -> Result<bool> {
@@ -3111,7 +3113,7 @@ impl Database {
 
     /// HTTPFS is bundled, so this can load an available provider without
     /// installing anything, including for a read-only database.
-    fn try_load_httpfs(&self) -> Result<bool> {
+    pub(crate) fn try_load_httpfs(&self) -> Result<bool> {
         Ok(self.httpfs_loaded()
             || (self.global_flag("autoload_known_extensions", true)?
                 && self.register_http_file_system().is_ok()))
@@ -3392,6 +3394,17 @@ impl StatementIterator<'_> {
     }
 }
 
+/// What a client does whenever its connection has bound a statement (DuckDB's
+/// `post_bind_function` of a `PlannerExtension`).
+#[derive(Clone)]
+pub struct PlannerHook(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for PlannerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PlannerHook")
+    }
+}
+
 /// A connection to a database (DuckDB's `Connection` and `ClientContext`). Each
 /// connection is used by one thread at a time; open one connection per thread for
 /// concurrency.
@@ -3409,6 +3422,8 @@ pub struct Connection {
     /// When the running query runs out of time (`max_execution_time`, DuckDB's
     /// `ClientContext::query_deadline`).
     query_deadline: Option<std::time::Instant>,
+    /// Runs when a statement is bound, before it is optimized (`PlannerExtension`).
+    planner_hook: Option<PlannerHook>,
     /// For an internal connection, the deadline of the query it runs for: its queries end
     /// there too (DuckDB 2.0.1's `QueryDeadlinePassed` through `base_context`).
     base_deadline: Option<std::time::Instant>,
@@ -3758,6 +3773,53 @@ impl Connection {
     /// C: `None` if profiling is off or the query was not profiled.
     pub fn profiling_result(&self) -> Option<Arc<crate::ProfileResult>> {
         self.profiler.result(&self.settings.profiler)
+    }
+
+    pub fn set_planner_hook(&mut self, hook: PlannerHook) {
+        self.planner_hook = Some(hook);
+    }
+
+    /// Lets the client show plans in formats of its own: `EXPLAIN (FORMAT WEB)`,
+    /// `shell_explain_printer`, and colors in the profiles `enable_profiling` prints.
+    pub fn set_plan_presenter(&mut self, presenter: Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>) {
+        self.settings.profiler.presenter = Some(presenter);
+    }
+
+    /// Has profiles leave out cheap operators (`expand_all` of `profiling_renderer_settings`).
+    pub fn fold_plans(&mut self) {
+        self.settings
+            .profiler
+            .renderer_settings
+            .insert("expand_all".to_owned(), Value::boolean(false));
+    }
+
+    /// The format `enable_profiling` has profiles written in.
+    pub fn profiler_print_format(&self) -> roastedduck_ast::ExplainFormat {
+        self.settings.profiler.print_format
+    }
+
+    /// Whether the latest query was profiled, by `EXPLAIN ANALYZE` or by `enable_profiling`.
+    pub fn profiled_latest_query(&self) -> bool {
+        self.profiler.profiled_latest()
+    }
+
+    /// The latest profile as a tree with every operator in full, if there is one.
+    pub fn last_profile_tree(&self) -> Option<roastedduck_common::tree_renderer::RenderedText> {
+        let mut config = self.settings.profiler.text_renderer();
+        config.expand_all = true;
+        Some(self.profiler.last_profile()?.query_tree(&config))
+    }
+
+    /// Opens the page of the latest profile through the client's presenter; false if there
+    /// is no profile.
+    pub fn open_last_profile(&self) -> Result<bool> {
+        let Some(profile) = self.profiler.last_profile() else {
+            return Ok(false);
+        };
+        let format = roastedduck_ast::ExplainFormat::Web;
+        format.check_presenter(self.settings.profiler.presenter.is_some())?;
+        profile.to_string(format, &self.settings.profiler.profile_options())?;
+        Ok(true)
     }
 
     /// The settings results are converted for clients with, such as their Arrow form
@@ -5689,6 +5751,14 @@ impl Connection {
         }
         let duckdb_type = db_type.as_deref() == Some(b"duckdb".as_slice());
         if let Some(db_type) = db_type.filter(|db_type| db_type != "duckdb") {
+            if db_type == "arn" {
+                self.database.load_extension(StaticExtension::Aws.name())?;
+            }
+            if let Some(storage) = crate::aws::StorageType::of(&db_type)
+                && self.database.instance.is_loaded(StaticExtension::Aws)
+            {
+                return self.attach_with_aws(storage, info, path, &options);
+            }
             self.load_storage_extension(&db_type)?;
             if db_type.eq_ignore_ascii_case(b"postgres") || db_type.eq_ignore_ascii_case(b"postgres_scanner")
             {
@@ -5749,7 +5819,21 @@ impl Connection {
                 "Unrecognized storage type \"{db_type}\""
             )));
         }
-        let attached = if !duckdb_type && crate::attached::is_open_file(path)? {
+        let is_open_file = |path: &[u8]| {
+            use roastedduck_function::file_system;
+            if path.is_empty() || path == b":memory:" {
+                return Ok(false);
+            }
+            crate::attached::is_open_file(&if file_system::is_remote_file(path) {
+                file_system::canonicalize_path_bytes(path)
+            } else {
+                file_system::canonicalize_local_path_bytes(path)
+            })
+        };
+        // A name that is taken is all that `IF NOT EXISTS` needs to know: the file is not read.
+        let exists = info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict
+            && self.database.instance.databases.get(&info.name).is_some();
+        let attached = if !duckdb_type && !exists && is_open_file(path)? {
             self.database
                 .attach_open_file(&info.name, path, &options, info.on_conflict)?
         } else {
@@ -6677,6 +6761,10 @@ impl Connection {
                     self.transactions.set_invalidation_policy(policy);
                 }
                 self.database.instance().set_buffer_setting(name, Some(value))?;
+                if name == "logging_storage" {
+                    // `LoggingStorage::SetGlobal`: the storage used so far gets the warning.
+                    self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;
+                }
                 if crate::logging::is_logging_setting(name) {
                     crate::logging::apply_setting(&self.database.instance().log_manager, name, Some(value))?;
                 }
@@ -6714,10 +6802,6 @@ impl Connection {
                 }
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
                     self.log_warning(&warning)?;
-                }
-                if name == "logging_storage" {
-                    // `LoggingStorage::SetGlobal`.
-                    self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;
                 }
                 if is_checkpoint_threshold(name) {
                     self.database.instance().set_checkpoint_threshold(value)?;
@@ -6995,6 +7079,9 @@ impl Connection {
         types: Vec<LogicalType>,
         mode: RunMode,
     ) -> Result<StatementRun> {
+        if let Some(PlannerHook(hook)) = &self.planner_hook {
+            hook();
+        }
         let transaction = self.transactions.current();
         let client = self.client_context(transaction);
         let mut optimizer_config = self.settings.optimizer_config();

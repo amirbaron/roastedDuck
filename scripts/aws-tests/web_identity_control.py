@@ -72,17 +72,21 @@ def main():
                     env.pop('AWS_REGION');env.pop('AWS_DEFAULT_REGION')
                     (directory/'config').write_text(config.replace('region=eu-west-1\n',''))
                     if case=='sql-region-only':options+=",REGION 'us-east-1'"
+                    # The client that assumes the profile's role falls back to this region.
+                    if case=='default-missing-region':expected['region']='us-east-1'
                 server.case=case;server.engine=engine;server.expected=expected
                 success=case not in ['missing-file','missing-region','default-missing-region','sql-region-only'] and not args.bad_ca and not args.bad_host
                 test="require aws\n\nrequire httpfs\n\nstatement "+('ok' if success else 'error')+"\nCREATE SECRET a(TYPE s3,PROVIDER credential_chain"+options+")"+('' if success else '\n----\nSecret Validation Failure')+'\n\n'
-                test+="query I\nSELECT count(*) FROM duckdb_secrets()\n----\n"+('1' if success else '0')+'\n'
+                test+="query I\nSELECT count(*) FROM duckdb_secrets() WHERE storage != 'aws_default'\n----\n"+('1' if success else '0')+'\n'
                 if success:test+="\nquery I\nSELECT count(*) FROM duckdb_secrets(redact=false) WHERE secret_string LIKE '%key_id=web-access%' AND secret_string LIKE '%secret=web-secret%'\n----\n1\n"
                 reference=directory/'reference';reference.mkdir();(reference/'control.test').write_text(test)
                 before=len(requests);cmd=[str(args.slt.resolve()),'run','--engine',engine,'--root',str(reference),'--jobs','1','--timeout-secs','35','--out',str(directory/'result.jsonl'),'--log-dir',str(directory/'logs'),'control.test']
                 if engine=='cpp':cmd+=['--shim',str(args.shim.resolve())]
                 with (directory/'run.log').open('w') as log:subprocess.run(cmd,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=45)
                 rows=[json.loads(l) for l in (directory/'result.jsonl').read_text().splitlines()];sent=requests[before:]
-                record=dict(case=case,engine=engine,rows=rows,requests=sent,passed=len(rows)==1 and rows[0]['status']=='pass' and (bool(sent) if success else not sent) and all(r['valid'] for r in sent));results.append(record);print(json.dumps(record),flush=True)
+                if case=='default-missing-region':expected_requests=[r['fields'].get('Action') for r in sent]==['AssumeRoleWithWebIdentity','AssumeRole'] and sent[0]['valid']
+                else:expected_requests=(bool(sent) if success else not sent) and all(r['valid'] for r in sent)
+                record=dict(case=case,engine=engine,rows=rows,requests=sent,passed=len(rows)==1 and rows[0]['status']=='pass' and expected_requests);results.append(record);print(json.dumps(record),flush=True)
     finally:server.shutdown();server.server_close();thread.join()
     (out/'verification.json').write_text(json.dumps(dict(cases=results,bad_ca=args.bad_ca,bad_host=args.bad_host,scope='Owned TLS STS endpoint; unmodified provider wire traffic and profile inputs',sha256={n:hashlib.sha256(getattr(args,n).read_bytes()).hexdigest() for n in ['slt','shim','transport']}),indent=2)+'\n')
     if not all(r['passed'] for r in results):raise SystemExit(1)

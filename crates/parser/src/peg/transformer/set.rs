@@ -117,7 +117,7 @@ impl PegTransformer {
     pub(super) fn transform_zone_name(&mut self, parse_result: &ParseResult) -> Result<ParsedExpression> {
         let child = parse_result.list()?.child(0)?;
         let name: String = match &child.kind {
-            ParseResultKind::Identifier(identifier) => identifier.clone(),
+            ParseResultKind::Identifier(identifier) => identifier.to_string(),
             _ => self.transform(child)?,
         };
         Ok(build::varchar_constant(&name))

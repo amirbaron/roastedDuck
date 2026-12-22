@@ -212,6 +212,7 @@ tail = 1.5
 
 [[case]]
 name = "pty-help-flag"
+known = "the help names our product"
 pty = true
 args = ["-help"]
 keys = []
@@ -269,3 +270,47 @@ startup_wait_for = 'Enter ".help" for usage hints.'
 home = { ".duckdbrc" = ".mode markdown\nSELECT 'rc' AS source;\n" }
 keys = ["SELECT 1 AS a;", "\r", "\u0004"]
 normalize = [["-- Loading resources from [^\\n]*", "-- Loading resources from RC"]]
+
+# Plans in the colors of the terminal, their folded form, and what `.last` and `.web` do after them.
+[[case]]
+name = "pty-explain"
+pty = true
+startup_wait_for = 'Enter ".help" for usage hints.'
+args = ["-dark-mode"]
+rows = 60
+keys = [".last", "\r", ".web", "\r", "EXPLAIN SELECT 42;", "\r", ".last", "\r", "EXPLAIN (SQL) SELECT 1 AS x;", "\r", "EXPLAIN (FORMAT text) SELECT 1;", "\r", ".highlight off", "\r", "EXPLAIN SELECT 3;", "\r", "\u0004"]
+
+[[case]]
+name = "pty-explain-analyze"
+pty = true
+startup_wait_for = 'Enter ".help" for usage hints.'
+args = ["-dark-mode"]
+rows = 60
+keys = ["CREATE TABLE t AS SELECT range i, range % 3 g FROM range(1000);", "\r", "EXPLAIN ANALYZE SELECT g, count(*) FROM t WHERE i > 5 GROUP BY g ORDER BY g;", "\r", ".last", "\r", "PRAGMA enable_profiling;", "\r", "SELECT 8;", "\r", "\u0004"]
+normalize = [["[0-9]+\\.[0-9]+ ?(s|ms)", "TIME"], ["[0-9.]+%", "PERCENT"]]
+
+[[case]]
+name = "pty-explain-web"
+pty = true
+startup_wait_for = 'Enter ".help" for usage hints.'
+args = ["-dark-mode"]
+keys = ["EXPLAIN (FORMAT WEB) SELECT 1;", "\r", "EXPLAIN (ANALYZE, FORMAT WEB) SELECT 1;", "\r", ".web", "\r", ".safe_mode", "\r", ".web", "\r", "EXPLAIN (FORMAT WEB) SELECT 1;", "\r", "\u0004"]
+normalize = [["in browser: [^\\r\\n]*", "in browser: PAGE"], ["[0-9]+\\.[0-9]+ ?(s|ms)", "TIME"]]
+
+[[case]]
+name = "pty-last-after-a-profile"
+known = "`.last` shows the last result; DuckDB keeps showing the profile of an earlier query"
+pty = true
+startup_wait_for = 'Enter ".help" for usage hints.'
+args = ["-dark-mode"]
+keys = ["EXPLAIN ANALYZE SELECT 1;", "\r", "SELECT 7;", "\r", ".last", "\r", "\u0004"]
+normalize = [["[0-9]+\\.[0-9]+ ?(s|ms)", "TIME"]]
+
+[[case]]
+name = "pty-schema-colors"
+pty = true
+startup_wait_for = 'Enter ".help" for usage hints.'
+args = ["-dark-mode"]
+rows = 60
+keys = ["CREATE TABLE t(i INTEGER PRIMARY KEY, s VARCHAR DEFAULT 'x');", "\r", "INSERT INTO t VALUES (1, 'it''s');", "\r", "SHOW t;", "\r", "DESCRIBE t;", "\r", "SHOW threads;", "\r", ".schema t", "\r", ".dump t", "\r", ".mode insert t", "\r", "FROM t;", "\r", "\u0004"]
+normalize = [["│ [0-9]+ +│", "│ N │"]]

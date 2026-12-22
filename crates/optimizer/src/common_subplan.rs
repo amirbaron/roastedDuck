@@ -263,6 +263,25 @@ impl CommonSubplanFinder {
             }
         }
 
+        // Likewise for a collection: pruning does not change the scan's signature.
+        if let LogicalKind::ChunkGet {
+            chunk_types,
+            column_ids,
+            ..
+        } = &mut canonical.kind
+        {
+            let all_column_ids = (0..chunk_types.len() as u64).collect();
+            let column_ids = std::mem::replace(column_ids, all_column_ids);
+            let mut selected = HashSet::with_capacity(column_ids.len());
+            if !column_ids.iter().all(|column_id| selected.insert(*column_id)) {
+                return None;
+            }
+            if let Some(&table_index) = own_indexes.first() {
+                let map = self.table_index_map.entry(table_index).or_default();
+                map.extend((0..).zip(column_ids));
+            }
+        }
+
         // References to the children's tables, without aliases or locations.
         let table_index_map = &self.table_index_map;
         let mut valid = true;

@@ -346,7 +346,7 @@ impl Session {
     fn dispatch(&self, parameters: &Parameters, request: &Request<'_>) -> Result<Sent> {
         let client = self.client();
         let permit = self.transports.admit(client.as_deref())?;
-        let agent = self.transports.agent(&parameters.route)?;
+        let agent = self.transports.agent(&parameters.route, request.url)?;
         let mut headers = request.headers.clone();
         if !request.body.is_empty() || matches!(request.method, Method::POST | Method::PUT) {
             if !has_header(&headers, "Content-Type") && matches!(self.statistics, Statistics::Http) {

@@ -2,6 +2,7 @@
 //! the matchers of the built-in grammar, its keyword helper and its rules, compiled once.
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::OnceLock;
 
 use roastedduck_common::{Error, Result};
@@ -13,7 +14,18 @@ use super::peg_parser::{PegExpression, PegExpressionType};
 
 /// The id of a rule of the compiled grammar (DuckDB's `PEGRuleId`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RuleId(pub u32);
+pub struct RuleId(NonZeroU32);
+
+impl RuleId {
+    fn new(index: usize) -> Self {
+        let id = u32::try_from(index + 1).ok().and_then(NonZeroU32::new);
+        Self(id.unwrap_or(NonZeroU32::MAX))
+    }
+
+    pub const fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+}
 
 /// One rule of the compiled grammar (DuckDB's `CompiledGrammarRule`).
 #[derive(Clone, Debug)]
@@ -72,7 +84,7 @@ impl CompiledGrammar {
         for rule in grammar.rules() {
             // rule names live as long as the process, like the grammar DuckDB keeps
             let name: &'static str = Box::leak(rule.name.clone().into_boxed_str());
-            let id = RuleId(u32::try_from(rules.len()).unwrap_or(u32::MAX));
+            let id = RuleId::new(rules.len());
             rule_index.insert(rule.name.to_ascii_lowercase(), (id, name));
             rules.push(CompiledGrammarRule {
                 name,
@@ -143,7 +155,7 @@ impl CompiledGrammar {
 
     /// `GetRule(rule_id)`.
     pub fn rule(&self, id: RuleId) -> &CompiledGrammarRule {
-        &self.rules[id.0 as usize]
+        &self.rules[id.index()]
     }
 
     /// `GetRule(rule_name)`.

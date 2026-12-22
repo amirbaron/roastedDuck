@@ -7,13 +7,14 @@
 use std::fmt;
 use std::time::SystemTime;
 
+pub mod api;
 mod metadata;
 mod process;
 mod rds;
 mod resolve;
 mod sso;
 pub use rds::{rds_auth_token, rds_unsigned_token};
-pub use resolve::{Request, Resolution, ResolveError, resolve, resolve_configuration};
+pub use resolve::{Request, Resolution, ResolveError, check, default_region, resolve, sdk_profile};
 
 /// Credential material is never included in Debug output.
 #[derive(Clone)]
@@ -52,6 +53,7 @@ pub enum Provider {
     WebIdentity,
     Sso,
     Instance,
+    Container,
     Sts,
 }
 
@@ -64,6 +66,7 @@ impl Provider {
             "web_identity" => Ok(Self::WebIdentity),
             "sso" => Ok(Self::Sso),
             "instance" => Ok(Self::Instance),
+            "container" => Ok(Self::Container),
             "sts" => Ok(Self::Sts),
             _ => Err(format!(
                 "Unknown provider found while parsing AWS credential chain string: '{name}'"

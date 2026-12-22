@@ -1,91 +1,59 @@
-# Owned AWS provider fixtures
+# Tests of the aws extension
 
-These scripts use fake credentials and owned local endpoints. They do not require
-an AWS account and do not establish live-cloud acceptance. Original SQL is checked
-against `extensions/aws/upstream.json` before execution.
+All of these run DuckDB 2.0.1 with its published `aws` extension next to roastedDuck and compare the
+two. They use made-up keys and servers on this machine. None needs an AWS account, and none says
+anything about the behaviour of the real services.
 
-`upstream_identity.py` runs the unchanged web-identity and RDS originals. RDS here
-means credential generation, as the original explicitly does not connect to a
-database. Inputs: `--slt`, `--shim`, `--oracle`, `--source`, `--extensions`,
-`--transport` and `--out`. Put outputs on the external artifact volume.
-Use the local-services Python environment, which has cryptography installed.
+| Script | What it compares |
+|---|---|
+| `upstream.py` | DuckDB's own SQL tests of the extension, unchanged, with the servers, files and variables of its CI |
+| `upstream_identity.py` | its SQL tests for web identity and RDS, which need an STS service with TLS |
+| `requests_control.py` | results, errors and every request of each function, secret, resource type and `ATTACH` type, against a server with scripted answers (`requests.json`) |
+| `metadata_control.py` | credentials of containers (ECS) and instances (IMDS) |
+| `sts_control.py` | roles: `AssumeRole`, with a check of the whole signature |
+| `web_identity_control.py` | `AssumeRoleWithWebIdentity` |
+| `sso_session_control.py` | the token cache of SSO, its refresh and what is written back |
+| `network_control.py` | S3 reads and writes with a profile's keys, and keys that expire during a query |
+| `interrupt_control.py` | Ctrl+C while a `credential_process` runs, only for roastedDuck (`--extension azure`: the Azure CLI) |
 
-The pinned C++ SDK uses fixed AWS HTTPS endpoints. On macOS, build the test-only
-transport adapter into the external artifact directory:
+Each script lists its arguments with `--help`. `--case` picks single cases. Put `--out` on a disk with
+room; the scripts want a directory that does not exist yet. The scripts with `--tools` and
+`upstream*.py` need the Python environment of `scripts/local-services`. Local services run once per
+machine: start one script at a time.
+
+`requests_control.py` declares the cases where the two are meant to differ, each with its reason. All
+others have to agree.
+
+## Keeping requests on this machine
+
+DuckDB's extension uses the AWS SDK for C++, which asks the fixed names of AWS unless a test says
+otherwise. `requests_control.py` and `upstream.py` therefore put themselves into a macOS sandbox that
+lets no connection leave the machine. Start the others in the same one:
+
+```sh
+sandbox-exec -p '(version 1)(allow default)(deny network-outbound)
+  (allow network-outbound (remote ip "localhost:*"))
+  (allow network-outbound (remote unix-socket))' python3 scripts/aws-tests/sts_control.py …
+```
+
+## The transport adapter
+
+`oracle_transport.c` is a library for macOS that is loaded into the test runner. It leads a list of
+AWS names and addresses to local ports, and adds the certificate of the test to what the process
+trusts. Signatures, host names and certificates are still verified. The names, trust store and proxies
+of the system do not change, and the library is no part of roastedDuck.
 
 ```sh
 clang -dynamiclib -O2 -Wall -Wextra -Wno-deprecated-declarations \
   scripts/aws-tests/oracle_transport.c \
   -framework Security -framework CoreFoundation -framework Network \
-  -o "$artifact_dir/oracle_transport.dylib"
-scripts/sign.sh "$artifact_dir/oracle_transport.dylib"
+  -o "$artifacts/transport.dylib"
+scripts/sign.sh "$artifacts/transport.dylib"
 ```
 
-The runner supplies all adapter configuration only to the C++ oracle child. The
-adapter redirects its allowlisted DNS/socket endpoints to loopback and injects
-an owned CA into those trust evaluations and the oracle's CA-file read. It retains
-signature and hostname verification. It does not change system DNS, trust stores,
-keychains or proxy settings, and is never linked into roastedDuck. Rust uses an
-SDK endpoint override to the same service handler on loopback HTTP. Recorded
-requests verify the STS operation, role/token and SSO account/role/bearer token.
-This is provider protocol qualification, not a Rust AWS TLS qualification.
+The scripts that need it run both engines in `slt`: macOS does not load the adapter into DuckDB's
+signed shell. `--bad-ca` and `--bad-host` (`--transport-negative` in `upstream_identity.py`) show that
+a server with a wrong certificate gets no request with keys.
 
-`--engine cpp --transport-negative ca` and `--engine cpp --transport-negative
-hostname` prove that the transport fixture rejects invalid trust/identity before
-an AWS operation reaches the server. These are deliberate rejection controls;
-their original SQL file fails at its positive authentication statement, and the
-separate fixture verdict records whether the rejection occurred as expected.
-
-`--sso-control` selects `valid`, `missing`, `expired`, `malformed`, `empty-token`,
-`invalid-expiry` or `rejected-token`. These supplemental files do not replace the
-original SQL. The cache is under the configured credentials file's directory,
-matching the pinned C++ SDK. No home-directory token cache is populated.
-
-The web-identity original hardcodes `/tmp/duckdb-oidc-test-token`. The runner
-creates an exclusive temporary symlink to its external fake token and removes
-only its own link on exit. It refuses to overwrite an existing path. Extensions
-are staged under an owned directory using the actual oracle platform. The
-production extension manifest, SQL expectations and user configuration remain
-unchanged.
-
-Other cohorts are `sql_control.py` (offline SQL), `network_control.py` (signed S3
-requests and changing process credentials), and `upstream_{metadata,data,proxy,
-environment}.py`. The original unchanged-credential refresh test has a retained
-shared C++/Rust failure; do not suppress it or count it as passing acceptance.
-
-`sso_session_control.py --slt ... --shim ... --extensions ... --transport ...
---out ...` compares session-based SSO cache use, refresh and writeback. Its
-transport adapter also allowlists the owned OIDC service hostnames. The runner
-uses SLT for both engines because macOS hardening on the official CLI prevents
-loading the test adapter; the official binary is not re-signed or modified.
-
-The controls cover the ten-minute refresh boundary, expired registration metadata,
-failed/empty refresh responses, expired returned tokens, read-only cache files,
-refresh-token rotation/reuse, session/legacy fallback, explicit profile selection
-and AWS_DEFAULT_PROFILE precedence. They inspect actual requests and cache files;
-no live SSO login or account is used. Select a subset with repeated `--case`.
-
-`metadata_control.py --slt ... --shim ... --extensions ... --transport ...
---out ...` exercises ECS/container and IMDS responses. The matrix includes full/
-relative URI selection, empty-variable handling, token-file precedence, optional
-JSON fields, expiry, disabled/explicit instance selection, v2 tokens, v1 fallback,
-malformed data, transient errors, exhausted retries and timeouts. It checks SQL
-outcomes, exposed credential fields, headers and request counts where applicable.
-
-The test adapter additionally maps the fixed metadata IPv4 addresses to an owned
-HTTP port only when ROASTEDDUCK_FIXTURE_HTTP_PORT is set in the test child. Relative
-URI controls apply this adapter to both engines. Other controls use explicit
-loopback endpoints. No system routes, DNS or proxy configuration is changed.
-Controls set a region explicitly; legacy automatic region discovery and broader
-IPv6/profile-flag variations need separate qualification.
-
-`sts_control.py` accepts `--slt`, `--shim`, `--extensions`, `--transport` and
-`--out`. It independently validates the complete SigV4 signature on each owned
-AssumeRole request and checks region, base credentials, duration, external ID,
-session naming and response handling. `web_identity_control.py` accepts the same
-inputs and compares environment/profile/SQL override precedence, region and
-session-name selection. Both now exercise TLS for both engines using an owned CA
-through the child's normal SSL_CERT_FILE path and the test-only transport adapter.
-Use `--case basic` (STS) or `--case profile-only` (web identity) with `--bad-ca` or
-`--bad-host` to verify rejection before any credential request reaches the service.
-The tests do not change machine trust settings or establish live IAM acceptance.
+`upstream_identity.py` makes a link at `/tmp/duckdb-oidc-test-token`, the path that the SQL test has,
+and removes it at the end. It stops if something is there already.

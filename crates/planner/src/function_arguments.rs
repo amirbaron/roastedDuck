@@ -23,7 +23,7 @@ pub(crate) fn display_signature(
     varargs: Option<(&LogicalType, Variadic)>,
     return_type: &LogicalType,
 ) -> ByteString {
-    let parameters = display_parameters(arguments, parameters, varargs, &[], false);
+    let parameters = display_parameters(arguments, parameters, varargs, "args", &[], false);
     byte_format!(
         "{}{parameters} -> {return_type}",
         write_optionally_quoted_bytes(name)
@@ -36,6 +36,7 @@ pub(crate) fn display_constant_signature<F: FunctionSignature>(function: &F) -> 
         function.arguments(),
         function.parameters().as_deref(),
         function.varargs().map(|ty| (ty, function.variadic())),
+        function.varargs_name(),
         function.keyword_only(),
         !function.options().is_empty(),
     );
@@ -48,6 +49,7 @@ fn display_parameters(
     arguments: &[LogicalType],
     parameters: Option<&[SignatureParameter]>,
     varargs: Option<(&LogicalType, Variadic)>,
+    varargs_name: &str,
     keyword_only: &[KeywordParameter],
     options: bool,
 ) -> ByteString {
@@ -77,7 +79,7 @@ fn display_parameters(
         parts.push("/".into());
     }
     if let Some((ty, _)) = varargs.filter(|(_, variadic)| variadic.accepts_positional()) {
-        parts.push(byte_format!("*args {ty}"));
+        parts.push(byte_format!("*{varargs_name} {ty}"));
     } else if !keyword_only.is_empty() {
         parts.push("*".into());
     }

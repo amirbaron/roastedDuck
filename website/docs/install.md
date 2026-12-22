@@ -16,8 +16,7 @@ roastedduck
 The [project tap](https://github.com/amirbaron/homebrew-roastedduck) provides tested
 binary bottles. It installs the CLI without replacing upstream `duckdb`.
 httpfs, aws, azure, icu, postgres_scanner, FTS and VSS are bundled; load them by
-name, for example `LOAD httpfs;` or `LOAD postgres;`. HNSW currently requires an
-in-memory database. See the [extension guide](extensions.md).
+name, for example `LOAD httpfs;` or `LOAD postgres;`. See the [extension guide](extensions.md).
 The full C/ADBC/Go SDK remains available in the native archives below; Homebrew
 installs the CLI and notices. Use pip separately for the Python package.
 

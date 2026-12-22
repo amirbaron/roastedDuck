@@ -2,6 +2,7 @@
 
 [[case]]
 name = "json-errors-binder"
+known = "the order of the keys in one JSON object, which DuckDB takes from a hash table"
 stdin = '''
 SET errors_as_json = true;
 CREATE TABLE t(abc INT, abd INT);
@@ -106,6 +107,7 @@ SELECT date_part('nope', DATE '2024-01-01');
 
 [[case]]
 name = "json-errors-execution"
+known = "the order of extension settings, which DuckDB takes from a hash table"
 stdin = '''
 SET errors_as_json = true;
 CREATE TABLE p(i INT PRIMARY KEY, j INT NOT NULL CHECK (j > 0));

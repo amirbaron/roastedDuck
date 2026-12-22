@@ -109,18 +109,18 @@ pub fn keyword_list() -> Vec<(String, &'static str)> {
 /// (`HighlightTokenizerBehavior`) splits them, classified for highlighting; identifiers
 /// that are words of the grammar count as keywords.
 pub fn tokenize(query: &str) -> Vec<SimplifiedToken> {
+    classified_tokens(query).map(|(token, _)| token).collect()
+}
+
+/// The tokens of a query, each with whether the query ends inside it (an open quote or
+/// comment).
+fn classified_tokens(query: &str) -> impl Iterator<Item = (SimplifiedToken, bool)> {
     use peg::tokenizer::TokenType;
-    let Ok(grammar) = peg::compiled_grammar::CompiledGrammar::default_grammar() else {
-        return Vec::new();
-    };
-    let Ok(tokens) = peg::tokenize_for_highlight(query) else {
-        return Vec::new();
-    };
-    tokens
-        .into_iter()
-        .map(|token| SimplifiedToken {
-            start: token.offset,
-            kind: match token.ty {
+    let grammar = peg::compiled_grammar::CompiledGrammar::default_grammar().ok();
+    let tokens = grammar.and_then(|grammar| Some((grammar, peg::tokenize_for_highlight(query).ok()?)));
+    tokens.into_iter().flat_map(|(grammar, tokens)| {
+        tokens.into_iter().map(move |token| {
+            let kind = match token.ty {
                 TokenType::Keyword => SimplifiedTokenType::Keyword,
                 TokenType::Identifier if grammar.keyword_helper.is_grammar_word(&token.text) => {
                     SimplifiedTokenType::Keyword
@@ -130,9 +130,11 @@ pub fn tokenize(query: &str) -> Vec<SimplifiedToken> {
                 TokenType::Operator | TokenType::Terminator => SimplifiedTokenType::Operator,
                 TokenType::Comment => SimplifiedTokenType::Comment,
                 _ => SimplifiedTokenType::Identifier,
-            },
+            };
+            let start = token.offset;
+            (SimplifiedToken { kind, start }, token.unterminated)
         })
-        .collect()
+    })
 }
 
 /// [`tokenize`] of query bytes; invalid UTF-8 is replaced before tokenizing.

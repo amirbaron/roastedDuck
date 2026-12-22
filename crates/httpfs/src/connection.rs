@@ -6,6 +6,7 @@ use roastedduck_common::Result;
 use crate::io_error;
 use crate::openssl_tls;
 use crate::parameters::Parameters;
+use crate::transport::{Transports, uses_tls};
 
 /// How the current client connects to one URL.
 #[derive(Debug)]
@@ -21,8 +22,12 @@ impl ConnectionParameters {
         let parameters = Parameters::current(url)?;
         let mut headers = Vec::new();
         parameters.configure(&mut headers);
+        let transports = Transports::current();
+        if uses_tls(url) {
+            parameters.route.verify_certificates(transports.certificates())?;
+        }
         Ok(Self {
-            tls: parameters.route.tls()?,
+            tls: parameters.route.tls(transports.certificates()),
             headers,
             parameters,
         })

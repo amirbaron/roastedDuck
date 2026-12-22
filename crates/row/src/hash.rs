@@ -1,6 +1,8 @@
 //! DuckDB's hash function (`common/types/hash.cpp`, `VectorOperations::Hash` and
 //! `CombineHash`), bit-for-bit: hashes decide partitions, and SQL `hash()` exposes them.
 
+use std::ops::Range;
+
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalType, NativeType, PhysicalType, StringT, Vector, VectorKind};
 
@@ -25,6 +27,7 @@ pub const fn combine_hash(mut a: u64, b: u64) -> u64 {
 }
 
 /// Hash of a fixed-width value of physical type `physical` stored in `bytes`.
+#[inline]
 pub fn hash_fixed(physical: PhysicalType, bytes: &[u8]) -> u64 {
     macro_rules! read {
         ($ty:ty) => {{
@@ -88,10 +91,7 @@ fn hash_row(format: &VectorFormat<'_>, row: usize) -> u64 {
     match format.kind {
         FormatKind::Fixed(width) => {
             if format.slot_is_valid(slot) {
-                hash_fixed(
-                    format.vector.logical_type().physical_type(),
-                    format.slot_bytes(slot, width),
-                )
+                hash_fixed(format.physical, format.slot_bytes(slot, width))
             } else {
                 NULL_HASH
             }
@@ -122,9 +122,7 @@ fn hash_row(format: &VectorFormat<'_>, row: usize) -> u64 {
             }
             let child = &format.children[0];
             let first = hash_row(child, offset);
-            (offset + 1..offset + length).fold(first, |hash, element| {
-                combine_hash(hash, hash_row(child, element))
-            })
+            hash_elements(child, offset + 1..offset + length, first)
         }
         FormatKind::Array(_) => {
             if !format.slot_is_valid(slot) {
@@ -132,9 +130,23 @@ fn hash_row(format: &VectorFormat<'_>, row: usize) -> u64 {
             }
             let (offset, length) = format.list_entry(slot);
             let child = &format.children[0];
-            (offset..offset + length).fold(0, |hash, element| combine_hash(hash, hash_row(child, element)))
+            hash_elements(child, offset..offset + length, 0)
         }
     }
+}
+
+/// Combines the elements `rows` of a list with the hash of those before them.
+fn hash_elements(format: &VectorFormat<'_>, rows: Range<usize>, first: u64) -> u64 {
+    if let FormatKind::Fixed(width) = format.kind
+        && let Some(run) = format.run(rows.clone(), width)
+    {
+        return run.chunks_exact(width).fold(first, |hash, element| {
+            combine_hash(hash, hash_fixed(format.physical, element))
+        });
+    }
+    rows.fold(first, |hash, element| {
+        combine_hash(hash, hash_row(format, element))
+    })
 }
 
 /// Combines one row into an existing hash (`CombineHashTypeSwitch`). Nested
@@ -346,12 +358,21 @@ fn hash_rows(input: &Vector, out: &mut [u64], combine: bool) -> Result<()> {
         }
     }
     let format = VectorFormat::new(input, out.len())?;
+    if combine {
+        for (row, target) in out.iter_mut().enumerate() {
+            *target = combine_row(&format, row, *target);
+        }
+        return Ok(());
+    }
+    // A join repeats the nested values of one side, one row after the other.
+    let mut previous = None;
     for (row, target) in out.iter_mut().enumerate() {
-        *target = if combine {
-            combine_row(&format, row, *target)
-        } else {
-            hash_row(&format, row)
+        let slot = format.slot(row);
+        *target = match previous {
+            Some((same, hash)) if same == slot => hash,
+            _ => hash_row(&format, row),
         };
+        previous = Some((slot, *target));
     }
     Ok(())
 }
@@ -624,6 +645,39 @@ mod tests {
                 assert_eq!(selected, [hash_one(&constant); 2]);
             }
         }
+    }
+
+    /// Elements without NULLs are read together, and a repeated row keeps its hash.
+    #[test]
+    fn repeated_arrays_hash_like_single_ones() {
+        let array = |values: [Option<f32>; 3]| {
+            let values = values.map(|value| value.map_or(Value::null(LogicalType::FLOAT), Value::float));
+            Value::array(LogicalType::FLOAT, values.to_vec())
+        };
+        let without_nulls = [
+            array([Some(1.0), Some(-0.0), Some(f32::NAN)]),
+            array([Some(2.0); 3]),
+        ];
+        let with_nulls = [array([Some(1.0), None, Some(3.0)]), array([Some(2.0); 3])];
+        for values in [without_nulls, with_nulls] {
+            let mut flat = Vector::flat(values[0].logical_type().clone(), 2);
+            for (row, value) in values.iter().enumerate() {
+                flat.set_value(row, value).unwrap();
+            }
+            let rows = vec![1, 1, 0, 0, 0, 1];
+            let expected: Vec<u64> = rows
+                .iter()
+                .map(|&row| hash_one(&single(&values[row as usize])))
+                .collect();
+            let repeated = flat.slice(&roastedduck_types::SelectionVector::new(rows));
+            let mut hashes = Vector::flat(LogicalType::UBIGINT, expected.len());
+            hash_vector(&repeated, expected.len(), &mut hashes).unwrap();
+            assert_eq!(hashes.values::<u64>(), expected);
+        }
+        assert_ne!(
+            hash_one(&single(&array([Some(1.0), None, Some(3.0)]))),
+            hash_one(&single(&array([Some(1.0), Some(0.0), Some(3.0)])))
+        );
     }
 
     #[test]

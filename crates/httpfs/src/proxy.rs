@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io::{self, Write};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use ureq::Error;
@@ -16,8 +17,29 @@ pub(crate) struct ProxyConnector;
 
 /// Retain the resolution stage so HTTP diagnostics distinguish a proxy DNS
 /// failure from connection refusal, timeout and origin failures.
-#[derive(Debug, Default)]
-pub(super) struct RequestResolver;
+#[derive(Debug)]
+pub(super) struct RequestResolver {
+    /// Whether `localhost` and the names below it are this machine without asking the system,
+    /// as for curl.
+    pub knows_localhost: bool,
+}
+
+/// The addresses of this machine if `uri` names it as `localhost` or a name below that.
+fn localhost(uri: &ureq::http::Uri) -> Option<[SocketAddr; 2]> {
+    let host = uri.host()?;
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let (parent, name) = host.split_at_checked(host.len().checked_sub("localhost".len())?)?;
+    if !name.eq_ignore_ascii_case("localhost") || !(parent.is_empty() || parent.ends_with('.')) {
+        return None;
+    }
+    let port = uri
+        .port_u16()
+        .or_else(|| Some(if uri.scheme_str()? == "https" { 443 } else { 80 }))?;
+    Some([
+        SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+    ])
+}
 
 #[derive(Debug)]
 pub(super) struct ProxyNameResolutionError(Error);
@@ -46,6 +68,15 @@ impl ureq::unversioned::resolver::Resolver for RequestResolver {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, Error> {
+        if self.knows_localhost
+            && let Some(addresses) = localhost(uri)
+        {
+            let mut resolved = self.empty();
+            for address in addresses {
+                resolved.push(address);
+            }
+            return Ok(resolved);
+        }
         ureq::unversioned::resolver::DefaultResolver::default()
             .resolve(uri, config, timeout)
             .map_err(|error| {
@@ -464,5 +495,18 @@ mod tests {
         expected.extend_from_slice(body);
         expected.extend_from_slice(b"HEAD http://fixture.invalid/next HTTP/1.1\r\n\r\n");
         assert_eq!(*wire.lock().unwrap(), expected);
+    }
+
+    #[test]
+    fn localhost_is_this_machine() {
+        let port = |url: &str| localhost(&url.parse().unwrap()).map(|addresses| addresses[1]);
+        let here = |port| Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        assert_eq!(port("http://localhost/a"), here(80));
+        assert_eq!(port("https://bucket.LocalHost/a"), here(443));
+        assert_eq!(port("http://a.b.localhost.:9000/a"), here(9000));
+        assert_eq!(port("http://mylocalhost/a"), None);
+        assert_eq!(port("http://localhost.example/a"), None);
+        assert_eq!(port("http://host/a"), None);
+        assert_eq!(port("http://[::1]/a"), None);
     }
 }

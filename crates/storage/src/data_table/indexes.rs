@@ -15,8 +15,8 @@ use crate::index::conflict_manager::ConflictManager;
 use crate::index::table_index_list::ForeignKeyType;
 use crate::index::unbound_index::BufferedIndexReplay as Replay;
 use crate::index::{
-    Art, BoundIndex, BufferLoader, BufferPointer, IndexAppendMode, IndexConstraintType, IndexId, IndexKeyExpressions,
-    IndexRemovalType, TableIndexList, VerifyExistenceType,
+    Art, BoundIndex, BufferLoader, BufferPointer, BuildOptions, IndexAppendMode, IndexBlocks,
+    IndexConstraintType, IndexId, IndexKeyExpressions, IndexRemovalType, TableIndexList, VerifyExistenceType,
 };
 use crate::table::{
     CollectionScanState, FetchType, RowGroup, RowGroupCollection, ScanFilterInfo, StorageIndex, TableScanType,
@@ -259,6 +259,15 @@ impl DataTable {
         Ok(art)
     }
 
+    /// Where a secondary index of this table is stored, if the database is in a file.
+    pub fn index_blocks(&self) -> Option<IndexBlocks> {
+        let io = self.io();
+        io.file_block_manager().map(|_| IndexBlocks {
+            buffer_manager: io.buffer_manager().clone(),
+            block_size: io.block_manager().block_size(),
+        })
+    }
+
     fn index_buffer_loader(&self) -> Arc<dyn BufferLoader> {
         Arc::new(IndexBufferLoader {
             buffer_manager: self.io().buffer_manager().clone(),
@@ -295,25 +304,29 @@ impl DataTable {
         self.restore_index(index, &info)
     }
 
-    /// Loads an unbound expression index from native disk/WAL allocator buffers.
+    /// Loads an unbound index from native disk/WAL allocator buffers.
     pub fn restore_unbound_index(
         &self,
-        index: &mut Art,
+        index: &mut BoundIndex,
         unbound: &crate::index::UnboundIndex,
     ) -> Result<bool> {
         let Some(manager) = self.io().file_block_manager() else {
             return Ok(false);
         };
         if manager.is_read_only() && unbound.has_wal_buffers() {
-            return Ok(false);
+            // Building an ART from the table gives the same index; another type may differ.
+            let (Some(_), Some((info, loader))) = (index.as_secondary(), unbound.wal_storage()) else {
+                return Ok(false);
+            };
+            index.load_from_storage(&info, loader)?;
+            unbound.apply_buffered_replays(index, &self.types())?;
+            return Ok(true);
         }
         let mut writer = crate::checkpoint::table_writer::BlockWriter::new(Arc::clone(manager));
         let Some(info) = unbound.storage_for_binding(&mut writer)? else {
             return Ok(false);
         };
-        if !self.restore_index(index, &info)? {
-            return Ok(false);
-        }
+        index.load_from_storage(&info, self.index_buffer_loader())?;
         unbound.apply_buffered_replays(index, &self.types())?;
         Ok(true)
     }
@@ -395,7 +408,7 @@ impl DataTable {
     /// table's rows (`DataTableInfo::BindIndexes`).
     pub fn bind_indexes(
         &self,
-        bind: &mut dyn FnMut(&crate::index::UnboundIndex) -> Result<Art>,
+        bind: &mut dyn FnMut(&crate::index::UnboundIndex) -> Result<BoundIndex>,
     ) -> Result<()> {
         self.indexes().bind(bind)
     }
@@ -423,7 +436,14 @@ impl DataTable {
         index: impl Into<BoundIndex>,
         check_unique_name: bool,
     ) -> Result<()> {
-        self.build_and_add_index(transaction, index.into(), IndexId::internal(), check_unique_name)
+        let id = IndexId::internal();
+        self.build_and_add_index(
+            transaction,
+            index.into(),
+            id,
+            check_unique_name,
+            &BuildOptions::default(),
+        )
     }
 
     /// SQL checks names against the visible catalog, independently of
@@ -433,8 +453,9 @@ impl DataTable {
         transaction: &Transaction,
         index: BoundIndex,
         oid: u64,
+        options: &BuildOptions,
     ) -> Result<()> {
-        self.build_and_add_index(transaction, index, IndexId::Catalog(oid), false)
+        self.build_and_add_index(transaction, index, IndexId::Catalog(oid), false, options)
     }
 
     fn build_and_add_index(
@@ -443,12 +464,13 @@ impl DataTable {
         mut index: BoundIndex,
         id: IndexId,
         check_unique_name: bool,
+        options: &BuildOptions,
     ) -> Result<()> {
         // A commit appends rows and updates the published indexes under this lock.
         // Keep it until publication so no append can escape both the build scan
         // and the normal maintenance of the new index.
         let _append_lock = self.append_lock();
-        self.build_bound_index(transaction, &mut index, false)?;
+        self.build_bound_index(transaction, &mut index, false, options)?;
         self.check_main_table_for_index_creation()?;
         if check_unique_name && self.indexes().contains(index.name()) {
             return Err(Error::new_bytes(
@@ -478,28 +500,39 @@ impl DataTable {
         transaction: &Transaction,
         index: &mut BoundIndex,
         reject_nulls: bool,
+        options: &BuildOptions,
     ) -> Result<()> {
         let columns = Self::index_columns(index.column_ids());
         let name = index.name().clone();
+        if let Some(secondary) = index.as_secondary_mut() {
+            secondary.begin_build();
+        }
+        // These deletes predate this index, so its normal MainIndex callback never observed
+        // them. Retain their old-visible keys, but register retirement before publishing the
+        // new index.
+        let mut retired = Vec::new();
         self.scan_index_rows(transaction, &name, &columns, reject_nulls, &mut |chunk, rows| {
             index.append(chunk, rows, &[], IndexAppendMode::Default)?;
-            if let Some(secondary) = index.as_secondary_mut() {
-                // These deletes predate this index, so its normal MainIndex
-                // callback never observed them. Retain their old-visible keys,
-                // but register retirement before publishing the new index.
+            if index.as_secondary().is_some() {
                 let positions = self.row_groups.committed_deleted_positions(rows)?;
                 if !positions.is_empty() {
-                    let retired = positions
+                    let rows: Vec<i64> = positions
                         .iter()
                         .map(|&position| rows[position as usize])
-                        .collect::<Vec<_>>();
+                        .collect();
                     let selection = roastedduck_types::SelectionVector::new(positions);
-                    let keys = DataChunk::new(Vector::slice_all(chunk.columns(), &selection), retired.len());
-                    secondary.remove(&keys, &retired, IndexRemovalType::MainIndex)?;
+                    let keys = DataChunk::new(Vector::slice_all(chunk.columns(), &selection), rows.len());
+                    retired.push((keys, rows));
                 }
             }
             Ok(())
         })?;
+        if let Some(secondary) = index.as_secondary_mut() {
+            secondary.finish_build(options)?;
+            for (keys, rows) in retired {
+                secondary.remove(&keys, &rows, IndexRemovalType::MainIndex)?;
+            }
+        }
         index.vacuum()
     }
 
@@ -751,6 +784,9 @@ impl DataTable {
         columns: &[usize],
         row_ids: &[i64],
     ) -> Result<DataChunk> {
+        if let Some(rows) = collection.fetch_part_of_vector(columns, row_ids)? {
+            return Ok(rows);
+        }
         let column_ids: Vec<StorageIndex> = columns.iter().map(|&c| StorageIndex::from(c)).collect();
         let types: Vec<LogicalType> = columns.iter().map(|&c| self.columns[c].ty.clone()).collect();
         let mut result = DataChunk::with_types(&types, row_ids.len().max(1));
@@ -1097,7 +1133,7 @@ impl DataTable {
         if !self.has_indexes() {
             return Ok(());
         }
-        let columns = self.indexes().required_columns();
+        let columns = self.indexes().columns_for_removal(removal);
         let fetched = self.fetch_columns(&self.row_groups, &columns, row_ids)?;
         let table_chunk = self.index_table_chunk(&columns, &fetched);
         for entry in self.indexes().entries() {

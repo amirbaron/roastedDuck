@@ -229,18 +229,11 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
         };
         map.insert(name.clone(), value);
     }
-    let default_scope: &[&str] = match kind {
-        "s3" => &["s3://", "s3n://", "s3a://"],
-        "r2" => &["r2://"],
-        "gcs" => &["gcs://", "gs://"],
-        _ => &[""],
-    };
     let scope = if input.scope.is_empty() {
-        default_scope.iter().copied().map(str::to_owned).collect()
+        default_scope(kind)
     } else {
         input.scope.clone()
     };
-    // `refresh_info` repeats the credentials. DuckDB shows them, unless there is an `sse_c_key`.
     let redacted = ["sse_c_key", "bearer_token", "refresh_info"];
     let redacted = redacted.into_iter().filter(|key| map.contains_key(*key));
     Ok(KeyValueSecret {
@@ -257,8 +250,19 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
     })
 }
 
+/// The scope of a secret that is created without one.
+pub(crate) fn default_scope(kind: &str) -> Vec<String> {
+    let scope: &[&str] = match kind {
+        "s3" => &["s3://", "s3n://", "s3a://"],
+        "r2" => &["r2://"],
+        "gcs" => &["gcs://", "gs://"],
+        _ => &[""],
+    };
+    scope.iter().copied().map(str::to_owned).collect()
+}
+
 /// The options with lowercase names and the types the provider asks for.
-fn cast_options(input: &CreateSecretInput, provider: &str) -> Result<Vec<(String, Value)>> {
+pub(crate) fn cast_options(input: &CreateSecretInput, provider: &str) -> Result<Vec<(String, Value)>> {
     let kind = &input.secret_type;
     let parameters = Parameters::new(kind, provider);
     let cast = |(name, value): &(ByteString, Value)| {

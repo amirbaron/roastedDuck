@@ -143,47 +143,38 @@ binaries used by these tests use that private ABI; Rust preserves their explicit
 unsupported-load verdict. This does not exclude portable C ABI extensions,
 signature/version validation, INSTALL behavior or C API callbacks from the goal.
 
-These eleven original files exercise the private C++ demo entrypoints:
+These 26 files of DuckDB 2.0.1 load the demo binaries, and each one stops at that `LOAD`:
 
 - `test/extension/concurrent_load_extension.test`
 - `test/extension/consistent_semicolon_extension_parse.test`
+- `test/extension/explicit_extension_schema_testing.test`
 - `test/extension/install_extension.test_slow`
 - `test/extension/load_extension.test`
+- `test/extension/load_extension_capi_v2.test`
 - `test/extension/load_test_alias.test`
 - `test/extension/loadable_parser_override.test`
+- `test/extension/local_extension_coverage.test`
 - `test/extension/reset_global_extension_option.test`
+- `test/extension/test_add_grammar_extension.test`
 - `test/extension/test_alias_point.test`
 - `test/extension/test_custom_type_modifier.test_slow`
 - `test/extension/test_custom_type_modifier_cast.test`
+- `test/extension/test_extensible_filter.test`
+- `test/extension/test_function_args_kwargs.test`
+- `test/extension/test_function_named_args.test`
+- `test/extension/test_loadable_dialect_extension.test`
+- `test/extension/test_loadable_grammar_extension.test`
+- `test/extension/test_loadable_optimizer.test`
 - `test/extension/test_tags.test`
+- `test/extension/volatile_aggregate.test`
+- `test/extension/window_extension.test`
+- `test/sql/extensions/aliasing.test`
+- `test/sql/extensions/load_use_extension_one_query.test`
+- `test/sql/extensions/quack_peeling.test`
 
-The current full Rust run reaches these explicit unsupported-load failures. Its
-remaining results are still being collected; no new failure is accepted by name
-similarity or by the extension suffix. Final review must inspect each raw failure.
-
-## VSS persistence boundary
-
-roastedDuck's compatible VSS implementation uses in-memory Rust HNSW indexes.
-Cross-engine HNSW persistence is deferred under the current scope. Setting
-`hnsw_enable_experimental_persistence=true` does not enable an unimplemented
-persistent format. A database containing a C++ HNSW index can be opened and read
-with that index left unbound; unsupported mutation/checkpoint binding is rejected.
-
-Five unchanged pinned VSS files require persistent HNSW creation and retain raw
-failures at that boundary:
-
-- `test/sql/hnsw/hnsw_basic.test`
-- `test/sql/hnsw/hnsw_crud.test`
-- `test/sql/hnsw/hnsw_insert.test`
-- `test/sql/hnsw/hnsw_insert_wal.test`
-- `test/sql/slow/hnsw_reclaim_storage.test_slow`
-
-The original `hnsw_experimental_persistence.test` only checks disabled-persistence
-rejection and passes unchanged. The eleven other in-memory originals also pass.
-Separately named memory supplements preserve selected SQL assertions from the
-persistence files without converting their original raw failures into passes.
-See [the VSS spec](../docs/vss-extension-spec.md) for source pins, all test verdicts,
-recall results, predicate-expansion behavior, and measured shared SQL quirks.
+`load_extension_capi_v2.test` and one step of `local_extension_coverage.test` load `cpp_api_demo`,
+which is built against version 2 of the C API (`duckdb_v2.h`). DuckDB still changes that interface,
+so it is not ported yet. The other demos use the private C++ classes.
 
 ## Uninitialized reference VARIANT padding
 
@@ -312,6 +303,59 @@ from installing independently distributed DuckDB extension binaries. Other names
 and explicit file paths retain their existing behavior. See the
 [developer workflow](../extensions/README.md) and [loading guide](../website/docs/extensions.md).
 
+## Full-text search
+
+Where roastedDuck differs from the fts extension of DuckDB 2.0.1:
+
+- An unknown stemmer, as in `stem('duck', 'nope')`, is an Invalid Input Error. DuckDB raises an
+  internal error there, after which the database cannot be used.
+- `NULL` for an option of `create_fts_index` that takes a boolean is an error. DuckDB reads
+  uninitialized memory.
+- When several patterns of one Boolean query are invalid, the engines can report different ones. It
+  depends on which part of the query plan runs first.
+- `rank` can differ for documents with practically equal scores: the last bit of a sum depends on
+  the order of its parts. This was one of about 4,000 random searches.
+
+## Vector search
+
+A graph of one thread is the same in both engines, and gives the same results. Where roastedDuck differs
+from the vss extension of DuckDB 2.0.1:
+
+- **Rows of the own transaction.** An index has no rows before they are committed. DuckDB misses them in a
+  search; roastedDuck compares them one by one.
+- **Rows of older snapshots.** DuckDB takes a deleted row out of the graph at once, and a transaction
+  that still sees the row no longer finds it. roastedDuck keeps it until no transaction needs it. When a
+  search finds rows that its transaction does not see, DuckDB returns fewer; roastedDuck searches again
+  among the visible ones.
+- **Joins with a condition on the inner table**, as in
+  `LATERAL (SELECT ... FROM v WHERE label = 'a' ORDER BY ... LIMIT 2)`. DuckDB ends with a fatal internal
+  error or ignores the condition. roastedDuck applies it as in a scan. A `LEFT JOIN` with an empty inner
+  table keeps its outer rows.
+- **Joins grouped by something other than the vector**, as in
+  `row_number() OVER (PARTITION BY label ORDER BY array_distance(q, vec))` over a CTE of vectors. DuckDB uses
+  the index and loses groups. roastedDuck computes all distances.
+- **`USING hnsw` in lower case** makes an index that DuckDB never uses, because it compares the name with
+  `HNSW`. roastedDuck ignores the case.
+- **`min_by(x, distance, NULL)`** has the same error with and without an index. DuckDB raises an internal
+  error with one.
+- **`NULL` vectors and `<->` or `<=>`.** DuckDB can fail with "can not contain NULL values", depending on
+  the plan, because copying a `NULL` array gives it `NULL` elements. In roastedDuck the distance is `NULL`.
+- **Some WALs.** DuckDB crashes when it opens certain files that have changes of an index in the WAL,
+  also files that it wrote itself. roastedDuck reads them.
+- **`PRAGMA hnsw_compact_index`** sorts the nodes. DuckDB leaves the order of equal ones to the C++
+  standard library, so the graph can differ after it. With a stable sort in DuckDB the graphs are equal.
+- **Space in the file.** DuckDB does not free the blocks of the index's old version when it writes a new
+  one. roastedDuck does.
+
+Both engines ignore the `OFFSET` of a search that uses the index, and both can return fewer rows than the
+`LIMIT` when parts of the graph cannot be reached.
+
+## `EXPLAIN CREATE INDEX`
+
+`EXPLAIN CREATE INDEX` shows only `Create Index`, for every type of index. DuckDB also shows the scan,
+filter and sort below it. roastedDuck reads the table inside the operator that creates the index. The
+index and the errors are the same.
+
 ## Autoloading a bundled extension needs no install
 
 roastedDuck's compatible implementations of httpfs, json and the other bundled
@@ -410,6 +454,11 @@ Where roastedDuck differs from the httpfs extension of DuckDB 2.0.1:
   that one fails. In DuckDB both do.
 - **Header names are sent in lower case**, also those of `EXTRA_HTTP_HEADERS`. They mean the same
   in any case.
+- **An empty `ca_cert_file`** only stops HTTPS. In DuckDB it stops plain HTTP as well.
+- **`httplib` keeps `ca_cert_file`** when HTTP redirects to HTTPS. DuckDB forgets the file there, and
+  refuses the server that the file vouches for.
+- **`connection_cache_hit` in the log** means that a request used an open connection. DuckDB also
+  writes it when it has to connect again, because the server closed the connection.
 - **`EXPLAIN` shows `sum_no_overflow`** for a Parquet file whose statistics rule an overflow out.
   DuckDB only uses the faster sum for tables.
 
@@ -538,6 +587,42 @@ In these cases both engines send the query, and the result can differ from that 
   their input. DuckDB does it for the first one.
 - `postgres_query` keeps characters at the end of its text that are not ASCII.
 
+## AWS
+
+Where roastedDuck differs from the aws extension that DuckDB publishes for 2.0.1 (`9ba41b09a0`). The
+first group was seen with both engines, against a local server in place of AWS.
+
+- `TYPE redshift` and `TYPE athena` say that the extension of that name from `aws.amazon.com` has to
+  be installed, but it cannot be loaded here: it is built for DuckDB's C++ classes. `TYPE
+  redshift_postgres` works for clusters, workgroups and namespaces of Redshift.
+- An ARN of S3 Tables needs the `iceberg` extension, which roastedDuck does not have.
+- With `enable_external_access = false`, no function of the extension calls AWS. DuckDB only checks
+  the setting in the `s3_*` functions for buckets, and in `ATTACH`.
+- A prepared call of a function that changes something does so each time it runs. In DuckDB the second
+  `EXECUTE` returns no rows and does nothing.
+- An `ATTACH` for a name that is taken fails before anything is asked of AWS. DuckDB finds out last.
+- An error of `TYPE redshift_postgres` never shows the password. DuckDB leaves it in when it has a quote
+  or a backslash and the server could not be reached.
+- The tag `created-by-version` has the version of roastedDuck. DuckDB's has the commit of its extension.
+- Names of buckets are escaped in requests: `a/b` is one bucket, whose name AWS then refuses. DuckDB asks
+  for the object `b` of the bucket `a`. A name with a dot also works with an endpoint that is an IP
+  address.
+- `journal_expiration_days` above 2,147,483,647 and a `max_duration` that is too long for a date are
+  errors. In DuckDB the numbers wrap around.
+- `__aws__s3tables__bucket__create(NULL)` makes a bucket with a name of its own, and a stack without a
+  status is an error of the statement. Both raise an internal error in DuckDB, and the second one
+  makes the database unusable.
+
+These follow from the source of the extension:
+
+- `duckdb_secrets()` does not look for the default credentials: the secrets of the storage
+  `aws_default` stay `lazy` until something needs them.
+- STS is reached at `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_STS` as well.
+- Credentials of `aws login` cannot be the ones that a role is assumed with.
+- Directory buckets, access points and Outposts are refused where a bucket is expected.
+- When a function fails or is interrupted halfway, it removes what it made. DuckDB does not after an
+  interrupt.
+
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 
 For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or
@@ -562,6 +647,13 @@ error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck retu
 - Row groups that start with the same value can be counted twice.
 - `OFFSET` skips a number of row groups. If another connection appends row groups between planning
   and the scan, it skips the wrong ones.
+
+## Shell
+
+- `.last` shows the last result, or its full plan if that query was profiled. DuckDB keeps showing the
+  profile of an earlier query after others that were not profiled.
+- `PRAGMA database_size` and `duckdb_memory()` count the 256 KiB that their own result takes. DuckDB reads
+  the numbers just before it reserves them.
 
 ## Unicode version of regular expressions
 

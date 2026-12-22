@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 
 use roastedduck_common::ByteString;
+use roastedduck_common::tree_renderer::{RenderedText, TreeRenderType};
 
 use crate::json::{JsonValue, write_json};
 
@@ -388,7 +389,7 @@ pub fn compact_summary(total_time: f64, bytes_read: u64, bytes_written: u64) -> 
 
 /// The `Summary` box above a text profile (`QueryProfiler::RenderQueryTree`): the total
 /// time, and the data read and written when there was any.
-pub fn summary_box(total_time: f64, bytes_read: u64, bytes_written: u64) -> ByteString {
+pub fn summary_box(total_time: f64, bytes_read: u64, bytes_written: u64) -> RenderedText {
     let title = "Summary";
     let mut rows = vec![("Total Time: ", render_timing(total_time))];
     if bytes_read > 0 {
@@ -402,23 +403,27 @@ pub fn summary_box(total_time: f64, bytes_read: u64, bytes_written: u64) -> Byte
         .map(|(key, value)| key.len() + value.len())
         .fold(title.len() + 2, usize::max);
     let box_width = content_width + 4;
-    let mut out = String::new();
-    out.push_str("╭─ ");
-    out.push_str(title);
-    out.push(' ');
-    out.push_str(&"─".repeat(box_width - 5 - title.len()));
-    out.push_str("╮\n");
+    let mut text = RenderedText {
+        max_render_width: box_width,
+        ..RenderedText::default()
+    };
+    let mut push = |piece: String, kind| text.spans.push((piece.into(), kind));
+    push("╭─ ".to_owned(), TreeRenderType::Layout);
+    push(title.to_owned(), TreeRenderType::Header);
+    push(
+        format!(" {}╮\n", "─".repeat(box_width - 5 - title.len())),
+        TreeRenderType::Layout,
+    );
     for (key, value) in rows {
-        out.push_str("│ ");
-        out.push_str(key);
-        out.push_str(&" ".repeat(content_width - key.len() - value.len()));
-        out.push_str(&value);
-        out.push_str(" │\n");
+        let padding = " ".repeat(content_width - key.len() - value.len());
+        push("│ ".to_owned(), TreeRenderType::Layout);
+        push(key.to_owned(), TreeRenderType::Key);
+        push(padding, TreeRenderType::Layout);
+        push(value, TreeRenderType::Value);
+        push(" │\n".to_owned(), TreeRenderType::Layout);
     }
-    out.push('╰');
-    out.push_str(&"─".repeat(box_width - 2));
-    out.push_str("╯\n");
-    out.into()
+    push(format!("╰{}╯\n", "─".repeat(box_width - 2)), TreeRenderType::Layout);
+    text
 }
 
 /// `JSONSanitize` of an extra-info key: `__estimated_cardinality__` reads
@@ -474,7 +479,7 @@ mod tests {
     #[test]
     fn summary_box_like_duckdb() {
         assert_eq!(
-            summary_box(0.0012, 0, 0).as_bytes(),
+            summary_box(0.0012, 0, 0).to_bytes().as_bytes(),
             "╭─ Summary ───────────╮\n│ Total Time: 0.0012s │\n╰─────────────────────╯\n".as_bytes()
         );
         assert_eq!(bytes_to_decimal_string(1_234_567), "1.2 MB");

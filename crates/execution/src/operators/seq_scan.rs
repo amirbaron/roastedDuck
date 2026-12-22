@@ -622,7 +622,8 @@ impl Source for PhysicalSeqScan {
     }
 
     fn max_threads(&self, global: &Self::Global) -> usize {
-        self.table.max_threads_verifying(global.verify_parallelism)
+        self.table
+            .max_scan_threads(&self.transaction, global.verify_parallelism)
     }
 
     /// `TableScanProgress`: the indexed rows fetched, or rows scanned so

@@ -147,21 +147,21 @@ impl PegTransformer {
     /// `TransformIdentifierOrKeyword`: the text of an identifier or keyword rule.
     pub(super) fn transform_identifier_or_keyword(&mut self, parse_result: &ParseResult) -> Result<String> {
         match &parse_result.kind {
-            ParseResultKind::Identifier(identifier) => return Ok(identifier.clone()),
-            ParseResultKind::Keyword(keyword) => return Ok(keyword.clone()),
+            ParseResultKind::Identifier(identifier) => return Ok(identifier.to_string()),
+            ParseResultKind::Keyword(keyword) => return Ok(keyword.to_string()),
             ParseResultKind::Choice { result, .. } => return self.transform(result),
             ParseResultKind::List(children) => {
-                for child in children {
+                for child in *children {
                     match &child.kind {
                         ParseResultKind::List(grandchildren) if grandchildren.is_empty() => {}
                         ParseResultKind::Choice { result, .. } => {
                             return match &result.kind {
-                                ParseResultKind::Identifier(identifier) => Ok(identifier.clone()),
-                                ParseResultKind::Keyword(keyword) => Ok(keyword.clone()),
+                                ParseResultKind::Identifier(identifier) => Ok(identifier.to_string()),
+                                ParseResultKind::Keyword(keyword) => Ok(keyword.to_string()),
                                 _ => self.transform(result),
                             };
                         }
-                        ParseResultKind::Identifier(identifier) => return Ok(identifier.clone()),
+                        ParseResultKind::Identifier(identifier) => return Ok(identifier.to_string()),
                         _ => {
                             return Err(Error::internal(format!(
                                 "Unexpected IdentifierOrKeyword type encountered {}.",
@@ -559,11 +559,11 @@ fn named_type_expressions(members: Vec<(String, LogicalType)>) -> Result<Vec<Par
 /// An UNBOUND type without a location with the location of the rule that returned it
 /// (`SetResultLocation` of a rule returning the type expression).
 fn located_type(ty: LogicalType, parse_result: &ParseResult) -> LogicalType {
-    match (ty.info(), parse_result.offset) {
+    match (ty.info(), parse_result.offset()) {
         (Some(TypeInfo::Unbound(info)), Some(offset)) if info.query_location.is_none() => {
             let mut info = info.clone();
             info.query_location = Some(offset as u64);
-            info.query_location_length = parse_result.length.map_or(0, |length| length as u32);
+            info.query_location_length = parse_result.length().map_or(0, |length| length as u32);
             LogicalType::with_info(LogicalTypeId::Unbound, TypeInfo::Unbound(info))
         }
         _ => ty,

@@ -10,7 +10,7 @@ pub use formats::{HtmlQueryMetrics, render_html_with};
 pub mod text;
 pub(crate) mod unicode;
 
-pub use text::{RenderedText, TextTreeRendererConfig, TreeRenderType, render_text};
+pub use text::{PlanPresenter, RenderedText, TextTreeRendererConfig, TreeRenderType, render_text};
 
 use crate::{ByteString, Error, OrderedMap, Result};
 
@@ -261,6 +261,10 @@ pub enum RendererKind {
     Compact,
     /// Nothing (the `no_output` format has no renderer).
     NoOutput,
+    /// The text of [`PlanPresenter::console_text`].
+    Console,
+    /// Nothing, as [`PlanPresenter::open_page`] shows the plan.
+    Web,
 }
 
 /// Renders a tree in the given format (DuckDB's `TreeRenderer::CreateRenderer` +
@@ -276,6 +280,13 @@ pub fn render(kind: RendererKind, mut tree: RenderTree, config: &TextTreeRendere
     if kind == RendererKind::Html {
         return Ok(render_html_with(&tree, None));
     }
+    if kind == RendererKind::Console {
+        return Ok(config.presenter()?.console_text(&render_text(&tree, config)));
+    }
+    if kind == RendererKind::Web {
+        config.presenter()?.open_page(&render_html_with(&tree, None));
+        return Ok(ByteString::new());
+    }
     tree.sanitize_key_names();
     Ok(match kind {
         RendererKind::Json => return render_json(&tree),
@@ -283,8 +294,22 @@ pub fn render(kind: RendererKind, mut tree: RenderTree, config: &TextTreeRendere
         RendererKind::Yaml => formats::render_yaml(&tree),
         RendererKind::Mermaid => formats::render_mermaid(&tree),
         RendererKind::NoOutput => ByteString::new(),
-        RendererKind::Text | RendererKind::Html | RendererKind::Compact => unreachable!("rendered from the raw tree"),
+        RendererKind::Text
+        | RendererKind::Html
+        | RendererKind::Compact
+        | RendererKind::Console
+        | RendererKind::Web => unreachable!("rendered from the raw tree"),
     })
+}
+
+impl TextTreeRendererConfig {
+    /// The client's presenter. The statement or setting that asked for one of its formats
+    /// was refused if there is none.
+    pub fn presenter(&self) -> Result<&dyn PlanPresenter> {
+        self.presenter
+            .as_deref()
+            .ok_or_else(|| Error::internal("a plan format of the client without a presenter"))
+    }
 }
 
 // StringUtil::Split(string, string) omits empty pieces, and preserves the input

@@ -11,7 +11,7 @@ Use Go 1.24 or newer, a C compiler, and CGO.
 mkdir roastedduck-example
 cd roastedduck-example
 go mod init example.com/roastedduck-example
-go mod edit -require=github.com/duckdb/duckdb-go/v2@v2.10506.0
+go mod edit -require=github.com/duckdb/duckdb-go/v2@v2.20001.0
 go mod edit -replace="github.com/duckdb/duckdb-go/v2=$ROASTEDDUCK_SDK/go/duckdb-go"
 ```
 
@@ -49,5 +49,5 @@ go run -mod=mod -tags duckdb_use_lib,duckdb_arrow .
 
 Use an SDK path without spaces for this simple compiler-flag example. The
 dynamic loader must select the SDK's `libduckdb`, not another installed engine.
-The recorded candidate suite covers 652 named cases plus typed persistence
-journeys on each desktop target. See [compatibility](compatibility.md).
+All 1,007 cases of the client's own test suite pass with this library, as they do
+with DuckDB's. See [compatibility](compatibility.md).

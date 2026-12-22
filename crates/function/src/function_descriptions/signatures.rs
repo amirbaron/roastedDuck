@@ -1,13 +1,14 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
-//! pragma overload, recorded from the catalog of DuckDB 2.0.1 with ICU, JSON and Parquet loaded
-//! (`FunctionSignature`), `getenv` of its shell and the table functions of its quack extension.
+//! pragma overload, recorded from the catalog of DuckDB 2.0.1 with FTS, ICU, JSON, Parquet
+//! and VSS loaded (`FunctionSignature`), `getenv` of its shell and the table functions of its
+//! quack and aws extensions.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can
 //! only be passed by position and in `=value` if it has a default; it is empty for a
-//! parameter declared without a name. Variadic parameters are left out: they are always
-//! called `args` and `kwargs`. So are the keyword-only parameters and the options of table
-//! functions, which the functions declare themselves. The rows are sorted by name.
+//! parameter declared without a name. Variadic parameters are left out: they are called `args`
+//! and `kwargs`, except where the function says otherwise. So are the keyword-only parameters
+//! and the options, which the functions declare themselves. The rows are sorted by name.
 
 pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("!=", "scalar", "ANY\u{1}ANY", "left,right"),
@@ -245,6 +246,36 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("IS NOT DISTINCT FROM", "scalar", "ANY\u{1}ANY", "left,right"),
     ("^", "scalar", "DOUBLE\u{1}DOUBLE", "x,y"),
     ("^@", "scalar", "VARCHAR\u{1}VARCHAR", "string,search_string"),
+    (
+        "__aws__cloudformation__stack__create",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "input/",
+    ),
+    (
+        "__aws__cloudformation__stack__destroy",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "input/",
+    ),
+    (
+        "__aws__cloudformation__stack__list",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "input/",
+    ),
+    (
+        "__aws__cloudformation__stack__resolve",
+        "table",
+        "VARCHAR",
+        "name/",
+    ),
+    (
+        "__aws__cloudformation__stack__status",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "input/",
+    ),
     ("__between", "scalar", "ANY\u{1}ANY\u{1}ANY", "input,lower,upper"),
     ("__cast", "scalar", "ANY", "value"),
     ("__internal_barrier", "scalar", "ANY", "arg"),
@@ -2784,6 +2815,12 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("avg", "aggregate", "TIMESTAMP_NS", "x/"),
     ("avg", "aggregate", "TIME_NS", "x/"),
     ("avro_metadata", "table", "VARCHAR", "path"),
+    (
+        "aws_system_table",
+        "table",
+        "VARCHAR\u{1}VARCHAR\u{1}VARCHAR",
+        "bucket,namespace,name",
+    ),
     ("bar", "scalar", "DOUBLE\u{1}DOUBLE\u{1}DOUBLE", "x,min,max"),
     (
         "bar",
@@ -2945,6 +2982,22 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("check_peg_parser", "table", "VARCHAR", "sql/"),
     ("checkpoint", "table", "VARCHAR", "database/"),
     ("chr", "scalar", "INTEGER", "code_point"),
+    ("cloudformation_create_stack", "table", "VARCHAR", "template"),
+    (
+        "cloudformation_delete_stack",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "handle",
+    ),
+    (
+        "cloudformation_describe_stack",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "handle",
+    ),
+    ("cloudformation_describe_stacks", "table", "VARCHAR", "region/"),
+    ("cloudformation_describe_stacks", "table", "VARCHAR[]", "regions/"),
+    ("cloudformation_list_stacks", "table", "VARCHAR", "region"),
     ("collate_aa", "scalar", "VARCHAR", "str"),
     ("collate_af", "scalar", "VARCHAR", "str"),
     ("collate_am", "scalar", "VARCHAR", "str"),
@@ -3124,6 +3177,18 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("covar_pop", "aggregate", "DOUBLE\u{1}DOUBLE", "y/,x/"),
     ("covar_samp", "aggregate", "DOUBLE\u{1}DOUBLE", "y/,x/"),
     ("create_external_resource", "table", "VARCHAR", "type/"),
+    (
+        "create_fts_boolean_query_macros",
+        "pragma",
+        "VARCHAR",
+        "input_table",
+    ),
+    (
+        "create_fts_index",
+        "pragma",
+        "VARCHAR\u{1}VARCHAR",
+        "input_table,input_id",
+    ),
     ("create_sort_key", "scalar", "ANY", "key1/"),
     ("current_connection_id", "scalar", "", ""),
     ("current_database", "scalar", "", ""),
@@ -3421,6 +3486,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("divide", "scalar", "UINTEGER\u{1}UINTEGER", "left/,right/"),
     ("divide", "scalar", "USMALLINT\u{1}USMALLINT", "left/,right/"),
     ("divide", "scalar", "UTINYINT\u{1}UTINYINT", "left/,right/"),
+    ("drop_fts_index", "pragma", "VARCHAR", "input_table"),
     ("duckdb_format_sql", "scalar", "VARCHAR", "sql"),
     (
         "duckdb_format_sql",
@@ -3627,6 +3693,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
         "VARCHAR\u{1}ANY",
         "name,value",
     ),
+    ("hnsw_compact_index", "pragma", "VARCHAR", "index_name/"),
     ("hour", "scalar", "DATE", "ts"),
     ("hour", "scalar", "INTERVAL", "ts"),
     ("hour", "scalar", "TIME", "ts"),
@@ -4232,6 +4299,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("listagg", "aggregate", "ANY", "str/"),
     ("listagg", "aggregate", "ANY\u{1}VARCHAR", "str/,arg"),
     ("ln", "scalar", "DOUBLE", "x"),
+    ("load_aws_credentials", "table", "VARCHAR", "profile"),
     ("log", "scalar", "DOUBLE", "x"),
     ("log", "scalar", "DOUBLE\u{1}DOUBLE", "b,x"),
     ("log10", "scalar", "DOUBLE", "x"),
@@ -5446,6 +5514,69 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ),
     ("rtrim", "scalar", "VARCHAR", "string"),
     ("rtrim", "scalar", "VARCHAR\u{1}VARCHAR", "string,characters"),
+    ("s3_bucket_metadata_configuration", "table", "VARCHAR", "bucket"),
+    ("s3_bucket_tags", "table", "MAP(VARCHAR, VARCHAR)", "handle/"),
+    ("s3_bucket_tags", "table", "VARCHAR", "name/"),
+    ("s3_create_bucket", "table", "VARCHAR", "name"),
+    (
+        "s3_create_bucket_metadata_configuration",
+        "table",
+        "VARCHAR",
+        "bucket",
+    ),
+    ("s3_delete_bucket", "table", "MAP(VARCHAR, VARCHAR)", "handle/"),
+    ("s3_delete_bucket", "table", "VARCHAR", "name/"),
+    (
+        "s3_delete_bucket_metadata_configuration",
+        "table",
+        "VARCHAR",
+        "bucket",
+    ),
+    ("s3_get_bucket", "table", "MAP(VARCHAR, VARCHAR)", "handle/"),
+    ("s3_get_bucket", "table", "VARCHAR", "name/"),
+    ("s3_update_bucket", "table", "MAP(VARCHAR, VARCHAR)", "handle/"),
+    ("s3_update_bucket", "table", "VARCHAR", "name/"),
+    ("s3tables_create_table_bucket", "table", "VARCHAR", "name"),
+    (
+        "s3tables_delete_table_bucket",
+        "table",
+        "MAP(VARCHAR, VARCHAR)",
+        "handle/",
+    ),
+    (
+        "s3tables_delete_table_bucket",
+        "table",
+        "VARCHAR",
+        "table_bucket_arn/",
+    ),
+    (
+        "s3tables_get_table_bucket",
+        "table",
+        "VARCHAR",
+        "table_bucket_arn",
+    ),
+    ("s3tables_namespaces", "table", "VARCHAR", "table_bucket_arn"),
+    (
+        "s3tables_table_bucket_tags",
+        "table",
+        "VARCHAR",
+        "table_bucket_arn",
+    ),
+    ("s3tables_table_buckets", "table", "VARCHAR", "region/"),
+    ("s3tables_table_buckets", "table", "VARCHAR[]", "regions/"),
+    (
+        "s3tables_table_metadata_location",
+        "table",
+        "VARCHAR\u{1}VARCHAR\u{1}VARCHAR",
+        "table_bucket_arn,namespace,name",
+    ),
+    ("s3tables_tables", "table", "VARCHAR", "table_bucket_arn/"),
+    (
+        "s3tables_tables",
+        "table",
+        "VARCHAR\u{1}VARCHAR",
+        "table_bucket_arn/,namespace/",
+    ),
     (
         "scan_data_from_quack_client",
         "table",

@@ -10,24 +10,23 @@ use std::fmt::Write as _;
 use roastedduck_parser::peg::compiled_grammar::CompiledGrammar;
 use roastedduck_parser::peg::matcher::MatcherResult;
 use roastedduck_parser::peg::matcher_stack::{MatchContext, MatchMode, execute};
-use roastedduck_parser::peg::parse_result::{ParseResult, ParseResultKind};
+use roastedduck_parser::peg::parse_result::{ParseResult, ParseResultArena, ParseResultKind};
 
 fn print_tree(result: &ParseResult, indent: usize, out: &mut String) {
     let pad = "  ".repeat(indent);
     let rule = if result.rule.is_some() { "*" } else { "" };
-    let collapsed = if result.collapsed.get() { " (collapsed)" } else { "" };
     let _ = write!(
         out,
-        "{pad}{}{rule} {:?} @{:?}+{:?}{collapsed}",
+        "{pad}{}{rule} {:?} @{:?}+{:?}",
         result.name,
         result.result_type(),
-        result.offset,
-        result.length
+        result.offset(),
+        result.length()
     );
     match &result.kind {
         ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {
             out.push('\n');
-            for child in children {
+            for child in *children {
                 print_tree(child, indent + 1, out);
             }
         }
@@ -41,10 +40,10 @@ fn print_tree(result: &ParseResult, indent: usize, out: &mut String) {
             let _ = writeln!(out, " [{selected}]");
             print_tree(result, indent + 1, out);
         }
-        ParseResultKind::Identifier(text)
-        | ParseResultKind::Keyword(text)
-        | ParseResultKind::Operator(text)
-        | ParseResultKind::Number(text) => {
+        ParseResultKind::Identifier(text) => {
+            let _ = writeln!(out, " {text:?}");
+        }
+        ParseResultKind::Keyword(text) | ParseResultKind::Operator(text) | ParseResultKind::Number(text) => {
             let _ = writeln!(out, " {text:?}");
         }
         ParseResultKind::String { text, string_type } => {
@@ -74,9 +73,10 @@ fn main() -> roastedduck_common::Result<()> {
         let tokens = roastedduck_parser::peg::tokenize_for_parser(&sql)?;
         let mut position = 0;
         while position < tokens.len() {
+            let arena = ParseResultArena::default();
             let mut ctx = MatchContext::new(
                 &tokens.tokens,
-                MatchMode::BuildParseResult,
+                MatchMode::BuildParseResult(&arena),
                 roastedduck_parser::peg::matcher::IdentifierCaseMode::PreserveCase,
                 true,
             );
@@ -86,7 +86,7 @@ fn main() -> roastedduck_common::Result<()> {
                 return Ok(());
             };
             let mut out = String::new();
-            print_tree(&result, 0, &mut out);
+            print_tree(result, 0, &mut out);
             println!("{out}");
             if end <= position {
                 break;

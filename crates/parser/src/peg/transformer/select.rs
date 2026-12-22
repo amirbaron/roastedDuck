@@ -2261,9 +2261,9 @@ pub(super) fn table_function_ref(
 /// returns (`SetResultLocation` of the body inside the parentheses).
 fn set_body_location(table_ref: &mut TableRef, body: &ParseResult) {
     if table_ref.query_location.is_none()
-        && let Some(offset) = body.offset
+        && let Some(offset) = body.offset()
     {
         table_ref.query_location = Some(offset as u64);
-        table_ref.query_location_length = body.length.map_or(0, |length| length as u32);
+        table_ref.query_location_length = body.length().map_or(0, |length| length as u32);
     }
 }

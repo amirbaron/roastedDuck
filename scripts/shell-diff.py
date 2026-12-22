@@ -133,7 +133,12 @@ def prepare(work, case):
             f.write(content)
     tmp = os.path.join(work, "tmp")
     os.mkdir(tmp)
-    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "LANG": "en_US.UTF-8",
+    # `.web` and `FORMAT WEB` open a page: do nothing instead.
+    openers = os.path.join(work, ".openers")
+    os.mkdir(openers)
+    for name in ("open", "xdg-open"):
+        os.symlink("/usr/bin/true", os.path.join(openers, name))
+    env = {"PATH": openers + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": home, "LANG": "en_US.UTF-8",
            "TMPDIR": tmp, "TZ": "UTC"}
     env.update(case.get("env", {}))
     return home, env
@@ -280,8 +285,11 @@ def run_pty(binary, work, case):
 
 
 def normalize(result, case):
-    # The reference CLI is built from a source tarball, without the release's version.
-    rules = [(re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)|v2\.0\.1 \(Cyanoptera\)"), b"VERSION")]
+    # The reference CLI is built from a source tarball, without the release's version. The
+    # product's name in the startup text and `-version` is ours.
+    rules = [(re.compile(rb"(?:DuckDB|roastedDuck) (?=v\d)"), b"PRODUCT "),
+             (re.compile(rb"\(DuckDB-compatible, "), b"("),
+             (re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)|v2\.0\.1 \(Cyanoptera\)"), b"VERSION")]
     rules += [(re.compile(p.encode()), r.encode()) for p, r in case.get("normalize", [])]
     out = dict(result)
     for key in ("stdout", "stderr"):
@@ -322,6 +330,11 @@ def show_bytes(label, data):
         print("  " + repr(line)[1:-1])
 
 
+def split_hint(trace):
+    frames, marker, hint = trace.partition(b"\nhint: ")
+    return frames, marker + hint
+
+
 def known_difference_allowed(case, ref, got):
     if "known" not in case:
         return False
@@ -334,7 +347,10 @@ def known_difference_allowed(case, ref, got):
         return False
     left, left_trace = ref["stderr"].split(marker, 1)
     right, right_trace = got["stderr"].split(marker, 1)
-    if left != right:
+    # The shell's last words follow the frames.
+    left_trace, left_hint = split_hint(left_trace)
+    right_trace, right_hint = split_hint(right_trace)
+    if left != right or left_hint != right_hint:
         return False
 
     def native_frames(data):

@@ -13,17 +13,26 @@ pub fn stdout_is_terminal() -> bool {
 /// `Printer::TerminalWidth`: the column count of the terminal on standard input, 120 if
 /// it has none.
 pub fn terminal_width() -> usize {
+    match terminal_size().ws_col {
+        0 => 120,
+        columns => usize::from(columns),
+    }
+}
+
+/// The rows of the terminal (`GetScreenHeight`), if there is one.
+pub fn terminal_height() -> Option<usize> {
+    Some(usize::from(terminal_size().ws_row)).filter(|&rows| rows > 0)
+}
+
+/// The size of the terminal, zero if there is none.
+fn terminal_size() -> libc::winsize {
     // SAFETY: `TIOCGWINSZ` writes a `winsize` into the struct passed.
     let mut size: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: as above; a failing call leaves `size` zeroed.
     unsafe {
         libc::ioctl(0, libc::TIOCGWINSZ, &raw mut size);
     }
-    if size.ws_col == 0 {
-        120
-    } else {
-        usize::from(size.ws_col)
-    }
+    size
 }
 
 /// C's `stdout`: fully buffered for files/pipes and line-buffered for a terminal.

@@ -8,9 +8,8 @@ use super::prelude::*;
 /// The text of a name: an identifier, keyword or string, or a rule of one of them.
 pub(super) fn name_text(parse_result: &ParseResult) -> Result<String> {
     match &parse_result.kind {
-        ParseResultKind::Identifier(text)
-        | ParseResultKind::Keyword(text)
-        | ParseResultKind::String { text, .. } => Ok(text.clone()),
+        ParseResultKind::Identifier(text) | ParseResultKind::String { text, .. } => Ok(text.to_string()),
+        ParseResultKind::Keyword(text) => Ok((*text).to_owned()),
         ParseResultKind::Choice { result, .. } => name_text(result),
         ParseResultKind::List(children) if children.len() == 1 => name_text(&children[0]),
         _ => Err(Error::internal(format!(
@@ -78,8 +77,8 @@ impl PegTransformer {
     pub(super) fn transform_single_name(&mut self, parse_result: &ParseResult) -> Result<String> {
         let child = parse_result.list()?.child(0)?;
         match &child.kind {
-            ParseResultKind::Identifier(identifier) => Ok(identifier.clone()),
-            ParseResultKind::String { text, .. } => Ok(text.clone()),
+            ParseResultKind::Identifier(identifier) => Ok(identifier.to_string()),
+            ParseResultKind::String { text, .. } => Ok(text.to_string()),
             _ => self.transform(child),
         }
     }

@@ -9,6 +9,7 @@
 //! assert_eq!(result.value(0, 0).to_varchar().unwrap(), "42");
 //! ```
 
+mod action_function;
 mod attached;
 mod available_metrics;
 mod avro;
@@ -56,7 +57,7 @@ mod wal;
 pub use config::{AccessMode, Config, ConfigurationSnapshot, config_flags};
 pub use database::{
     Appender, ClientHandle, ClientSessionSnapshot, ColumnDescription, Connection, Database, ExtensionLoad,
-    MemoryStatus, PendingExecutionResult, PendingQuery, PreparedStatement, QueryId, QueryProgress,
+    MemoryStatus, PendingExecutionResult, PendingQuery, PlannerHook, PreparedStatement, QueryId, QueryProgress,
     QueryResult, StatementIterator, StreamQueryResult, Streaming, TableDescription,
 };
 pub use logging::LogStorage;

@@ -18,6 +18,7 @@ use crate::box_renderer::{
 use crate::highlight::{HighlightElementType, ShellHighlight};
 use crate::interrupt;
 use crate::output::{Output, PrintOutput};
+use crate::plan_presenter::{ShellPlanPresenter, print_profile_hint};
 use crate::render_context::RenderContext;
 use crate::state::{
     LargeNumberRendering, PagerMode, RenderMode, ShellColumnInfo, ShellFlag, ShellState, ShellTableInfo,
@@ -288,6 +289,10 @@ pub enum TextAlignment {
 pub trait PrintStream {
     fn print(&mut self, text: &str);
     fn print_bytes(&mut self, text: &[u8]);
+    /// `PrintSQL`: SQL, highlighted if the stream shows colors.
+    fn print_sql(&mut self, sql: &[u8]) {
+        self.print_bytes(sql);
+    }
     /// Whether the stream can take terminal color codes.
     fn supports_highlight(&self) -> bool {
         true
@@ -348,20 +353,49 @@ fn output_quoted_string(out: &mut dyn PrintStream, text: impl AsRef<[u8]>) {
 #[derive(Debug)]
 pub struct StatePrintStream {
     out: Output,
+    highlight_sql: bool,
 }
 
 impl StatePrintStream {
-    pub fn new(out: Output) -> Self {
-        Self { out }
+    pub fn new(state: &ShellState) -> Self {
+        Self {
+            out: state.out.clone(),
+            highlight_sql: state.stdout_is_console,
+        }
     }
 }
 
 impl PrintStream for StatePrintStream {
+    fn print_sql(&mut self, sql: &[u8]) {
+        if self.highlight_sql && crate::highlight::is_enabled() {
+            let tokens = crate::linenoise::highlighting::tokenize(sql, false);
+            let text = crate::linenoise::highlighting::highlight_text(sql, 0, sql.len(), &tokens);
+            self.out.print(PrintOutput::Stdout, text);
+        } else {
+            self.out.print(PrintOutput::Stdout, sql);
+        }
+    }
     fn print_bytes(&mut self, text: &[u8]) {
         self.out.print(PrintOutput::Stdout, text);
     }
     fn print(&mut self, text: &str) {
         self.out.print(PrintOutput::Stdout, text);
+    }
+}
+
+/// Collects the output (`StringPrintStream`).
+#[derive(Debug, Default)]
+struct BufferStream(ByteString);
+
+impl PrintStream for BufferStream {
+    fn print(&mut self, text: &str) {
+        self.0.push_bytes(text);
+    }
+    fn print_bytes(&mut self, text: &[u8]) {
+        self.0.push_bytes(text);
+    }
+    fn supports_highlight(&self) -> bool {
+        false
     }
 }
 
@@ -472,6 +506,11 @@ pub trait ShellRenderer {
     /// `NullValue`: how NULL renders.
     fn null_value(&self) -> &[u8] {
         &self.settings().null_value
+    }
+
+    /// Whether the rows are SQL, which a terminal shows highlighted.
+    fn prints_sql(&self) -> bool {
+        false
     }
 
     /// Whether the result must be materialized before rendering.
@@ -1071,6 +1110,9 @@ impl ShellRenderer for ModeLineRenderer {
 #[derive(Debug)]
 struct ModeExplainRenderer {
     settings: RendererSettings,
+    /// Where an interactive session points to `.last` and `.web` after a profile.
+    hint: Option<Output>,
+    presenter: Arc<ShellPlanPresenter>,
 }
 
 impl ShellRenderer for ModeExplainRenderer {
@@ -1082,15 +1124,25 @@ impl ShellRenderer for ModeExplainRenderer {
         &mut self.settings
     }
 
-    /// DuckDB 2.0.1 prints the plan as it is, ending in a newline. (The interactive
-    /// console's `.last` / `.web` hint after `EXPLAIN ANALYZE` is not ported.)
+    /// The plan as it is, ending in a newline.
     fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
-        let [_kind, plan] = row.data.as_slice() else {
+        let [kind, plan] = row.data.as_slice() else {
             return;
         };
-        out.print_bytes(plan);
+        if kind.as_bytes() == b"sql" {
+            out.print_sql(plan);
+        } else {
+            out.print_bytes(plan);
+        }
         if plan.as_bytes().last().is_some_and(|&byte| byte != b'\n') {
             out.print("\n");
+        }
+        if let Some(hint) = &self.hint
+            && out.supports_highlight()
+            && !plan.is_empty()
+            && kind.as_bytes() == b"analyzed_plan"
+        {
+            print_profile_hint(hint, self.presenter.hid_content());
         }
     }
 
@@ -1100,21 +1152,39 @@ impl ShellRenderer for ModeExplainRenderer {
 
     fn should_use_pager(
         &mut self,
-        _state: &mut ShellState,
+        state: &mut ShellState,
         result: &mut RenderingQueryResult,
-        _conn: &mut Connection,
+        conn: &mut Connection,
         global_mode: PagerMode,
     ) -> Result<bool> {
         if global_mode == PagerMode::On {
             return Ok(true);
         }
-        let row_count: usize = result
-            .chunks
-            .iter()
-            .flat_map(|chunk| chunk.columns.get(1).into_iter().flatten().flatten())
-            .map(|plan| plan.matches('\n').count())
-            .sum();
-        Ok(row_count >= self.settings.pager_min_rows)
+        while result.try_convert_chunk(self, conn)? {}
+        let mut line_count = 0;
+        let mut sql_width = None;
+        for chunk in &result.chunks {
+            let [kinds, plans] = chunk.columns.as_slice() else {
+                continue;
+            };
+            for (kind, plan) in kinds.iter().zip(plans) {
+                let Some(plan) = plan else {
+                    continue;
+                };
+                line_count += plan.matches('\n').count();
+                if kind.as_deref() == Some("sql") {
+                    let mut measured = WidthMeasuringStream::default();
+                    measured.print(plan);
+                    if !plan.is_empty() && !plan.ends_with('\n') {
+                        measured.print("\n");
+                        line_count += 1;
+                    }
+                    sql_width = sql_width.max(Some(measured.max_width));
+                }
+            }
+        }
+        let width = sql_width.unwrap_or_else(|| self.presenter.width());
+        Ok(state.should_use_pager_for_size(line_count, width))
     }
 }
 
@@ -1521,7 +1591,14 @@ impl ShellRenderer for ModeInsertRenderer {
     row_renderer!();
     pager_only_when_on!();
 
-    fn render_row(&mut self, out: &mut dyn PrintStream, metadata: &ResultMetadata, row: &RowData) {
+    fn prints_sql(&self) -> bool {
+        true
+    }
+
+    fn render_row(&mut self, stream: &mut dyn PrintStream, metadata: &ResultMetadata, row: &RowData) {
+        // The statement is highlighted as a whole.
+        let mut buffer = BufferStream::default();
+        let out: &mut dyn PrintStream = &mut buffer;
         out.print("INSERT INTO ");
         out.print_bytes(&self.settings.dest_table);
         if self.settings.show_header {
@@ -1547,6 +1624,7 @@ impl ShellRenderer for ModeInsertRenderer {
             }
         }
         out.print(");\n");
+        stream.print_sql(&buffer.0);
     }
 }
 
@@ -1560,9 +1638,14 @@ impl ShellRenderer for ModeSemiRenderer {
     row_renderer!();
     row_pager!();
 
+    fn prints_sql(&self) -> bool {
+        true
+    }
+
     fn render_row(&mut self, out: &mut dyn PrintStream, _metadata: &ResultMetadata, row: &RowData) {
-        out.print_bytes(&row.data[0]);
-        out.print("\n");
+        let mut line = row.data[0].clone();
+        line.push(b'\n');
+        out.print_sql(&line);
     }
 }
 
@@ -1911,7 +1994,11 @@ pub fn renderer_for(state: &ShellState, mode: RenderMode) -> Box<dyn ShellRender
             settings: settings(),
             header_width: 0,
         }),
-        RenderMode::Explain => Box::new(ModeExplainRenderer { settings: settings() }),
+        RenderMode::Explain => Box::new(ModeExplainRenderer {
+            settings: settings(),
+            hint: (state.stdin_is_interactive && state.stdout_is_console).then(|| state.out.clone()),
+            presenter: Arc::clone(&state.plan_presenter),
+        }),
         RenderMode::List => Box::new(ModeListRenderer { settings: settings() }),
         RenderMode::Html => Box::new(ModeHtmlRenderer { settings: settings() }),
         RenderMode::Tcl => Box::new(ModeTclRenderer { settings: settings() }),

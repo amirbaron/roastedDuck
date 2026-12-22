@@ -17,8 +17,8 @@ use roastedduck_common::profiling::{
     LiveMetrics, LiveValue, MetricName, MetricTiming, MetricsTimer, QueryMetrics, metric,
 };
 use roastedduck_common::tree_renderer::{
-    HtmlQueryMetrics, RenderParams, RenderSource, RenderTree, RenderTreeNode, RendererKind,
-    TextTreeRendererConfig, render, render_html_with, render_text,
+    HtmlQueryMetrics, RenderParams, RenderSource, RenderTree, RenderTreeNode, RenderedText, RendererKind,
+    TextTreeRendererConfig, TreeRenderType, render, render_html_with, render_text,
 };
 use roastedduck_common::{ByteString, Result, byte_format};
 use roastedduck_function::ScanMetrics;
@@ -656,29 +656,42 @@ impl QueryProfiler {
         match renderer_kind(format) {
             RendererKind::NoOutput => Ok(ByteString::new()),
             RendererKind::Json => Ok(self.result_tree(options).to_json().into()),
-            RendererKind::Text => Ok(self.query_tree(&options.text)),
+            RendererKind::Text => Ok(self.query_tree(&options.text).to_bytes()),
+            RendererKind::Console => {
+                let tree = self.query_tree(&options.text);
+                Ok(options.text.presenter()?.console_text(&tree))
+            }
+            RendererKind::Web => {
+                let presenter = options.text.presenter()?;
+                let page = self.node_tree(RendererKind::Html, &options.text)?;
+                if !page.is_empty() {
+                    presenter.open_page(&page);
+                }
+                Ok(ByteString::new())
+            }
             kind => self.node_tree(kind, &options.text),
         }
     }
 
     /// `QueryProfiler::RenderQueryTree`: what the connection's states add, the `Summary` box
     /// and the operators.
-    fn query_tree(&self, config: &TextTreeRendererConfig) -> ByteString {
+    pub fn query_tree(&self, config: &TextTreeRendererConfig) -> RenderedText {
         let state = self.state();
-        let mut out = ByteString::new();
+        let mut out = RenderedText::default();
         if self.query.is_empty() && state.root.is_none() {
             return out;
         }
         let unfinished = Finished::default();
         let finished = state.finished.as_ref().unwrap_or(&unfinished);
-        out.push_bytes(&finished.state_info);
-        out.push_bytes(summary_box(
+        out.spans
+            .push((finished.state_info.clone(), TreeRenderType::Layout));
+        out.append(summary_box(
             finished.total_time(),
             finished.live.bytes_read,
             finished.live.bytes_written,
         ));
         if let Some(root) = &state.root {
-            out.push_bytes(render_text(&RenderTree::create(&root), config).to_bytes());
+            out.append(render_text(&RenderTree::create(&root), config));
         }
         out
     }
@@ -686,11 +699,21 @@ impl QueryProfiler {
     /// `QueryProfiler::RenderProfilingNodeTree` in a format other than text and JSON.
     fn node_tree(&self, kind: RendererKind, config: &TextTreeRendererConfig) -> Result<ByteString> {
         let state = self.state();
-        let Some(root) = state.root.as_ref().filter(|_| !self.query.is_empty()) else {
-            return Ok(ByteString::new());
-        };
         let unfinished = Finished::default();
         let finished = state.finished.as_ref().unwrap_or(&unfinished);
+        let summary = if kind == RendererKind::Compact {
+            compact_summary(
+                finished.total_time(),
+                finished.live.bytes_read,
+                finished.live.bytes_written,
+            )
+        } else {
+            String::new()
+        };
+        let Some(root) = state.root.as_ref().filter(|_| !self.query.is_empty()) else {
+            // The compact format has a line for the query even if nothing ran.
+            return Ok(summary.into());
+        };
         let tree = RenderTree::create(&root);
         match kind {
             RendererKind::Html => {
@@ -700,7 +723,7 @@ impl QueryProfiler {
                     cpu_time: 0.0,
                     bytes_read: finished.live.bytes_read,
                     bytes_written: finished.live.bytes_written,
-                    sql_html: query_text::to_html(&self.query),
+                    sql_html: query_text::to_html(&self.query, config.presenter.as_deref()),
                     timings: finished
                         .timings
                         .iter()
@@ -710,11 +733,7 @@ impl QueryProfiler {
                 Ok(render_html_with(&tree, Some(&query)))
             }
             RendererKind::Compact => {
-                let mut out = ByteString::from(compact_summary(
-                    finished.total_time(),
-                    finished.live.bytes_read,
-                    finished.live.bytes_written,
-                ));
+                let mut out = ByteString::from(summary);
                 out.push_bytes(render(kind, tree, config)?);
                 Ok(out)
             }

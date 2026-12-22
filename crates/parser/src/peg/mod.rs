@@ -14,11 +14,13 @@
 //! [`parse_query`] is the PEG part of DuckDB's `Parser::ParseQuery`: tokenize the whole
 //! query, then match and transform one `TopLevelStatement` at a time.
 
+mod arena;
 pub mod compiled_grammar;
 pub mod keyword_helper;
 pub mod literal_table;
 pub mod matcher;
 pub mod matcher_stack;
+mod packrat;
 pub mod parse_result;
 pub mod parsed_grammar;
 pub mod peg_parser;
@@ -35,7 +37,7 @@ use crate::{ParserOptions, SYNTAX_ERROR};
 use self::compiled_grammar::CompiledGrammar;
 use self::matcher::MatcherResult;
 use self::matcher_stack::{MatchContext, MatchMode};
-use self::parse_result::ParseResultKind;
+use self::parse_result::{ParseResultArena, ParseResultKind};
 use self::token_iterator::TokenIterator;
 use self::tokenizer::{BehaviorKind, MatcherToken, TokenType, TokenizerBehavior, tokenize_input};
 
@@ -192,13 +194,28 @@ fn transform_top_level_statement(
     grammar: &'static CompiledGrammar,
     inline_levels: Option<usize>,
 ) -> Result<Matched> {
+    let mut position = tokens.position();
+    let matched = match_top_level_statement(tokens, &mut position, options, grammar, inline_levels);
+    tokens.set_position(position)?;
+    matched
+}
+
+/// Leaves `position` after the statement, unless it is not transformed yet.
+fn match_top_level_statement(
+    tokens: &TokenIterator,
+    position: &mut usize,
+    options: &ParserOptions,
+    grammar: &'static CompiledGrammar,
+    inline_levels: Option<usize>,
+) -> Result<Matched> {
     if tokens.current().is_none() {
         return Ok(Matched::Statement(None));
     }
-    let start = tokens.position();
+    let start = *position;
+    let arena = ParseResultArena::default();
     let mut ctx = MatchContext::new(
         &tokens.tokens,
-        MatchMode::BuildParseResult,
+        MatchMode::BuildParseResult(&arena),
         options.identifier_case_mode(),
         true,
     );
@@ -222,14 +239,16 @@ fn transform_top_level_statement(
             Some(token.length),
         ));
     };
+    // The cache of a large statement is as big as its tree, and only the matcher needs it.
+    drop(ctx);
     // The transformer recurses along the parse tree (up to `max_expression_depth`): a
     // statement whose tree is deeper than the caller's stack holds is transformed on a
     // stack that fits it.
-    let parse_depth = parse_result::tree_depth(&parse_result, usize::MAX);
+    let parse_depth = parse_result::tree_depth(parse_result, usize::MAX);
     if inline_levels.is_some_and(|levels| parse_depth > levels) {
         return Ok(Matched::Deep(parse_depth));
     }
-    tokens.set_position(end)?;
+    *position = end;
     // child 0: Optional<Statement>; child 1: the bracket list around (';'+ / EndOfInput)
     let list = parse_result.list()?;
     let Some(statement) = list.optional(0)? else {
@@ -237,7 +256,7 @@ fn transform_top_level_statement(
     };
     let terminator = list.list(1)?.choice(0)?;
     let terminator_offset = match &terminator.kind {
-        ParseResultKind::Repeat(children) => children.first().and_then(|child| child.offset),
+        ParseResultKind::Repeat(children) => children.first().and_then(|child| child.offset()),
         _ => None,
     };
     let mut transformer = transformer::PegTransformer::new(*options);
@@ -252,7 +271,7 @@ fn transform_top_level_statement(
     if let SqlStatementKind::Prepare(prepare) = &mut statement.kind {
         prepare.statement.depth = statement.depth;
     }
-    if let Some(start) = parse_result.offset.or(statement_offset(&list)) {
+    if let Some(start) = parse_result.offset().or(statement_offset(&list)) {
         let end = terminator_offset.unwrap_or_else(|| tokens.end_offset());
         statement.location = start as u64;
         statement.length = end.saturating_sub(start) as u64;
@@ -269,7 +288,7 @@ enum Matched {
 }
 
 fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
-    list.optional(0).ok().flatten().and_then(|statement| statement.offset)
+    list.optional(0).ok().flatten().and_then(|statement| statement.offset())
 }
 
 /// Tokenizes normalized SQL once. The grammar and transformer see the current parser
@@ -406,9 +425,10 @@ pub fn statement_tree_depths(query: &str, options: &ParserOptions) -> Result<Vec
     let mut depths = Vec::new();
     while tokens.current().is_some() {
         let start = tokens.position();
+        let arena = ParseResultArena::default();
         let mut ctx = MatchContext::new(
             &tokens.tokens,
-            MatchMode::BuildParseResult,
+            MatchMode::BuildParseResult(&arena),
             options.identifier_case_mode(),
             true,
         );
@@ -418,7 +438,7 @@ pub fn statement_tree_depths(query: &str, options: &ParserOptions) -> Result<Vec
         let MatcherResult::Success(Some(parse_result)) = result else {
             return Err(Error::parser("syntax error"));
         };
-        depths.push(parse_result::tree_depth(&parse_result, usize::MAX));
+        depths.push(parse_result::tree_depth(parse_result, usize::MAX));
         tokens.set_position(end)?;
     }
     Ok(depths)

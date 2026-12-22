@@ -1,0 +1,30 @@
+# Joins with an empty table cost nothing in any order. The large table must still stay out of
+# the build side: the estimate of zero rows can be old when the plan runs.
+statement ok
+CREATE TABLE large AS SELECT i AS id, i % 7 AS kind, i % 11 AS place FROM range(200000) r(i)
+
+statement ok
+CREATE TABLE candidates(id BIGINT, start BIGINT)
+
+statement ok
+CREATE TABLE slots(kind BIGINT, step BIGINT)
+
+statement ok
+CREATE TABLE modes(name VARCHAR)
+
+statement ok
+PRAGMA explain_output = OPTIMIZED_ONLY
+
+query II
+EXPLAIN SELECT count(*) FROM candidates c JOIN slots s ON true
+JOIN large l ON l.id = c.id AND l.kind = s.kind AND l.place = c.start + s.step
+CROSS JOIN modes m WHERE m.name = 'phrase'
+----
+logical_opt	<!REGEX>:.*CROSS_PRODUCT.*large.*CROSS_PRODUCT.*
+
+query I
+SELECT count(*) FROM candidates c JOIN slots s ON true
+JOIN large l ON l.id = c.id AND l.kind = s.kind AND l.place = c.start + s.step
+CROSS JOIN modes m WHERE m.name = 'phrase'
+----
+0

@@ -199,7 +199,7 @@ fn render(state: &ShellState, entries: &[Entry]) -> String {
         if !color {
             return label.to_owned();
         }
-        let fg = if state.highlight_mode == HighlightMode::LightMode {
+        let fg = if state.highlight_mode.get() == HighlightMode::LightMode {
             PrintColor::from_code(0)
         } else {
             PrintColor::from_code(7)

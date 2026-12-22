@@ -3,14 +3,16 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::TaskGroup;
 use roastedduck_storage::{
     DataTable, OptimisticCollection, OptimisticDataWriter, TableConstraints, Transaction,
 };
 use roastedduck_types::{DataChunk, LogicalType};
 
+use super::batch_insert::merge;
 use super::modify::{ModifyResult, SharedAppend, count_types};
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
-use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult};
+use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult, TaskExecutor};
 
 /// Creates the target table of a `CREATE TABLE ... AS SELECT` when the insert starts;
 /// returns `None` when nothing must be inserted (`IF NOT EXISTS` on an existing table).
@@ -45,7 +47,8 @@ impl InsertTarget {
 ///
 /// A parallel insert (whose input order does not matter) appends each thread's rows to a
 /// collection of its own, whose complete row groups the thread's optimistic writer writes
-/// to the database file, and merges the collections into the local storage in `combine`.
+/// to the database file, and moves the collections of a row group or more into the local
+/// storage in `combine`. `finalize` merges the smaller ones.
 #[derive(Debug)]
 pub struct PhysicalInsert {
     types: Vec<LogicalType>,
@@ -135,8 +138,9 @@ pub struct InsertGlobal {
     table: Option<Arc<DataTable>>,
     append: SharedAppend,
     result: ModifyResult,
-    /// Serialises the merges of a parallel insert's threads (DuckDB's `lock`).
-    merge_lock: Mutex<()>,
+    /// The collections of less than a row group that the threads of a parallel insert are left
+    /// with (`unmerged_collections`). Its lock also serialises the merges of the threads.
+    leftovers: Mutex<Vec<OptimisticCollection>>,
 }
 
 /// A thread's rows of a parallel insert, and the writer of their complete row groups.
@@ -164,7 +168,7 @@ impl Sink for PhysicalInsert {
             table,
             append,
             result: ModifyResult::default(),
-            merge_lock: Mutex::new(()),
+            leftovers: Mutex::default(),
         })
     }
 
@@ -222,24 +226,18 @@ impl Sink for PhysicalInsert {
             collection.write_unflushed_row_groups(&mut writer)?;
             writer.final_flush()?;
         }
-        let _merge = global.merge_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut leftovers = global.leftovers.lock().unwrap_or_else(PoisonError::into_inner);
         global.result.add_count(count);
         if count < row_group_size {
-            // Few rows: append them to the local storage directly.
-            append_collections(
-                table,
-                &self.transaction,
-                &self.constraints,
-                std::iter::once(&collection),
-            )
-        } else {
-            // The rows were written: move their row groups into the local storage.
-            table.local_merge(&self.transaction, &collection)?;
-            table.merge_optimistic_writer(&self.transaction, &mut writer)
+            leftovers.push(collection);
+            return Ok(());
         }
+        // The rows were written: move their row groups into the local storage.
+        table.local_merge(&self.transaction, &collection)?;
+        table.merge_optimistic_writer(&self.transaction, &mut writer)
     }
 
-    fn finalize(&self, _: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
+    fn finalize(&self, ctx: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
         let append = global
             .append
             .lock()
@@ -248,7 +246,61 @@ impl Sink for PhysicalInsert {
         if let (Some(table), Some(append)) = (&global.table, append) {
             table.finalize_local_append(append)?;
         }
+        let leftovers = std::mem::take(&mut *global.leftovers.lock().unwrap_or_else(PoisonError::into_inner));
+        if let Some(table) = &global.table
+            && !leftovers.is_empty()
+        {
+            self.insert_leftovers(ctx, table, leftovers, global.result.count())?;
+        }
         Ok(SinkFinalize::Ready)
+    }
+}
+
+impl PhysicalInsert {
+    /// Moves what the threads are left with into the local storage: a small insert row by row, and
+    /// a larger one as merged collections of about a row group, which tasks build in parallel.
+    fn insert_leftovers(
+        &self,
+        ctx: &ExecutionContext,
+        table: &Arc<DataTable>,
+        leftovers: Vec<OptimisticCollection>,
+        inserted: u64,
+    ) -> Result<()> {
+        let row_group_size = table.row_groups().row_group_size();
+        if inserted < row_group_size {
+            return append_collections(table, &self.transaction, &self.constraints, &leftovers);
+        }
+        let merged = Arc::new(Mutex::new(Vec::new()));
+        let mut tasks = TaskExecutor::new(&ctx.env.scheduler);
+        let mut leftovers = leftovers.into_iter().peekable();
+        while leftovers.peek().is_some() {
+            let mut rows = 0;
+            let mut group = Vec::new();
+            while rows < row_group_size
+                && let Some(collection) = leftovers.next()
+            {
+                rows += collection.total_rows();
+                group.push(collection);
+            }
+            let mut writer = table.create_optimistic_writer(&self.transaction)?;
+            let merged = Arc::clone(&merged);
+            tasks.schedule(Box::new(move || {
+                let collection = merge(group, false, &mut writer)?;
+                merged
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((collection, writer));
+                Ok(())
+            }));
+        }
+        tasks.work_on_tasks()?;
+        for (collection, writer) in &mut *merged.lock().unwrap_or_else(PoisonError::into_inner) {
+            if let Some(collection) = collection {
+                table.local_merge(&self.transaction, collection)?;
+            }
+            table.merge_optimistic_writer(&self.transaction, writer)?;
+        }
+        table.final_flush_optimistic_writer(&self.transaction)
     }
 }
 

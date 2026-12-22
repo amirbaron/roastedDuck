@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use roastedduck_buffer::BufferManager;
 use roastedduck_common::profiling::{QueryMetrics, current_timestamp, metric};
-use roastedduck_common::tree_renderer::RendererKind;
+use roastedduck_common::tree_renderer::{PlanPresenter, RendererKind, TreeRenderType};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_execution::{
     CardinalityEstimates, DelimJoins, PhysicalOperator, ProfileOptions, QueryProfiler as QueryProfile,
@@ -60,6 +60,8 @@ pub(crate) struct ProfilerConfig {
     pub tracked_metrics: Vec<String>,
     /// `legacy_metrics_format`: JSON profiles in the 1.x layout.
     pub legacy_metrics_format: bool,
+    /// Shows plans in the client's own formats, if it has any.
+    pub presenter: Option<Arc<dyn PlanPresenter>>,
 }
 
 impl Default for ProfilerConfig {
@@ -72,6 +74,7 @@ impl Default for ProfilerConfig {
             renderer_settings: BTreeMap::new(),
             tracked_metrics: vec!["*".to_owned()],
             legacy_metrics_format: false,
+            presenter: None,
         }
     }
 }
@@ -141,6 +144,7 @@ impl ProfilerConfig {
         // `CreateProfiler` validates the format before anything changes: an unknown
         // format leaves profiling as it was.
         let print_format = ProfilerPrintFormat::from_print_format(&parameter)?;
+        print_format.check_presenter(self.presenter.is_some())?;
         self.enable_profiler = true;
         if parameter != "no_output" && !self.save_location.is_empty() {
             verify_file_system_enabled(self.save_location.as_bytes())?;
@@ -265,11 +269,12 @@ impl ProfilerConfig {
         for (key, value) in &self.renderer_settings {
             roastedduck_function::configure_text_renderer(&mut config, key, value);
         }
+        config.presenter.clone_from(&self.presenter);
         config
     }
 
     /// How the settings have profiles written.
-    fn profile_options(&self) -> ProfileOptions {
+    pub fn profile_options(&self) -> ProfileOptions {
         ProfileOptions {
             tracked: TrackedMetrics::new(&self.tracked_metrics),
             legacy_format: self.legacy_metrics_format,
@@ -280,7 +285,10 @@ impl ProfilerConfig {
 
     /// Whether the current format is rendered by the text renderer.
     fn renders_text(&self) -> bool {
-        roastedduck_planner::operator::renderer_kind(self.print_format) == RendererKind::Text
+        matches!(
+            roastedduck_planner::operator::renderer_kind(self.print_format),
+            RendererKind::Text | RendererKind::Console
+        )
     }
 
     /// `ProfilingRendererSettingsSetting::ResetLocal`.
@@ -396,6 +404,8 @@ pub(crate) struct QueryProfiler {
     metrics: Arc<QueryMetrics>,
     /// The profile of the current query, or of the latest profiled one.
     profile: Option<Arc<QueryProfile>>,
+    /// Whether `profile` is of the latest query.
+    profile_is_latest: bool,
     /// The parser's time for the statement about to run.
     parser_time: Option<ParserTime>,
     /// The typed profile exposed to C clients, cached until the next query.
@@ -462,7 +472,11 @@ impl QueryProfiler {
             self.metrics.reset_live();
         }
         self.is_explain_analyze |= is_explain_analyze;
-        if !self.is_enabled(config) || self.running {
+        if self.running {
+            return;
+        }
+        self.profile_is_latest = self.is_enabled(config);
+        if !self.profile_is_latest {
             return;
         }
         self.discard();
@@ -546,6 +560,14 @@ impl QueryProfiler {
             let text = profile.to_string(ProfilerPrintFormat::Default, &config.profile_options())?;
             write_to_file(&config.save_location, &text)?;
         } else if profile.has_plan() {
+            if config.print_format == ProfilerPrintFormat::QueryTree
+                && let Some(presenter) = &config.presenter
+            {
+                let mut tree = profile.query_tree(&config.text_renderer());
+                tree.spans.push(("\n\n".into(), TreeRenderType::Layout));
+                presenter.print_profile(&tree);
+                return Ok(());
+            }
             let mut text = profile.to_string(ProfilerPrintFormat::Default, &config.profile_options())?;
             text.push_bytes(b"\n\n");
             // `Printer::Print` writes to the terminal's error stream.
@@ -558,6 +580,7 @@ impl QueryProfiler {
 
     /// The latest profile in the given format (`QueryProfiler::ToString`).
     pub fn information(&self, config: &ProfilerConfig, format: ProfilerPrintFormat) -> Result<ByteString> {
+        format.check_presenter(config.presenter.is_some())?;
         if !self.is_enabled(config) {
             return Ok(disabled_text(format).into());
         }
@@ -573,10 +596,27 @@ impl QueryProfiler {
     }
 }
 
+impl QueryProfiler {
+    /// The latest profile that has a plan, whether or not profiling is on now.
+    pub fn last_profile(&self) -> Option<&QueryProfile> {
+        self.profile
+            .as_deref()
+            .filter(|profile| !self.running && profile.has_plan())
+    }
+
+    /// Whether the latest query was profiled.
+    pub const fn profiled_latest(&self) -> bool {
+        self.profile_is_latest
+    }
+}
+
 /// `RenderProfilerDisabled` of the format's renderer.
 fn disabled_text(format: ProfilerPrintFormat) -> &'static str {
     match format {
         ProfilerPrintFormat::NoOutput => "",
+        ProfilerPrintFormat::Web => {
+            "Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling."
+        }
         ProfilerPrintFormat::Json => {
             r#"{
     "result": "disabled"

@@ -498,6 +498,11 @@ pub(crate) fn compile(pattern: &[u8], options: RegexOptions, full: bool) -> Resu
         .map_err(|error| Error::invalid_input(error.to_string()))
 }
 
+/// Whether RE2 accepts the pattern (`RE2::ok`), with its default options.
+pub fn is_valid(pattern: &[u8]) -> bool {
+    compile(pattern, RegexOptions::default(), false).is_ok()
+}
+
 /// The syntax tree of a pattern that `compile` accepts.
 pub(super) fn parse(pattern: &[u8], options: RegexOptions) -> Result<Hir> {
     ParserBuilder::new()
@@ -591,7 +596,7 @@ pub(crate) fn verify_result(bytes: &[u8]) -> Result<()> {
 
 /// `RE2::QuoteMeta`: escapes everything but ASCII letters, digits, `_` and non-ASCII
 /// bytes; NUL becomes `\x00`.
-pub(crate) fn quote_meta(input: &[u8], out: &mut Vec<u8>) {
+pub fn quote_meta(input: &[u8], out: &mut Vec<u8>) {
     for &byte in input {
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte >= 0x80 {
             out.push(byte);

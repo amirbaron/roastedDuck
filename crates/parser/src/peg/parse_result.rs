@@ -1,18 +1,47 @@
 //! The parse tree the matcher builds for the transformer (DuckDB's `ParseResult`
 //! hierarchy, `src/include/duckdb/parser/peg/transformer/parse_result.hpp`).
 //!
-//! Results are reference counted: the packrat cache hands the same result to every
-//! matcher that asks for a memoized rule at the same position, as DuckDB's arena does.
+//! Results live in a [`ParseResultArena`]: the packrat cache hands the same result to every
+//! matcher that asks for a memoized rule at the same position.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::borrow::Cow;
+use std::num::NonZeroUsize;
 
 use roastedduck_common::{Error, Result};
 
+use super::arena::Arena;
 use super::compiled_grammar::RuleId;
 
 /// A shared parse result.
-pub type ParseResultRef = Rc<ParseResult>;
+pub type ParseResultRef<'a> = &'a ParseResult<'a>;
+
+/// The results of one statement, their lists of children and the texts that differ from the query.
+#[derive(Debug, Default)]
+pub struct ParseResultArena<'a> {
+    results: Arena<ParseResult<'a>>,
+    children: Arena<ParseResultRef<'a>>,
+    texts: Arena<Box<str>>,
+}
+
+impl<'a> ParseResultArena<'a> {
+    pub fn alloc(&'a self, result: ParseResult<'a>) -> ParseResultRef<'a> {
+        if result.is_nothing() {
+            return &NOTHING;
+        }
+        self.results.alloc(result)
+    }
+
+    pub fn alloc_children(&'a self, children: &[ParseResultRef<'a>]) -> &'a [ParseResultRef<'a>] {
+        self.children.alloc_all(children.iter().copied())
+    }
+
+    pub fn alloc_text(&'a self, text: Cow<'a, str>) -> &'a str {
+        match text {
+            Cow::Borrowed(text) => text,
+            Cow::Owned(text) => self.texts.alloc(text.into_boxed_str()),
+        }
+    }
+}
 
 /// The prefix kind of a string literal (DuckDB's `SpecialStringCharacter`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,80 +110,70 @@ impl ParseResultType {
 
 /// The contents of a parse result (the `ParseResult` subclasses).
 #[derive(Debug)]
-pub enum ParseResultKind {
+pub enum ParseResultKind<'a> {
     /// `ListParseResult`: the results of a sequence.
-    List(Vec<ParseResultRef>),
+    List(&'a [ParseResultRef<'a>]),
     /// `OptionalParseResult`: the result of an optional element, if it matched.
-    Optional(Option<ParseResultRef>),
+    Optional(Option<ParseResultRef<'a>>),
     /// `RepeatParseResult`: every repetition.
-    Repeat(Vec<ParseResultRef>),
+    Repeat(&'a [ParseResultRef<'a>]),
     /// `ChoiceParseResult`: the alternative that matched and its position.
-    Choice { result: ParseResultRef, selected: usize },
+    Choice {
+        result: ParseResultRef<'a>,
+        selected: usize,
+    },
     /// `IdentifierParseResult`: the identifier, unquoted and folded.
-    Identifier(String),
+    Identifier(&'a str),
     /// `KeywordParseResult`: the keyword as written.
-    Keyword(String),
+    Keyword(&'a str),
     /// `OperatorParseResult`.
-    Operator(String),
+    Operator(&'a str),
     /// `NumberParseResult`: the number as written.
-    Number(String),
+    Number(&'a str),
     /// `StringLiteralParseResult`: the contents between the quotes and the prefix kind.
     String {
-        text: String,
+        text: &'a str,
         string_type: SpecialStringCharacter,
     },
     /// `EndOfInputParseResult`.
     EndOfInput,
 }
 
-/// One node of the parse tree (DuckDB's `ParseResult`).
+/// An offset or a length, stored so that an `Option` of it takes no extra space.
+#[derive(Clone, Copy, Debug)]
+struct Position(NonZeroUsize);
+
+impl Position {
+    const fn new(value: usize) -> Option<Self> {
+        match NonZeroUsize::new(!value) {
+            Some(inverted) => Some(Self(inverted)),
+            None => None,
+        }
+    }
+
+    const fn get(self) -> usize {
+        !self.0.get()
+    }
+}
+
+/// One node of the parse tree (DuckDB's `ParseResult`). A large statement has millions of them,
+/// so they are kept small.
 #[derive(Debug)]
-pub struct ParseResult {
+pub struct ParseResult<'a> {
     /// The rule that produced the result; the transformer runs that rule's transform.
     pub rule: Option<RuleId>,
     /// The name of the rule or matcher that produced the result (empty if none).
     pub name: &'static str,
-    /// Where the result starts in the query.
-    pub offset: Option<usize>,
-    /// The extent of the result: a token's length, or the enclosing extent of children.
-    pub length: Option<usize>,
-    /// Set when a collapsible rule handed this result out in place of its own.
-    pub collapsed: Cell<bool>,
-    pub kind: ParseResultKind,
-}
-
-impl Drop for ParseResult {
-    /// Drops the subtree without recursing once per level: a deeply nested statement
-    /// (30,000 nested `CASE`s) would overflow the stack. Children only this result holds
-    /// are unlinked onto an explicit stack and dropped from there; shared ones (the packrat
-    /// cache hands results to several parents) only lose a reference.
-    fn drop(&mut self) {
-        let mut pending: Vec<ParseResultRef> = Vec::new();
-        take_children(&mut self.kind, &mut pending);
-        while let Some(child) = pending.pop() {
-            if let Ok(mut owned) = Rc::try_unwrap(child) {
-                take_children(&mut owned.kind, &mut pending);
-            }
-        }
-    }
-}
-
-/// Moves the children of `kind` to `pending`, leaving it without any.
-fn take_children(kind: &mut ParseResultKind, pending: &mut Vec<ParseResultRef>) {
-    match std::mem::replace(kind, ParseResultKind::EndOfInput) {
-        ParseResultKind::List(children) | ParseResultKind::Repeat(children) => pending.extend(children),
-        ParseResultKind::Optional(Some(child)) | ParseResultKind::Choice { result: child, .. } => {
-            pending.push(child);
-        }
-        other => *kind = other,
-    }
+    offset: Option<Position>,
+    length: Option<Position>,
+    pub kind: ParseResultKind<'a>,
 }
 
 /// The depth of the parse tree under `root` (a leaf is 1), counted without recursion; the
 /// count stops at `limit + 1`.
-pub fn tree_depth(root: &ParseResult, limit: usize) -> usize {
+pub fn tree_depth(root: ParseResultRef<'_>, limit: usize) -> usize {
     let mut deepest = 0;
-    let mut pending: Vec<(&ParseResult, usize)> = vec![(root, 1)];
+    let mut pending: Vec<(ParseResultRef<'_>, usize)> = vec![(root, 1)];
     while let Some((node, depth)) = pending.pop() {
         deepest = deepest.max(depth);
         if deepest > limit {
@@ -162,10 +181,10 @@ pub fn tree_depth(root: &ParseResult, limit: usize) -> usize {
         }
         match &node.kind {
             ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {
-                pending.extend(children.iter().map(|child| (child.as_ref(), depth + 1)));
+                pending.extend(children.iter().map(|child| (*child, depth + 1)));
             }
             ParseResultKind::Optional(Some(child)) | ParseResultKind::Choice { result: child, .. } => {
-                pending.push((child.as_ref(), depth + 1));
+                pending.push((child, depth + 1));
             }
             _ => {}
         }
@@ -173,32 +192,60 @@ pub fn tree_depth(root: &ParseResult, limit: usize) -> usize {
     deepest
 }
 
-impl ParseResult {
-    pub fn new(kind: ParseResultKind, offset: Option<usize>, length: Option<usize>) -> Self {
+/// The result of every unnamed optional element that did not match. Each expression has more than
+/// ten of them, which would otherwise be most of the results.
+static NOTHING: ParseResult<'static> = ParseResult::new(ParseResultKind::Optional(None), None, None);
+
+impl<'a> ParseResult<'a> {
+    /// Whether the result is equal to [`NOTHING`].
+    const fn is_nothing(&self) -> bool {
+        matches!(self.kind, ParseResultKind::Optional(None))
+            && self.rule.is_none()
+            && self.offset.is_none()
+            && self.length.is_none()
+            && self.name.is_empty()
+    }
+
+    pub const fn new(kind: ParseResultKind<'a>, offset: Option<usize>, length: Option<usize>) -> Self {
         Self {
             rule: None,
             name: "",
-            offset,
-            length,
-            collapsed: Cell::new(false),
+            offset: match offset {
+                Some(offset) => Position::new(offset),
+                None => None,
+            },
+            length: match length {
+                Some(length) => Position::new(length),
+                None => None,
+            },
             kind,
         }
     }
 
+    /// Where the result starts in the query.
+    pub fn offset(&self) -> Option<usize> {
+        self.offset.map(Position::get)
+    }
+
+    /// The extent of the result: a token's length, or the enclosing extent of children.
+    pub fn length(&self) -> Option<usize> {
+        self.length.map(Position::get)
+    }
+
     /// A composite result whose extent encloses its children's (`EncloseChild`).
-    pub fn composite(kind: ParseResultKind, offset: Option<usize>) -> Self {
+    pub fn composite(kind: ParseResultKind<'a>, offset: Option<usize>) -> Self {
         let mut result = Self::new(kind, offset, None);
         if let Some(start) = offset {
             let mut end: Option<usize> = None;
             let mut enclose = |child: &Self| {
-                if let Some(child_offset) = child.offset {
-                    let child_end = child_offset + child.length.unwrap_or(0);
+                if let Some(child_offset) = child.offset() {
+                    let child_end = child_offset + child.length().unwrap_or(0);
                     end = Some(end.map_or(child_end, |end| end.max(child_end)).max(start));
                 }
             };
             match &result.kind {
                 ParseResultKind::List(children) | ParseResultKind::Repeat(children) => {
-                    for child in children {
+                    for child in *children {
                         enclose(child);
                     }
                 }
@@ -207,7 +254,7 @@ impl ParseResult {
                 }
                 _ => {}
             }
-            result.length = end.map(|end| end - start);
+            result.length = end.and_then(|end| Position::new(end - start));
         }
         result
     }
@@ -248,13 +295,13 @@ impl ParseResult {
     /// `Cast<OptionalParseResult>().optional_result`.
     pub fn optional(&self) -> Result<Option<&Self>> {
         match &self.kind {
-            ParseResultKind::Optional(result) => Ok(result.as_deref()),
+            ParseResultKind::Optional(result) => Ok(*result),
             _ => Err(self.cast_error(ParseResultType::Optional)),
         }
     }
 
     /// `Cast<RepeatParseResult>().children`.
-    pub fn repeat(&self) -> Result<&[ParseResultRef]> {
+    pub fn repeat(&self) -> Result<&[ParseResultRef<'a>]> {
         match &self.kind {
             ParseResultKind::Repeat(children) => Ok(children),
             _ => Err(self.cast_error(ParseResultType::Repeat)),
@@ -330,12 +377,12 @@ impl ParseResult {
     }
 
     /// `ExtractResultFromParens`: `D` of `Parens(D) <- '(' D ')'`.
-    pub fn parens_content(&self) -> Result<&Self> {
+    pub fn parens_content(&self) -> Result<ParseResultRef<'_>> {
         self.list()?.child(1)
     }
 
     /// `ExtractParseResultsFromList`: the elements of `List(D) <- D (',' D)* ','?`.
-    pub fn list_elements(&self) -> Result<Vec<&Self>> {
+    pub fn list_elements(&self) -> Result<Vec<ParseResultRef<'_>>> {
         let list = self.list()?;
         let mut result = vec![list.child(0)?];
         if let Some(repeat) = list.optional(1)? {
@@ -348,22 +395,22 @@ impl ParseResult {
 
     /// `GetLocation`: the offset and the length (0 when unknown).
     pub fn location(&self) -> Option<(usize, usize)> {
-        self.offset.map(|offset| (offset, self.length.unwrap_or(0)))
+        self.offset().map(|offset| (offset, self.length().unwrap_or(0)))
     }
 }
 
 /// A list parse result (DuckDB's `ListParseResult`), with accessors for its children.
 #[derive(Clone, Copy, Debug)]
 pub struct List<'a> {
-    pub children: &'a [ParseResultRef],
+    pub children: &'a [ParseResultRef<'a>],
 }
 
 impl<'a> List<'a> {
     /// `GetChild`.
-    pub fn child(&self, index: usize) -> Result<&'a ParseResult> {
+    pub fn child(&self, index: usize) -> Result<ParseResultRef<'a>> {
         self.children
             .get(index)
-            .map(AsRef::as_ref)
+            .copied()
             .ok_or_else(|| Error::internal("Child index out of bounds"))
     }
 
@@ -381,17 +428,17 @@ impl<'a> List<'a> {
     }
 
     /// `Child<OptionalParseResult>(index).optional_result`.
-    pub fn optional(&self, index: usize) -> Result<Option<&'a ParseResult>> {
+    pub fn optional(&self, index: usize) -> Result<Option<ParseResultRef<'a>>> {
         self.child(index)?.optional()
     }
 
     /// `Child<ChoiceParseResult>(index).result`.
-    pub fn choice(&self, index: usize) -> Result<&'a ParseResult> {
+    pub fn choice(&self, index: usize) -> Result<ParseResultRef<'a>> {
         self.child(index)?.choice()
     }
 
     /// `Child<RepeatParseResult>(index).children`.
-    pub fn repeat(&self, index: usize) -> Result<&'a [ParseResultRef]> {
+    pub fn repeat(&self, index: usize) -> Result<&'a [ParseResultRef<'a>]> {
         self.child(index)?.repeat()
     }
 
@@ -408,5 +455,23 @@ impl<'a> List<'a> {
     /// Whether the optional child `index` matched (`HasResult`).
     pub fn has(&self, index: usize) -> Result<bool> {
         Ok(self.optional(index)?.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_is_small() {
+        assert_eq!(size_of::<ParseResult<'_>>(), 64);
+    }
+
+    #[test]
+    fn a_result_keeps_its_place() {
+        for place in [None, Some(0), Some(7), Some(usize::MAX - 1)] {
+            let result = ParseResult::new(ParseResultKind::EndOfInput, place, place);
+            assert_eq!((result.offset(), result.length()), (place, place));
+        }
     }
 }

@@ -12,6 +12,7 @@ mod linenoise;
 mod manual;
 mod metadata_command;
 mod output;
+mod plan_presenter;
 mod printer;
 mod progress;
 mod progress_bar;
@@ -133,7 +134,7 @@ fn run_shell(shell: &mut Shell, args: &[ByteString]) -> i32 {
     }
     shell.state.detect_agent();
     if let Err(error) = shell.open_db(ShellOpenFlags::ExitOnFailure) {
-        shell::fatal(&error);
+        shell.fatal(&error);
     }
 
     // The init file (`~/.duckdbrc` unless `-init` names one).

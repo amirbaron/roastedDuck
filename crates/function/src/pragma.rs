@@ -25,6 +25,8 @@ pub struct PragmaFunction {
     pub arguments: Vec<LogicalType>,
     /// Type of any additional trailing arguments, for variadic pragmas.
     pub varargs: Option<LogicalType>,
+    /// The name of those arguments.
+    pub varargs_name: &'static str,
     /// The accepted `name = value` parameters and their types.
     pub named_parameters: Vec<(String, LogicalType)>,
     /// The pragma stands for a query (DuckDB's `query` callback), which the connection
@@ -40,6 +42,7 @@ impl PragmaFunction {
             pragma_type: PragmaType::Statement,
             arguments: Vec::new(),
             varargs: None,
+            varargs_name: "args",
             named_parameters: Vec::new(),
             query: false,
         }
@@ -52,9 +55,18 @@ impl PragmaFunction {
             pragma_type: PragmaType::Call,
             arguments,
             varargs: None,
+            varargs_name: "args",
             named_parameters: Vec::new(),
             query: false,
         }
+    }
+
+    /// The pragma with any number of additional arguments `name`.
+    #[must_use]
+    pub fn with_varargs(mut self, name: &'static str, ty: LogicalType) -> Self {
+        self.varargs = Some(ty);
+        self.varargs_name = name;
+        self
     }
 
     /// The pragma with a query callback (see [`PragmaFunction::query`]).

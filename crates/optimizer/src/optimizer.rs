@@ -349,7 +349,7 @@ impl Optimizer {
     }
 
     /// The client context the plan was bound in.
-    pub fn context(&self) -> &ClientContext {
+    pub fn context(&self) -> &Arc<ClientContext> {
         &self.context
     }
 
@@ -731,6 +731,11 @@ impl Optimizer {
                 error.raw_message()
             ))
         })
+    }
+
+    /// Binds a call to a built-in aggregate function, without DISTINCT, filter or ordering.
+    pub fn bind_aggregate_function(&self, name: &str, children: Vec<Expression>) -> Result<Expression> {
+        bind_aggregate_function(&self.context, name, children)
     }
 }
 

@@ -55,9 +55,9 @@ fn transform_operator_function(operator: &str, children: Vec<ParsedExpression>) 
 }
 
 /// The tails of a `Operand Tail*` level: the `Tail` lists.
-fn tails(list: List<'_>, index: usize) -> Result<Vec<&ParseResult>> {
+fn tails(list: List<'_>, index: usize) -> Result<Vec<&ParseResult<'_>>> {
     match list.optional(index)? {
-        Some(repeat) => Ok(repeat.repeat()?.iter().map(AsRef::as_ref).collect()),
+        Some(repeat) => Ok(repeat.repeat()?.to_vec()),
         None => Ok(Vec::new()),
     }
 }
@@ -1010,7 +1010,7 @@ impl PegTransformer {
             let op = choice_keyword(term)?;
             let right: ParsedExpression = self.transform_child(tail_list, 1)?;
             let mut function = operator_function(&op, vec![expr, right]);
-            function.query_location = term.offset.map(|offset| offset as u64);
+            function.query_location = term.offset().map(|offset| offset as u64);
             expr = function;
         }
         Ok(expr)

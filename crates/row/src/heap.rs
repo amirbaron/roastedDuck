@@ -21,7 +21,7 @@ use roastedduck_types::{ListEntry, PhysicalType, StringT, TypeInfo, Vector};
 
 use crate::format::{FormatKind, VectorFormat};
 use crate::layout::validity_bytes;
-use crate::row::{copy, is_valid, load, set_all_valid, set_invalid, store};
+use crate::row::{copy, is_all_valid, is_valid, load, set_all_valid, set_invalid, store};
 
 /// Logical rows of the child of `format` holding the elements of the valid lists among
 /// `rows`.
@@ -286,6 +286,12 @@ pub(crate) unsafe fn read_elements(
                 let data = *heap;
                 *heap = heap.add(n * width);
                 let bytes = target.data_bytes_mut();
+                if let Targets::Contiguous(start) = targets
+                    && is_all_valid(validity, n)
+                {
+                    copy(data, bytes.as_mut_ptr().add(start * width), n * width);
+                    return Ok(());
+                }
                 for i in 0..n {
                     let row = targets.at(i);
                     if is_valid(validity, i) {

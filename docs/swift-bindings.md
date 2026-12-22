@@ -1,5 +1,17 @@
 # Swift client parity
 
+The Swift client is the one in DuckDB 2.0.1's source tree (`tools/swift/duckdb-swift`), pinned by
+hash in [`swift/upstream.json`](../swift/upstream.json). On macOS arm64 all 133 cases pass with our
+library and with DuckDB's (2026-12-22): DuckDB's 132 tests and one that checks which library is
+loaded. Linux, the iOS simulator and the packages have not been run at 2.0.1 yet.
+
+The client changed in one place since 1.5.6: before it opens the first database it registers the
+extensions of its package. DuckDB's package generator writes that function in C. Our library already
+contains its extensions, so our package adds an empty one,
+[`StaticExtensions.swift`](../swift/sources/StaticExtensions.swift).
+
+Everything below was written for DuckDB 1.5.6; its counts and hashes are of that version.
+
 Current verification (November 4, 2026): source2253 signed Mac2268/Linux2255 and Apple SDK2301/2302 have current Swift evidence. All133 cases (132 upstream plus native identity) pass per engine on macOS arm64 and Linux arm64/x86_64. The actual Rust arm64 iOS simulator slice also passes all133 cases. Independent packaged consumers and typed checkpoint/nonempty-WAL journeys passed scoped review; Linux review2450 includes relocated source/native packages whose `DuckDBRust` directory is signed inside each Rust consumer distribution2339. Preserve these package sources and the selected native library in release composition; validation executables and C++ controls remain separate. Physical iOS execution/provisioning is unavailable and unverified. Final storage/performance/artifact acceptance remains pending. Earlier checkpoints below retain their original historical scope. See [current verification](current-source-verification.md) and [release exceptions](release-known-exceptions.md).
 
 Required language clients are Python, Go and Swift only (owner, 2026-10-25).

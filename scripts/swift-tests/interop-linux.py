@@ -37,7 +37,7 @@ for engine, root in roots.items():
 def identity(engine, path):
     m = json.loads((path / 'identity.json').read_text())
     expected = str(deployed[engine] / 'lib/libduckdb.so')
-    assert m['function_image'] == expected and m['engine_images'] == [expected] and (m['version'] == 'v1.5.6'), m
+    assert m['function_image'] == expected and m['engine_images'] == [expected] and (m['version'] == 'v2.0.1'), m
     return m
 
 def command(engine, path, mode):
