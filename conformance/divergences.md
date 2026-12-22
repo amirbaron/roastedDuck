@@ -371,38 +371,45 @@ They differ where DuckDB's text is garbage or it fails:
 - A format that DuckDB fails on is an Invalid Input Error. There it is an internal error, after
   which the database cannot be used. Formats over 65,535 bytes are rejected too.
 
+## Rows that `ORDER BY ... LIMIT` loses in DuckDB
+
+For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or
+maximum and stop when enough rows are sure to come first. With `OFFSET`, they skip row groups whose
+rows all come before it. DuckDB 2.0.1 gets both wrong in some cases, and returns wrong rows without an
+error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck returns the right rows
+(`crates/roastedduck/tests/order_by_limit.rs`). The cases:
+
+- After a `DELETE` or `UPDATE`, DuckDB still counts the old minimum or maximum of a row group as a row:
+
+  ```sql
+  ATTACH 'x.db' AS d (ROW_GROUP_SIZE 2048); USE d;
+  CREATE TABLE t(id BIGINT);
+  INSERT INTO t SELECT i FROM range(0, 2048) r(i);
+  INSERT INTO t SELECT i FROM range(1500, 3548) r(i);
+  INSERT INTO t SELECT i FROM range(3000, 5048) r(i);
+  DELETE FROM t WHERE id > 3100 AND rowid >= 4096;
+  SELECT id FROM t ORDER BY id DESC LIMIT 1;  -- 3547; DuckDB: 3100
+  ```
+
+  The small row groups only keep the example short. The same happens at the default size.
+- Row groups that start with the same value can be counted twice.
+- `OFFSET` skips a number of row groups. If another connection appends row groups between planning
+  and the scan, it skips the wrong ones.
+
+## Unicode version of regular expressions
+
+`\p{L}`, `\p{Han}` and the other Unicode classes follow a newer version of Unicode than DuckDB's RE2.
+They also match characters that RE2 does not know yet, such as 4,865 newer letters in `\p{Lo}`.
+
 ## Statement verification and debug settings of DuckDB 2.0.1
 
-DuckDB 2.0.1 replaced 1.5.6's query verification: `PRAGMA enable_verification`,
-`disable_verification`, `enable_object_cache` and `disable_object_cache` only log a
-deprecation warning, `verify_external`, `verify_fetch_row` and `verify_serializer` are gone,
-and verification is chosen with debug settings. roastedDuck follows (M6, see
-[v2.0-m6-settings-explain.md](../docs/v2.0-m6-settings-explain.md)). What is not real yet:
+DuckDB 2.0.1 replaced 1.5.6's query verification with debug settings
+([v2.0-m6-settings-explain.md](../docs/v2.0-m6-settings-explain.md)). roastedDuck has them, except:
 
-- `debug_verify_statement`: `copy_statement`, `prepared_statement` and `explain_statement`
-  are real for every statement 2.0.1 verifies. `reparse_statement` renders SELECT and
-  INSERT statements only, `serialize_statement` serializes SELECT statements only; other
-  statements fail with `Not implemented` rather than running unverified. `explain_sql` and
-  `explain_sql_strict` need the plan-to-SQL exporter of `src/planner/sql_export/`, which is
-  not ported: a SELECT fails with `Not implemented`.
-- `debug_verify_serializer`, `debug_force_fetch_row`, `debug_verify_column_bindings`,
-  `debug_verify_stats`, `debug_verify_aggregate_state_export`,
-  `debug_verification_projection`, `debug_verify_progress`, `debug_order_verification`
-  and `debug_verification_mode` (its `VERIFY_*` modes) are accepted when they leave the
-  verification off and fail with `Not implemented` otherwise. (`debug_verify_serializer`
-  needs a logical-plan deserializer; `debug_force_fetch_row` needs the storage's
-  row-by-row scan path.)
-- `PRAGMA verify_parallelism` (which 2.0.1 keeps) is real: table scans hand out one vector
-  per task, sorts merge in one-vector partitions, and the hash join finalizes in parallel
-  with one chunk per build task and probe thread. Parallel CSV, Parquet and JSON readers do
-  not split finer under it (they do not in C++ either).
+- `debug_verify_statement = 'serialize_statement'` serializes `SELECT` only. `INSERT`, `UPDATE` and
+  `DELETE` fail with `Not implemented`.
+- The `VERIFY_*` modes of `debug_verification_mode` fail with `Not implemented`.
+- `PRAGMA verify_parallelism` does not split CSV, Parquet and JSON files further. DuckDB does not
+  either.
 
-None of these changes the result of a correct query; they are listed so that a test that
-relies on a verification is not misread.
-
-Settings of 2.0.1 whose behavior is not ported keep their value and change nothing yet;
-[v2.0-m6-settings-explain.md](../docs/v2.0-m6-settings-explain.md) lists them with the
-milestone that owns each. The ones that change results: `error_on_division_by_zero = true`
-(C++ raises `Division by zero` for integer division), `regex_match_operator_semantics =
-'full'` (C++ binds `~` to `regexp_full_match`), `delim_join_as_cte = true`, the default
-(C++ plans delim joins as materialized CTEs; roastedDuck always plans as with `false`).
+They only check queries, and do not change the result of a correct one.
