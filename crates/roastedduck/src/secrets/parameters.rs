@@ -49,6 +49,10 @@ impl Parameters {
                 params.strings(postgres::CONNECTION_OPTIONS);
                 params.strings(&["uri", "aws_rds_secret", "database", "hostname", "username"]);
             }
+            ("quack", "config") => {
+                params.strings(&["token", "ssl_fingerprint"]);
+                params.add(&["extra_http_headers"], &headers());
+            }
             ("azure", _) => {
                 if let Some((_, specific)) = AZURE_PROVIDERS.iter().find(|(key, _)| *key == provider) {
                     params.strings(&[
@@ -137,6 +141,9 @@ impl SecretManager {
         let state = self.lock();
         if state.postgres_registered {
             add("postgres", "config");
+        }
+        if state.quack_registered {
+            add("quack", "config");
         }
         if state.azure_registered {
             for &(provider, _) in AZURE_PROVIDERS {

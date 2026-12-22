@@ -73,7 +73,7 @@ const DEFAULT_EXTENSIONS: [(&str, &str); 31] = [
 ];
 
 /// The extensions the reference build links (loading them is a no-op).
-const LINKED_EXTENSIONS: [&str; 16] = [
+const LINKED_EXTENSIONS: [&str; 17] = [
     "core_functions",
     "avro",
     "postgres_scanner",
@@ -82,6 +82,7 @@ const LINKED_EXTENSIONS: [&str; 16] = [
     "httpfs",
     "fts",
     "excel",
+    "quack",
     "vss",
     "icu",
     "parquet",
@@ -556,7 +557,7 @@ fn install_extension_options(
         let name = apply_extension_alias(&info.filename);
         if matches!(
             name.as_bytes(),
-            b"fts" | b"vss" | b"httpfs" | b"aws" | b"azure" | b"avro" | b"excel"
+            b"fts" | b"vss" | b"httpfs" | b"aws" | b"azure" | b"avro" | b"excel" | b"quack"
         ) {
             if !info.repository.is_empty() || !info.version.is_empty() {
                 return Err(Error::invalid_input(byte_format!(

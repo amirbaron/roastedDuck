@@ -833,7 +833,7 @@ pub(crate) fn register_default_views(system: &Catalog) -> Result<()> {
 /// One overload of a default macro (`DefaultFunctionGenerator::CreateInternalMacroInfo`
 /// and its table counterpart): the parameters as column references, the defaults and
 /// the parsed body.
-fn default_macro_function(
+pub(crate) fn default_macro_function(
     default: &crate::default_functions::DefaultMacro,
     table: bool,
 ) -> Result<roastedduck_ast::MacroFunction> {

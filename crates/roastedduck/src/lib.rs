@@ -37,6 +37,7 @@ mod log_functions;
 mod logging;
 mod platform;
 mod postgres;
+mod quack;
 mod query_profiler;
 mod read_duckdb;
 mod read_file;

@@ -4,7 +4,7 @@ use roastedduck_ast::{SetScope, SqlStatement, TransactionType};
 use roastedduck_catalog::{Catalog, Transaction, TransactionManager};
 use roastedduck_common::profiling::{self, metric};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
-use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType};
+use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType, SinkOrder};
 use roastedduck_execution::{
     PhysicalRef, PlanContext, QueryExecution, ScalarEvaluator, create_physical_plan_with,
 };
@@ -32,7 +32,7 @@ pub use active_query::{
     ClientHandle, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
     StreamQueryResult, Streaming,
 };
-pub(crate) use active_query::{PlanExecution, RunMode, StatementRun};
+pub(crate) use active_query::{PlanExecution, ResultCollector, RunMode, StatementRun};
 pub use appender::{Appender, ColumnDescription, TableDescription};
 pub use prepared_statement::PreparedStatement;
 
@@ -56,6 +56,8 @@ pub(crate) struct DatabaseInstance {
     pub(crate) system_catalog: Arc<Catalog>,
     /// The database opened at start-up and every attached one.
     pub(crate) databases: DatabaseManager,
+    /// The servers `quack_serve` started.
+    pub(crate) quack_servers: crate::quack::Servers,
     /// The name of the database opened at start-up (the default database), which
     /// `ALTER DATABASE ... SET ALIAS TO` renames.
     default_database: std::sync::RwLock<Option<roastedduck_common::ByteString>>,
@@ -363,6 +365,7 @@ enum StaticExtension {
     Fts,
     Excel,
     Vss,
+    Quack,
     Parquet,
     Json,
     Tpch,
@@ -396,6 +399,7 @@ impl StaticExtension {
             "avro" => Some(Self::Avro),
             "excel" => Some(Self::Excel),
             crate::vss::EXTENSION_NAME => Some(Self::Vss),
+            crate::quack::EXTENSION_NAME => Some(Self::Quack),
             "parquet" => Some(Self::Parquet),
             "json" => Some(Self::Json),
             roastedduck_tpch::EXTENSION_NAME => Some(Self::Tpch),
@@ -418,6 +422,7 @@ impl StaticExtension {
             Self::Avro => "avro",
             Self::Excel => "excel",
             Self::Vss => crate::vss::EXTENSION_NAME,
+            Self::Quack => crate::quack::EXTENSION_NAME,
             Self::Parquet => "parquet",
             Self::Json => "json",
             Self::Tpch => roastedduck_tpch::EXTENSION_NAME,
@@ -452,7 +457,8 @@ impl StaticExtension {
             | Self::Autocomplete
             | Self::Icu
             | Self::LegacyParser
-            | Self::Excel => {
+            | Self::Excel
+            | Self::Quack => {
                 return Vec::new();
             }
         };
@@ -473,6 +479,7 @@ impl StaticExtension {
             | Self::Fts
             | Self::Excel
             | Self::Vss
+            | Self::Quack
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
@@ -495,6 +502,7 @@ impl StaticExtension {
             | Self::Fts
             | Self::Excel
             | Self::Vss
+            | Self::Quack
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
@@ -537,6 +545,7 @@ impl StaticExtension {
                 system.register_scalar_functions(crate::fts::stem_function())?;
             }
             Self::Vss => crate::vss::register_catalog(system)?,
+            Self::Quack => crate::quack::register(system)?,
             Self::Excel => crate::excel::register(system)?,
             Self::Parquet => {
                 system.register_logical_type(roastedduck_parquet::variant::parquet_variant_type())?;
@@ -1104,6 +1113,13 @@ impl DatabaseInstance {
                 self.optimizer_rules
                     .register(Arc::new(crate::postgres::catalog::scan::Rule))?;
             }
+            if extension == StaticExtension::Quack {
+                self.secrets.register_quack_type();
+                self.log_manager.register_type(crate::quack::log_type());
+                for option in crate::quack::settings::options()? {
+                    self.add_extension_option(option);
+                }
+            }
             if extension == StaticExtension::Vss {
                 self.index_types
                     .register(Arc::new(roastedduck_storage::index::hnsw::HnswIndexType))?;
@@ -1313,6 +1329,17 @@ impl DatabaseInstance {
             .iter()
             .find(|(option, _)| option.eq_ignore_ascii_case(name))
             .is_some_and(|(_, value)| flag(value))
+    }
+
+    /// The global value of the extension option `name`, if it is not NULL
+    /// (`DBConfig::TryGetCurrentSetting`).
+    pub(crate) fn extension_global(&self, name: &str) -> Option<Value> {
+        self.extension_globals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .filter(|value| !value.is_null())
+            .cloned()
     }
 
     /// Every extension option with its global value.
@@ -2254,7 +2281,23 @@ pub(crate) struct QueryScope {
 /// A database instance (DuckDB's `DuckDB`). Cheap to clone; clones share the instance.
 #[derive(Clone, Debug)]
 pub struct Database {
+    /// Dropped before the instance.
+    _open: Option<Arc<OpenHandle>>,
     instance: Arc<DatabaseInstance>,
+}
+
+/// What the handles of the user share, but not those the database makes for itself. The
+/// sessions of a quack server keep the instance alive, so they have to end when the last
+/// handle goes, not when the instance does.
+#[derive(Debug)]
+struct OpenHandle(std::sync::Weak<DatabaseInstance>);
+
+impl Drop for OpenHandle {
+    fn drop(&mut self) {
+        if let Some(instance) = self.0.upgrade() {
+            instance.quack_servers.close();
+        }
+    }
 }
 
 /// DuckDB's default casts plus those of the statically loaded json extension.
@@ -2378,6 +2421,7 @@ impl Database {
             transactions: Arc::clone(&transactions),
             system_catalog: Arc::new(system_catalog),
             databases: DatabaseManager::new(Arc::clone(&log_manager), oid_allocator),
+            quack_servers: crate::quack::Servers::default(),
             default_database: std::sync::RwLock::default(),
             casts: std::sync::RwLock::new(Arc::new(json_casts())),
             client_casts: std::sync::atomic::AtomicBool::new(false),
@@ -2456,8 +2500,10 @@ impl Database {
                 instance.add_unrecognized_option(name, value.clone());
             }
         }
+        let instance = Arc::new(instance);
         let database = Self {
-            instance: Arc::new(instance),
+            _open: Some(Arc::new(OpenHandle(Arc::downgrade(&instance)))),
+            instance,
         };
         database
             .instance
@@ -2967,6 +3013,7 @@ impl Database {
             verification_running: false,
             expansion_wrote: false,
             active_query: None,
+            result_collector: None,
             next_query_id: 0,
             statement_stack: 0,
             client: Arc::default(),
@@ -3273,7 +3320,10 @@ impl Database {
 
     /// The database of an instance still open.
     pub(crate) fn from_instance(instance: &std::sync::Weak<DatabaseInstance>) -> Option<Self> {
-        instance.upgrade().map(|instance| Self { instance })
+        instance.upgrade().map(|instance| Self {
+            _open: None,
+            instance,
+        })
     }
 }
 
@@ -3379,6 +3429,9 @@ pub struct Connection {
     bound_casts: Mutex<Option<(Arc<CastFunctionSet>, Arc<CastFunctionSet>)>>,
     /// The query a pending or streaming result belongs to (DuckDB's `active_query`).
     active_query: Option<active_query::ActiveQuery>,
+    /// Takes the rows of the next statement that returns any
+    /// (`ClientConfig::get_result_collector`).
+    result_collector: Option<Arc<dyn ResultCollector>>,
     /// The id of the last query made active.
     next_query_id: u64,
     /// The stack the statement being started needs, the most any of its steps measured
@@ -3833,6 +3886,23 @@ impl Connection {
         self.query_bytes_with(sql.as_bytes(), memory_type)
     }
 
+    /// Runs every statement in `sql` as [`Connection::query`] does, but hands the rows of the
+    /// first one that returns any to `collector` as they are made; its result then has none.
+    ///
+    /// The collector takes only what runs in the executor. The result of a statement that the
+    /// connection runs itself (`EXPLAIN`) is returned here, as are the changed rows of a
+    /// query without a result.
+    pub(crate) fn query_into(
+        &mut self,
+        sql: &[u8],
+        collector: Arc<dyn ResultCollector>,
+    ) -> Result<MaterializedResult> {
+        self.result_collector = Some(collector);
+        let result = self.query_bytes_with(sql, QueryResultMemoryType::InMemory);
+        self.result_collector = None;
+        result
+    }
+
     fn query_bytes_with(&mut self, sql: &[u8], memory_type: QueryResultMemoryType) -> Result<MaterializedResult> {
         self.sync_global_settings();
         let mut statements = self.iterate_statements(sql)
@@ -3843,10 +3913,13 @@ impl Connection {
         {
             let query = statement.query.clone();
             let next = self.execute_statement_with(&query, statement, memory_type)?;
-            let has_rows = result
-                .as_ref()
-                .is_some_and(|result| result.return_type() == roastedduck_planner::StatementReturnType::QueryResult);
-            if !has_rows {
+            let has_rows = |result: &MaterializedResult| {
+                result.return_type() == roastedduck_planner::StatementReturnType::QueryResult
+            };
+            if has_rows(&next) {
+                self.result_collector = None;
+            }
+            if !result.as_ref().is_some_and(has_rows) {
                 result = Some(next);
             }
         }
@@ -6179,7 +6252,13 @@ impl Connection {
                 },
                 memory_type,
             },
-            RunMode::Materialize(memory_type) => RunMode::Materialize(memory_type),
+            RunMode::Materialize(_)
+                if self.result_collector.is_some()
+                    && properties.return_type == roastedduck_planner::StatementReturnType::QueryResult =>
+            {
+                RunMode::Collect
+            }
+            RunMode::Materialize(_) | RunMode::Collect => mode,
         };
         Ok(self
             .start_plan(plan, names, types, mode)?
@@ -6982,7 +7061,13 @@ impl Connection {
         } = physical?;
         let env = Arc::clone(&self.database.instance().env);
         let streaming = mode.streams();
-        let root: PhysicalRef = if streaming {
+        let collector = (mode == RunMode::Collect)
+            .then(|| self.result_collector.take())
+            .flatten();
+        let root: PhysicalRef = if let Some(collector) = &collector {
+            let order = SinkOrder::of(physical.as_ref(), env.threads(), preserve_insertion_order);
+            collector.collect(physical, &names, order)?
+        } else if streaming {
             Arc::new(PhysicalResultCollector::streaming(
                 physical,
                 env.threads(),
@@ -7044,9 +7129,19 @@ impl Connection {
         let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
             .with_context(execution_client);
         match mode {
-            RunMode::Materialize(_) => self.finish_execution(run).map(StatementRun::Done),
+            RunMode::Collect if collector.is_some() => self.finish_collected(run).map(StatementRun::Done),
+            RunMode::Materialize(_) | RunMode::Collect => self.finish_execution(run).map(StatementRun::Done),
             RunMode::Pending { .. } => Ok(StatementRun::Executing(Box::new(run))),
         }
+    }
+
+    /// Runs a plan whose rows go to a [`ResultCollector`]; its result has none.
+    fn finish_collected(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, names, types, return_type) = run.into_parts();
+            drop(execution.finish()?);
+            Ok(MaterializedResult::new(names, types, Vec::new()).with_return_type(return_type))
+        })
     }
 
     /// Finishes an exhausted streaming executor, on the stack the plan needs.

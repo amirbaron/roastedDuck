@@ -2244,6 +2244,7 @@ dependencies = [
  "roastedduck-parser",
  "roastedduck-planner",
  "roastedduck-postgres",
+ "roastedduck-quack",
  "roastedduck-row",
  "roastedduck-serde",
  "roastedduck-snowball",

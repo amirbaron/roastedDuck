@@ -183,6 +183,18 @@ impl HttpServer {
         }
     }
 
+    /// Stops, and waits for the requests that are worked on, but not longer than `patience`.
+    /// Not for a thread of the server itself.
+    pub fn drain(&self, patience: Duration) {
+        self.stop();
+        let connections = self.shared.lock();
+        // What the wait ended with makes no difference: `close` is next.
+        let _ = self
+            .shared
+            .closed
+            .wait_timeout_while(connections, patience, |connections| !connections.open.is_empty());
+    }
+
     /// Stops, and waits until every thread of the server is done. Not for a thread of the
     /// server itself.
     pub fn close(&self) {
@@ -195,14 +207,12 @@ impl HttpServer {
         if let Some(thread) = listener {
             let _ = thread.join();
         }
-        let mut connections = self.shared.lock();
-        while !connections.open.is_empty() {
-            connections = self
-                .shared
-                .closed
-                .wait(connections)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        let connections = self.shared.lock();
+        let _closed = self
+            .shared
+            .closed
+            .wait_while(connections, |connections| !connections.open.is_empty())
+            .unwrap_or_else(PoisonError::into_inner);
     }
 }
 

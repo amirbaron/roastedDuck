@@ -1002,7 +1002,7 @@ pub(crate) fn create_repository(
 }
 
 /// A random UUID's text, for temporary file names (`UUID::GenerateRandomUUID`).
-fn uuid_text() -> Result<String> {
+pub(crate) fn uuid_text() -> Result<String> {
     let mut bytes = [0u8; 16];
     roastedduck_crypto::generate_random_data(&mut bytes)?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

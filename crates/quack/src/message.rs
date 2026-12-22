@@ -76,6 +76,19 @@ message_types! {
     ErrorResponse = 100, "ERROR_RESPONSE";
 }
 
+impl MessageType {
+    /// The type of the answer to a request that succeeds.
+    pub const fn response(self) -> Self {
+        match self {
+            Self::ConnectionRequest => Self::ConnectionResponse,
+            Self::PrepareRequest => Self::PrepareResponse,
+            Self::FetchRequest => Self::FetchResponse,
+            Self::SendDataRequest => Self::SendDataResponse,
+            _ => Self::SuccessResponse,
+        }
+    }
+}
+
 /// What comes in front of every message (`MessageHeader`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
