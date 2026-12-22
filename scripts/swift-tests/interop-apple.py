@@ -69,7 +69,7 @@ def main():
         assert result['engine_images'] == [str(images[engine])]
         assert result['version']
         if engine == 'rust':
-            assert result['version'] == 'v1.5.6'
+            assert result['version'] == 'v2.0.1'
         if engine in versions:
             assert result['version'] == versions[engine]
         else:
