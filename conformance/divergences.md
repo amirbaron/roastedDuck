@@ -143,23 +143,38 @@ binaries used by these tests use that private ABI; Rust preserves their explicit
 unsupported-load verdict. This does not exclude portable C ABI extensions,
 signature/version validation, INSTALL behavior or C API callbacks from the goal.
 
-These eleven original files exercise the private C++ demo entrypoints:
+These 26 files of DuckDB 2.0.1 load the demo binaries, and each one stops at that `LOAD`:
 
 - `test/extension/concurrent_load_extension.test`
 - `test/extension/consistent_semicolon_extension_parse.test`
+- `test/extension/explicit_extension_schema_testing.test`
 - `test/extension/install_extension.test_slow`
 - `test/extension/load_extension.test`
+- `test/extension/load_extension_capi_v2.test`
 - `test/extension/load_test_alias.test`
 - `test/extension/loadable_parser_override.test`
+- `test/extension/local_extension_coverage.test`
 - `test/extension/reset_global_extension_option.test`
+- `test/extension/test_add_grammar_extension.test`
 - `test/extension/test_alias_point.test`
 - `test/extension/test_custom_type_modifier.test_slow`
 - `test/extension/test_custom_type_modifier_cast.test`
+- `test/extension/test_extensible_filter.test`
+- `test/extension/test_function_args_kwargs.test`
+- `test/extension/test_function_named_args.test`
+- `test/extension/test_loadable_dialect_extension.test`
+- `test/extension/test_loadable_grammar_extension.test`
+- `test/extension/test_loadable_optimizer.test`
 - `test/extension/test_tags.test`
+- `test/extension/volatile_aggregate.test`
+- `test/extension/window_extension.test`
+- `test/sql/extensions/aliasing.test`
+- `test/sql/extensions/load_use_extension_one_query.test`
+- `test/sql/extensions/quack_peeling.test`
 
-The current full Rust run reaches these explicit unsupported-load failures. Its
-remaining results are still being collected; no new failure is accepted by name
-similarity or by the extension suffix. Final review must inspect each raw failure.
+`load_extension_capi_v2.test` and one step of `local_extension_coverage.test` load `cpp_api_demo`,
+which is built against version 2 of the C API (`duckdb_v2.h`). DuckDB still changes that interface,
+so it is not ported yet. The other demos use the private C++ classes.
 
 ## Uninitialized reference VARIANT padding
 
