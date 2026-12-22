@@ -709,6 +709,9 @@ impl Connection {
         mode: RunMode,
     ) -> Result<Submitted> {
         self.initial_cleanup()?;
+        let statement = self
+            .route_statement(statement)
+            .map_err(|error| self.process_error(error, query))?;
         let written_type = statement.statement_type();
         let expandable = match &statement.kind {
             SqlStatementKind::Pragma(_) | SqlStatementKind::Multi(_) => true,

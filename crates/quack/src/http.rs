@@ -151,7 +151,7 @@ impl Channel {
             let (name, value) = line
                 .split_once(':')
                 .ok_or_else(|| invalid("a header has no colon"))?;
-            headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+            headers.push((name.to_owned(), value.trim().to_owned()));
         }
     }
 
@@ -272,7 +272,7 @@ fn with_patience<T>(patience: Patience<'_>, mut action: impl FnMut() -> io::Resu
     }
 }
 
-/// The first line of a message and its headers, with their names in lower case.
+/// The first line of a message and its headers.
 #[derive(Debug)]
 struct Head {
     first_line: String,
@@ -288,24 +288,29 @@ enum Framing {
 }
 
 impl Head {
+    /// The values of the headers of one name.
+    fn values<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        let headers = self.headers.iter();
+        headers
+            .filter(move |(entry, _)| entry.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
     fn header(&self, name: &str) -> Option<&str> {
-        let entry = self.headers.iter().find(|(entry, _)| entry == name);
-        entry.map(|(_, value)| value.as_str())
+        self.values(name).next()
     }
 
     /// Whether a header with a list of words has `word`.
     fn has_word(&self, name: &str, word: &str) -> bool {
-        self.headers
-            .iter()
-            .filter(|(entry, _)| entry == name)
-            .flat_map(|(_, value)| value.split(','))
+        self.values(name)
+            .flat_map(|value| value.split(','))
             .any(|entry| entry.trim().eq_ignore_ascii_case(word))
     }
 
     /// The framing the headers tell, `None` if they do not. Two ways at once are how a
     /// request is smuggled past a proxy, so they are an error.
     fn framing(&self) -> io::Result<Option<Framing>> {
-        let mut lengths = self.headers.iter().filter(|(name, _)| name == "content-length");
+        let mut lengths = self.values("content-length");
         let length = lengths.next();
         if self.header("transfer-encoding").is_some() {
             if length.is_some() || !self.has_word("transfer-encoding", "chunked") {
@@ -313,10 +318,10 @@ impl Head {
             }
             return Ok(Some(Framing::Chunked));
         }
-        let Some((_, text)) = length else {
+        let Some(text) = length else {
             return Ok(None);
         };
-        if lengths.any(|(_, other)| other != text) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        if lengths.any(|other| other != text) || !text.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(invalid("the content length is not a number"));
         }
         let length = text

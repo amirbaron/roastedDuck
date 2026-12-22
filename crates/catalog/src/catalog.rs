@@ -279,6 +279,32 @@ impl Catalog {
         }
     }
 
+    /// The schemas along the path of `key`, outermost first (`Catalog::GetSchema` with a schema
+    /// path): the first missing one is the error.
+    pub fn lookup_schema_path(
+        &self,
+        client: &Arc<roastedduck_function::FunctionClient>,
+        transaction: &Transaction,
+        key: &SchemaKey,
+    ) -> Result<Vec<Arc<CatalogEntry>>> {
+        let path = key.path();
+        let missing = |index: usize| {
+            Error::catalog(roastedduck_common::byte_format!(
+                "Schema with name {} does not exist!",
+                path[index]
+            ))
+        };
+        if self.backend.get().is_none() {
+            return self.schema_path_entries(transaction, key).map_err(missing);
+        }
+        (1..=path.len())
+            .map(|length| {
+                self.lookup_schema(client, transaction, &SchemaKey::from_path(&path[..length]))?
+                    .ok_or_else(|| missing(length - 1))
+            })
+            .collect()
+    }
+
     /// Defers default entry allocation while keeping definition validation at startup.
     pub fn register_default_entry(&self, schema: &str, name: impl Into<ByteString>, kind: EntryKind) {
         let kind = match kind {

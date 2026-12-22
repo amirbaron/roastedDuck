@@ -4,9 +4,9 @@ use std::fmt;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use openssl::ssl::{HandshakeError, Ssl, SslConnector, SslMethod, SslVerifyMode};
+use openssl::ssl::{ErrorCode, HandshakeError, Ssl, SslConnector, SslMethod, SslVerifyMode};
 use openssl::x509::X509VerifyResult;
 use roastedduck_common::{Error, ErrorKind, Result};
 
@@ -16,6 +16,9 @@ use crate::uri::{QuackUri, normalize_fingerprint};
 
 /// How often a waiting request looks whether it was cancelled or is out of time.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
+
+/// The longest wait between two tries.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// How long to try to reach a server.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,6 +75,29 @@ impl fmt::Debug for Proxy {
     }
 }
 
+/// How often to try again with a server that has too many connections: it closes a new one
+/// without an answer.
+#[derive(Clone, Copy, Debug)]
+pub struct Retries {
+    pub count: u64,
+    /// The time before the second try.
+    pub wait: Duration,
+    /// How much longer to wait before each further one.
+    pub backoff: f64,
+}
+
+impl Default for Retries {
+    /// The defaults of the settings `http_retries`, `http_retry_wait_ms` and
+    /// `http_retry_backoff`.
+    fn default() -> Self {
+        Self {
+            count: 3,
+            wait: Duration::from_millis(100),
+            backoff: 4.0,
+        }
+    }
+}
+
 /// Where a server is, and what every request to it needs.
 #[derive(Clone)]
 pub struct Endpoint {
@@ -81,6 +107,31 @@ pub struct Endpoint {
     pub proxy: Option<Proxy>,
     /// Headers of every request (`EXTRA_HTTP_HEADERS` of the secret).
     pub headers: Vec<(String, String)>,
+    pub retries: Retries,
+}
+
+/// The answer to a request.
+struct Answer {
+    status: u16,
+    head: Head,
+    /// Whether the connection may be used for another request.
+    keep_alive: bool,
+    body: Vec<u8>,
+}
+
+/// Why a request has no answer.
+enum Failure {
+    /// The server closed the connection before the first byte of an answer. It does so with a
+    /// connection above its limit and with one that was idle for too long, and has read
+    /// nothing from either: to a request it did read it answers, even while it stops.
+    Unanswered(Error),
+    Other(Error),
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Self::Other(error)
+    }
 }
 
 impl fmt::Debug for Endpoint {
@@ -93,18 +144,36 @@ impl fmt::Debug for Endpoint {
     }
 }
 
-/// How long a request may take.
+/// How long a request may take, and who looks at it.
 #[derive(Clone, Copy)]
 pub struct Limits<'a> {
     pub timeout: Duration,
     /// Whether the query that waits for the request was cancelled.
     pub is_cancelled: &'a dyn Fn() -> bool,
+    /// Told about every request that went out, for a log.
+    pub observer: Option<&'a dyn Fn(Observed<'_>)>,
 }
 
 impl fmt::Debug for Limits<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Limits({:?})", self.timeout)
     }
+}
+
+/// A request that went out, and the head of its answer.
+#[derive(Debug)]
+pub struct Observed<'a> {
+    pub started: SystemTime,
+    pub clock: Instant,
+    pub answer: Result<&'a AnswerHead, &'a Error>,
+}
+
+/// The head of an answer.
+#[derive(Debug)]
+pub struct AnswerHead {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
 }
 
 /// Sends messages to one server, one at a time.
@@ -128,8 +197,9 @@ impl HttpClient {
 
     /// Sends a message and returns the answer.
     ///
-    /// A message is never sent twice: a server that was reached may have acted on it. A
-    /// connection the server closed while it was idle is noticed before it is used.
+    /// A message is sent again only if the server closed the connection without a word. After
+    /// anything else, such as a timeout or half an answer, it may have acted on the message;
+    /// DuckDB sends it again even then.
     pub fn post(&mut self, message: &[u8], limits: Limits<'_>) -> Result<Vec<u8>> {
         let deadline = Instant::now().checked_add(limits.timeout);
         let patience = || {
@@ -141,15 +211,92 @@ impl HttpClient {
             }
             Ok(())
         };
+        let retries = self.endpoint.retries;
+        let mut wait = retries.wait.min(MAX_RETRY_WAIT);
+        // Settings may say anything, even NaN.
+        let backoff = Some(retries.backoff)
+            .filter(|backoff| (1.0..=100.0).contains(backoff))
+            .unwrap_or(1.0);
+        let mut attempt = 0;
+        loop {
+            let started = (SystemTime::now(), Instant::now());
+            let answer = self.try_post(message, limits.timeout, &patience);
+            self.observe(started, answer.as_ref(), limits);
+            match answer {
+                Ok(answer) => return self.check_status(answer),
+                Err(Failure::Unanswered(_)) if attempt < retries.count => {}
+                Err(Failure::Unanswered(error) | Failure::Other(error)) => return Err(error),
+            }
+            self.pause(wait, &patience)?;
+            wait = wait.mul_f64(backoff).min(MAX_RETRY_WAIT);
+            attempt += 1;
+        }
+    }
+
+    fn try_post(
+        &mut self,
+        message: &[u8],
+        timeout: Duration,
+        patience: Patience<'_>,
+    ) -> Result<Answer, Failure> {
         let mut channel = match self.channel.take().filter(is_open) {
             Some(channel) => channel,
-            None => self.connect(limits.timeout, &patience)?,
+            None => self.connect(timeout, patience)?,
         };
-        let (keep_alive, body) = self.exchange(&mut channel, message, &patience)?;
-        if keep_alive {
+        let answer = self.exchange(&mut channel, message, patience)?;
+        if answer.keep_alive {
             self.channel = Some(channel);
         }
-        Ok(body)
+        Ok(answer)
+    }
+
+    /// Tells the observer of a request what came of it.
+    fn observe(&self, started: (SystemTime, Instant), answer: Result<&Answer, &Failure>, limits: Limits<'_>) {
+        let Some(observer) = limits.observer else {
+            return;
+        };
+        let head = answer.map(|answer| {
+            let mut words = answer.head.first_line.splitn(3, ' ');
+            AnswerHead {
+                status: answer.status,
+                reason: words.nth(2).unwrap_or_default().to_owned(),
+                headers: answer.head.headers.clone(),
+            }
+        });
+        observer(Observed {
+            started: started.0,
+            clock: started.1,
+            answer: head.as_ref().map_err(|failure| match failure {
+                Failure::Unanswered(error) | Failure::Other(error) => error,
+            }),
+        });
+    }
+
+    fn check_status(&self, answer: Answer) -> Result<Vec<u8>> {
+        if answer.status == 200 {
+            return Ok(answer.body);
+        }
+        Err(Error::new(
+            ErrorKind::Io,
+            format!(
+                "Failed to send message: HTTP {} for HTTP POST to '{}'",
+                answer.status,
+                self.url()
+            ),
+        ))
+    }
+
+    /// Waits before another try.
+    fn pause(&self, wait: Duration, patience: Patience<'_>) -> Result<()> {
+        let end = Instant::now() + wait;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(WAIT_SLICE));
+            patience().map_err(|error| self.transport_error(&error, false))?;
+        }
     }
 
     fn url(&self) -> String {
@@ -176,7 +323,7 @@ impl HttpClient {
         }
     }
 
-    fn connect(&self, timeout: Duration, patience: Patience<'_>) -> Result<Channel> {
+    fn connect(&self, timeout: Duration, patience: Patience<'_>) -> Result<Channel, Failure> {
         let uri = &self.endpoint.uri;
         let connecting = |error: io::Error| self.transport_error(&error, true);
         let proxy = self.endpoint.proxy.as_ref();
@@ -197,7 +344,7 @@ impl HttpClient {
             open_tunnel(&mut channel, uri, proxy, patience).map_err(connecting)?;
         }
         let Socket::Plain(tcp) = channel.socket else {
-            return Err(Error::internal("Quack: the connection is encrypted already"));
+            return Err(Error::internal("Quack: the connection is encrypted already").into());
         };
         let mut handshake = tls(uri.host())?.connect(tcp);
         loop {
@@ -208,10 +355,17 @@ impl HttpClient {
                     handshake = unfinished.handshake();
                 }
                 Err(HandshakeError::Failure(failure)) => {
-                    return Err(self.handshake_error(failure.ssl().verify_result()));
+                    let error = self.handshake_error(failure.ssl().verify_result());
+                    let is_closed = failure.error().io_error().is_some_and(is_closed)
+                        || failure.error().code() == ErrorCode::ZERO_RETURN;
+                    return Err(if is_closed {
+                        Failure::Unanswered(error)
+                    } else {
+                        Failure::Other(error)
+                    });
                 }
                 Err(HandshakeError::SetupFailure(_)) => {
-                    return Err(self.handshake_error(X509VerifyResult::OK));
+                    return Err(self.handshake_error(X509VerifyResult::OK).into());
                 }
             }
         }
@@ -234,17 +388,32 @@ impl HttpClient {
         self.failed("SSL server verification failed")
     }
 
-    /// Sends one request and reads its answer. Returns whether the connection may be used
-    /// for another.
+    /// Sends one request and reads its answer.
     fn exchange(
         &self,
         channel: &mut Channel,
         message: &[u8],
         patience: Patience<'_>,
-    ) -> Result<(bool, Vec<u8>)> {
+    ) -> Result<Answer, Failure> {
         let broken = |error: io::Error| self.transport_error(&error, false);
         let head = self.request_head(message.len());
-        channel.send(&head, message, patience).map_err(broken)?;
+        let sent = channel.send(&head, message, patience);
+        match sent {
+            // A server may refuse a message that it does not read to its end.
+            Err(error) if !is_closed(&error) => return Err(broken(error).into()),
+            _ => {}
+        }
+        match channel.fill(patience) {
+            Ok(0) => {
+                let error = sent.err().unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into());
+                return Err(Failure::Unanswered(broken(error)));
+            }
+            Err(error) if is_closed(&error) => {
+                return Err(Failure::Unanswered(broken(sent.err().unwrap_or(error))));
+            }
+            Err(error) => return Err(broken(error).into()),
+            Ok(_) => {}
+        }
         let (status, head) = loop {
             let head = channel.read_head(patience).map_err(broken)?;
             let status = status_code(&head).map_err(broken)?;
@@ -257,19 +426,15 @@ impl HttpClient {
         let body = channel
             .read_body(framing, &mut |_, _| Ok(()), patience)
             .map_err(broken)?;
-        if status != 200 {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Failed to send message: HTTP {status} for HTTP POST to '{}'",
-                    self.url()
-                ),
-            ));
-        }
         let keep_alive = framing != Framing::UntilClose
             && head.first_line.starts_with("HTTP/1.1")
             && !head.has_word("connection", "close");
-        Ok((keep_alive, body))
+        Ok(Answer {
+            status,
+            head,
+            keep_alive,
+            body,
+        })
     }
 
     fn request_head(&self, length: usize) -> String {
@@ -344,6 +509,18 @@ fn open_tunnel(
         return Err(invalid("the proxy opened no tunnel"));
     }
     Ok(())
+}
+
+/// Whether an error means that the other side closed the connection.
+fn is_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::WriteZero
+    )
 }
 
 /// Whether an idle connection can still be used: nothing to read means that it is neither

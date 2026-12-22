@@ -8,15 +8,17 @@ use std::time::{Duration, Instant};
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_function::FunctionClient;
+use roastedduck_function::cast::ValueCast;
 use roastedduck_function::logging::{ClientLogger, LogScope};
+use roastedduck_httpfs::{HttpLogger, LogResponse, PlainRequest};
 use roastedduck_planner::ClientContext;
-use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Proxy, pinned_tls};
+use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Observed, Proxy, Retries, pinned_tls};
 use roastedduck_quack::message::{
     ConnectionRequest, ConnectionResponse, FetchRequest, FetchResponse, MessageType, PrepareRequest,
     PrepareResponse, QUACK_VERSION, Request, Response,
 };
 use roastedduck_quack::uri::QuackUri;
-use roastedduck_types::{DataChunk, Value};
+use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use super::log::{self, Record};
 use super::secret::{self, Fallback};
@@ -149,13 +151,13 @@ pub(super) fn client_id(client: &FunctionClient, given: Option<&Value>) -> Resul
 
 /// `QuackClient::ResolveHeartbeatTimeout`.
 pub(super) fn heartbeat_timeout(client: &FunctionClient, given: Option<&Value>) -> Result<u64> {
-    let null = || Error::invalid_input("heartbeat_timeout cannot be null");
-    let seconds = match given {
-        Some(value) => value.as_u64().ok_or_else(null)?,
-        None => settings::client_setting(client, settings::DEFAULT_HEARTBEAT_TIMEOUT)
-            .and_then(|value| value.as_u64())
-            .ok_or_else(null)?,
+    let given = match given {
+        Some(value) => Some(value.default_cast_as(&LogicalType::UBIGINT)?),
+        None => settings::client_setting(client, settings::DEFAULT_HEARTBEAT_TIMEOUT),
     };
+    let seconds = given
+        .and_then(|value| value.as_u64())
+        .ok_or_else(|| Error::invalid_input("heartbeat_timeout cannot be null"))?;
     settings::check_heartbeat_timeout(seconds)
 }
 
@@ -172,6 +174,7 @@ fn endpoint(
             proxy: None,
             headers,
             uri,
+            retries: Retries::default(),
         });
     }
     let database = crate::Database::from_instance(&Arc::downgrade(instance))
@@ -191,6 +194,7 @@ fn endpoint(
         port,
         authorization,
     });
+    let (count, wait, backoff) = parameters.retries();
     let mut all_headers = parameters.headers().to_vec();
     all_headers.retain(|(name, _)| !headers.iter().any(|(own, _)| own.eq_ignore_ascii_case(name)));
     all_headers.extend(headers);
@@ -202,6 +206,7 @@ fn endpoint(
         proxy,
         headers: all_headers,
         uri,
+        retries: Retries { count, wait, backoff },
     })
 }
 
@@ -489,11 +494,20 @@ impl Channel {
         let idle = self.idle().pop();
         let mut http = idle.unwrap_or_else(|| HttpClient::new(Arc::clone(&self.endpoint)));
         let started = Instant::now();
+        let http_logger = caller
+            .client
+            .as_ref()
+            .and_then(|client| HttpLogger::of(client))
+            .filter(HttpLogger::should_record);
+        let log_http = http_logger
+            .as_ref()
+            .map(|logger| |request: Observed<'_>| self.log_http(logger, message.len(), &request));
         let answer = http.post(
             message,
             Limits {
                 timeout: caller.patience.unwrap_or(REQUEST_TIMEOUT),
                 is_cancelled: &|| caller.check().is_err(),
+                observer: log_http.as_ref().map(|log| log as &dyn Fn(Observed<'_>)),
             },
         );
         {
@@ -518,6 +532,35 @@ impl Channel {
             }
             response => Ok((header, response)),
         }
+    }
+
+    /// Adds a request to the HTTP log, like those of httpfs.
+    fn log_http(&self, logger: &HttpLogger, body_length: usize, request: &Observed<'_>) {
+        let headers: Vec<_> = request.answer.map_or_else(
+            |_| Vec::new(),
+            |answer| {
+                let headers = answer.headers.iter();
+                headers
+                    .map(|(name, value)| (name.clone(), value.clone().into_bytes()))
+                    .collect()
+            },
+        );
+        let error = request.answer.err().map(|error| error.raw_message().to_owned());
+        let response = match (request.answer, &error) {
+            (Ok(answer), _) => Ok(LogResponse {
+                status: answer.status,
+                reason: answer.reason.as_bytes(),
+                headers: &headers,
+            }),
+            (Err(_), error) => Err(error.as_deref().unwrap_or_default()),
+        };
+        let line = PlainRequest {
+            method: "POST",
+            url: &format!("{}/quack", self.endpoint.uri.http()),
+            headers: &self.endpoint.headers,
+            body_length,
+        };
+        logger.record_plain(&line, request.started, request.clock, response);
     }
 
     /// `QuackClient::LogRequest`. A row that cannot be written changes nothing.

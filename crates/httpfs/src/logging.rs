@@ -185,7 +185,24 @@ fn redact_url(url: &str) -> String {
     result
 }
 
-/// Metadata of a response from the core extension transport.
+/// Metadata of a request that did not go through the HTTPFS transport.
+pub struct PlainRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body_length: usize,
+}
+
+impl std::fmt::Debug for PlainRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Neither the address nor the headers: they may hold credentials.
+        f.debug_struct("PlainRequest")
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Metadata of its response.
 pub struct LogResponse<'a> {
     pub status: u16,
     pub reason: &'a [u8],
@@ -226,7 +243,11 @@ impl HttpLogger {
     }
 
     pub fn current() -> Option<Self> {
-        let client = roastedduck_function::file_system::opener()?;
+        Self::of(&*roastedduck_function::file_system::opener()?)
+    }
+
+    /// The logger for the requests of `client`.
+    pub fn of(client: &roastedduck_function::FunctionClient) -> Option<Self> {
         Some(Self {
             redact: client
                 .settings()
@@ -341,11 +362,10 @@ impl HttpLogger {
             .should_log(LogScope::Connection, "HTTP", LogLevel::Debug)
     }
 
-    /// Core HTTP installation uses a plain socket without the HTTPFS transport.
-    pub fn record_install(
+    /// A request that went out without the HTTPFS transport, over a plain socket.
+    pub fn record_plain(
         &self,
-        url: &str,
-        request: &[(String, String)],
+        request: &PlainRequest<'_>,
         start: SystemTime,
         elapsed: Instant,
         response: std::result::Result<LogResponse<'_>, &str>,
@@ -367,7 +387,16 @@ impl HttpLogger {
             Err(error) => ("INVALID".into(), error.to_owned(), Vec::new()),
         };
         self.emit(
-            "GET", url, request, 0, start, elapsed, status, reason, reply, failed,
+            request.method,
+            request.url,
+            request.headers,
+            request.body_length,
+            start,
+            elapsed,
+            status,
+            reason,
+            reply,
+            failed,
         );
     }
 
@@ -590,6 +619,12 @@ mod tests {
                 ("X-Private".to_owned(), "sensitive-extra".to_owned()),
                 ("aCCept".to_owned(), "safe-protocol-value".to_owned()),
             ];
+            let request = PlainRequest {
+                method: "GET",
+                url,
+                headers: &headers,
+                body_length: 0,
+            };
             let response = LogResponse {
                 status: 302,
                 reason: b"Found",
@@ -601,10 +636,9 @@ mod tests {
                     ("Set-Cookie".to_owned(), b"sensitive-cookie".to_vec()),
                 ],
             };
-            logger.record_install(url, &headers, SystemTime::now(), Instant::now(), Ok(response));
-            logger.record_install(
-                url,
-                &headers,
+            logger.record_plain(&request, SystemTime::now(), Instant::now(), Ok(response));
+            logger.record_plain(
+                &request,
                 SystemTime::now(),
                 Instant::now(),
                 Err(&format!("failed: {url}")),

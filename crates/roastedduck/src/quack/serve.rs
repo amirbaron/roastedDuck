@@ -65,9 +65,22 @@ impl RunningServer {
     }
 }
 
+fn already_exists(key: &str) -> String {
+    format!("Server already exists for {key}")
+}
+
 impl Servers {
     fn lock(&self) -> MutexGuard<'_, Listening> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails if a server listens at `uri`: a better message than that the port is in use.
+    fn check_free(&self, uri: &QuackUri) -> Result<()> {
+        let key = uri.canonical();
+        if self.lock().servers.contains_key(&key) {
+            return Err(Error::invalid_input(already_exists(&key)));
+        }
+        Ok(())
     }
 
     /// Adds a server that listens; returns its address (`CreateServer`).
@@ -78,7 +91,7 @@ impl Servers {
         let refused = if listening.is_closed {
             "Database was closed".to_owned()
         } else if listening.servers.contains_key(&key) {
-            format!("Server already exists for {key}")
+            already_exists(&key)
         } else {
             listening.servers.insert(key, server);
             return Ok(uri);
@@ -362,6 +375,7 @@ fn bind_key_files(input: &TableFunctionBindInput<'_>, ssl: bool) -> Result<Optio
 
 /// Starts a server (`HttpQuackServer`); returns the address it listens at.
 fn start(instance: &Arc<DatabaseInstance>, options: &ServeOptions) -> Result<QuackUri> {
+    instance.quack_servers.check_free(&options.uri)?;
     let key_files = match &options.key_files {
         _ if !options.uri.ssl() => None,
         Some(files) => Some(files.clone()),

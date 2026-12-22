@@ -618,6 +618,17 @@ fn run(catalog: &Catalog, sql: ByteString, statement: RemoteStatement) -> Result
     })))
 }
 
+/// The query that runs `sql` at the server of `catalog` as it is written, for a client that is
+/// connected to it (`Catalog::RemoteExecute(string)` in `ClientContext::SubmitStatement`).
+pub fn run_as_written(catalog: &Catalog, sql: ByteString) -> Result<SqlStatementKind> {
+    Ok(select_from(run(catalog, sql, RemoteStatement::Verbatim)?))
+}
+
+/// Whether a client can connect to `catalog` (`RemoteCapability::CONNECT`).
+pub fn can_connect(catalog: &Catalog) -> bool {
+    server(catalog).is_some()
+}
+
 fn run_query(catalog: &Catalog, node: &mut QueryNode) -> Result<TableRef> {
     strip_catalog::strip_query(node, &catalog.name());
     run(catalog, node.to_sql_bytes(), RemoteStatement::Query)

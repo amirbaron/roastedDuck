@@ -465,6 +465,9 @@ pub struct TableFunction {
     /// Whether the planner can round-trip this scan and expose it through
     /// json_serialize_plan. A legacy wire reader does not imply support.
     pub verify_serialization: bool,
+    /// Whether the bind already runs what the scan returns (`quack_query`): a prepared
+    /// statement then binds the call once and hands the result to its first execution.
+    pub bind_runs_query: bool,
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback); without it a plan holds the call's arguments.
     pub serialize: Option<TableFunctionSerialize>,
@@ -529,6 +532,7 @@ impl TableFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             verify_serialization: true,
+            bind_runs_query: false,
             serialize: None,
             deserialize: None,
         }

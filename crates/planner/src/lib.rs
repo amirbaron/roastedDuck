@@ -43,13 +43,14 @@ mod function_arguments;
 pub mod function_binder;
 mod function_serialization;
 mod generated;
+mod kept_binds;
 pub mod logical_plan_verifier;
 pub mod operator;
 pub mod parsed_equality;
 pub mod plan_serialization;
 pub mod planner;
 pub mod prepared;
-mod remote_pushdown;
+pub mod remote_pushdown;
 pub mod sql_export;
 pub mod subquery;
 

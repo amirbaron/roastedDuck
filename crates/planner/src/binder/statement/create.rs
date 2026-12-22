@@ -346,34 +346,13 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
     if found.name().eq_ignore_ascii_case(b"system") {
         return Err(Error::binder("Cannot create entry in system catalog"));
     }
-    let schema = if schema.is_nested() {
-        // `Catalog::GetSchema` with a schema path: the first missing schema is the error.
-        match found.schema_path_entries(&scope.context.transaction, &schema) {
-            Ok(entries) => {
-                let names: Vec<ByteString> = entries.iter().map(|entry| entry.name().clone()).collect();
-                SchemaKey::from_path(&names)
-            }
-            Err(missing) => {
-                let missing = schema.path().swap_remove(missing);
-                return Err(Error::catalog(roastedduck_common::byte_format!(
-                    "Schema with name {missing} does not exist!"
-                )));
-            }
-        }
-    } else {
-        let Some(schema_entry) = found.lookup_schema(
-            &scope.context.function_client,
-            &scope.context.transaction,
-            &schema,
-        )?
-        else {
-            return Err(Error::catalog(roastedduck_common::byte_format!(
-                "Schema with name {} does not exist!",
-                schema.leaf()
-            )));
-        };
-        SchemaKey::new(schema_entry.name())
-    };
+    let entries = found.lookup_schema_path(
+        &scope.context.function_client,
+        &scope.context.transaction,
+        &schema,
+    )?;
+    let names: Vec<ByteString> = entries.iter().map(|entry| entry.name().clone()).collect();
+    let schema = SchemaKey::from_path(&names);
     info.catalog = found.name().as_ref().into();
     info.schema = schema;
     Ok(())

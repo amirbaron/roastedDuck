@@ -504,11 +504,11 @@ impl CatalogBackend for QuackCatalog {
                 .map(|(_, schema)| Arc::clone(&schema.entry))
                 .collect()
         } else {
+            // Tables and views are one set, as in a native schema.
             let tables = snapshot.schema(schema).map(|schema| &schema.tables);
             tables
                 .into_iter()
                 .flat_map(|map| map.iter())
-                .filter(|(_, entry)| entry.catalog_type() == kind)
                 .map(|(_, entry)| Arc::clone(entry))
                 .collect()
         })

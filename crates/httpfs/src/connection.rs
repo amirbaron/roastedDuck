@@ -1,6 +1,8 @@
 //! The settings and HTTP secrets for a protocol that has its own HTTP client, as DuckDB's
 //! extensions get them from `HTTPUtil::InitializeParameters`.
 
+use std::time::Duration;
+
 use roastedduck_common::Result;
 
 use crate::{Parameters, io_error, openssl_tls};
@@ -47,6 +49,18 @@ impl ConnectionParameters {
             ..
         } = &self.parameters;
         (!proxy_user.is_empty()).then_some((proxy_user.as_str(), proxy_password.as_str()))
+    }
+
+    /// How often to try again, the time before the first new try, and how much longer to wait
+    /// before each further one.
+    pub const fn retries(&self) -> (u64, Duration, f64) {
+        let Parameters {
+            retries,
+            wait_ms,
+            backoff,
+            ..
+        } = &self.parameters;
+        (*retries, Duration::from_millis(*wait_ms), *backoff)
     }
 
     /// A TLS session, before its handshake, that trusts what the settings say.

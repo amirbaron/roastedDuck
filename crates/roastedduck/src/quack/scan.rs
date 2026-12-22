@@ -459,6 +459,7 @@ fn scan_function(name: &'static str, arguments: Vec<LogicalType>) -> TableFuncti
             .collect()
     }));
     function.verify_serialization = false;
+    function.bind_runs_query = true;
     function.serialize = Some(Arc::new(|_, _, _| {
         Err(Error::not_implemented("Quack scans cannot be serialized (yet?)"))
     }));

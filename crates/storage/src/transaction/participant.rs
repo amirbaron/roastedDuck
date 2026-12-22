@@ -27,6 +27,11 @@ impl Participants {
         Ok(entry)
     }
 
+    pub fn contains(&self, name: &[u8]) -> bool {
+        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.iter().any(|(entry, _)| entry.eq_ignore_ascii_case(name))
+    }
+
     pub fn commit(&self, writer: Option<&[u8]>) -> Result<()> {
         let mut entries = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
         // Read-only participants finish before the only database allowed to write.

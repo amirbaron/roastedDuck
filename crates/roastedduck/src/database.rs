@@ -23,6 +23,7 @@ use crate::{Config, MaterializedResult};
 
 mod active_query;
 mod appender;
+mod connect;
 mod prepared_statement;
 mod registration;
 mod statement_preprocessor;
@@ -3016,6 +3017,8 @@ impl Database {
             explicit_commit: None,
             verification_running: false,
             expansion_wrote: false,
+            remote: None,
+            outside_local_transaction: false,
             active_query: None,
             result_collector: None,
             next_query_id: 0,
@@ -3342,7 +3345,14 @@ enum ParseSource<'a> {
 impl ParseSource<'_> {
     fn next(&mut self, connection: &Connection) -> Result<Option<SqlStatement>> {
         match self {
-            Self::Peg(cursor) => cursor.next_statement(&connection.settings.parser_options()),
+            Self::Peg(cursor) => {
+                let options = connection.settings.parser_options();
+                if connection.is_connected() {
+                    cursor.next_passthrough_statement(&options)
+                } else {
+                    cursor.next_statement(&options)
+                }
+            }
             Self::Override(statements) => Ok(statements.next()),
         }
     }
@@ -3378,6 +3388,11 @@ pub struct Connection {
     /// Whether a step of the running query, a statement that expands into several, may have
     /// written (`ActiveQueryContext::ExpandsIntoSeveral` and `Wrote`).
     expansion_wrote: bool,
+    /// The database that runs the statements, after `CONNECT` (`connected_to_database`).
+    remote: Option<connect::ConnectedDatabase>,
+    /// Whether the running statement runs there, and not in the transaction of this
+    /// connection, which its failure then leaves alone.
+    outside_local_transaction: bool,
     /// When the running query runs out of time (`max_execution_time`, DuckDB's
     /// `ClientContext::query_deadline`).
     query_deadline: Option<std::time::Instant>,
@@ -3803,7 +3818,8 @@ impl Connection {
         use crate::settings::ParserOverride;
         let query = roastedduck_parser::normalize_sql_string(sql)?;
         let mode = self.settings.parser_override();
-        if mode != ParserOverride::Default
+        if !self.is_connected()
+            && mode != ParserOverride::Default
             && self.database.instance().has_parser_extension()
             && self.legacy_parser_enabled()
         {
@@ -3850,6 +3866,9 @@ impl Connection {
     /// `ClientContext::ApplyInvalidationPolicy`: an error the connection reports before a
     /// statement runs (parsing) invalidates the explicit transaction as the policy says.
     fn apply_invalidation_policy(&mut self, error: &Error) {
+        if self.is_connected() {
+            return;
+        }
         self.transactions
             .apply_invalidation_policy(invalidates_transaction(error.kind()));
         self.transactions
@@ -4098,6 +4117,8 @@ impl Connection {
         invalidate_transaction: bool,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
+        let invalidate_transaction =
+            invalidate_transaction && !std::mem::take(&mut self.outside_local_transaction);
         // `EndQueryInternal`: the query's deadline ends with it.
         self.query_deadline = None;
         self.function_client.set_query_deadline(None);
@@ -5485,75 +5506,6 @@ impl Connection {
         }
     }
 
-    /// Resolve a session target. The bundled local catalogs do not provide
-    /// remote statement dispatch. A temporary attachment is detached again
-    /// on that capability error, including its owned resource if present.
-    fn run_connect(&mut self, target: &roastedduck_ast::ConnectInfo) -> Result<()> {
-        use roastedduck_ast::{AttachInfo, DetachInfo, OnCreateConflict, OnEntryNotFound};
-        if target.target_is_local {
-            return Err(Error::not_implemented("CONNECT LOCAL is not yet implemented"));
-        }
-        if target.external_resource.is_none() && target.name.is_empty() {
-            return Err(Error::not_implemented(
-                "CONNECT with no target is not yet implemented",
-            ));
-        }
-        if !target.name_is_string_literal && target.external_resource.is_none() {
-            let database = self
-                .database
-                .instance
-                .databases
-                .get(&target.name)
-                .ok_or_else(|| {
-                    Error::invalid_input(roastedduck_common::byte_format!(
-                        "Database {} is not attached",
-                        roastedduck_types::identifier::write_quoted_bytes(&target.name, b'"')
-                    ))
-                })?;
-            return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Database {} does not support CONNECT",
-                roastedduck_types::identifier::write_quoted_bytes(&database.name(), b'"')
-            )));
-        }
-        let name = roastedduck_common::byte_format!("__connect_{}", roastedduck_parser::build::random_uuid());
-        let mut info = AttachInfo {
-            name: name.clone(),
-            path: target.name.clone(),
-            options: target
-                .options
-                .iter()
-                .map(|(key, value)| (roastedduck_common::ByteString::from(key.as_str()), value.clone()))
-                .collect(),
-            on_conflict: OnCreateConflict::ErrorOnConflict,
-            parsed_options: roastedduck_common::CaseInsensitiveMap::default(),
-            parsed_path: None,
-            external_resource: target.external_resource.clone(),
-        };
-        info.options.insert("hidden".into(), Value::boolean(true));
-        self.run_attach(&info)?;
-        let path = self
-            .database
-            .instance
-            .databases
-            .get(&name)
-            .map(|attached| attached.path.clone())
-            // An in-memory database has no path, only the name it was attached by.
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| target.name.clone());
-        self.detach(&DetachInfo {
-            name,
-            if_not_found: OnEntryNotFound::ReturnNull,
-        })?;
-        if target.external_resource.is_some() {
-            return Err(Error::invalid_input(
-                "CONNECT TO EXTERNAL RESOURCE: the provisioned resource does not support CONNECT",
-            ));
-        }
-        Err(Error::invalid_input(roastedduck_common::byte_format!(
-            "CONNECT '{path}': the attached database does not support CONNECT"
-        )))
-    }
-
     /// `PhysicalAttach::GetDataInternal`. `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`
     /// provisions a resource the attachment owns: DETACH tears it down. `ATTACH TO EXTERNAL
     /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
@@ -5913,6 +5865,8 @@ impl Connection {
     ) -> Result<()> {
         let instance = self.database.instance();
         let transaction = self.transactions.current();
+        // The catalog of another system reads its schemas for the statement of a client.
+        let _context = self.client_context(Arc::clone(&transaction));
         let mut resolved = Vec::with_capacity(entries.len());
         let mut set_paths = Vec::with_capacity(entries.len());
         // `GetDefault().catalog`: the catalog of the first entry set before.
@@ -5983,10 +5937,15 @@ impl Connection {
                     catalog.clone()
                 };
                 let database = instance.databases.get(&lookup_catalog).ok_or_else(not_found)?;
-                let key = database
+                let path = database
                     .catalog
-                    .canonical_schema_key(&transaction, &schema)
-                    .ok_or_else(not_found)?;
+                    .lookup_schema_path(&self.function_client, &transaction, &schema)
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::Catalog => not_found(),
+                        _ => error,
+                    })?;
+                let names: Vec<_> = path.iter().map(|schema| schema.name().clone()).collect();
+                let key = roastedduck_ast::SchemaKey::from_path(&names);
                 let database_name: roastedduck_common::ByteString = (&*database.name()).into();
                 let set_catalog = if catalog.is_empty() {
                     set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &database_name)
@@ -6541,9 +6500,8 @@ impl Connection {
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Disconnect => {
-                return Err(Error::invalid_input(
-                    "DISCONNECT: no active CONNECT (already on LOCAL)",
-                ));
+                self.run_disconnect()?;
+                return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Attach(info) => {
                 self.run_attach(info)?;

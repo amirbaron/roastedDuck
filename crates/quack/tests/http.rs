@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, pinned_tls};
+use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Retries, pinned_tls};
 use roastedduck_quack::http::server::{HttpServer, Options, Reply, Service};
 use roastedduck_quack::keys;
 use roastedduck_quack::uri::QuackUri;
@@ -36,6 +36,7 @@ impl Service for Echo {
 const LIMITS: Limits<'_> = Limits {
     timeout: Duration::from_secs(20),
     is_cancelled: &|| false,
+    observer: None,
 };
 
 fn options() -> Options {
@@ -63,6 +64,7 @@ fn client(uri: &QuackUri) -> HttpClient {
             .map(|fingerprint| pinned_tls(fingerprint).unwrap()),
         proxy: None,
         headers: vec![("X-Extra".into(), "yes\r\nX-Injected: no".into())],
+        retries: Retries::default(),
     }))
 }
 
@@ -92,6 +94,25 @@ fn messages_come_back_over_one_connection() {
     }
     server.close();
     assert!(client.post(b"a", LIMITS).is_err());
+}
+
+#[test]
+fn a_client_tries_again_while_the_server_is_full() {
+    let (server, _, uri) = start(Options {
+        max_connections: 1,
+        ..options()
+    });
+    let mut first = client(&uri);
+    first.post(b"a", LIMITS).unwrap();
+    let second = std::thread::spawn({
+        let uri = uri.clone();
+        move || client(&uri).post(b"b", LIMITS)
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!second.is_finished());
+    drop(first);
+    assert_eq!(second.join().unwrap().unwrap(), b"b");
+    server.close();
 }
 
 #[test]
@@ -187,6 +208,7 @@ fn a_waiting_client_can_be_cancelled_and_runs_out_of_time() {
     let started = Instant::now();
     let cancelled = Limits {
         is_cancelled: &|| started.elapsed() > Duration::from_millis(50),
+        observer: None,
         ..LIMITS
     };
     let error = client(&uri).post(b"wait", cancelled).unwrap_err();

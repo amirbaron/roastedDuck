@@ -11,6 +11,7 @@ use crate::binder::statement::{BoundPragmaInfo, bind_statement};
 use crate::binder::{BindScope, Binder, BindingMode};
 use crate::context::ClientContext;
 use crate::expression::BoundParameterData;
+use crate::kept_binds::{KeptBind, KeptBinds};
 use crate::operator::LogicalOperator;
 use crate::prepared::{BoundParameterMap, PreparedStatementData, StatementProperties};
 
@@ -29,6 +30,8 @@ pub struct PlannedStatement {
     /// The number of table indexes the binder generated; DuckDB's optimizer generates
     /// further ones with the same binder (`Optimizer(*planner.binder, context)`).
     pub table_index_count: u64,
+    /// For a statement being prepared: what binding it already ran.
+    pub kept_binds: Vec<KeptBind>,
 }
 
 /// Binds statements into logical plans.
@@ -377,6 +380,7 @@ impl Planner {
                 Some(&mut parameter_map.parameters),
             )?;
         }
+        let kept_binds = parameter_map.kept_binds.into_kept();
         let mut properties = binder.properties();
         properties.parameter_count = parameter_count;
         properties.bound_all_parameters = !parameter_map.rebind && resolved;
@@ -401,6 +405,7 @@ impl Planner {
             properties,
             parameters,
             table_index_count,
+            kept_binds,
         })
     }
 
@@ -436,12 +441,21 @@ impl Planner {
 
     /// Prepares `statement` (DuckDB's `Planner::PrepareSQLStatement`).
     pub fn prepare(&self, statement: SqlStatement) -> Result<PreparedStatementData> {
-        let mut planned = self.create_plan_in_mode(
-            &mut statement.clone(),
-            BoundParameterMap::default(),
-            None,
-            BindingMode::Prepare,
-        )?;
+        self.prepare_with_binds(statement, KeptBinds::default().preparing())
+    }
+
+    /// [`Planner::prepare`] for a statement that is part of another.
+    pub(crate) fn prepare_with_binds(
+        &self,
+        statement: SqlStatement,
+        kept_binds: KeptBinds,
+    ) -> Result<PreparedStatementData> {
+        let parameters = BoundParameterMap {
+            kept_binds,
+            ..BoundParameterMap::default()
+        };
+        let mut planned =
+            self.create_plan_in_mode(&mut statement.clone(), parameters, None, BindingMode::Prepare)?;
         let mut prepared = self.prepared_data(statement, &planned);
         prepared.preparation_plan = planned.plan.take();
         Ok(prepared)
@@ -453,9 +467,23 @@ impl Planner {
         prepared: &PreparedStatementData,
         values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
     ) -> Result<(PreparedStatementData, LogicalOperator)> {
+        self.prepare_with_values_and_binds(prepared, values, KeptBinds::default())
+    }
+
+    /// [`Planner::prepare_with_values`] for an `EXECUTE` statement.
+    pub(crate) fn prepare_with_values_and_binds(
+        &self,
+        prepared: &PreparedStatementData,
+        values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
+        kept_binds: KeptBinds,
+    ) -> Result<(PreparedStatementData, LogicalOperator)> {
         let statement = prepared.unbound_statement.clone();
         let mut parameters = BoundParameterMap::new(values);
         parameters.reuses_plan = !prepared.requires_rebind(&parameters.parameter_data);
+        parameters.kept_binds = kept_binds;
+        if parameters.reuses_plan {
+            parameters.kept_binds.offer(&prepared.kept_binds);
+        }
         let planned = self.create_plan_with_values_mut(&mut statement.clone(), parameters, None)?;
         let prepared = self.prepared_data(statement, &planned);
         let plan = planned
@@ -475,6 +503,7 @@ impl Planner {
             properties: planned.properties.clone(),
             value_map: planned.parameters.clone(),
             preparation_plan: None,
+            kept_binds: planned.kept_binds.clone(),
         }
     }
 }

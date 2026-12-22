@@ -170,9 +170,10 @@ fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     for (catalog, schema_key, schema) in schemas(context)? {
         let catalog_name = catalog.name();
         // A nested schema names its parent (`GetParentSchema`).
-        let parent = schema_key
-            .parent()
-            .and_then(|parent| catalog.schema(&context.transaction, &parent));
+        let parent = match schema_key.parent() {
+            Some(parent) => catalog.lookup_schema(&context.function_client, &context.transaction, &parent)?,
+            None => None,
+        };
         rows.push((
             catalog_name.to_ascii_lowercase().into(),
             schema.name().to_ascii_lowercase(),
@@ -1858,25 +1859,36 @@ const DATABASE_SIZE_COLUMNS: Columns = &[
 /// `pragma_database_size()` (`PragmaDatabaseSizeFunction`).
 fn database_size_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
+    // All databases share one buffer manager.
+    let Some(memory) = context.catalogs.iter().find_map(|catalog| catalog.io().ok()) else {
+        return Ok(rows);
+    };
+    let buffer_manager = memory.buffer_manager();
     for catalog in &context.catalogs {
         if catalog.attach_info().is_none_or(|info| info.hidden) {
             continue;
         }
-        let Ok(io) = catalog.io() else {
-            continue;
-        };
-        let block_manager = io.block_manager();
-        let (block_size, total, free) = if block_manager.in_memory() {
-            (0, 0, 0)
-        } else {
-            (
-                block_manager.block_alloc_size() as u64,
-                block_manager.total_blocks(),
-                block_manager.free_blocks(),
-            )
+        let (block_size, total, free) = match catalog.io() {
+            Ok(io) if !io.block_manager().in_memory() => {
+                let block_manager = io.block_manager();
+                (
+                    block_manager.block_alloc_size() as u64,
+                    block_manager.total_blocks(),
+                    block_manager.free_blocks(),
+                )
+            }
+            Ok(_) => (0, 0, 0),
+            // What a server stores is not known here (`Catalog::GetDatabaseSize`).
+            Err(_)
+                if catalog
+                    .backend()
+                    .is_some_and(|backend| backend.server().is_some()) =>
+            {
+                (0, 0, 0)
+            }
+            Err(_) => continue,
         };
         let wal_size = catalog.wal().map_or(0, |wal| wal.size());
-        let buffer_manager = io.buffer_manager();
         let limit = buffer_manager.max_memory();
         rows.push(vec![
             text(&*catalog.name())?,

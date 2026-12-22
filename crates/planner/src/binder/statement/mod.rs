@@ -616,7 +616,9 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
 /// `PREPARE name AS statement` (DuckDB's `Bind(PrepareStatement &)`).
 fn bind_prepare(scope: &mut BindScope<'_>, prepare: &mut PrepareStatement) -> Result<BoundStatement> {
     let planner = Planner::new(Arc::clone(&scope.context));
-    let prepared = planner.prepare((*prepare.statement).clone())?;
+    let kept_binds = scope.binder.lend_kept_binds().preparing();
+    let prepared = planner.prepare_with_binds((*prepare.statement).clone(), kept_binds)?;
+    scope.binder.keep_binds(&prepared.kept_binds);
     scope.with_properties(|properties| {
         properties.requires_valid_transaction = false;
         properties.bound_all_parameters = true;
@@ -755,7 +757,9 @@ fn bind_execute(scope: &mut BindScope<'_>, execute: &mut ExecuteStatement) -> Re
         values.insert(name.to_owned(), data);
     }
     let planner = Planner::new(prepared.binding_context(Arc::clone(&scope.context)));
-    let (rebound, plan) = planner.prepare_with_values(&prepared, values)?;
+    let (rebound, plan) =
+        planner.prepare_with_values_and_binds(&prepared, values, scope.binder.lend_kept_binds())?;
+    scope.binder.keep_binds(&rebound.kept_binds);
     let parameter_count = execute.named_values.len();
     scope.with_properties(|properties| {
         *properties = rebound.properties.clone();

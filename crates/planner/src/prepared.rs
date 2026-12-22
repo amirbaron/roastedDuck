@@ -10,6 +10,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 use crate::expression::{
     BoundParameterData, BoundParameterExpression, Expression, ExpressionKind, SharedParameterData,
 };
+use crate::kept_binds::{KeptBind, KeptBinds};
 
 /// What kind of result a statement returns (DuckDB's `StatementReturnType`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +76,8 @@ pub struct PreparedStatementData {
     /// Bound plan awaiting physical-preparation metadata checks. Consumed when the
     /// client prepares it; execution still binds against current catalog state.
     pub preparation_plan: Option<crate::LogicalOperator>,
+    /// What binding the statement already ran.
+    pub kept_binds: Vec<KeptBind>,
 }
 
 impl PreparedStatementData {
@@ -141,6 +144,7 @@ pub struct BoundParameterMap {
     /// Whether DuckDB would run the plan it prepared with these values, where they are
     /// parameters and not constants ([`PreparedStatementData::requires_rebind`]).
     pub reuses_plan: bool,
+    pub(crate) kept_binds: KeptBinds,
 }
 
 impl BoundParameterMap {
@@ -152,6 +156,7 @@ impl BoundParameterMap {
             parameters: CaseInsensitiveMap::default(),
             rebind: false,
             reuses_plan: false,
+            kept_binds: KeptBinds::default(),
         }
     }
 

@@ -14,6 +14,7 @@ use roastedduck_planner::{Planner, PreparedStatementData, StatementReturnType};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::active_query::{PendingQuery, QueryResult, RunMode, StatementRun, Streaming, Submitted};
+use super::connect::connected_parameters_error;
 use crate::Connection;
 use crate::transaction::TransactionContext;
 
@@ -27,12 +28,33 @@ pub(super) const EXPANDING_PARAMETERS_ERROR: &str =
 pub struct PreparedStatement {
     query: roastedduck_common::ByteString,
     data: Arc<PreparedStatementData>,
-    /// Re-expand the original statement on each execution. No child has
-    /// run yet, so the final output schema is still unknown.
-    expands: bool,
+    /// Whether each execution starts from the statement as written, so that its columns are
+    /// not known: it expands into several, or runs at the connected database.
+    is_unbound: bool,
 }
 
 impl PreparedStatement {
+    fn unbound(statement: SqlStatement) -> Self {
+        Self {
+            query: statement.query.clone(),
+            is_unbound: true,
+            data: Arc::new(PreparedStatementData {
+                statement_type: statement.statement_type(),
+                unbound_statement: statement,
+                default_collation: None,
+                names: vec!["unknown".into()],
+                types: vec![LogicalType::UNKNOWN],
+                properties: roastedduck_planner::StatementProperties {
+                    always_require_rebind: true,
+                    ..Default::default()
+                },
+                value_map: CaseInsensitiveMap::default(),
+                preparation_plan: None,
+                kept_binds: Vec::new(),
+            }),
+        }
+    }
+
     /// The statement's text.
     pub fn query(&self) -> &[u8] {
         &self.query
@@ -60,9 +82,9 @@ impl PreparedStatement {
     }
 
     /// Whether the result columns are known before execution (`MetadataAvailable`): not
-    /// those of a statement that expands into several, nor while a parameter has no type.
+    /// those of an unbound statement, nor while a parameter has no type.
     pub fn metadata_available(&self) -> bool {
-        !self.expands && self.data.properties.bound_all_parameters
+        !self.is_unbound && self.data.properties.bound_all_parameters
     }
 
     /// The names of the result columns.
@@ -300,6 +322,9 @@ impl Connection {
     pub fn prepare_statement(&mut self, statement: SqlStatement) -> Result<PreparedStatement> {
         self.initial_cleanup()?;
         self.sync_global_settings();
+        if self.is_connected() {
+            return self.prepare_connected(statement);
+        }
         let statement = if matches!(
             statement.kind,
             SqlStatementKind::Multi(_) | SqlStatementKind::Pragma(_)
@@ -309,23 +334,7 @@ impl Connection {
                 if !statement.named_param_map.is_empty() {
                     return Err(Error::invalid_input(EXPANDING_PARAMETERS_ERROR));
                 }
-                return Ok(PreparedStatement {
-                    query: statement.query.clone(),
-                    expands: true,
-                    data: Arc::new(PreparedStatementData {
-                        statement_type: statement.statement_type(),
-                        unbound_statement: statement,
-                        default_collation: None,
-                        names: vec!["unknown".into()],
-                        types: vec![LogicalType::UNKNOWN],
-                        properties: roastedduck_planner::StatementProperties {
-                            always_require_rebind: true,
-                            ..Default::default()
-                        },
-                        value_map: CaseInsensitiveMap::default(),
-                        preparation_plan: None,
-                    }),
-                });
+                return Ok(PreparedStatement::unbound(statement));
             }
             expanded
                 .pop()
@@ -355,7 +364,7 @@ impl Connection {
         let prepared = prepared.and_then(|prepared| ended.map(|()| prepared));
         match prepared {
             Ok(data) => Ok(PreparedStatement {
-                expands: false,
+                is_unbound: false,
                 query,
                 data: Arc::new(data),
             }),
@@ -368,6 +377,19 @@ impl Connection {
                 Err(error)
             }
         }
+    }
+
+    /// The connected database runs a statement as it is written, at each execution.
+    fn prepare_connected(&self, statement: SqlStatement) -> Result<PreparedStatement> {
+        if !statement.named_param_map.is_empty() {
+            return Err(connected_parameters_error());
+        }
+        let kind = match statement.kind {
+            SqlStatementKind::Disconnect => SqlStatementKind::Disconnect,
+            // It runs there only, even if it was parsed before the `CONNECT`.
+            _ => SqlStatementKind::Passthrough,
+        };
+        Ok(PreparedStatement::unbound(SqlStatement { kind, ..statement }))
     }
 
     /// Plans the statement of a `PREPARE`, as optimizing and planning it does in DuckDB.
@@ -446,7 +468,11 @@ impl Connection {
         }
         self.initial_cleanup()?;
         let query = prepared.query.clone();
-        if prepared.expands {
+        if self.is_connected() && !values.is_empty() {
+            let error = connected_parameters_error();
+            return Err(self.process_error(error, &query));
+        }
+        if prepared.is_unbound || self.is_connected() {
             // As written it is no SELECT, whatever it expands into ([`Streaming::streams`]).
             let statement = prepared.data.unbound_statement.clone();
             return self.pending_query(&query, statement, Streaming::Off);

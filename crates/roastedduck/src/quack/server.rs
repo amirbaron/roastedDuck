@@ -46,7 +46,8 @@ struct Sessions {
     open: HashMap<String, Arc<Session>>,
     /// Set when the server closes: there are no new sessions.
     is_closed: bool,
-    last_sweep: Option<Instant>,
+    /// When, and with which time to live, the kept results were looked through.
+    last_sweep: Option<(Instant, u64)>,
 }
 
 fn unknown_session() -> Error {
@@ -135,13 +136,13 @@ impl Server {
         let due = {
             let mut sessions = self.sessions();
             let now = Instant::now();
-            let is_due = sessions
-                .last_sweep
-                .is_none_or(|last| now.duration_since(last) >= MIN_SWEEP_INTERVAL);
+            let is_due = sessions.last_sweep.is_none_or(|(last, last_time_to_live)| {
+                now.duration_since(last) >= MIN_SWEEP_INTERVAL || last_time_to_live != time_to_live
+            });
             if !is_due {
                 return;
             }
-            sessions.last_sweep = Some(now);
+            sessions.last_sweep = Some((now, time_to_live));
             sessions.open.values().cloned().collect::<Vec<_>>()
         };
         for session in due {

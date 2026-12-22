@@ -222,7 +222,13 @@ pub(crate) fn get(
                 headers: &reply.headers,
             })
             .map_err(String::as_str);
-        logger.record_install(&String::from_utf8_lossy(url), &headers, started, clock, metadata);
+        let request = roastedduck_httpfs::PlainRequest {
+            method: "GET",
+            url: &String::from_utf8_lossy(url),
+            headers: &headers,
+            body_length: 0,
+        };
+        logger.record_plain(&request, started, clock, metadata);
     }
     response
 }

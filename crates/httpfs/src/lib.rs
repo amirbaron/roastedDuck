@@ -18,7 +18,7 @@ mod download;
 pub mod huggingface;
 pub use body::BodyReader;
 mod logging;
-pub use logging::{HttpLogger, LogResponse};
+pub use logging::{HttpLogger, LogResponse, PlainRequest};
 mod metadata_cache;
 mod openssl_tls;
 mod proxy;

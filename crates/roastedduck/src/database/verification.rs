@@ -78,6 +78,7 @@ pub(crate) fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         K::Export(export) => export.to_sql_bytes(),
         K::Connect(statement) => statement.to_sql_bytes(),
         K::Disconnect => "DISCONNECT".into(),
+        K::Passthrough => statement.query.clone(),
         K::Attach(attach) => attach.file_sql()?,
         K::Detach(detach) => detach.to_sql_bytes(),
         K::ExternalResource(statement) => statement.to_sql_bytes(),
