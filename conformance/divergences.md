@@ -533,6 +533,13 @@ error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck retu
 - `OFFSET` skips a number of row groups. If another connection appends row groups between planning
   and the scan, it skips the wrong ones.
 
+## Shell
+
+- `.last` shows the last result, or its full plan if that query was profiled. DuckDB keeps showing the
+  profile of an earlier query after others that were not profiled.
+- `PRAGMA database_size` and `duckdb_memory()` count the 256 KiB that their own result takes. DuckDB reads
+  the numbers just before it reserves them.
+
 ## Unicode version of regular expressions
 
 `\p{L}`, `\p{Han}` and the other Unicode classes follow a newer version of Unicode than DuckDB's RE2.
