@@ -20,10 +20,11 @@
 //! re-exported here): from storage version v2.0.0 on they name an entry by its whole
 //! `qualified_name` (the schema path and the name), before it by its schema and name.
 
-use std::io::{BufReader, ErrorKind as IoErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::file_system::{DatabaseFileSystem, StorageFile};
+use roastedduck_common::path::with_suffix;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionNonce, EncryptionState, EncryptionTag, EncryptionVersion};
 use roastedduck_function::registered_files::OpenFlags;
@@ -131,21 +132,18 @@ fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
 
 /// The path of the WAL of the database file at `path` (`StorageManager::GetWALPath`).
 pub fn wal_path(path: impl AsRef<[u8]>) -> roastedduck_common::ByteString {
-    let path = path.as_ref();
-    roastedduck_common::byte_format!("{path}.wal")
+    with_suffix(path.as_ref(), ".wal")
 }
 
 /// The path of the WAL written while a checkpoint runs (`GetCheckpointWALPath`).
 pub fn checkpoint_wal_path(path: impl AsRef<[u8]>) -> roastedduck_common::ByteString {
-    let path = path.as_ref();
-    roastedduck_common::byte_format!("{path}.wal.checkpoint")
+    with_suffix(path.as_ref(), ".wal.checkpoint")
 }
 
 /// The path the WAL and the checkpoint WAL of a failed checkpoint are merged into before
 /// they are replayed (`GetRecoveryWALPath`).
 pub fn recovery_wal_path(path: impl AsRef<[u8]>) -> roastedduck_common::ByteString {
-    let path = path.as_ref();
-    roastedduck_common::byte_format!("{path}.wal.recovery")
+    with_suffix(path.as_ref(), ".wal.recovery")
 }
 
 // ------------------------------------------------------------------------------------
@@ -972,10 +970,7 @@ impl WalReader {
     }
 
     fn open_with_file_system(path: &[u8], fs: &DatabaseFileSystem) -> Result<Option<Self>> {
-        if fs.is_registered() && !fs.exists(path)? {
-            return Ok(None);
-        }
-        let file = match fs.open(
+        let file = match fs.open_if_exists(
             path,
             OpenFlags {
                 read: true,
@@ -984,8 +979,8 @@ impl WalReader {
                 truncate: false,
             },
         ) {
-            Ok(file) => file,
-            Err(error) if error.kind() == IoErrorKind::NotFound => return Ok(None),
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
                     return Err(callback);

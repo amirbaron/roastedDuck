@@ -214,15 +214,23 @@ pub(crate) fn get(
     let clock = std::time::Instant::now();
     let response = get_plain(url, db, etag, logger.as_ref().map(|_| &mut headers));
     if let Some(logger) = logger {
-        let metadata = response
-            .as_ref()
-            .map(|reply| roastedduck_httpfs::LogResponse {
-                status: reply.status,
-                reason: &reply.reason,
-                headers: &reply.headers,
-            })
-            .map_err(String::as_str);
-        logger.record_install(&String::from_utf8_lossy(url), &headers, started, clock, metadata);
+        let sent = roastedduck_httpfs::Sent {
+            method: "GET",
+            url: &String::from_utf8_lossy(url),
+            headers: &headers,
+            body_length: 0,
+            started,
+            elapsed: clock.elapsed(),
+        };
+        let reply = match &response {
+            Ok(answer) => roastedduck_httpfs::Reply::Answer {
+                status: answer.status,
+                reason: &String::from_utf8_lossy(answer.reason.as_ref()),
+                headers: &answer.headers,
+            },
+            Err(error) => roastedduck_httpfs::Reply::Failure(error),
+        };
+        logger.record(&sent, reply);
     }
     response
 }

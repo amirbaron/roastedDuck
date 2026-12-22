@@ -161,15 +161,14 @@ pub unsafe extern "C" fn duckdb_register_config_option(
     if option.name.is_empty() || option.ty.id() == LogicalTypeId::Invalid {
         return DuckdbState::DuckDBError;
     }
-    let extension_option = ExtensionOption {
-        name: option.name.clone(),
-        description: option.description.clone(),
-        input_type: option.ty.clone(),
-        default_value: option.default_value.clone(),
-        set_function: None,
-        global_by_default: option.global_by_default,
-    };
-    let added = catch(|| Ok(context.lock().database().add_extension_option(extension_option)));
+    let mut extension_option = ExtensionOption::new(
+        &option.name,
+        &option.description,
+        option.ty.clone(),
+        option.default_value.clone(),
+    );
+    extension_option.global_by_default = option.global_by_default;
+    let added = catch(|| context.lock().database().add_extension_option(extension_option));
     DuckdbState::from_ok(added.unwrap_or(false))
 }
 

@@ -13,7 +13,9 @@ use super::url::{AzureUrl, decode, encode};
 use super::{
     AzureSecret, SECRET_RESOLVER_KEY, SecretResolver, check_interrupt, io_error, sdk_error, setting,
 };
-use crate::{HttpFile, Parameters, body};
+use crate::body;
+use crate::parameters::{Parameters, Proxy, Route};
+use crate::request::{Request, Session, Statistics};
 
 #[derive(Clone, Debug)]
 pub(super) struct Client {
@@ -148,25 +150,25 @@ impl Client {
                 "transport_option_type cannot take value '{transport}'"
             )));
         }
-        let mut parameters = Parameters::current_with_http_secret(path, false, false)?;
-        parameters.httplib = false;
-        parameters.verify = true;
-        parameters.redirects = 0;
-        parameters.ca = std::env::var("CURL_CA_INFO").unwrap_or_default();
-        parameters.proxy = if secret.is_some() {
-            text("http_proxy")?.unwrap_or_else(|| std::env::var("HTTP_PROXY").unwrap_or_default())
-        } else {
-            setting("azure_http_proxy", "")
+        let mut parameters = Parameters::without_secret(path)?;
+        parameters.follows_redirects = false;
+        // The options of a secret, or the settings if there is none.
+        let proxy = |key: &str, option: &str| match &secret {
+            Some(_) => Ok(text(key)?.unwrap_or_default()),
+            None => Ok::<_, Error>(setting(option, "")),
         };
-        parameters.proxy_user = if secret.is_some() {
-            text("proxy_user_name")?.unwrap_or_default()
-        } else {
-            setting("azure_proxy_user_name", "")
-        };
-        parameters.proxy_password = if secret.is_some() {
-            text("proxy_password")?.unwrap_or_default()
-        } else {
-            setting("azure_proxy_password", "")
+        let mut url = proxy("http_proxy", "azure_http_proxy")?;
+        if secret.is_some() && text("http_proxy")?.is_none() {
+            url = std::env::var("HTTP_PROXY").unwrap_or_default();
+        }
+        parameters.route = Route {
+            verify: true,
+            httplib: false,
+            ca: std::env::var("CURL_CA_INFO").unwrap_or_default(),
+            keep: parameters.route.keep,
+            proxy: Proxy::of_url(&url)?,
+            proxy_user: proxy("proxy_user_name", "azure_proxy_user_name")?,
+            proxy_password: proxy("proxy_password", "azure_proxy_password")?,
         };
         let provider = secret.as_ref().map_or("config", |s| s.provider.as_str());
         let mut connection = if secret.is_some() {
@@ -397,9 +399,6 @@ impl Client {
             }
             Auth::Anonymous | Auth::Sas(_) => {}
         }
-        let mut parameters = self.parameters.clone();
-        parameters.headers = headers;
-        let mut request = HttpFile::new_request(url, parameters, None);
         let split = |value: String| {
             value
                 .split(';')
@@ -408,7 +407,9 @@ impl Client {
                 .map(str::to_owned)
                 .collect()
         };
-        request.logger = if setting("azure_http_logging", "true") == "true" {
+        let mut session = Session::current();
+        session.statistics = Statistics::Azure(setting("azure_http_stats", "false") == "true");
+        session.logger = if setting("azure_http_logging", "true") == "true" {
             crate::logging::HttpLogger::azure(
                 split(setting("azure_http_logging_redact_query_params", "sig")),
                 split(setting("azure_http_logging_redact_headers", "Authorization").to_ascii_lowercase()),
@@ -416,8 +417,16 @@ impl Client {
         } else {
             None
         };
-        request.azure_stats = Some(setting("azure_http_stats", "false") == "true");
-        request.request_payload(method, None, payload, true)
+        let request = Request {
+            method: method.parse().map_err(io_error)?,
+            url: &url,
+            access: None,
+            headers,
+            body: payload,
+        };
+        session
+            .call(&self.parameters, &request)?
+            .map_err(|error| super::transport_error(&error, &url))
     }
 
     /// The properties of `object`, as opening a file asks for them (`LoadFileInfo`).

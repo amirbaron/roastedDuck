@@ -22,8 +22,7 @@ pub fn options() -> Vec<ExtensionOption> {
         ("azure_http_proxy", "Proxy to use when login & performing request to azure. By default it will use the HTTP_PROXY environment variable if set.", LogicalType::VARCHAR, std::env::var("HTTP_PROXY").map_or_else(|_| Value::null(LogicalType::VARCHAR), Value::varchar)),
         ("azure_proxy_user_name", "Http proxy user name if needed.", LogicalType::VARCHAR, Value::null(LogicalType::VARCHAR)),
         ("azure_proxy_password", "Http proxy password if needed.", LogicalType::VARCHAR, Value::null(LogicalType::VARCHAR)),
-    ].into_iter().map(|(name, description, input_type, default_value)| ExtensionOption {
-        name: name.into(), description: description.into(), input_type, default_value,
-        set_function: None, global_by_default: false,
+    ].into_iter().map(|(name, description, input_type, default_value)| {
+        ExtensionOption::new(name, description, input_type, default_value)
     }).collect()
 }

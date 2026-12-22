@@ -1,5 +1,22 @@
 # HTTPFS compatibility checks
 
+## DuckDB 2.0.1
+
+- `upstream.py` runs the SQL tests of duckdb-httpfs on both engines. It starts SeaweedFS
+  (`seaweedfs_fixture.py`), a web server and two proxies for them, all on the loopback
+  interface. Only the hosts in its `PUBLIC_HOSTS` are asked over the network.
+- `upstream_unit.py` compiles the C++ unit tests of duckdb-httpfs with
+  `tools/httpfs-unittest/shim.hpp`, which puts our engine in the place of DuckDB. A server in
+  these tests records every request. The script prints each failure that is not a
+  [known difference](../../conformance/divergences.md#http-and-s3-requests), and fails if there is one.
+
+Both write to a new directory given by `--out`; put it on a disk with room.
+
+## DuckDB 1.5.6
+
+The scripts below were written for the 1.5.6 release. Those with a MinIO server need its
+`minio` and `mc` programs, which we no longer have.
+
 These scripts qualify roastedDuck's compatible implementation against the pinned
 DuckDB 1.5.6 oracle. They do not require an AWS account. The source inventory and
 original SQL hashes are in `extensions/httpfs/upstream.json`.

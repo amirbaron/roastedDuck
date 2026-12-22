@@ -636,36 +636,32 @@ impl SingleFileBlockManager {
     ) -> Result<Self> {
         let path = path.as_ref();
         let file_system = DatabaseFileSystem::for_path(path);
-        if options.read_only && file_system.is_registered() && !file_system.exists(path)? {
-            return Err(io_error(roastedduck_common::byte_format!(
-                "Cannot open database \"{path}\" in read-only mode: database does not exist"
-            )));
-        }
-        let file = file_system
-            .open_with_io(
-                path,
-                OpenFlags {
-                    read: true,
-                    write: !options.read_only,
-                    create: false,
-                    truncate: false,
-                },
-                options.file_io.mode,
-            )
+        let flags = OpenFlags {
+            read: true,
+            write: !options.read_only,
+            create: false,
+            truncate: false,
+        };
+        let opened = if options.read_only {
+            file_system.open_if_exists_with_io(path, flags, options.file_io.mode)
+        } else {
+            let opened = file_system.open_with_io(path, flags, options.file_io.mode);
+            opened.map(Some)
+        };
+        let file = opened
             .map_err(|error| {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
                     return callback;
                 }
-                if options.read_only && error.kind() == std::io::ErrorKind::NotFound {
-                    io_error(roastedduck_common::byte_format!(
-                        "Cannot open database \"{path}\" in read-only mode: database does not exist"
-                    ))
-                } else {
-                    io_error(roastedduck_common::byte_format!(
-                        "Cannot open file \"{path}\": {}",
-                        roastedduck_common::os_error_text(&error)
-                    ))
-                }
+                io_error(roastedduck_common::byte_format!(
+                    "Cannot open file \"{path}\": {}",
+                    roastedduck_common::os_error_text(&error)
+                ))
+            })?
+            .ok_or_else(|| {
+                io_error(roastedduck_common::byte_format!(
+                    "Cannot open database \"{path}\" in read-only mode: database does not exist"
+                ))
             })?;
         let handle = FileHandle::new(file, path, file_system, options.file_io.mode);
         // `MainHeader::CheckMagicBytes`.

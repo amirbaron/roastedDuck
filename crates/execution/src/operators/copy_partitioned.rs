@@ -841,7 +841,7 @@ impl PartitionedCopy {
                     )));
                 }
                 components.push(ByteString::from(component));
-                path = roastedduck_common::byte_format!("{path}/{}", ByteString::from(component));
+                path = roastedduck_common::path::join_path(&path, component)?.into();
                 directories.push(path.clone());
             }
             if components.is_empty() {
@@ -859,7 +859,7 @@ impl PartitionedCopy {
                     &op.options.names[*column],
                     value,
                 )?;
-                path = roastedduck_common::byte_format!("{path}/{}", ByteString::from(component));
+                path = roastedduck_common::path::join_path(&path, component.as_ref())?.into();
                 directories.push(path.clone());
             }
         }

@@ -1,8 +1,6 @@
 //! DuckDB's `icu_extension.cpp`: the `TimeZone` and `Calendar` settings and
 //! `icu_calendar_names()`.
 
-use std::sync::Arc;
-
 use roastedduck_common::string_util::{candidates_message, top_n_jaro_winkler};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{ExtensionOption, TableFunction, TableFunctionBindOutput, TableFunctionSet};
@@ -50,22 +48,20 @@ pub(crate) fn extension_options() -> Vec<ExtensionOption> {
     let tz_string =
         TimeZone::try_create_default().map_or_else(|| "UTC".to_owned(), |zone| zone.id().to_owned());
     vec![
-        ExtensionOption {
-            name: "TimeZone".to_owned(),
-            description: "The current time zone".to_owned(),
-            input_type: LogicalType::VARCHAR,
-            default_value: Value::varchar(tz_string),
-            set_function: Some(Arc::new(set_icu_time_zone)),
-            global_by_default: false,
-        },
-        ExtensionOption {
-            name: "Calendar".to_owned(),
-            description: "The current calendar".to_owned(),
-            input_type: LogicalType::VARCHAR,
-            default_value: Value::varchar("gregorian"),
-            set_function: Some(Arc::new(set_icu_calendar)),
-            global_by_default: false,
-        },
+        ExtensionOption::new(
+            "TimeZone",
+            "The current time zone",
+            LogicalType::VARCHAR,
+            Value::varchar(tz_string),
+        )
+        .on_set(|value, _| set_icu_time_zone(value)),
+        ExtensionOption::new(
+            "Calendar",
+            "The current calendar",
+            LogicalType::VARCHAR,
+            Value::varchar("gregorian"),
+        )
+        .on_set(|value, _| set_icu_calendar(value)),
     ]
 }
 

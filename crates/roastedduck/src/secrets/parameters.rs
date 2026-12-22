@@ -83,8 +83,10 @@ impl Parameters {
                     params.strings(&["kms_key_id"]);
                     params.add(&["verify_ssl", "requester_pays"], &LogicalType::BOOLEAN);
                     params.add(&["extra_http_headers", "refresh_info"], &headers());
-                    if kind == "gcs" {
-                        params.strings(&["bearer_token"]);
+                    match kind {
+                        "s3" => params.strings(&["sse_c_key"]),
+                        "gcs" => params.strings(&["bearer_token", "user_project"]),
+                        _ => {}
                     }
                 } else {
                     params.strings(&[

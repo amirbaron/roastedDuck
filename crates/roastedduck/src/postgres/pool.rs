@@ -159,14 +159,9 @@ pub(crate) fn options() -> Vec<ExtensionOption> {
             true,
         ),
     ] {
-        options.push(ExtensionOption {
-            name: name.into(),
-            description: description(name),
-            input_type: ty,
-            default_value: value,
-            set_function: None,
-            global_by_default: global,
-        });
+        let mut option = ExtensionOption::new(name, description(name), ty, value);
+        option.global_by_default = global;
+        options.push(option);
     }
     options
 }
@@ -179,7 +174,7 @@ pub(crate) fn validate_setting(
 ) -> Result<()> {
     if name.eq_ignore_ascii_case(b"pg_connection_limit") || name.eq_ignore_ascii_case(b"pg_connection_cache")
     {
-        if scope == SetScope::Local {
+        if scope == SetScope::Session {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
                 "{name} can only be set globally"
             )));

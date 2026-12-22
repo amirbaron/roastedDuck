@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use roastedduck_common::{Error, ErrorKind};
 
+use crate::request::Response;
+
 fn agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -42,13 +44,13 @@ fn response_metadata_survives_normalization_and_response_drop() {
             )
             .unwrap();
     });
-    let response = agent().get(format!("http://{address}/missing")).call().unwrap();
+    let mut response = agent().get(format!("http://{address}/missing")).call().unwrap();
     let wire = response
         .extensions()
         .get::<ureq_proto::OriginalResponseMetadata>()
         .unwrap();
     assert_eq!(wire.reason, "Slow Down");
-    let error = super::response_error(Error::new(ErrorKind::Http, "rate limited"), &response, b"", false);
+    let error = Response::of(&mut response, false).attach_to(Error::new(ErrorKind::Http, "rate limited"));
     drop(response);
     server.join().unwrap();
     let info = error.extra_info();
@@ -87,13 +89,9 @@ fn capturing_headers_does_not_wait_for_or_consume_the_success_body() {
         stream.write_all(&payload).unwrap();
     });
     let mut response = agent().get(format!("http://{address}/data")).call().unwrap();
-    let metadata = super::take_response_metadata(&mut response, true);
-    assert_eq!(metadata.reason, "Fine");
-    assert!(
-        metadata
-            .headers
-            .contains(&("x-MiXeD".to_owned(), b"value".to_vec()))
-    );
+    let (reason, headers) = crate::request::received(&mut response, true);
+    assert_eq!(reason, "Fine");
+    assert!(headers.contains(&("x-MiXeD".to_owned(), b"value".to_vec())));
     sent.send(()).unwrap();
     let mut actual = Vec::new();
     response.body_mut().as_reader().read_to_end(&mut actual).unwrap();
@@ -111,13 +109,15 @@ fn http_json_profile(httplib: bool, positioned: bool, expected: &str) {
         read_request(&stream);
         stream.write_all(b"HTTP/1.1 404 Not Found\r\nServer: BaseHTTP/0.6 Python/3.10.16\r\nDate: Wed, 01 Jan 2020 00:00:00 GMT\r\nContent-Length: 33\r\nETag: \"duckdb-python-extension-fixture-v1\"\r\nX-Parity-Fixture: 1522\r\n\r\nThe extension fixture is missing\n").unwrap();
     });
-    let response = agent().get(format!("http://{address}/missing")).call().unwrap();
+    let mut response = agent().get(format!("http://{address}/missing")).call().unwrap();
     let body = if positioned {
         b"".as_slice()
     } else {
         b"The extension fixture is missing\n".as_slice()
     };
-    let mut error = super::response_error(Error::new(ErrorKind::Http, "m"), &response, body, httplib);
+    let mut answer = Response::of(&mut response, httplib);
+    answer.body = body.to_vec();
+    let mut error = answer.attach_to(Error::new(ErrorKind::Http, "m"));
     // The file bind catches before AddQueryLocation; PhysicalLoad instead
     // reaches the executor-task catch. The 2.0.1 expected bytes include
     // ErrorData::Throw, the client catch and ConvertErrorToJSON.

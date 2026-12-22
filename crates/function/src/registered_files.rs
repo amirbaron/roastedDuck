@@ -48,6 +48,11 @@ pub trait FileHandle: std::fmt::Debug + Send + Sync {
     fn close(&self) -> Result<()> {
         Ok(())
     }
+    /// Gives up what was written: a remote file that is not closed yet will not appear.
+    /// Dropping the handle does the same, but keeps quiet about a failure.
+    fn abort_write(&self) -> Result<()> {
+        Ok(())
+    }
     fn sync(&self) -> Result<()> {
         self.flush()
     }
@@ -83,6 +88,12 @@ pub trait FileSystem: std::fmt::Debug + Send + Sync {
                 "Registered filesystem does not support the requested file open flags",
             ))
         }
+    }
+    /// The file at `path`, if there is one. Any other failure than its absence is an error.
+    fn open_if_exists(&self, path: &[u8], flags: OpenFlags) -> Result<Option<Arc<dyn FileHandle>>> {
+        self.open_with_flags(path, flags)
+            .map(Some)
+            .or_else(|error| if self.is_file(path)? { Err(error) } else { Ok(None) })
     }
     fn glob(&self, path: &[u8]) -> Result<Vec<ByteString>>;
     /// Optional incremental expansion for scanners that can defer later pages.

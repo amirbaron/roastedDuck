@@ -357,14 +357,13 @@ fn open_file(path: &[u8], write: bool, direct_io: bool) -> Result<Arc<dyn FileHa
         configured as usize
     };
     let text = path_text(path)?;
-    let listing = Cache::listing();
-    if write && let Some(listing) = &listing {
-        listing.erase(text);
+    if write {
+        Cache::erase(text);
     }
     // A name that ends with a slash may be a directory: only its properties tell.
-    let listed = listing
+    let listed = Cache::listing()
         .filter(|_| !write && !text.ends_with('/'))
-        .and_then(|listing| listing.get(text));
+        .and_then(|listing| listing.find(text));
     let (size, modified, etag) = if let Some(listed) = listed {
         (listed.size, listed.modified, listed.etag)
     } else {

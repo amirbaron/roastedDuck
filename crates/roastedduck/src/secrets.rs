@@ -28,10 +28,14 @@ use roastedduck_types::{LogicalType, Value};
 
 mod azure;
 mod catalog;
+mod huggingface;
 mod parameters;
+mod s3;
 pub(crate) use parameters::Parameters;
 pub(crate) mod postgres;
 pub(crate) use azure::AzureSecretLookup;
+pub(crate) use huggingface::HuggingFaceSecretLookup;
+pub(crate) use s3::S3SecretLookup;
 use catalog::SecretCatalog;
 use roastedduck_storage::transaction::Transaction;
 
@@ -250,387 +254,6 @@ pub(crate) struct SecretEntry {
 
 pub(crate) struct HttpSecretLookup(pub Arc<SecretManager>);
 
-pub(crate) struct S3SecretLookup(pub Arc<SecretManager>);
-
-pub(crate) struct HuggingFaceSecretLookup(pub Arc<SecretManager>);
-impl std::fmt::Debug for HuggingFaceSecretLookup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HuggingFaceSecretLookup").finish_non_exhaustive()
-    }
-}
-impl roastedduck_httpfs::huggingface::ResolveSecret for HuggingFaceSecretLookup {
-    fn token(&self, path: &str) -> Result<Option<String>> {
-        self.0
-            .lookup_secret(path, "huggingface")?
-            .map(|entry| {
-                entry
-                    .secret
-                    .map
-                    .get("token")
-                    .ok_or_else(|| Error::internal("HuggingFace secret missing token"))?
-                    .to_varchar()
-            })
-            .transpose()
-    }
-}
-
-fn create_huggingface_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
-    let provider = if input.provider.is_empty() {
-        "config"
-    } else {
-        &input.provider
-    };
-    if !matches!(provider, "config" | "credential_chain") {
-        return Err(provider_not_found(
-            "huggingface",
-            provider,
-            input.provider.is_empty(),
-        ));
-    }
-    let mut token = String::new();
-    let parameters = Parameters::new("huggingface", provider);
-    for (name, value) in &input.options {
-        let lower = name.to_ascii_lowercase();
-        let Some(ty) = parameters.get(std::str::from_utf8(&lower).unwrap_or("")) else {
-            return Err(unknown_parameter(
-                name,
-                "huggingface",
-                provider,
-                input.provider.is_empty(),
-            ));
-        };
-        token = value
-            .default_cast_as(ty)
-            .map_err(|error| {
-                Error::binder(format!(
-                    "Failed to cast option \"token\" to type 'VARCHAR': '{}'",
-                    error.raw_message()
-                ))
-            })?
-            .to_varchar()?;
-    }
-    if provider == "credential_chain" {
-        token = if let Ok(token) = std::env::var("HF_TOKEN") {
-            token
-        } else if let Ok(path) = std::env::var("HF_TOKEN_PATH") {
-            read_huggingface_token(&path, " fetched from HF_TOKEN_PATH env variable", true)?
-        } else if let Ok(home) = std::env::var("HF_HOME") {
-            read_huggingface_token(
-                &if home.is_empty() {
-                    "token".into()
-                } else {
-                    format!("{home}/token")
-                },
-                " constructed using the HF_HOME variable: '$HF_HOME/token'",
-                true,
-            )?
-        } else {
-            read_huggingface_token("~/.cache/huggingface/token", "", false)?
-        };
-    }
-    Ok(KeyValueSecret {
-        name: input.name.clone(),
-        secret_type: "huggingface".into(),
-        provider: provider.into(),
-        scope: if input.scope.is_empty() {
-            vec!["hf://".into()]
-        } else {
-            input.scope.clone()
-        },
-        map: [("token".into(), Value::varchar(token))].into(),
-        redact_keys: ["token".into()].into(),
-    })
-}
-
-fn read_huggingface_token(path: &str, source: &str, fail: bool) -> Result<String> {
-    use std::io::BufRead as _;
-    let expanded = roastedduck_function::file_system::expand_path(&expand_home(path));
-    let result = (|| {
-        let file = std::fs::File::open(&expanded).map_err(|e| {
-            Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Cannot open file \"{expanded}\": {}",
-                    roastedduck_common::os_error_text(&e)
-                ),
-            )
-        })?;
-        let mut bytes = Vec::new();
-        std::io::BufReader::new(file)
-            .read_until(b'\n', &mut bytes)
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::Io,
-                    format!(
-                        "Could not read from file \"{expanded}\": {}",
-                        roastedduck_common::os_error_text(&e)
-                    ),
-                )
-            })?;
-        bytes.retain(|b| !matches!(b, b'\n' | b'\r'));
-        String::from_utf8(bytes).map_err(|e| Error::new(ErrorKind::Io, e.to_string()))
-    })();
-    match result {
-        Ok(token) => Ok(token),
-        Err(error) if fail => Err(Error::new(
-            ErrorKind::Io,
-            format!(
-                "Failed to read token path '{path}'{source}. (error: {})",
-                error.raw_message()
-            ),
-        )),
-        Err(_) => Ok(String::new()),
-    }
-}
-
-impl std::fmt::Debug for S3SecretLookup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("S3SecretLookup").finish_non_exhaustive()
-    }
-}
-
-impl roastedduck_httpfs::s3::ResolveS3Secret for S3SecretLookup {
-    fn resolve(&self, path: &str) -> Result<Option<BTreeMap<String, Value>>> {
-        for kind in ["s3", "r2", "gcs", "aws"] {
-            if let Some(entry) = self.0.lookup_secret(path, kind)? {
-                return Ok(Some(entry.secret.map));
-            }
-        }
-        Ok(None)
-    }
-    fn refresh(&self, path: &str) -> Result<bool> {
-        let Some(context) = roastedduck_function::file_system::opener()
-            .and_then(|client| client.transaction_context())
-            .and_then(|context| context.downcast::<roastedduck_planner::ClientContext>().ok())
-        else {
-            return Ok(false);
-        };
-        let _refresh = self.0.refresh_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut refreshed = false;
-        for kind in ["s3", "r2", "gcs", "aws"] {
-            let Some(entry) = self.0.lookup_secret(path, kind)? else {
-                continue;
-            };
-            let Some(info) = entry.secret.map.get("refresh_info") else {
-                continue;
-            };
-            let fields = info
-                .logical_type()
-                .struct_children()
-                .ok_or_else(|| Error::invalid_input("Invalid input passed to refresh_info"))?;
-            let values = info
-                .children()
-                .ok_or_else(|| Error::invalid_input("Invalid input passed to refresh_info"))?;
-            let input = CreateSecretInput {
-                secret_type: entry.secret.secret_type.clone(),
-                provider: entry.secret.provider.clone(),
-                name: entry.secret.name.clone(),
-                storage: entry.storage.as_str().into(),
-                scope: entry.secret.scope.clone(),
-                options: fields
-                    .iter()
-                    .zip(values)
-                    .map(|((name, _), value)| (name.clone(), value.clone()))
-                    .collect(),
-                on_conflict: OnCreateConflict::ReplaceOnConflict,
-                persist_type: if entry.persistent {
-                    SecretPersistType::Persistent
-                } else {
-                    SecretPersistType::Temporary
-                },
-            };
-            self.0.create_refreshed_secret(&input, &context.transaction).map_err(|error| {
-                Error::new_bytes(error.kind(), byte_format!(
-                    "Exception thrown while trying to refresh secret {}. To fix this, please recreate or remove the secret and try again. Error: '{}'",
-                    entry.secret.name.as_bytes(), error.raw_message_bytes()
-                ))
-            })?;
-            if let Some(logger) = context.function_client.logger()
-                && logger.should_log(
-                    roastedduck_function::logging::LogScope::Connection,
-                    "",
-                    roastedduck_function::logging::LogLevel::Info,
-                )
-                && let Some(new_secret) =
-                    self.0
-                        .secret_in_storage(&entry.secret.name, &entry.storage, &context.transaction)?
-            {
-                let changed = [
-                    "key_id",
-                    "secret",
-                    "session_token",
-                    "region",
-                    "endpoint",
-                    "kms_key_id",
-                    "url_style",
-                    "use_ssl",
-                    "url_compatibility_mode",
-                    "requester_pays",
-                    "bearer_token",
-                    "account_id",
-                ]
-                .into_iter()
-                .any(|key| match (entry.secret.map.get(key), new_secret.map.get(key)) {
-                    (None, None) => false,
-                    (Some(old), Some(new)) => {
-                        old.compare_not_distinct(new) != Some(std::cmp::Ordering::Equal)
-                    }
-                    _ => true,
-                });
-                if changed {
-                    let key = new_secret
-                        .map
-                        .get("key_id")
-                        .cloned()
-                        .unwrap_or_else(|| Value::null(LogicalType::VARCHAR));
-                    let message = byte_format!(
-                        "Successfully refreshed secret: {}, new key_id: {}",
-                        entry.secret.name.as_bytes(),
-                        key.to_varchar_bytes()?
-                    );
-                    logger.write_log_bytes(
-                        roastedduck_function::logging::LogScope::Connection,
-                        "",
-                        roastedduck_function::logging::LogLevel::Info,
-                        message.as_bytes(),
-                    )?;
-                }
-            }
-            refreshed = true;
-        }
-        Ok(refreshed)
-    }
-    fn batch_identity(&self, path: &str) -> Result<Vec<Vec<u8>>> {
-        let mut result = Vec::new();
-        for kind in ["s3", "r2", "gcs", "aws"] {
-            result.push(kind.as_bytes().to_vec());
-            if let Some(entry) = self.0.lookup_secret(path, kind)? {
-                result.push(b"1".to_vec());
-                result.push(entry.secret.name.as_bytes().to_vec());
-                result.push(entry.secret.provider.as_bytes().to_vec());
-                result.push(entry.storage.as_bytes().to_vec());
-                result.push(entry.persistent.to_string().into_bytes());
-                result.push(
-                    entry
-                        .secret
-                        .match_score(path)
-                        .unwrap_or_default()
-                        .to_string()
-                        .into_bytes(),
-                );
-                result.push(entry.secret.scope.len().to_string().into_bytes());
-                result.extend(entry.secret.scope.iter().map(|s| s.as_bytes().to_vec()));
-            } else {
-                result.push(b"0".to_vec());
-            }
-        }
-        Ok(result)
-    }
-}
-
-fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
-    let provider = if input.provider.is_empty() {
-        "config"
-    } else {
-        input.provider.as_str()
-    };
-    if provider != "config" {
-        return Err(provider_not_found(
-            &input.secret_type,
-            provider,
-            input.provider.is_empty(),
-        ));
-    }
-    let mut map = BTreeMap::new();
-    // r2 defaults precede explicit endpoint/url_style overrides.
-    if input.secret_type == "r2" {
-        for (name, value) in &input.options {
-            if name.as_bytes().eq_ignore_ascii_case(b"account_id") {
-                map.insert(
-                    "endpoint".into(),
-                    Value::varchar(format!("{}.r2.cloudflarestorage.com", value.to_varchar()?)),
-                );
-                map.insert("url_style".into(), Value::varchar("path"));
-            }
-        }
-    }
-    let parameters = Parameters::new(&input.secret_type, provider);
-    let mut refresh_fields = Vec::new();
-    for (name, value) in &input.options {
-        let native = name.to_ascii_lowercase();
-        let lower = std::str::from_utf8(native.as_bytes()).unwrap_or("").to_owned();
-        let Some(ty) = parameters.get(&lower) else {
-            return Err(unknown_parameter(name, &input.secret_type, provider, input.provider.is_empty()));
-        };
-        let cast = value.default_cast_as(ty).map_err(|error| {
-            let message = error.raw_message();
-            let message = message.strip_prefix("Failed to cast value: ").unwrap_or(&message);
-            Error::binder(format!(
-                "Failed to cast option \"{lower}\" to type '{ty}': '{message}'"
-            ))
-        })?;
-        refresh_fields.push((native, cast.clone()));
-        if lower == "refresh_info" {
-            if map.contains_key("refresh") || map.contains_key("refresh_info") {
-                return Err(Error::invalid_input(
-                    "Can not set `refresh` and `refresh_info` at the same time",
-                ));
-            }
-            let mut fields = Vec::new();
-            for pair in cast.children().unwrap_or_default() {
-                let values = pair
-                    .children()
-                    .ok_or_else(|| Error::invalid_input("Invalid input passed to refresh_info"))?;
-                let [key, value] = values else {
-                    return Err(Error::invalid_input("Invalid input passed to refresh_info"));
-                };
-                fields.push((key.to_varchar_bytes()?, value.clone()));
-            }
-            map.insert(lower, Value::struct_value(fields));
-        } else if lower == "refresh" {
-            if map.contains_key("refresh_info") {
-                return Err(Error::invalid_input(
-                    "Can not set `refresh` and `refresh_info` at the same time",
-                ));
-            }
-            map.insert(lower, Value::varchar("auto"));
-        } else if lower != "account_id" {
-            map.insert(lower, cast);
-        }
-    }
-    if map.contains_key("refresh") {
-        map.insert("refresh_info".into(), Value::struct_value(refresh_fields));
-    }
-    let mut scope = input.scope.clone();
-    if scope.is_empty() {
-        scope = match input.secret_type.as_str() {
-            "s3" => vec!["s3://".into(), "s3n://".into(), "s3a://".into()],
-            "r2" => vec!["r2://".into()],
-            "gcs" => vec!["gcs://".into(), "gs://".into()],
-            _ => vec![String::new()],
-        };
-    }
-    let mut redact_keys: BTreeSet<String> = ["secret", "session_token"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    if map.contains_key("refresh_info") {
-        // Nested refresh options can contain replacement credentials too.
-        redact_keys.insert("refresh_info".into());
-    }
-    if input.secret_type == "gcs" && map.contains_key("bearer_token") {
-        redact_keys.insert("bearer_token".into());
-    }
-    Ok(KeyValueSecret {
-        name: input.name.clone(),
-        secret_type: input.secret_type.clone(),
-        provider: provider.into(),
-        scope,
-        map,
-        redact_keys,
-    })
-}
-
 impl std::fmt::Debug for HttpSecretLookup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpSecretLookup").finish_non_exhaustive()
@@ -664,54 +287,29 @@ impl roastedduck_httpfs::ResolveHttpSecret for HttpSecretLookup {
     fn user_agent(&self) -> String {
         http_user_agent()
     }
-    fn resolve(&self, url: &str) -> Result<Option<roastedduck_httpfs::HttpSecret>> {
-        let Some(entry) = self.0.lookup_secret(url, "http")? else {
-            return Ok(None);
-        };
-        let text = |key| {
-            entry
-                .secret
-                .map
-                .get(key)
-                .filter(|v| !v.is_null())
-                .map(Value::to_varchar)
-                .transpose()
-        };
-        let mut result = roastedduck_httpfs::HttpSecret {
-            verify_ssl: entry
-                .secret
-                .map
-                .get("verify_ssl")
-                .filter(|v| !v.is_null())
-                .and_then(Value::as_bool),
-            proxy: text("http_proxy")?,
-            proxy_user: text("http_proxy_username")?,
-            proxy_password: text("http_proxy_password")?,
-            ..Default::default()
-        };
-        if let Some(bearer) = text("bearer_token")?.filter(|v| !v.is_empty()) {
-            result.bearer_token = Some(bearer);
-        }
-        if let Some(headers) = entry
-            .secret
-            .map
-            .get("extra_http_headers")
-            .and_then(Value::children)
-        {
-            for pair in headers {
-                let values = pair
-                    .children()
-                    .ok_or_else(|| Error::internal("HTTP header must be a key/value pair"))?;
-                let [key, value] = values else {
-                    return Err(Error::internal("HTTP header must be a key/value pair"));
-                };
-                let name = key.to_varchar()?;
-                result.headers.retain(|(key, _)| !key.eq_ignore_ascii_case(&name));
-                result.headers.push((name, value.to_varchar()?));
+    fn resolve(&self, url: &str, kinds: &[&str]) -> Result<Option<roastedduck_httpfs::HttpSecret>> {
+        for kind in kinds {
+            if let Some(entry) = self.0.lookup_secret(url, kind)? {
+                return http_settings(&entry.secret).map(Some);
             }
         }
-        Ok(Some(result))
+        Ok(None)
     }
+}
+
+/// What `secret` says about HTTP.
+fn http_settings(secret: &KeyValueSecret) -> Result<roastedduck_httpfs::HttpSecret> {
+    let value = |key| secret.map.get(key).filter(|value| !value.is_null());
+    let text = |key| value(key).map(Value::to_varchar).transpose();
+    let headers = value("extra_http_headers").map(roastedduck_httpfs::headers_of);
+    Ok(roastedduck_httpfs::HttpSecret {
+        headers: headers.transpose()?.unwrap_or_default(),
+        bearer_token: text("bearer_token")?.filter(|token| !token.is_empty()),
+        verify_ssl: value("verify_ssl").and_then(Value::as_bool),
+        proxy: text("http_proxy")?,
+        proxy_user: text("http_proxy_username")?,
+        proxy_password: text("http_proxy_password")?,
+    })
 }
 
 /// DuckDB 2.0.1's `LocalFileSecretStorage` escapes individual bytes.
@@ -1227,7 +825,7 @@ impl SecretManager {
                 return Err(Error::new_bytes(
                     ErrorKind::InvalidInput,
                     byte_format!(
-                        "Invalid type past to secret option: '{lower}', found '{}', expected: 'BOOLEAN'",
+                        "Invalid type passed to secret option: '{lower}', found '{}', expected: 'BOOLEAN'",
                         value.logical_type().to_string()
                     ),
                 ));
@@ -1512,10 +1110,10 @@ impl SecretManager {
             return Self::register_created(state, azure::create(input)?, input, transaction);
         }
         if state.httpfs_registered && input.secret_type == "huggingface" {
-            return Self::register_created(state, create_huggingface_secret(input)?, input, transaction);
+            return Self::register_created(state, huggingface::create(input)?, input, transaction);
         }
         if state.httpfs_registered && matches!(input.secret_type.as_str(), "s3" | "aws" | "r2" | "gcs") {
-            let secret = create_s3_secret(input)?;
+            let secret = s3::create(input)?;
             return Self::register_created(state, secret, input, transaction);
         }
         let known_type = SECRET_TYPES

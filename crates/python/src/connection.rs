@@ -71,7 +71,20 @@ fn open_database(path: &Path, config: &Config, extras: &[(String, Value)]) -> Re
         };
         let database = Arc::new(Database::open(instance_path, config)?);
         for (name, value) in extras {
-            database.add_extension_option(roastedduck_function::ExtensionOption{name:name.clone(),description:match name.as_str(){"pandas_analyze_sample"=>"The maximum number of rows to sample when analyzing a pandas object column.","python_enable_replacements"=>"Whether variables visible to the current stack should be used for replacement scans.",_=>"If set, restores the old behavior of scanning all preceding frames to locate the referenced variable."}.into(),input_type:value.logical_type().clone(),default_value:value.clone(),set_function:None,global_by_default:true});
+            let description = match name.as_str() {
+                "pandas_analyze_sample" => {
+                    "The maximum number of rows to sample when analyzing a pandas object column."
+                }
+                "python_enable_replacements" => {
+                    "Whether variables visible to the current stack should be used for replacement scans."
+                }
+                _ => {
+                    "If set, restores the old behavior of scanning all preceding frames to locate the referenced variable."
+                }
+            };
+            let ty = value.logical_type().clone();
+            let option = roastedduck_function::ExtensionOption::new(name, description, ty, value.clone());
+            database.add_extension_option(option.global_by_default())?;
         }
         database.add_replacement_scan(crate::input::replacement_scan());
         Ok(database)

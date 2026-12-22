@@ -251,9 +251,28 @@ pub fn join_path(a: &[u8], b: &[u8]) -> Result<Vec<u8>> {
     Ok(Path::from_string(a)?.join_str(b)?.to_bytes())
 }
 
+/// `Path::AddSuffixToPath`: `path` with `suffix`, before the `?` of a URL's parameters. The
+/// `?` of a long Windows path (`\\\\?\\`) is not one.
+pub fn with_suffix(path: &[u8], suffix: &str) -> crate::ByteString {
+    let query = if path.starts_with(br"\\?\") {
+        None
+    } else {
+        path.iter().position(|byte| *byte == b'?')
+    };
+    let (path, query) = path.split_at(query.unwrap_or(path.len()));
+    crate::byte_format!("{path}{suffix}{query}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffixes_go_before_the_query() {
+        assert_eq!(with_suffix(b"a.db", ".wal"), "a.db.wal");
+        assert_eq!(with_suffix(b"http://h/a.db?x=1?2", ".wal"), "http://h/a.db.wal?x=1?2");
+        assert_eq!(with_suffix(br"\\?\C:\a.db", ".wal"), r"\\?\C:\a.db.wal");
+    }
 
     #[test]
     fn join_path_keeps_the_query_last() {

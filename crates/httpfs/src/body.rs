@@ -4,18 +4,22 @@ use std::sync::{Arc, Weak};
 
 use roastedduck_function::FunctionClient;
 
+use crate::transport::Permit;
+
 pub(super) struct Body {
     inner: ureq::Body,
     client: Option<Weak<FunctionClient>>,
     query_id: u64,
+    permit: Permit,
 }
 
 impl Body {
-    pub(super) fn new(inner: ureq::Body, client: Option<&Arc<FunctionClient>>) -> Self {
+    pub(super) fn new(inner: ureq::Body, client: Option<&Arc<FunctionClient>>, permit: Permit) -> Self {
         Self {
             inner,
             client: client.map(Arc::downgrade),
             query_id: client.map_or(0, |client| client.query_id()),
+            permit,
         }
     }
 
@@ -24,6 +28,7 @@ impl Body {
             inner: self.inner.as_reader(),
             client: self.client.clone(),
             query_id: self.query_id,
+            permit: None,
         }
     }
 
@@ -32,6 +37,7 @@ impl Body {
             inner: self.inner.into_reader(),
             client: self.client,
             query_id: self.query_id,
+            permit: Some(self.permit),
         }
     }
 }
@@ -40,6 +46,9 @@ pub struct BodyReader<R> {
     inner: R,
     client: Option<Weak<FunctionClient>>,
     query_id: u64,
+    /// Held until the body is read, if the reader owns it.
+    #[allow(dead_code, reason = "dropping it admits the next request")]
+    permit: Option<Permit>,
 }
 
 impl<R> std::fmt::Debug for BodyReader<R> {

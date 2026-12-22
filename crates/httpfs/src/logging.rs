@@ -1,10 +1,10 @@
-//! HTTP request logs use the attaching connection's logger, including retries.
+//! The logs of requests and of remote files.
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use roastedduck_common::Result;
 use roastedduck_function::external_file_cache::Freshness;
-use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
+use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope, LogTypeInfo};
 use roastedduck_function::registered_files::FileHandle;
 use roastedduck_types::{LogicalType, Timestamp, Value};
 use std::io::Read;
@@ -80,6 +80,10 @@ impl FileHandle for LoggedFile {
     fn flush(&self) -> Result<()> {
         self.inner.flush()
     }
+    fn abort_write(&self) -> Result<()> {
+        self.inner.abort_write()
+    }
+
     fn close(&self) -> Result<()> {
         self.inner.close()
     }
@@ -189,19 +193,58 @@ fn redact_url(url: &str) -> String {
     result
 }
 
-/// Metadata of a response from the core extension transport.
-pub struct LogResponse<'a> {
-    pub status: u16,
-    pub reason: &'a [u8],
-    pub headers: &'a [(String, Vec<u8>)],
+/// A request as it went out.
+#[derive(Clone, Copy)]
+pub struct Sent<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub headers: &'a [(String, String)],
+    pub body_length: usize,
+    pub started: SystemTime,
+    pub elapsed: Duration,
 }
 
-impl std::fmt::Debug for LogResponse<'_> {
+impl std::fmt::Debug for Sent<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LogResponse")
-            .field("status", &self.status)
+        f.debug_struct("Sent")
+            .field("method", &self.method)
             .finish_non_exhaustive()
     }
+}
+
+/// What came of a request.
+#[derive(Clone, Copy)]
+pub enum Reply<'a> {
+    Answer {
+        status: u16,
+        reason: &'a str,
+        headers: &'a [(String, Vec<u8>)],
+    },
+    /// No answer, and why.
+    Failure(&'a str),
+}
+
+impl std::fmt::Debug for Reply<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Answer { status, .. } => f.debug_tuple("Answer").field(status).finish(),
+            Self::Failure(_) => f.write_str("Failure"),
+        }
+    }
+}
+
+/// The log type of the events of connections (`HTTPFSInfoLogType`).
+pub fn log_type() -> LogTypeInfo {
+    LogTypeInfo {
+        name: "HTTPFSInfo".into(),
+        level: LogLevel::Info,
+        structured_type: None,
+    }
+}
+
+/// Logs a warning for the client whose query the thread works on.
+pub(crate) fn warn(message: &str) -> Result<()> {
+    HttpLogger::current().map_or(Ok(()), |logger| logger.warning(message))
 }
 
 #[derive(Clone, Debug)]
@@ -212,11 +255,6 @@ pub struct HttpLogger {
 }
 
 impl HttpLogger {
-    pub(super) fn fallback(&self, url: &str) -> roastedduck_common::Result<()> {
-        let url = self.url(url);
-        self.warning(&format!("Falling back to full file download for file '{url}': the server does not support HTTP range requests. Performance and memory usage are potentially degraded."))
-    }
-
     /// `DUCKDB_LOG_WARNING` on the handle's logger.
     pub(super) fn warning(&self, message: &str) -> roastedduck_common::Result<()> {
         if self
@@ -254,7 +292,10 @@ impl HttpLogger {
             let value = if redact.contains(&name) { "REDACTED" } else { value };
             (Value::varchar(name), Value::varchar(value))
         } else {
-            let keep = !self.redact || allowed.iter().any(|key| key.eq_ignore_ascii_case(name));
+            // The key that S3 encrypts an object with is a secret even in a full log.
+            let secret = name.eq_ignore_ascii_case("x-amz-server-side-encryption-customer-key");
+            let keep = !secret && !self.redact
+                || allowed.iter().any(|key| key.eq_ignore_ascii_case(name));
             (
                 Value::varchar(name),
                 Value::varchar(if keep { value } else { "redacted" }),
@@ -289,106 +330,31 @@ impl HttpLogger {
         format!("{base}?{query}")
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        body_length: usize,
-        start: SystemTime,
-        elapsed: Instant,
-        response: &std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
-    ) {
-        if !self.should_record() {
-            return;
-        }
-        let elapsed = elapsed.elapsed();
-        let (status, reason, reply) = match response {
-            Ok(response) => (
-                status_name(response.status()),
-                response
-                    .status()
-                    .canonical_reason()
-                    .unwrap_or_default()
-                    .to_owned(),
-                response
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| {
-                        self.header(
-                            super::wire_headers::name(response, name.as_str()),
-                            &String::from_utf8_lossy(value.as_bytes()),
-                            RESPONSE_HEADERS,
-                        )
-                    })
-                    .collect(),
-            ),
-            Err(error) => ("INVALID".to_owned(), error.to_string(), Vec::new()),
-        };
-        self.emit(
-            method,
-            url,
-            headers,
-            body_length,
-            start,
-            elapsed,
-            status,
-            reason,
-            reply,
-            response.is_err(),
-        );
-    }
-
     pub fn should_record(&self) -> bool {
         self.client
             .should_log(LogScope::Connection, "HTTP", LogLevel::Debug)
     }
 
-    /// Core HTTP installation uses a plain socket without the HTTPFS transport.
-    pub fn record_install(
-        &self,
-        url: &str,
-        request: &[(String, String)],
-        start: SystemTime,
-        elapsed: Instant,
-        response: std::result::Result<LogResponse<'_>, &str>,
-    ) {
+    /// Logs a request and its answer (`HTTPUtil::LogRequest`).
+    pub fn record(&self, sent: &Sent<'_>, reply: Reply<'_>) {
         if !self.should_record() {
             return;
         }
-        let elapsed = elapsed.elapsed();
-        let failed = response.is_err();
-        let (status, reason, reply) = match response {
-            Ok(response) => (
-                ureq::http::StatusCode::from_u16(response.status)
-                    .map_or_else(|_| response.status.to_string(), status_name),
-                String::from_utf8_lossy(response.reason).into_owned(),
-                response.headers.iter().map(|(key, value)| {
-                    self.header(key, &String::from_utf8_lossy(value), RESPONSE_HEADERS)
-                }).collect(),
-            ),
-            Err(error) => ("INVALID".into(), error.to_owned(), Vec::new()),
+        let (method, url, body_length) = (sent.method, sent.url, sent.body_length);
+        let (status, reason, headers, failed) = match reply {
+            Reply::Answer { status, reason, headers } => {
+                let status = ureq::http::StatusCode::from_u16(status)
+                    .map_or_else(|_| status.to_string(), status_name);
+                let headers = headers
+                    .iter()
+                    .map(|(name, value)| self.header(name, &String::from_utf8_lossy(value), RESPONSE_HEADERS))
+                    .collect();
+                (status, reason.to_owned(), headers, false)
+            }
+            Reply::Failure(reason) => ("INVALID".to_owned(), reason.to_owned(), Vec::new(), true),
         };
-        self.emit(
-            "GET", url, request, 0, start, elapsed, status, reason, reply, failed,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        body_length: usize,
-        start: SystemTime,
-        elapsed: std::time::Duration,
-        status: String,
-        reason: String,
-        reply: Vec<(Value, Value)>,
-        failed: bool,
-    ) {
+        let elapsed = sent.elapsed;
+        let start = sent.started;
         let micros = elapsed.as_micros().min(i64::MAX as u128) as i64;
         let map = |entries: Vec<(Value, Value)>| {
             // HTTPHeaders::Insert uses a case-insensitive map and keeps the
@@ -439,7 +405,8 @@ impl HttpLogger {
             ),
             (
                 "headers".into(),
-                map(headers
+                map(sent
+                    .headers
                     .iter()
                     .map(|(name, value)| self.header(name, value, REQUEST_HEADERS))
                     .collect()),
@@ -455,7 +422,7 @@ impl HttpLogger {
             Value::struct_value(vec![
                 ("status".into(), Value::varchar(status)),
                 ("reason".into(), Value::varchar(reason)),
-                ("headers".into(), map(reply)),
+                ("headers".into(), map(headers)),
             ])
         };
         if let Ok(message) =
@@ -594,9 +561,17 @@ mod tests {
                 ("X-Private".to_owned(), "sensitive-extra".to_owned()),
                 ("aCCept".to_owned(), "safe-protocol-value".to_owned()),
             ];
-            let response = LogResponse {
+            let sent = Sent {
+                method: "GET",
+                url,
+                headers: &headers,
+                body_length: 0,
+                started: SystemTime::now(),
+                elapsed: Duration::ZERO,
+            };
+            let answer = Reply::Answer {
                 status: 302,
-                reason: b"Found",
+                reason: "Found",
                 headers: &[
                     (
                         "Location".to_owned(),
@@ -605,14 +580,8 @@ mod tests {
                     ("Set-Cookie".to_owned(), b"sensitive-cookie".to_vec()),
                 ],
             };
-            logger.record_install(url, &headers, SystemTime::now(), Instant::now(), Ok(response));
-            logger.record_install(
-                url,
-                &headers,
-                SystemTime::now(),
-                Instant::now(),
-                Err(&format!("failed: {url}")),
-            );
+            logger.record(&sent, answer);
+            logger.record(&sent, Reply::Failure(&format!("failed: {url}")));
             assert_eq!(capture.count.load(std::sync::atomic::Ordering::Relaxed), 2);
         }
     }

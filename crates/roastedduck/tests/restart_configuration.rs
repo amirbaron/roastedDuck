@@ -119,17 +119,18 @@ fn registered_callback_lifetime_and_global_values_are_retained_without_revalidat
         let database = Database::open_in_memory()?;
         let observed = Arc::clone(&calls);
         assert!(
-            database.add_extension_option(roastedduck_function::ExtensionOption {
-                name: "app_setting".to_owned(),
-                description: "SDK restart callback".to_owned(),
-                input_type: roastedduck::LogicalType::INTEGER,
-                default_value: Value::integer(3),
-                set_function: Some(Arc::new(move |_| {
+            database.add_extension_option(
+                roastedduck_function::ExtensionOption::new(
+                    "app_setting",
+                    "SDK restart callback",
+                    roastedduck::LogicalType::INTEGER,
+                    Value::integer(3),
+                )
+                .on_set(move |_, _| {
                     observed.fetch_add(1, Ordering::SeqCst);
                     Ok(())
-                })),
-                global_by_default: false,
-            })
+                })
+            )?
         );
         let mut connection = database.connect()?;
         connection.query("SET GLOBAL app_setting=7; SET app_setting=8")?;

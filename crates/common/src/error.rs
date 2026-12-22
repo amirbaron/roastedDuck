@@ -336,6 +336,13 @@ impl Error {
         self
     }
 
+    /// The same error with `prefix` before its message and its extra info kept.
+    #[must_use]
+    pub fn with_message_prefix(mut self, prefix: &str) -> Self {
+        self.message.to_mut().splice(..0, prefix.bytes());
+        self
+    }
+
     /// Tags the error with DuckDB's `error_subtype` extra info (such as `"SYNTAX_ERROR"`).
     #[must_use]
     pub fn with_subtype(self, subtype: &'static str) -> Self {
@@ -346,6 +353,11 @@ impl Error {
     /// ([`Error::with_extra_info_slot`]).
     pub fn holds_extra_info(&self, key: &str) -> bool {
         self.extra_info.holds(key)
+    }
+
+    /// The value of extra info `key`.
+    pub fn extra_info_value(&self, key: &str) -> Option<&[u8]> {
+        self.extra_info.get(key)
     }
 
     /// The `error_subtype` extra info, if any.

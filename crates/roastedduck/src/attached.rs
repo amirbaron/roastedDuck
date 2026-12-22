@@ -775,11 +775,8 @@ pub(crate) fn is_open_file(path: &[u8]) -> Result<bool> {
     let file_system = roastedduck_storage::file_system::DatabaseFileSystem::for_path(path);
     if file_system.is_registered() {
         roastedduck_function::file_system::verify_can_access_file(path)?;
-        if !file_system.exists(path)? {
-            return Ok(false);
-        }
     }
-    let mut file = match file_system.open(
+    let mut file = match file_system.open_if_exists(
         path,
         roastedduck_function::registered_files::OpenFlags {
             read: true,
@@ -788,8 +785,8 @@ pub(crate) fn is_open_file(path: &[u8]) -> Result<bool> {
             truncate: false,
         },
     ) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(false),
         Err(error) => {
             if let Some(callback) = roastedduck_storage::file_system::callback_error(&error) {
                 return Err(callback);

@@ -1252,6 +1252,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "httpfs-unittest"
+version = "2.0.1"
+dependencies = [
+ "roastedduck",
+ "roastedduck-ast",
+ "roastedduck-common",
+ "roastedduck-function",
+ "roastedduck-httpfs",
+ "roastedduck-planner",
+ "roastedduck-types",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2334,6 +2347,7 @@ dependencies = [
  "md-5 0.10.6",
  "openssl",
  "ring",
+ "roastedduck-ast",
  "roastedduck-buffer",
  "roastedduck-common",
  "roastedduck-function",

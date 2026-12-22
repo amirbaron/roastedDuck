@@ -1,10 +1,17 @@
-//! `HuggingFace` HTTP paths and tree traversal from pinned HTTPFS 4bc690d.
-use crate::{HttpFile, Parameters, io_error};
-use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use roastedduck_function::registered_files::{FileHandle, FileSystem};
-use std::fmt::Write as _;
-use std::io::Read as _;
+//! Paths of the Hugging Face hub, `hf://`: files over HTTP, and globs by walking the tree of a
+//! repository.
+use std::io::Read;
 use std::sync::Arc;
+
+use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_function::registered_files::{FileHandle, FileSystem, OpenFlags};
+use ureq::http::Method;
+
+use crate::file::{self, Plain};
+use crate::io_error;
+use crate::parameters::Parameters;
+use crate::request::{Request, Response, Session, status_error};
+use crate::retry::Budget;
 
 const ENDPOINT: &str = "https://huggingface.co";
 pub const SECRET_RESOLVER_KEY: &str = "roastedduck.huggingface_secret_resolver";
@@ -15,17 +22,21 @@ pub trait ResolveSecret: std::fmt::Debug + Send + Sync {
 #[derive(Debug)]
 pub struct SecretResolver(pub Arc<dyn ResolveSecret>);
 
-#[derive(Debug)]
-struct Parsed {
-    repo_type: String,
-    repository: String,
-    revision: String,
-    path: String,
+/// A parsed `hf://` URL.
+#[derive(Debug, PartialEq, Eq)]
+struct Parsed<'a> {
+    /// `datasets`, `spaces` or `buckets`.
+    kind: &'a str,
+    repository: &'a str,
+    /// `None` for a bucket, which has no revisions.
+    revision: Option<&'a str>,
+    /// The rest, from its slash on.
+    path: &'a str,
 }
 
-impl Parsed {
-    fn parse(url: &str) -> Result<Self> {
-        let parse_error = || {
+impl<'a> Parsed<'a> {
+    fn parse(url: &'a str) -> Result<Self> {
+        let malformed = || {
             io_error(format!(
                 "Failed to parse '{url}'. Please format url like: 'hf://datasets/my-username/my-dataset/path/to/file.parquet'"
             ))
@@ -33,79 +44,85 @@ impl Parsed {
         let rest = url
             .strip_prefix("hf://")
             .ok_or_else(|| Error::internal("Not an hf url"))?;
-        let (repo_type, rest) = rest.split_once('/').ok_or_else(parse_error)?;
-        if !matches!(repo_type, "datasets" | "spaces") {
+        let (kind, rest) = rest.split_once('/').ok_or_else(malformed)?;
+        if !matches!(kind, "datasets" | "spaces" | "buckets") {
             return Err(io_error(format!(
-                "Failed to parse: '{url}'. Currently DuckDB only supports querying datasets or spaces, so the url should start with 'hf://datasets' or 'hf://spaces'"
+                "Failed to parse: '{url}'. Currently DuckDB only supports querying datasets, spaces, or buckets, so the url should start with 'hf://datasets', 'hf://spaces', or 'hf://buckets'"
             )));
         }
-        let owner_end = rest.find('/').ok_or_else(parse_error)?;
-        let path_at = rest[owner_end + 1..]
-            .find('/')
-            .map(|i| i + owner_end + 1)
-            .ok_or_else(parse_error)?;
-        let repository_revision = &rest[..path_at];
-        let (repository, revision) =
-            repository_revision[owner_end + 1..]
-                .find('@')
-                .map_or((repository_revision, "main"), |at| {
-                    let at = at + owner_end + 1;
-                    (&repository_revision[..at], &repository_revision[at + 1..])
-                });
+        let owner = rest.find('/').ok_or_else(malformed)? + 1;
+        let end = owner + rest[owner..].find('/').ok_or_else(malformed)?;
+        let (repository, path) = rest.split_at(end);
+        let at = repository[owner..].find('@').map(|at| owner + at);
+        let bucket = kind == "buckets";
+        if bucket && at.is_some() {
+            return Err(io_error(format!(
+                "Hugging Face buckets do not support revisions: '{url}'"
+            )));
+        }
         Ok(Self {
-            repo_type: repo_type.into(),
-            repository: repository.into(),
-            revision: revision.into(),
-            path: rest[path_at..].into(),
+            kind,
+            repository: &repository[..at.unwrap_or(end)],
+            revision: (!bucket).then(|| at.map_or("main", |at| &repository[at + 1..])),
+            path,
         })
     }
+
     fn file_url(&self) -> String {
-        format!(
-            "{ENDPOINT}/{}/{}/resolve/{}{}",
-            self.repo_type, self.repository, self.revision, self.path
-        )
+        let Self {
+            kind,
+            repository,
+            path,
+            ..
+        } = self;
+        let revision = self
+            .revision
+            .map_or_else(String::new, |revision| format!("/{revision}"));
+        format!("{ENDPOINT}/{kind}/{repository}/resolve{revision}{path}")
     }
-    fn tree_url(&self, path: &str, limit: u64) -> String {
-        let mut url = format!(
-            "{ENDPOINT}/api/{}/{}/tree/{}{path}",
-            self.repo_type, self.repository, self.revision
-        );
+
+    /// The first page of what is in `directory`.
+    fn tree_url(&self, directory: &str, limit: u64) -> String {
+        let Self { kind, repository, .. } = self;
+        let revision = self
+            .revision
+            .map_or_else(String::new, |revision| format!("/{revision}"));
+        let mut url = format!("{ENDPOINT}/api/{kind}/{repository}/tree{revision}{directory}");
+        let mut separator = '?';
+        if self.revision.is_none() {
+            // The tree of a bucket is flat unless told otherwise.
+            url.push_str("?recursive=false");
+            separator = '&';
+        }
         if limit > 0 {
-            let _ = write!(url, "?limit={limit}");
+            url.push_str(&format!("{separator}limit={limit}"));
         }
         url
     }
-    fn uri(&self, path: &str) -> String {
-        if self.revision == "main" {
-            format!("hf://{}/{}{path}", self.repo_type, self.repository)
-        } else {
-            format!(
-                "hf://{}/{}@{}{path}",
-                self.repo_type, self.repository, self.revision
-            )
+
+    /// The URL of another file.
+    fn url_of(&self, path: &str) -> String {
+        let Self { kind, repository, .. } = self;
+        match self.revision {
+            None | Some("main") => format!("hf://{kind}/{repository}{path}"),
+            Some(revision) => format!("hf://{kind}/{repository}@{revision}{path}"),
         }
     }
 }
 
-fn parameters(path: &str) -> Result<Parameters> {
+fn parameters_of(path: &str) -> Result<Parameters> {
+    let mut parameters = Parameters::current(path)?;
     let token = roastedduck_function::file_system::opener()
-        .and_then(|c| c.object_cache())
-        .and_then(|c| c.get::<SecretResolver>(SECRET_RESOLVER_KEY))
-        .map_or(Ok(None), |r| r.0.token(path))?;
-    let mut params = Parameters::current_with_http_secret(path, true, token.is_none())?;
-    if let Some(token) = token.filter(|token| !token.is_empty())
-        && !params
-            .headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-    {
-        params
-            .headers
-            .push(("Authorization".into(), format!("Bearer {token}")));
+        .and_then(|client| client.object_cache())
+        .and_then(|cache| cache.get::<SecretResolver>(SECRET_RESOLVER_KEY))
+        .map_or(Ok(None), |resolver| resolver.0.token(path))?;
+    if let Some(token) = token {
+        parameters.bearer_token = token;
     }
-    Ok(params)
+    Ok(parameters)
 }
 
+/// The URL of the next page in a `Link` header.
 fn next_link(header: &str) -> Result<String> {
     for entry in header.split(',') {
         let parts: Vec<_> = entry.split(';').collect();
@@ -129,66 +146,159 @@ fn next_link(header: &str) -> Result<String> {
     ))
 }
 
-/// The pinned parser recognizes minified type/path fields and ignores nested
-/// metadata. Keep its byte-level acceptance and diagnostics for these responses.
-fn parse_list(input: &[u8], files: &mut Vec<String>, directories: &mut Vec<String>) -> Result<()> {
-    let mut index = 0;
-    let mut nested = 0;
-    while index < input.len() {
-        while index < input.len() && input[index] != b'{' {
-            index += 1;
+/// Reads the entries of a page of the tree, and leaves all but their type and path aside. The
+/// hub writes no spaces into its JSON.
+struct EntryReader<'a> {
+    text: &'a [u8],
+    position: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Tree {
+    files: Vec<String>,
+    directories: Vec<String>,
+}
+
+impl EntryReader<'_> {
+    fn read(text: &[u8], tree: &mut Tree) -> Result<()> {
+        let mut reader = EntryReader { text, position: 0 };
+        while reader.consume_until(b'{') {
+            reader.read_entry(tree)?;
         }
-        if index == input.len() {
-            break;
+        Ok(())
+    }
+
+    fn consume_until(&mut self, byte: u8) -> bool {
+        let found = self.text[self.position..].iter().position(|next| *next == byte);
+        self.position = found.map_or(self.text.len(), |found| self.position + found + 1);
+        found.is_some()
+    }
+
+    fn consume(&mut self, token: &str) -> bool {
+        let found = self.text[self.position..].starts_with(token.as_bytes());
+        if found {
+            self.position += token.len();
         }
-        index += 1;
-        let (mut found, mut kind, mut path) = (false, 0, Vec::new());
-        while index < input.len() {
-            if input[index] == b'}' {
-                index += 1;
+        found
+    }
+
+    fn read_entry(&mut self, tree: &mut Tree) -> Result<()> {
+        let mut nested = 0;
+        let mut directory = None;
+        let mut path = None;
+        while self.position < self.text.len() {
+            if self.consume("{") {
+                nested += 1;
+            } else if self.consume("}") {
                 if nested > 0 {
                     nested -= 1;
                     continue;
                 }
-                if !found || kind == 0 {
+                let (Some(directory), Some(path)) = (directory, path) else {
                     return Err(io_error("Failed to parse list result"));
-                }
-                let path = String::from_utf8(path).map_err(io_error)?;
-                if kind == 1 {
-                    files.push(format!("/{path}"));
+                };
+                let entries = if directory {
+                    &mut tree.directories
                 } else {
-                    directories.push(format!("/{path}"));
-                }
-                break;
-            } else if input[index] == b'{' {
-                nested += 1;
-                index += 1;
-            } else if input[index..].starts_with(b"\"type\":\"directory\"") {
-                kind = 2;
-                index += 18;
-            } else if input[index..].starts_with(b"\"type\":\"file\"") {
-                kind = 1;
-                index += 13;
-            } else if input[index..].starts_with(b"\"path\":\"") {
-                found = true;
-                index += 8;
-                while index < input.len() && input[index] != b'"' {
-                    path.push(input[index]);
-                    index += 1;
-                }
-                if index < input.len() {
-                    index += 1;
-                }
+                    &mut tree.files
+                };
+                entries.push(format!("/{path}"));
+                return Ok(());
+            } else if nested > 0 {
+                self.position += 1;
+            } else if self.consume("\"type\":\"directory\"") {
+                directory = Some(true);
+            } else if self.consume("\"type\":\"file\"") {
+                directory = Some(false);
+            } else if self.consume("\"path\":\"") {
+                path = Some(self.read_string()?);
             } else {
-                index += 1;
+                self.position += 1;
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    /// The rest of a string. Only quotes and backslashes are expected to be escaped.
+    fn read_string(&mut self) -> Result<String> {
+        let mut result = Vec::new();
+        while let Some(&byte) = self.text.get(self.position) {
+            self.position += 1;
+            match (byte, self.text.get(self.position)) {
+                (b'"', _) => break,
+                (b'\\', Some(&escaped @ (b'"' | b'\\'))) => {
+                    result.push(escaped);
+                    self.position += 1;
+                }
+                _ => result.push(byte),
+            }
+        }
+        String::from_utf8(result).map_err(io_error)
+    }
+}
+
+/// Lists directories, page by page.
+struct Lister<'a> {
+    session: Session,
+    parameters: Parameters,
+    /// The path that access is granted for.
+    path: &'a str,
+}
+
+impl Lister<'_> {
+    /// The body of the page at `url`, and the URL of the next one.
+    fn page(&self, url: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let fragment = url.strip_prefix(ENDPOINT).unwrap_or(url);
+        let slash = if fragment.starts_with('/') { "" } else { "/" };
+        let mut headers = Vec::new();
+        self.parameters.configure(&mut headers);
+        let request = Request {
+            method: Method::GET,
+            url: &format!("{ENDPOINT}{slash}{fragment}"),
+            access: Some(self.path),
+            headers,
+            body: &[],
+        };
+        let failure = |response: &Response| status_error(response, &Method::GET, "listing", url, "");
+        let mut content = Vec::new();
+        let mut receive = |response: &Response, body: &mut dyn Read| {
+            if response.status >= 400 {
+                return Err(failure(response));
+            }
+            content.clear();
+            body.read_to_end(&mut content).map(drop).map_err(io_error)
+        };
+        let mut budget = Budget::new(self.parameters.retry);
+        let response = self
+            .session
+            .send(&self.parameters, &request, &mut budget, Some(&mut receive))?
+            .or_error()?;
+        if response.status != 200 {
+            return Err(failure(&response));
+        }
+        let link = response.header("link").filter(|link| !link.is_empty());
+        let next = link.map(next_link).transpose()?;
+        Ok((content, next))
+    }
+}
+
+fn components(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|component| !component.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Default)]
 pub struct HuggingFaceFileSystem;
+
+impl HuggingFaceFileSystem {
+    fn open_file(path: &[u8], buffered: bool) -> Result<Arc<dyn FileHandle>> {
+        let path = std::str::from_utf8(path).map_err(io_error)?;
+        let url = Parsed::parse(path)?.file_url();
+        let service = Plain::new(path, url, parameters_of(path)?);
+        file::open("HuggingFaceFileSystem", path, Arc::new(service), buffered)
+    }
+}
 
 impl FileSystem for HuggingFaceFileSystem {
     fn name(&self) -> &'static str {
@@ -202,104 +312,57 @@ impl FileSystem for HuggingFaceFileSystem {
     }
     fn open(&self, path: &[u8], write: bool) -> Result<Arc<dyn FileHandle>> {
         if write {
-            return Err(Error::not_implemented("Writing to HTTP files not supported"));
+            return Err(Error::not_implemented("Writing to HTTP files not implemented"));
         }
-        let original = std::str::from_utf8(path).map_err(io_error)?;
-        let parsed = Parsed::parse(original)?;
-        HttpFile::open_with_display(parsed.file_url(), original.into(), parameters(original)?)
-            .map(|file| Arc::new(file.buffered()) as Arc<dyn FileHandle>)
+        Self::open_file(path, true)
     }
     fn open_read_direct(&self, path: &[u8]) -> Result<Arc<dyn FileHandle>> {
-        let original = std::str::from_utf8(path).map_err(io_error)?;
-        let parsed = Parsed::parse(original)?;
-        HttpFile::open_with_display(parsed.file_url(), original.into(), parameters(original)?)
-            .map(|file| Arc::new(file) as Arc<dyn FileHandle>)
+        Self::open_file(path, false)
     }
-    fn open_with_flags(
-        &self,
-        path: &[u8],
-        flags: roastedduck_function::registered_files::OpenFlags,
-    ) -> Result<Arc<dyn FileHandle>> {
-        super::open_with_flags(self, path, flags)
+    fn open_with_flags(&self, path: &[u8], flags: OpenFlags) -> Result<Arc<dyn FileHandle>> {
+        crate::open_with_flags(self, path, flags)
+    }
+    fn open_if_exists(&self, path: &[u8], flags: OpenFlags) -> Result<Option<Arc<dyn FileHandle>>> {
+        crate::unless_missing(self.open_with_flags(path, flags))
     }
     fn glob(&self, path: &[u8]) -> Result<Vec<ByteString>> {
-        let original = std::str::from_utf8(path).map_err(io_error)?;
-        let parsed = Parsed::parse(original)?;
-        let Some(first) = parsed.path.bytes().position(|c| b"*[\\".contains(&c)) else {
+        let url = std::str::from_utf8(path).map_err(io_error)?;
+        let parsed = Parsed::parse(url)?;
+        let Some(wildcard) = parsed.path.find(['*', '[', '\\']) else {
             return Ok(vec![path.into()]);
         };
-        let shared = &parsed.path[..first];
-        let shared = shared.rfind('/').map_or("", |at| &shared[..at]);
-        let params = parameters(original)?;
+        let shared = parsed.path[..wildcard].rfind('/').unwrap_or(0);
+        let lister = Lister {
+            session: Session::current(),
+            parameters: parameters_of(url)?,
+            path: url,
+        };
         let limit = roastedduck_function::file_system::opener()
-            .and_then(|c| c.settings())
-            .and_then(|s| s.current_setting("hf_max_per_page").ok())
-            .and_then(|v| v.to_varchar().ok())
-            .and_then(|v| v.parse().ok())
+            .and_then(|client| client.settings())
+            .and_then(|settings| settings.current_setting("hf_max_per_page").ok())
+            .and_then(|limit| limit.as_u64())
             .unwrap_or(0);
-        let (mut files, mut directories, mut next) = (Vec::new(), vec![shared.to_owned()], String::new());
-        loop {
-            if next.is_empty() {
-                if let Some(directory) = directories.pop() {
-                    next = parsed.tree_url(&directory, limit);
-                } else {
-                    break;
-                }
-            }
-            let fragment = next.strip_prefix(ENDPOINT).unwrap_or(&next);
-            let url = format!(
-                "{ENDPOINT}{}{fragment}",
-                if fragment.starts_with('/') { "" } else { "/" }
-            );
-            let request = HttpFile::new_request(url, params.clone(), None);
-            let mut response = request.request("GET", None)?;
-            let status = response.status().as_u16();
-            if status >= 400 {
-                return Err(crate::response_error(
-                    Error::new(
-                        ErrorKind::Http,
-                        format!("HTTP GET error on '{next}' (HTTP {status})"),
-                    ),
-                    &response,
-                    b"",
-                    params.httplib,
-                ));
-            }
-            if status != 200 {
-                return Err(io_error(format!(
-                    "{} error for HTTP GET to '{next}'",
-                    response.status().canonical_reason().unwrap_or_default()
-                )));
-            }
-            next = response
-                .headers()
-                .get("link")
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| !v.is_empty())
-                .map_or(Ok(String::new()), next_link)?;
-            let mut body = Vec::new();
-            response
-                .body_mut()
-                .as_reader()
-                .read_to_end(&mut body)
-                .map_err(io_error)?;
-            parse_list(&body, &mut files, &mut directories)?;
-        }
-        let pattern: Vec<_> = parsed.path.split_terminator('/').collect();
-        let mut result = Vec::new();
-        for path in files {
-            if crate::s3::path_matches(&path.split_terminator('/').collect::<Vec<_>>(), &pattern, true) {
-                result.push(parsed.uri(&path).into());
+        let mut tree = Tree {
+            directories: vec![parsed.path[..shared].to_owned()],
+            ..Tree::default()
+        };
+        while let Some(directory) = tree.directories.pop() {
+            let mut next = Some(parsed.tree_url(&directory, limit));
+            while let Some(url) = next {
+                let page;
+                (page, next) = lister.page(&url)?;
+                EntryReader::read(&page, &mut tree)?;
             }
         }
-        Ok(result)
+        let pattern = components(parsed.path);
+        let matching = tree
+            .files
+            .iter()
+            .filter(|file| crate::s3::path_matches(&components(file), &pattern, true));
+        Ok(matching.map(|file| parsed.url_of(file).into()).collect())
     }
     fn is_file(&self, path: &[u8]) -> Result<bool> {
-        match self.open(path, false) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == ErrorKind::Http && e.raw_message().contains("HTTP 404") => Ok(false),
-            Err(e) => Err(e),
-        }
+        Ok(self.open(path, false).is_ok())
     }
     fn is_dir(&self, _: &[u8]) -> Result<bool> {
         Ok(false)
@@ -312,5 +375,58 @@ impl FileSystem for HuggingFaceFileSystem {
     }
     fn rename(&self, _: &[u8], _: &[u8]) -> Result<()> {
         Err(Error::not_implemented("Moving HTTP files is not supported"))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_name_a_repository_and_a_path() {
+        let parsed = Parsed::parse("hf://datasets/me/data@v2/dir/a.parquet").unwrap();
+        assert_eq!(
+            parsed.file_url(),
+            "https://huggingface.co/datasets/me/data/resolve/v2/dir/a.parquet"
+        );
+        assert_eq!(
+            parsed.tree_url("/dir", 0),
+            "https://huggingface.co/api/datasets/me/data/tree/v2/dir"
+        );
+        assert_eq!(parsed.url_of("/dir/b"), "hf://datasets/me/data@v2/dir/b");
+        let parsed = Parsed::parse("hf://spaces/me/data/a@b.csv").unwrap();
+        assert_eq!((parsed.revision, parsed.path), (Some("main"), "/a@b.csv"));
+        assert_eq!(parsed.url_of("/c"), "hf://spaces/me/data/c");
+    }
+
+    #[test]
+    fn buckets_have_no_revision() {
+        let parsed = Parsed::parse("hf://buckets/me/data/dir/a.parquet").unwrap();
+        assert_eq!(
+            parsed.file_url(),
+            "https://huggingface.co/buckets/me/data/resolve/dir/a.parquet"
+        );
+        assert_eq!(
+            parsed.tree_url("/dir", 10),
+            "https://huggingface.co/api/buckets/me/data/tree/dir?recursive=false&limit=10"
+        );
+        assert_eq!(
+            Parsed::parse("hf://buckets/me/data@v2/a")
+                .unwrap_err()
+                .raw_message(),
+            "Hugging Face buckets do not support revisions: 'hf://buckets/me/data@v2/a'"
+        );
+    }
+
+    #[test]
+    fn pages_are_read_past_what_is_nested() {
+        let mut tree = Tree::default();
+        let page =
+            br#"[{"type":"file","path":"a \"b\\.csv","lfs":{"path":"x"}},{"type":"directory","path":"dir"}]"#;
+        EntryReader::read(page, &mut tree).unwrap();
+        assert_eq!(tree.files, [r#"/a "b\.csv"#]);
+        assert_eq!(tree.directories, ["/dir"]);
+        assert!(EntryReader::read(br#"[{"path":"a"}]"#, &mut tree).is_err());
     }
 }

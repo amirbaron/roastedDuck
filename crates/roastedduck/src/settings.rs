@@ -1647,12 +1647,11 @@ pub(crate) fn cast_input(option: &str, value: &Value) -> Result<Value> {
 pub(crate) fn deprecation_warning(option: &str) -> Option<String> {
     find_option(option)
         .filter(|definition| definition.deprecated && definition.generic_default.is_some())
-        .map(|definition| {
-            format!(
-                "The '{}' setting is deprecated and will be removed in a future release.",
-                definition.name
-            )
-        })
+        .map(|definition| deprecation_text(definition.name))
+}
+
+pub(crate) fn deprecation_text(option: &str) -> String {
+    format!("The '{option}' setting is deprecated and will be removed in a future release.")
 }
 
 /// The size `block_allocator_memory` sets: a byte size, or a percentage of the memory
@@ -1717,6 +1716,22 @@ impl SettingsSnapshot {
                 }
             })
             .collect()
+    }
+
+    /// The current value of extension option `name` and where it comes from.
+    fn extension_value(&self, name: &str) -> Option<(Value, roastedduck_function::SettingScope)> {
+        use roastedduck_function::SettingScope;
+        let session = self
+            .extension_session
+            .iter()
+            .find(|(option, _)| option.eq_ignore_ascii_case(name));
+        match session {
+            Some((_, value)) => Some((value.clone(), SettingScope::Local)),
+            None => {
+                let value = self.instance.upgrade()?.extension_option_value(name)?;
+                Some((value, SettingScope::Global))
+            }
+        }
     }
 
     /// The value assigned to `name` (or an alias of it) by `SET`, if any.
@@ -1872,22 +1887,16 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
 
     fn current_setting(&self, name: &str) -> Result<Value> {
         let definition = find_option(name);
-        let extensions = if definition.is_none() {
-            self.extension_values()
-        } else {
-            Vec::new()
-        };
         if definition.is_none()
-            && let Some((_, value, _)) = extensions
-                .iter()
-                .find(|(option, _, _)| option.name.eq_ignore_ascii_case(name))
+            && let Some((value, _)) = self.extension_value(name)
         {
-            return Ok(value.clone());
+            return Ok(value);
         }
         let definition = definition.ok_or_else(|| {
-            let extension_names: Vec<String> = extensions
-                .iter()
-                .map(|(option, _, _)| option.name.clone())
+            let extension_names: Vec<String> = self
+                .extension_values()
+                .into_iter()
+                .map(|(option, _, _)| option.name)
                 .collect();
             unrecognized_with(name, &extension_names, |option| {
                 self.current_setting(option)
@@ -1911,17 +1920,13 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
             };
             return self.value(definition).ok().map(|value| (value, scope));
         }
-        self.extension_values()
-            .iter()
-            .find(|(option, _, _)| option.name.eq_ignore_ascii_case(name))
-            .map(|(_, value, local)| {
-                let scope = if *local {
-                    SettingScope::Local
-                } else {
-                    SettingScope::Global
-                };
-                (value.clone(), scope)
-            })
+        self.extension_value(name)
+    }
+
+    fn user_setting(&self, name: &str) -> Option<Value> {
+        let definition = find_option(name)?;
+        let value = self.assigned(&[definition.name])?;
+        value.default_cast_as(&input_type(definition)).ok()
     }
 
     /// `DuckDBSettingsInit`: every option, each alias as a row of its own (with the
@@ -1962,8 +1967,8 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
                 input_type: option.input_type.to_string(),
                 global: !local,
                 aliases: Vec::new(),
-                debug: false,
-                deprecated: false,
+                debug: option.debug,
+                deprecated: option.deprecated,
             }
         }));
         rows

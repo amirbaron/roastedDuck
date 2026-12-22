@@ -394,22 +394,23 @@ pub(crate) fn functions() -> [ScalarFunctionSet; 2] {
 
 /// Validation is done on SET so a failed update cannot change later writes.
 pub fn geometry_format_option() -> roastedduck_function::ExtensionOption {
-    roastedduck_function::ExtensionOption {
-        name: "json_geometry_format".to_owned(),
-        description: "How GEOMETRY values are written to JSON: 'wkt' for Well-Known Text, or 'geojson' for GeoJSON geometry objects. COPY ... TO ... (FORMAT GEOJSON) always writes GeoJSON regardless of this setting.".to_owned(),
-        input_type: LogicalType::VARCHAR,
-        default_value: roastedduck_types::Value::varchar("wkt"),
-        set_function: Some(std::sync::Arc::new(|value| {
-            if let Some(text) = value.as_bytes()
-                && !text.eq_ignore_ascii_case(b"wkt") && !text.eq_ignore_ascii_case(b"geojson") {
-                return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                    "Invalid value \"{text}\" for json_geometry_format, expected 'wkt' or 'geojson'"
-                )));
-            }
-            Ok(())
-        })),
-        global_by_default: false,
-    }
+    roastedduck_function::ExtensionOption::new(
+        "json_geometry_format",
+        "How GEOMETRY values are written to JSON: 'wkt' for Well-Known Text, or 'geojson' for GeoJSON geometry objects. COPY ... TO ... (FORMAT GEOJSON) always writes GeoJSON regardless of this setting.",
+        LogicalType::VARCHAR,
+        roastedduck_types::Value::varchar("wkt"),
+    )
+    .on_set(|value, _| {
+        if let Some(text) = value.as_bytes()
+            && !text.eq_ignore_ascii_case(b"wkt")
+            && !text.eq_ignore_ascii_case(b"geojson")
+        {
+            return Err(Error::invalid_input(roastedduck_common::byte_format!(
+                "Invalid value \"{text}\" for json_geometry_format, expected 'wkt' or 'geojson'"
+            )));
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn write_geojson() -> bool {

@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 roastedduck-common.workspace = true
 roastedduck-buffer = { path = "../buffer" }
+roastedduck-ast.workspace = true
 roastedduck-types.workspace = true
 roastedduck-function = { path = "../function" }
 ureq = { version = "=3.5.0", default-features = false, features = ["_tls"] }

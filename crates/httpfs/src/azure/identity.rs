@@ -7,7 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::url::encode;
 use super::{AzureSecret, check_interrupt, io_error};
-use crate::{HttpFile, Parameters};
+use crate::parameters::Parameters;
+use crate::request::{Request, Session, Statistics};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{Timestamp, Value};
 
@@ -158,14 +159,15 @@ impl Credential {
             } => {
                 let mut parameters = parameters.clone();
                 if !inherit_transport {
-                    parameters.ca.clear();
-                    parameters.proxy.clear();
-                    parameters.proxy_user.clear();
-                    parameters.proxy_password.clear();
+                    let route = &mut parameters.route;
+                    route.ca.clear();
+                    route.proxy = None;
+                    route.proxy_user.clear();
+                    route.proxy_password.clear();
                 }
                 if probe.load(Ordering::Relaxed) {
                     parameters.timeout = 1;
-                    parameters.retries = 0;
+                    parameters.retry.retries = 0;
                 }
                 let payload = if *post {
                     format!("resource={}", encode(RESOURCE, false))
@@ -469,21 +471,26 @@ fn send(
     parameters: &Parameters,
     method: &str,
     url: &str,
-    headers: Vec<(String, String)>,
+    mut headers: Vec<(String, String)>,
     payload: &[u8],
 ) -> Result<ureq::http::Response<crate::body::Body>> {
     check_interrupt()?;
-    let mut parameters = parameters.clone();
-    parameters.headers = headers;
     if method == "POST" {
-        parameters
-            .headers
-            .push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
+        headers.push(("Content-Type".into(), "application/x-www-form-urlencoded".into()));
     }
-    let mut request = HttpFile::new_request(url.into(), parameters, None);
-    request.logger = None;
-    request.azure_stats = Some(false);
-    request.request_payload(method, None, payload, true)
+    let mut session = Session::current();
+    session.logger = None;
+    session.statistics = Statistics::Azure(false);
+    let request = Request {
+        method: method.parse().map_err(io_error)?,
+        url,
+        access: None,
+        headers,
+        body: payload,
+    };
+    session
+        .call(parameters, &request)?
+        .map_err(|error| super::transport_error(&error, url))
 }
 
 fn response_bytes(mut response: ureq::http::Response<crate::body::Body>) -> Result<Vec<u8>> {

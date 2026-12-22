@@ -115,11 +115,8 @@ mod enabled {
             (SEED, "Random seed for filesystem latency sampling, it should be set before the first I/O operation; defaults to the current timestamp.", LogicalType::UBIGINT, Value::null(LogicalType::UBIGINT)),
         ].into_iter().map(|(key, description, input_type, default_value)| {
             let model = Arc::clone(&model);
-            ExtensionOption {
-                name: key.to_owned(), description: description.to_owned(), input_type, default_value,
-                global_by_default: false,
-                set_function: Some(Arc::new(move |value| model.lock().unwrap_or_else(PoisonError::into_inner).set(key, value))),
-            }
+            ExtensionOption::new(key, description, input_type, default_value)
+                .on_set(move |value, _| model.lock().unwrap_or_else(PoisonError::into_inner).set(key, value))
         }).collect()
     }
 

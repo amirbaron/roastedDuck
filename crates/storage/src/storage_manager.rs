@@ -267,8 +267,7 @@ impl StorageManager {
     ) -> Result<Self> {
         let path = path.as_ref();
         let file_system = crate::file_system::DatabaseFileSystem::for_path(path);
-        let exists = file_system.exists(path)?;
-        let created = !exists && !options.read_only;
+        let created = !options.read_only && !file_system.exists(path)?;
         let mut file_io = options.file_io;
         // Never decrypt into a shared file mapping.
         if options.encryption.is_some() && file_io.mode == crate::database_io::FileIoMode::Mmap {

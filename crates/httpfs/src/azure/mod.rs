@@ -14,7 +14,7 @@ mod identity;
 mod process;
 mod url;
 use super::io_error;
-use super::metadata_cache::{Cache, Entry};
+use crate::metadata_cache::{Cache, Entry};
 pub use blob::AzureBlobFileSystem;
 pub use config::options;
 pub use dfs::AzureDfsFileSystem;
@@ -77,7 +77,7 @@ impl Listed {
     fn matched(self, prefix: &str) -> roastedduck_common::ByteString {
         let path = format!("{prefix}{}", self.name);
         if let (Some(cache), Some(metadata)) = (Cache::listing(), self.metadata) {
-            cache.put(path.clone(), metadata);
+            cache.insert(&path, metadata);
         }
         path.into()
     }
@@ -120,7 +120,7 @@ fn sdk_error(message: impl Into<std::borrow::Cow<'static, str>>) -> Error {
 
 /// The error of a request that got no response, in the words of the SDK's transport.
 pub(crate) fn transport_error(error: &ureq::Error, url: &str) -> Error {
-    let reason = super::failure_reason(error, url, false);
+    let reason = crate::failure_reason(error, url, false);
     if matches!(error, ureq::Error::Timeout(limit) if *limit != ureq::Timeout::Connect) {
         return sdk_error(reason);
     }

@@ -616,15 +616,13 @@ const LEGACY_PARSER_OPTION: &str = "enable_legacy_parser";
 /// The `enable_legacy_parser` option (`config.AddExtensionOption` in the extension's
 /// `LoadInternal`): a global boolean, off by default.
 fn legacy_parser_option() -> roastedduck_function::ExtensionOption {
-    roastedduck_function::ExtensionOption {
-        name: LEGACY_PARSER_OPTION.to_owned(),
-        description: "Makes the 1.5 grammar the parser; when unset every query goes to the built-in parser"
-            .to_owned(),
-        input_type: LogicalType::BOOLEAN,
-        default_value: Value::boolean(false),
-        set_function: None,
-        global_by_default: true,
-    }
+    roastedduck_function::ExtensionOption::new(
+        LEGACY_PARSER_OPTION,
+        "Makes the 1.5 grammar the parser; when unset every query goes to the built-in parser",
+        LogicalType::BOOLEAN,
+        Value::boolean(false),
+    )
+    .global_by_default()
 }
 
 /// The names of the pragma functions: the builtin ones and those of the `loaded`
@@ -857,7 +855,7 @@ fn default_temp_directory(path: impl AsRef<[u8]>) -> roastedduck_common::ByteStr
     if path.is_empty() {
         ".tmp".into()
     } else {
-        roastedduck_common::byte_format!("{path}.tmp")
+        roastedduck_common::path::with_suffix(path, ".tmp")
     }
 }
 
@@ -1066,13 +1064,13 @@ impl DatabaseInstance {
                     ))),
                 );
                 for option in roastedduck_httpfs::azure::options() {
-                    self.add_extension_option(option);
+                    self.add_extension_option(option)?;
                 }
             }
             if extension == StaticExtension::Postgres {
                 self.secrets.register_postgres_type();
                 for option in crate::postgres::options() {
-                    self.add_extension_option(option);
+                    self.add_extension_option(option)?;
                 }
             }
             if extension == StaticExtension::Aws {
@@ -1082,16 +1080,16 @@ impl DatabaseInstance {
                 self.register_http_file_system()?;
             }
             if extension == StaticExtension::Icu {
-                self.load_icu_config();
+                self.load_icu_config()?;
             }
             if extension == StaticExtension::Json {
-                self.add_extension_option(roastedduck_json::geometry_format_option());
+                self.add_extension_option(roastedduck_json::geometry_format_option())?;
             }
             if extension == StaticExtension::LegacyParser {
-                self.add_extension_option(legacy_parser_option());
+                self.add_extension_option(legacy_parser_option())?;
             }
             if extension == StaticExtension::Parquet {
-                self.load_parquet_config();
+                self.load_parquet_config()?;
                 // `ParquetExtension::Load` registers the ZSTD file system.
                 self.object_cache.put(
                     roastedduck_function::file_system::ZSTD_FILE_SYSTEM_KEY.to_owned(),
@@ -1111,7 +1109,7 @@ impl DatabaseInstance {
                     self.optimizer_rules.register(rule)?;
                 }
                 for option in crate::vss::options() {
-                    self.add_extension_option(option);
+                    self.add_extension_option(option)?;
                 }
             }
             loaded.push(extension);
@@ -1120,57 +1118,38 @@ impl DatabaseInstance {
     }
 
     fn register_http_file_system(&self) -> Result<()> {
-        self.log_manager
-            .register_type(roastedduck_httpfs::client_cache::log_type());
-        roastedduck_function::registered_files::Registry::initialize(&self.object_cache)
-            .register(Arc::new(roastedduck_httpfs::HttpFileSystem))?;
-        roastedduck_function::registered_files::Registry::initialize(&self.object_cache)
-            .register(Arc::new(roastedduck_httpfs::huggingface::HuggingFaceFileSystem))?;
-        roastedduck_function::registered_files::Registry::initialize(&self.object_cache).register(
-            Arc::new(roastedduck_httpfs::s3::S3FileSystem::new(
-                self.env.buffer_manager.clone(),
-            )),
-        )?;
+        use roastedduck_httpfs::{HttpFileSystem, HttpSecretResolver, huggingface, s3};
+
+        self.log_manager.register_type(roastedduck_httpfs::log_type());
+        let shared = Arc::new(s3::Shared::default());
+        self.object_cache.put(s3::Shared::KEY, Arc::clone(&shared));
+        let files = roastedduck_function::registered_files::Registry::initialize(&self.object_cache);
+        files.register(Arc::new(HttpFileSystem))?;
+        files.register(Arc::new(huggingface::HuggingFaceFileSystem))?;
+        files.register(Arc::new(s3::S3FileSystem::new(
+            self.env.buffer_manager.clone(),
+            Arc::clone(&shared),
+        )))?;
         self.secrets.register_s3_types();
+        let secrets = || Arc::clone(&self.secrets);
         self.object_cache.put(
             roastedduck_httpfs::HTTP_SECRET_RESOLVER_KEY,
-            Arc::new(roastedduck_httpfs::HttpSecretResolver(Arc::new(
-                crate::secrets::HttpSecretLookup(Arc::clone(&self.secrets)),
-            ))),
+            Arc::new(HttpSecretResolver(Arc::new(crate::secrets::HttpSecretLookup(secrets())))),
         );
         self.object_cache.put(
-            roastedduck_httpfs::s3::SECRET_RESOLVER_KEY,
-            Arc::new(roastedduck_httpfs::s3::SecretResolver(Arc::new(
-                crate::secrets::S3SecretLookup(Arc::clone(&self.secrets)),
-            ))),
+            s3::SECRET_RESOLVER_KEY,
+            Arc::new(s3::SecretResolver(Arc::new(crate::secrets::S3SecretLookup(secrets())))),
         );
         self.object_cache.put(
-            roastedduck_httpfs::huggingface::SECRET_RESOLVER_KEY,
-            Arc::new(roastedduck_httpfs::huggingface::SecretResolver(Arc::new(
-                crate::secrets::HuggingFaceSecretLookup(Arc::clone(&self.secrets)),
+            huggingface::SECRET_RESOLVER_KEY,
+            Arc::new(huggingface::SecretResolver(Arc::new(
+                crate::secrets::HuggingFaceSecretLookup(secrets()),
             ))),
         );
-        for option in roastedduck_httpfs::options()
-            .into_iter()
-            .chain(roastedduck_httpfs::s3::options())
-        {
-            if self.extension_option(&option.name).is_none() {
-                self.add_extension_option(option);
-            }
+        for option in roastedduck_httpfs::options().into_iter().chain(s3::options(&shared)) {
+            self.add_extension_option(option)?;
         }
-        // The pinned extension snapshots these environment settings at LOAD.
-        // These are global values; keep the reported option defaults intact.
-        for (name, variable) in [
-            ("s3_region", "AWS_DEFAULT_REGION"),
-            ("s3_region", "AWS_REGION"),
-            ("s3_access_key_id", "AWS_ACCESS_KEY_ID"),
-            ("s3_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
-            ("s3_session_token", "AWS_SESSION_TOKEN"),
-            ("s3_endpoint", "DUCKDB_S3_ENDPOINT"),
-            ("s3_use_ssl", "DUCKDB_S3_USE_SSL"),
-            ("s3_kms_key_id", "DUCKDB_S3_KMS_KEY_ID"),
-            ("s3_requester_pays", "DUCKDB_S3_REQUESTER_PAYS"),
-        ] {
+        for (name, variable) in s3::ENVIRONMENT {
             if let Ok(text) = std::env::var(variable)
                 && let Some(option) = self.extension_option(name)
             {
@@ -1183,35 +1162,35 @@ impl DatabaseInstance {
 
     /// `ParquetExtension::LoadInternal`: real boolean extension settings, with
     /// session defaults for SET and global initial/default values.
-    fn load_parquet_config(&self) {
+    fn load_parquet_config(&self) -> Result<()> {
         for (name, description, boolean, default) in crate::settings::PARQUET_OPTIONS {
             let (input_type, default_value) = if boolean {
                 (LogicalType::BOOLEAN, Value::boolean(default.unwrap_or(false)))
             } else {
                 (LogicalType::UBIGINT, Value::null(LogicalType::UBIGINT))
             };
-            self.add_extension_option(roastedduck_function::ExtensionOption {
-                name: name.to_owned(),
-                description: description.to_owned(),
+            self.add_extension_option(roastedduck_function::ExtensionOption::new(
+                name,
+                description,
                 input_type,
                 default_value,
-                set_function: None,
-                global_by_default: false,
-            });
+            ))?;
         }
+        Ok(())
     }
 
     /// The configuration parts of `IcuExtension::Load`: the casts and the `TimeZone` and
     /// `Calendar` options.
-    fn load_icu_config(&self) {
+    fn load_icu_config(&self) -> Result<()> {
         let mut casts = (*self.casts()).clone();
         roastedduck_icu::IcuExtension::register_casts(&mut casts);
         *self.casts.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(casts);
         self.client_casts
             .store(true, std::sync::atomic::Ordering::Release);
         for option in roastedduck_icu::IcuExtension::options() {
-            self.add_extension_option(option);
+            self.add_extension_option(option)?;
         }
+        Ok(())
     }
 
     /// The collations extensions registered in the system catalog, with whether they are
@@ -1245,32 +1224,40 @@ impl DatabaseInstance {
     }
 
     /// `DBConfig::AddExtensionOption`: a start-up value given under the option's name, or
-    /// else its default, becomes its global value.
-    fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) {
+    /// else its default, becomes its global value. DuckDB does not check start-up values; ours
+    /// go through the option's callback, because some callbacks keep what they are told.
+    fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) -> Result<()> {
+        let given = {
+            let mut unrecognized = self
+                .unrecognized_options
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let position = unrecognized
+                .iter()
+                .position(|(name, _)| name.eq_ignore_ascii_case(&option.name));
+            position.map(|position| unrecognized.remove(position).1)
+        };
         let mut globals = self
             .extension_globals
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut unrecognized = self
-            .unrecognized_options
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(position) = unrecognized
-            .iter()
-            .position(|(name, _)| name.eq_ignore_ascii_case(&option.name))
-        {
-            let (_, value) = unrecognized.remove(position);
+        let mut value = given.or_else(|| globals.get(&option.name).cloned());
+        if let (Some(value), Some(check)) = (&mut value, &option.set_function) {
+            *value = value.default_cast_as(&option.input_type)?;
+            check(value, SetScope::Global)?;
+        }
+        let value = value.unwrap_or_else(|| option.default_value.clone());
+        if !value.is_null() {
             globals.insert(&option.name, value);
         }
-        if !option.default_value.is_null() && globals.get(&option.name).is_none() {
-            globals.insert(&option.name, option.default_value.clone());
-        }
+        drop(globals);
         let mut options = self
             .extension_options
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         options.retain(|existing| !existing.name.eq_ignore_ascii_case(&option.name));
         options.push(option);
+        Ok(())
     }
 
     /// The extension option called `name` (case-insensitive), if an extension added it
@@ -1333,6 +1320,23 @@ impl DatabaseInstance {
                 (option.clone(), value)
             })
             .collect()
+    }
+
+    /// The global value of extension option `name`, if an extension added it.
+    pub(crate) fn extension_option_value(&self, name: &str) -> Option<Value> {
+        let globals = self
+            .extension_globals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let options = self
+            .extension_options
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let option = options
+            .iter()
+            .find(|option| option.name.eq_ignore_ascii_case(name))?;
+        let value = globals.get(&option.name).unwrap_or(&option.default_value);
+        Some(value.clone())
     }
 
     /// Sets (`Some`) or resets (`None`, to the default) the global value of extension
@@ -2411,7 +2415,7 @@ impl Database {
             external_resources: crate::external_resources::ExternalResourcesManager::default(),
         };
         for (option, value) in extensions {
-            instance.add_extension_option(option.clone());
+            instance.add_extension_option(option.clone())?;
             instance.set_extension_global(option, Some(value.clone()));
         }
         instance.object_cache.put(
@@ -2595,13 +2599,12 @@ impl Database {
                 roastedduck_function::extension_entries::EXTENSION_SETTINGS,
             )
             .ok_or_else(|| Error::internal(format!("Missing extension setting provider: {name}")))?;
-            let loaded = StaticExtension::from_name(extension)
-                .is_some_and(|extension| self.instance.load_static_extension(extension).is_ok());
-            if !loaded {
-                return Err(Error::invalid_input(format!(
-                    "To set the {name} setting, the {extension} extension needs to be loaded. But it could not be autoloaded."
-                )));
-            }
+            let extension = StaticExtension::from_name(extension).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "To set the \"{name}\" setting, the {extension} extension needs to be loaded. But it could not be autoloaded."
+                ))
+            })?;
+            self.instance.load_static_extension(extension)?;
             connection.set_extension_variable(name, value, SetScope::Global)?;
         }
         connection.transactions.commit(None)?;
@@ -3005,12 +3008,12 @@ impl Database {
     /// Adds a configuration option (`DBConfig::AddExtensionOption`, as
     /// `duckdb_register_config_option` does): returns `false`, adding nothing, if an option
     /// of that name exists (`HasExtensionOption`).
-    pub fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) -> bool {
+    pub fn add_extension_option(&self, option: roastedduck_function::ExtensionOption) -> Result<bool> {
         if self.instance.extension_option(&option.name).is_some() {
-            return false;
+            return Ok(false);
         }
-        self.instance.add_extension_option(option);
-        true
+        self.instance.add_extension_option(option)?;
+        Ok(true)
     }
 
     pub(crate) fn set_extension_global_value(&self, name: &str, value: &Value) -> Result<()> {
@@ -3227,7 +3230,7 @@ impl Database {
         #[cfg(feature = "debug-fs")]
         if name.eq_ignore_ascii_case("debug_fs") {
             for option in roastedduck_function::debug_fs::options(&self.instance.object_cache) {
-                self.add_extension_option(option);
+                self.add_extension_option(option)?;
             }
             self.set_extension_loaded("debug_fs", "Simulate latency for filesystem operations");
             return Ok(ExtensionLoad::Loaded);
@@ -4425,14 +4428,18 @@ impl Connection {
         let mut target_value = self.cast_value(value, &option.input_type).map_err(|error| {
             Error::invalid_input(format!("Failed to cast value: {}", error.raw_message()))
         })?;
+        let resolved = option.resolve_scope(scope)?;
         if let Some(set_function) = &option.set_function {
-            set_function(&mut target_value)?;
+            set_function(&mut target_value, scope)?;
         }
         self.apply_enable_legacy_parser(name, &target_value)?;
         crate::postgres::pool::validate_setting(&self.function_client, name, &target_value, scope)?;
+        if option.deprecated {
+            self.log_warning(&crate::settings::deprecation_text(&option.name))?;
+        }
         self.apply_postgres_pool_limit(name, &target_value);
         self.apply_postgres_cache_setting(name);
-        if scope == SetScope::Global || (scope == SetScope::Automatic && option.global_by_default) {
+        if resolved == SetScope::Global {
             instance.set_extension_global(&option, Some(target_value));
         } else {
             self.extension_session.insert(&option.name, target_value);
@@ -4469,16 +4476,17 @@ impl Connection {
                 "Extension parameter {name} was not found after autoloading"
             ))
         })?;
+        let resolved = option.resolve_scope(scope)?;
+        let global = resolved == SetScope::Global;
         if let Some(set_function) = &option.set_function {
-            let mut default_value = option.default_value.clone();
-            set_function(&mut default_value)?;
+            set_function(&mut option.default_value.clone(), resolved)?;
         }
         crate::postgres::pool::validate_setting(&self.function_client, name, &option.default_value, scope)?;
         self.apply_postgres_pool_limit(name, &option.default_value);
         self.apply_postgres_cache_setting(name);
         // `PhysicalReset::ResetExtensionVariable`: one level is reset, the global value or
         // the session's (`ClearSetting`), after which the global value applies again.
-        if scope == SetScope::Global || (scope == SetScope::Automatic && option.global_by_default) {
+        if global {
             instance.set_extension_global(&option, None);
         } else {
             self.extension_session.remove(&option.name);

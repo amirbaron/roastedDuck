@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 exclude = ["third_party/tokio-postgres", "third_party/rustls-webpki"]
-members = ["crates/*", "tools/bench", "tools/bindcheck", "tools/codegen", "tools/corpus", "tools/slt"]
+members = ["crates/*", "tools/bench", "tools/bindcheck", "tools/codegen", "tools/corpus", "tools/httpfs-unittest", "tools/slt"]
 
 [workspace.package]
 version = "2.0.1"

@@ -197,37 +197,43 @@ pub(crate) fn options() -> Vec<ExtensionOption> {
         ("pg_array_as_varchar", "Read Postgres arrays as varchar - enables reading mixed dimensional arrays", false),
         ("pg_numeric_as_varchar", "Read Postgres numerics without precision and scale or precision > 38 as varchar instead of double", false),
         ("pg_numeric_nan_as_null", "Read Postgres numeric NaN value as NULL instead of throwing an error", true),
-    ].into_iter().map(|(name, description, default)| ExtensionOption {
-        name: name.into(), description: description.into(), input_type: LogicalType::BOOLEAN,
-        default_value: Value::boolean(default), set_function: None, global_by_default: false,
+    ].into_iter().map(|(name, description, default)| {
+        ExtensionOption::new(name, description, LogicalType::BOOLEAN, Value::boolean(default))
     }).collect();
-    options.push(ExtensionOption {
-        name: "pg_debug_show_queries".into(),
-        description: "DEBUG SETTING: print all queries sent to Postgres to stdout".into(),
-        input_type: LogicalType::BOOLEAN,
-        default_value: Value::boolean(false),
-        set_function: Some(Arc::new(|value| {
+    options.push(
+        ExtensionOption::new(
+            "pg_debug_show_queries",
+            "DEBUG SETTING: print all queries sent to Postgres to stdout",
+            LogicalType::BOOLEAN,
+            Value::boolean(false),
+        )
+        .on_set(|value, _| {
             roastedduck_postgres::debug::set_enabled(value.as_bool().unwrap_or(false));
             Ok(())
-        })),
-        global_by_default: false,
-    });
-    options.push(ExtensionOption {name:"pg_oauth_token".into(),description:"OAuth bearer token for PostgreSQL OAUTHBEARER authentication. Takes priority over the PGOAUTHTOKEN environment variable".into(),input_type:LogicalType::VARCHAR,default_value:Value::null(LogicalType::SQLNULL),set_function:None,global_by_default:false});
-    options.push(ExtensionOption {
-        name: "pg_null_byte_replacement".into(),
-        description: "When writing NULL bytes to Postgres, replace them with the given character".into(),
-        input_type: LogicalType::VARCHAR,
-        default_value: Value::null(LogicalType::SQLNULL),
-        global_by_default: false,
-        set_function: Some(Arc::new(|value| {
+        }),
+    );
+    options.push(ExtensionOption::new(
+        "pg_oauth_token",
+        "OAuth bearer token for PostgreSQL OAUTHBEARER authentication. Takes priority over the PGOAUTHTOKEN environment variable",
+        LogicalType::VARCHAR,
+        Value::null(LogicalType::SQLNULL),
+    ));
+    options.push(
+        ExtensionOption::new(
+            "pg_null_byte_replacement",
+            "When writing NULL bytes to Postgres, replace them with the given character",
+            LogicalType::VARCHAR,
+            Value::null(LogicalType::SQLNULL),
+        )
+        .on_set(|value, _| {
             if value.as_bytes().is_some_and(|bytes| bytes.contains(&0)) {
                 return Err(Error::binder(
                     "NULL byte replacement string cannot contain NULL values",
                 ));
             }
             Ok(())
-        })),
-    });
+        }),
+    );
     for (name, ty, value) in [
         ("pg_pages_per_task", LogicalType::UBIGINT, Value::ubigint(1000)),
         ("pg_use_ctid_scan", LogicalType::BOOLEAN, Value::boolean(true)),
@@ -242,14 +248,12 @@ pub(crate) fn options() -> Vec<ExtensionOption> {
             Value::null(LogicalType::SQLNULL),
         ),
     ] {
-        options.push(ExtensionOption {
-            name: name.into(),
-            description: format!("PostgreSQL scan option {name}"),
-            input_type: ty,
-            default_value: value,
-            set_function: None,
-            global_by_default: false,
-        });
+        options.push(ExtensionOption::new(
+            name,
+            format!("PostgreSQL scan option {name}"),
+            ty,
+            value,
+        ));
     }
     for (name, description, ty, value, global) in [
         (
@@ -274,14 +278,9 @@ pub(crate) fn options() -> Vec<ExtensionOption> {
             true,
         ),
     ] {
-        options.push(ExtensionOption {
-            name: name.into(),
-            description: description.into(),
-            input_type: ty,
-            default_value: value,
-            set_function: None,
-            global_by_default: global,
-        });
+        let mut option = ExtensionOption::new(name, description, ty, value);
+        option.global_by_default = global;
+        options.push(option);
     }
     options.extend(pool::options());
     options

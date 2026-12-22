@@ -113,6 +113,31 @@ impl DatabaseFileSystem {
         Ok(StorageFile::Local(file))
     }
 
+    /// The file at `path`, if there is one (`FILE_FLAGS_NULL_IF_NOT_EXISTS`).
+    pub fn open_if_exists(&self, path: &[u8], flags: OpenFlags) -> io::Result<Option<StorageFile>> {
+        self.open_if_exists_with_io(path, flags, crate::database_io::FileIoMode::Buffered)
+    }
+
+    pub(crate) fn open_if_exists_with_io(
+        &self,
+        path: &[u8],
+        flags: OpenFlags,
+        mode: crate::database_io::FileIoMode,
+    ) -> io::Result<Option<StorageFile>> {
+        if let Some(fs) = &self.registered
+            && mode == crate::database_io::FileIoMode::Buffered
+        {
+            self.verify_enabled().map_err(io::Error::other)?;
+            roastedduck_function::debug_fs::delay().map_err(io::Error::other)?;
+            let opened = fs.open_if_exists(path, flags).map_err(io::Error::other)?;
+            return Ok(opened.map(|handle| StorageFile::Registered(Cursor::new(handle))));
+        }
+        match self.open_with_io(path, flags, mode) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            opened => opened.map(Some),
+        }
+    }
+
     pub fn remove(&self, path: &[u8]) -> io::Result<()> {
         self.verify_enabled().map_err(io::Error::other)?;
         match &self.registered {

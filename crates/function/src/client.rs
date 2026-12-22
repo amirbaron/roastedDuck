@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 use roastedduck_common::profiling::{LiveMetrics, QueryMetrics};
 use roastedduck_types::{LogicalType, Value};
 
@@ -67,8 +67,9 @@ pub struct SettingInfo {
 }
 
 /// Checks a new value of an extension option and may normalise it (DuckDB's
-/// `set_option_callback_t`).
-pub type ExtensionOptionSet = std::sync::Arc<dyn Fn(&mut Value) -> Result<()> + Send + Sync>;
+/// `set_option_callback_t`). The scope is the one `SET` was given, or the one `RESET` applies
+/// to.
+pub type ExtensionOptionSet = std::sync::Arc<dyn Fn(&mut Value, roastedduck_ast::SetScope) -> Result<()> + Send + Sync>;
 
 /// A configuration option an extension adds (DuckDB's `ExtensionOption`, registered with
 /// `DBConfig::AddExtensionOption`).
@@ -82,6 +83,86 @@ pub struct ExtensionOption {
     /// Whether `SET` without a scope sets the option globally (a `default_scope` of
     /// `GLOBAL`) rather than for the session.
     pub global_by_default: bool,
+    /// Whether the option can be set for a session at all.
+    pub session: bool,
+    /// Listed by `duckdb_settings(debug := true)` only.
+    pub debug: bool,
+    /// Listed by `duckdb_settings(deprecated := true)` only; `SET` logs a warning.
+    pub deprecated: bool,
+}
+
+impl ExtensionOption {
+    /// An option that `SET` sets for the session and whose values need no check.
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_type: roastedduck_types::LogicalType,
+        default_value: Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_type,
+            default_value,
+            set_function: None,
+            global_by_default: false,
+            session: true,
+            debug: false,
+            deprecated: false,
+        }
+    }
+
+    /// Checks every value with `set` before it is stored.
+    #[must_use]
+    pub fn on_set(mut self, set: impl Fn(&mut Value, roastedduck_ast::SetScope) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.set_function = Some(std::sync::Arc::new(set));
+        self
+    }
+
+    /// Makes `SET` without a scope set the option globally.
+    #[must_use]
+    pub fn global_by_default(mut self) -> Self {
+        self.global_by_default = true;
+        self
+    }
+
+    /// Refuses to set the option for a session.
+    #[must_use]
+    pub fn global_only(mut self) -> Self {
+        self.session = false;
+        self.global_by_default()
+    }
+
+    /// The scope that `scope` means for this option (`ExtensionOption::ResolveScope`).
+    pub fn resolve_scope(&self, scope: roastedduck_ast::SetScope) -> Result<roastedduck_ast::SetScope> {
+        use roastedduck_ast::SetScope;
+        let scope = match scope {
+            SetScope::Automatic if self.global_by_default => SetScope::Global,
+            SetScope::Automatic => SetScope::Session,
+            scope => scope,
+        };
+        if scope == SetScope::Session && !self.session {
+            return Err(Error::invalid_input(format!(
+                "Setting \"{}\" cannot be set as a session variable - it can only be set globally",
+                self.name
+            )));
+        }
+        Ok(scope)
+    }
+
+    /// An option for debugging.
+    #[must_use]
+    pub fn debug(mut self) -> Self {
+        self.debug = true;
+        self
+    }
+
+    /// An option that a later release removes.
+    #[must_use]
+    pub fn deprecated(mut self) -> Self {
+        self.deprecated = true;
+        self
+    }
 }
 
 impl std::fmt::Debug for ExtensionOption {
@@ -111,6 +192,11 @@ pub trait SettingsSource: Send + Sync + std::fmt::Debug {
     /// The current value of option `name` and where it comes from (the
     /// `SettingLookupResult` of `TryGetCurrentSetting`); `None` for an unknown option.
     fn current_setting_scope(&self, name: &str) -> Option<(Value, SettingScope)>;
+    /// The value the user gave built-in option `name`, for the session or globally (DuckDB's
+    /// `TryGetCurrentUserSetting`); `None` while its default applies.
+    fn user_setting(&self, _name: &str) -> Option<Value> {
+        None
+    }
     /// Check a configuration-changing call before performing any side effects.
     /// Lightweight sources without a database configuration have no lock.
     fn check_lock(&self, _name: &str) -> Result<()> {
@@ -366,7 +452,7 @@ impl HttpStats {
         out
     }
 
-    fn render_named(self, title: &str, include_delete: bool) -> roastedduck_common::ByteString {
+    fn render_named(self, title: &str, all_methods: bool) -> roastedduck_common::ByteString {
         let mut out = roastedduck_common::ByteString::new();
         if !self.active {
             return out;
@@ -382,8 +468,10 @@ impl HttpStats {
             format!("#PUT: {}", self.put),
             format!("#POST: {}", self.post),
         ];
-        if include_delete {
+        if all_methods {
             lines.push(format!("#DELETE: {}", self.delete));
+            // No client sends one, but DuckDB counts them.
+            lines.push("#OPTIONS: 0".into());
         }
         for line in lines {
             let padding = 35_usize.saturating_sub(line.chars().count());
