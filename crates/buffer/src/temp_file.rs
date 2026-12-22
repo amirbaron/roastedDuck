@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 use roastedduck_common::{Error, Result};
@@ -31,6 +31,7 @@ use crate::block::BlockId;
 use crate::bytes::format_bytes;
 use crate::error::{io_error, out_of_memory};
 use crate::file_buffer::{FileBuffer, FileBufferType};
+use crate::manager::TemporaryFileAccess;
 use crate::os;
 
 /// Slot size classes of temporary files (DuckDB's `TemporaryBufferSize`).
@@ -577,6 +578,7 @@ struct ManagerState {
 /// Owns the shared temporary files of one directory (DuckDB's `TemporaryFileManager`).
 pub(crate) struct TemporaryFileManager {
     directory: PathBuf,
+    access: Arc<OnceLock<TemporaryFileAccess>>,
     state: Mutex<ManagerState>,
     pub(crate) disk: DiskUsage,
     adaptivities: Box<[Mutex<CompressionAdaptivity>]>,
@@ -586,11 +588,13 @@ pub(crate) struct TemporaryFileManager {
 impl TemporaryFileManager {
     fn new(
         directory: PathBuf,
+        access: Arc<OnceLock<TemporaryFileAccess>>,
         size_on_disk: Arc<AtomicU64>,
         encryption: Arc<TemporaryFileEncryption>,
     ) -> Self {
         Self {
             directory,
+            access,
             encryption,
             state: Mutex::new(ManagerState::default()),
             disk: DiskUsage {
@@ -647,6 +651,9 @@ impl TemporaryFileManager {
             let (file, file_index, slot) = if let Some(target) = target {
                 target
             } else {
+                if let Some(access) = self.access.get() {
+                    access()?;
+                }
                 let file_index = state.file_indexes.entry(size).or_default().new_index(0, None)?;
                 let identifier = FileIdentifier { size, file_index };
                 let files = state.files.entry(size).or_default();
@@ -822,6 +829,7 @@ pub(crate) struct TemporaryDirectoryHandle {
 impl TemporaryDirectoryHandle {
     pub(crate) fn new(
         path: PathBuf,
+        access: Arc<OnceLock<TemporaryFileAccess>>,
         size_on_disk: Arc<AtomicU64>,
         max_swap_space: Option<u64>,
         encryption: Arc<TemporaryFileEncryption>,
@@ -868,7 +876,7 @@ impl TemporaryDirectoryHandle {
                     }
                 })?;
         }
-        let manager = TemporaryFileManager::new(path.clone(), size_on_disk, encryption);
+        let manager = TemporaryFileManager::new(path.clone(), access, size_on_disk, encryption);
         manager.set_max_swap_space(max_swap_space)?;
         Ok(Self {
             path,
@@ -952,6 +960,7 @@ mod tests {
     fn directory_handle(path: PathBuf) -> Result<TemporaryDirectoryHandle> {
         TemporaryDirectoryHandle::new(
             path,
+            Arc::default(),
             Arc::new(AtomicU64::new(0)),
             Some(1 << 20),
             Arc::new(TemporaryFileEncryption::default()),

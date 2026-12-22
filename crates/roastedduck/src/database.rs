@@ -817,6 +817,17 @@ fn is_secret_setting(name: impl AsRef<[u8]>) -> bool {
     .any(|setting| setting.as_bytes().eq_ignore_ascii_case(name))
 }
 
+/// The file `log_query_path` names (`LogQueryPathSetting::OnSet`): a file that exists is
+/// written from its start, not emptied.
+fn open_query_log(path: &str) -> Result<roastedduck_storage::file_system::StorageFile> {
+    use roastedduck_function::registered_files::{ExistingFile, Output};
+    use roastedduck_storage::file_system::StorageFile;
+    Ok(match Output::open(path.as_bytes(), ExistingFile::Overwrite)? {
+        Output::Local(file) => StorageFile::Local(file),
+        Output::Registered(cursor) => StorageFile::Registered(cursor),
+    })
+}
+
 /// DuckDB's default `temp_directory`: `<database>.tmp`, or `.tmp` in memory.
 fn default_temp_directory(path: impl AsRef<[u8]>) -> roastedduck_common::ByteString {
     let path = path.as_ref();
@@ -843,14 +854,7 @@ fn add_startup_access_paths(config: &mut Config, path: &[u8]) -> Result<()> {
     if external || path.is_empty() {
         return Ok(());
     }
-    let paths = ["", ".wal", ".wal.checkpoint", ".wal.recovery"]
-        .into_iter()
-        .map(|suffix| {
-            roastedduck_function::file_system::sanitize_allowed_path_bytes(&roastedduck_common::byte_format!(
-                "{path}{suffix}"
-            ))
-        })
-        .collect();
+    let paths = database_file_paths(path).collect();
     let temp = config
         .options
         .iter()
@@ -875,6 +879,17 @@ fn add_startup_access_paths(config: &mut Config, path: &[u8]) -> Result<()> {
         add_allowed_config_paths(config, "allowed_directories", vec![temp]);
     }
     Ok(())
+}
+
+/// The files of the database at `path` (`DBConfig::AddAllowedDatabasePath`).
+fn database_file_paths(path: &[u8]) -> impl Iterator<Item = roastedduck_common::ByteString> {
+    ["", ".wal", ".wal.checkpoint", ".wal.recovery"]
+        .into_iter()
+        .map(move |suffix| {
+            roastedduck_function::file_system::sanitize_allowed_path_bytes(&roastedduck_common::byte_format!(
+                "{path}{suffix}"
+            ))
+        })
 }
 
 fn add_allowed_config_paths(config: &mut Config, name: &str, paths: Vec<roastedduck_common::ByteString>) {
@@ -960,6 +975,41 @@ impl Drop for DatabaseInstance {
 }
 
 impl DatabaseInstance {
+    /// The opener of files the database opens for itself (`DatabaseFileOpener`): it sees the
+    /// global settings.
+    pub(crate) fn file_opener(self: &Arc<Self>) -> Result<Arc<roastedduck_function::FunctionClient>> {
+        let mut settings = Settings::default();
+        for (name, value) in &self.config.options {
+            if !is_extension_setting(name) {
+                settings.set(name, value)?;
+            }
+        }
+        {
+            let globals = self
+                .global_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (name, value) in &globals.values {
+                match value {
+                    Some(value) => settings.set(name, value)?,
+                    None => settings.reset(name)?,
+                }
+            }
+        }
+        let client = roastedduck_function::FunctionClient::database_opener();
+        client.set_object_cache(Arc::clone(&self.object_cache));
+        client.set_external_file_cache(Arc::clone(&self.external_file_cache));
+        client.set_settings(Arc::new(crate::settings::SettingsSnapshot {
+            instance: Arc::downgrade(self),
+            settings: Arc::new(settings),
+            session_options: Vec::new(),
+            search_path: roastedduck_common::ByteString::new(),
+            schema: roastedduck_catalog::DEFAULT_SCHEMA.into(),
+            extension_session: Vec::new(),
+        }));
+        Ok(Arc::new(client))
+    }
+
     /// Registers a statically linked extension's catalog entries once.
     /// `DisabledFilesystemsSetting::SetGlobal` / `ResetGlobal`.
     fn set_disabled_file_systems(&self, names: &[&str]) -> Result<()> {
@@ -2337,10 +2387,15 @@ impl Database {
             LOADED_EXTENSIONS_KEY.to_owned(),
             Arc::clone(&instance.loaded_extensions),
         );
+        let disabled = Arc::new(roastedduck_function::file_system::DisabledFileSystems::default());
         instance.object_cache.put(
             roastedduck_function::file_system::DISABLED_FILE_SYSTEMS_KEY.to_owned(),
-            Arc::new(roastedduck_function::file_system::DisabledFileSystems::default()),
+            Arc::clone(&disabled),
         );
+        instance
+            .env
+            .buffer_manager
+            .set_temporary_file_access(Box::new(move || disabled.verify_enabled("LocalFileSystem")));
         for (name, value) in &config.options {
             if is_secret_setting(name) {
                 instance.secrets.set_option(name, Some(value))?;
@@ -2369,6 +2424,10 @@ impl Database {
         let database = Self {
             instance: Arc::new(instance),
         };
+        database
+            .instance
+            .log_manager
+            .set_database(Arc::downgrade(&database.instance));
         database.instance.object_cache.put(
             roastedduck_function::file_system::EXTENSION_LOADER_KEY,
             Arc::new(roastedduck_function::file_system::ExtensionLoader(Arc::new(
@@ -3274,7 +3333,7 @@ pub struct Connection {
     profiler: crate::query_profiler::QueryProfiler,
     /// The file `log_query_path` names, which every statement is written to (DuckDB's
     /// `ClientData::log_query_writer`).
-    log_query_writer: Option<std::fs::File>,
+    log_query_writer: Option<roastedduck_storage::file_system::StorageFile>,
     /// The session values of extension options (DuckDB's `ClientConfig::user_settings`
     /// for extension parameters).
     extension_session: CaseInsensitiveMap<Value>,
@@ -3547,21 +3606,12 @@ impl Connection {
             return Err(error);
         }
         self.transactions.commit(None)?;
+        self.function_client.set_settings(self.settings_snapshot());
+        let _opener = roastedduck_function::file_system::activate_opener(Arc::clone(&self.function_client));
         self.log_query_writer = snapshot
             .query_log_path
-            .map(|path| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-                    .map_err(|error| {
-                        Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {error}"))
-                    })
-            })
+            .map(|path| open_query_log(&path))
             .transpose()?;
-        self.function_client
-            .set_settings(self.settings_snapshot());
         Ok(())
     }
 
@@ -3841,7 +3891,7 @@ impl Connection {
         let statement_type = statement.statement_type();
         self.begin_query(query, &statement)?;
         let outcome = self.in_query_scope(|connection| {
-            connection.begin_query_logging(query);
+            connection.begin_query_logging(query)?;
             connection
                 .start_statement(statement, RunMode::Materialize(memory_type))
                 .and_then(StatementRun::into_materialized)
@@ -4033,12 +4083,8 @@ impl Connection {
             self.logger.as_ref(),
             self.function_client.http_stats(),
         );
-        self.end_query_logging();
-        if result.is_ok()
-            && let Err(error) = profiled
-        {
-            result = Err(error);
-        }
+        let logged = self.end_query_logging();
+        result = result.and_then(|result| profiled.and(logged).map(|()| result));
         if !self.transactions.has_current()
             && let Err(error) = self.release_databases()
             && result.is_ok()
@@ -4520,6 +4566,46 @@ impl Connection {
         self.synced_globals = globals.clone();
     }
 
+    /// `EnableExternalAccessSetting::OnSet`: once external access is off, the files of the
+    /// attached databases (added if it was `enabled` until now) and the temporary directory
+    /// stay accessible.
+    fn allow_open_paths(&mut self, enabled: bool) -> Result<()> {
+        let instance = Arc::clone(&self.database.instance);
+        let mut paths = Vec::new();
+        for database in instance.databases.all() {
+            if enabled && !database.path.is_empty() && database.storage.file().is_some() {
+                paths.extend(database_file_paths(&database.path));
+            }
+        }
+        let mut temporary = instance.env.buffer_manager.temporary_directory();
+        if !temporary.is_empty() && !temporary.ends_with(b"/") {
+            temporary.push(b'/');
+        }
+        let directories = if temporary.is_empty() {
+            Vec::new()
+        } else {
+            vec![temporary]
+        };
+        for (option, added) in [("allowed_paths", paths), ("allowed_directories", directories)] {
+            if added.is_empty() {
+                continue;
+            }
+            // `configured_access_paths` lists the paths latest first.
+            let mut values = self
+                .current_setting(option)?
+                .children()
+                .unwrap_or_default()
+                .to_vec();
+            values.reverse();
+            values.extend(added.iter().map(|path| Value::bytes(LogicalType::VARCHAR, path)));
+            let value = Value::list(LogicalType::VARCHAR, values);
+            self.settings.set(option, &value)?;
+            let value = self.current_setting(option)?;
+            self.record_setting(option, Some(&value), SetScope::Global);
+        }
+        Ok(())
+    }
+
     /// Whether a `SET` or `RESET` of option `name` in `scope` changes the global value
     /// while this connection keeps its own session value of the option: DuckDB reads the
     /// session's value first (`Settings::Get`), so a global change does not replace it.
@@ -4535,13 +4621,13 @@ impl Connection {
 
     /// `ClientContext::BeginQueryInternal`'s logging: flush, a logger for this query's
     /// connection, transaction and query, and the `QueryLog` entry.
-    fn begin_query_logging(&mut self, query: impl AsRef<[u8]>) {
+    fn begin_query_logging(&mut self, query: impl AsRef<[u8]>) -> Result<()> {
         use crate::logging::{ContextScope, LoggingContext};
         use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
         let query = query.as_ref();
         self.log_query(query);
         let manager = Arc::clone(&self.logger.manager);
-        let _ = manager.flush();
+        manager.flush()?;
         // Like DuckDB, the query's transaction starts first when the query is logged.
         let transaction_id = if manager.config().enabled || self.transactions.has_current() {
             let transaction = self.transactions.current();
@@ -4561,10 +4647,10 @@ impl Connection {
             .logger
             .should_log(LogScope::Connection, "QueryLog", LogLevel::Info)
         {
-            let _ = self
-                .logger
-                .write_log_bytes(LogScope::Connection, "QueryLog", LogLevel::Info, query);
+            self.logger
+                .write_log_bytes(LogScope::Connection, "QueryLog", LogLevel::Info, query)?;
         }
+        Ok(())
     }
 
     /// `ClientContext::LogQueryInternal`: the statement and a newline, synced to disk.
@@ -4589,21 +4675,20 @@ impl Connection {
         self.log_query_writer = if path.is_empty() {
             None
         } else {
-            Some(std::fs::File::create(&path).map_err(|error| {
-                Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {error}"))
-            })?)
+            Some(open_query_log(&path)?)
         };
         Ok(())
     }
 
     /// `ClientContext::EndQueryInternal`'s logging: flush and a connection-scoped logger.
-    fn end_query_logging(&self) {
+    fn end_query_logging(&self) -> Result<()> {
         use crate::logging::{ContextScope, LoggingContext};
-        let _ = self.logger.manager.flush();
+        let flushed = self.logger.manager.flush();
         self.logger.refresh(LoggingContext {
             connection_id: Some(self.function_client.connection_id()),
             ..LoggingContext::new(ContextScope::Connection)
         });
+        flushed
     }
 
     /// The logical plan of a parsed statement of `query`, with column references
@@ -6627,6 +6712,7 @@ impl Connection {
                 if name.eq_ignore_ascii_case("default_collation") {
                     self.settings.extension_collations = self.database.instance().extension_collations();
                 }
+                let external_access = roastedduck_function::file_system::external_access_enabled();
                 if self.keeps_session_value(name, *scope) {
                     // A global value does not replace the session's own (`Settings::Get`
                     // reads the session first): it is checked, and published below.
@@ -6640,6 +6726,9 @@ impl Connection {
                 }
                 let (option, set_value, set_scope) = (name, value.clone(), *scope);
                 self.record_setting(option, Some(&set_value), set_scope);
+                if option == "enable_external_access" {
+                    self.allow_open_paths(external_access)?;
+                }
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
                     self.log_warning(&warning)?;
                 }

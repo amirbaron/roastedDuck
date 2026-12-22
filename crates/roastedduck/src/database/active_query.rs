@@ -635,7 +635,7 @@ impl Connection {
         let statement_type = statement.statement_type();
         self.begin_query(query, &statement)?;
         let started = self.in_query_scope(|connection| {
-            connection.begin_query_logging(query);
+            connection.begin_query_logging(query)?;
             connection.start_statement(statement, RunMode::Pending { stream, memory_type })
         });
         self.activate(query, statement_type, started)

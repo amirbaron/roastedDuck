@@ -8,12 +8,15 @@
 //! query boundary.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope, LogTypeInfo, enum_error};
+use roastedduck_storage::file_system::StorageFile;
 use roastedduck_types::{LogicalType, Value};
+
+use crate::database::DatabaseInstance;
 
 /// `LogConfig::IN_MEMORY_STORAGE_NAME` and friends.
 pub(crate) const MEMORY_STORAGE: &str = "memory";
@@ -280,23 +283,106 @@ fn ends_with_csv(path: &str) -> bool {
     path.ends_with(".csv")
 }
 
-/// The files of a `FileLogStorage`.
+/// `FileLogSink::Initialize` of a table without a path.
+fn missing_path_error() -> Error {
+    Error::new(
+        ErrorKind::InvalidConfiguration,
+        "Failed to initialize file log sink table, path wasn't set",
+    )
+}
+
+/// The CSV file of a log table (`FileLogSink::TableWriter`), opened by the first flush.
+#[derive(Debug)]
+struct LogFile {
+    table: LogTable,
+    path: String,
+    file: Option<StorageFile>,
+}
+
+impl LogFile {
+    fn new(table: LogTable, path: String) -> Self {
+        Self {
+            table,
+            path,
+            file: None,
+        }
+    }
+
+    /// `FileLogSink::InitializeFile`: opens the file and writes the header if it is empty.
+    fn open(&self, delimiter: &str) -> Result<StorageFile> {
+        use roastedduck_function::registered_files::{ExistingFile, Output};
+        let path = self.path.as_bytes();
+        if let Some(separator) = path.iter().rposition(|byte| b"/\\".contains(byte)) {
+            roastedduck_function::file_system::create_directories(&path[..separator])?;
+        }
+        let mut file = match Output::open(path, ExistingFile::Append)? {
+            Output::Local(file) => StorageFile::Local(file),
+            Output::Registered(cursor) => StorageFile::Registered(cursor),
+        };
+        if file.size().map_err(|error| self.write_error(&error))? == 0 {
+            self.append(&mut file, self.table.column_names().join(delimiter).as_bytes())?;
+        }
+        Ok(file)
+    }
+
+    /// Appends `rows`, each on a new line, in one write.
+    fn write(&self, file: &mut StorageFile, rows: &[Vec<Value>], delimiter: &str) -> Result<()> {
+        let mut out = ByteString::new();
+        for row in rows {
+            out.push(b'\n');
+            for (index, value) in row.iter().enumerate() {
+                if index > 0 {
+                    out.push_bytes(delimiter);
+                }
+                csv_field(value, &mut out)?;
+            }
+        }
+        if out.is_empty() {
+            return Ok(());
+        }
+        self.append(file, &out)
+    }
+
+    fn append(&self, file: &mut StorageFile, bytes: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_data())
+            .map_err(|error| self.write_error(&error))
+    }
+
+    fn write_error(&self, error: &std::io::Error) -> Error {
+        roastedduck_storage::file_system::callback_error(error).unwrap_or_else(|| {
+            Error::new(
+                ErrorKind::Io,
+                format!(
+                    "Could not write file \"{}\": {}",
+                    self.path,
+                    roastedduck_common::os_error_text(error)
+                ),
+            )
+        })
+    }
+}
+
+/// The files of a `FileLogSink`.
 #[derive(Debug, Default)]
 struct LogFiles {
+    /// The database, whose file system opens the files (`DatabaseInstance::GetFileSystem`).
+    database: Weak<DatabaseInstance>,
     base_path: String,
-    /// The path of each table (`SetPaths`), empty if the table is not written.
-    paths: Vec<(LogTable, String)>,
+    /// The tables that are written (`SetPaths`).
+    files: Vec<LogFile>,
 }
 
 impl LogFiles {
     fn path(&self, table: LogTable) -> Option<&str> {
-        self.paths
+        self.files
             .iter()
-            .find(|(candidate, path)| *candidate == table && !path.is_empty())
-            .map(|(_, path)| path.as_str())
+            .find(|file| file.table == table)
+            .map(|file| file.path.as_str())
     }
 
-    /// `FileLogStorage::SetPaths`.
+    /// `FileLogSink::SetPaths`.
     fn set_paths(&mut self, base_path: &str, normalized: bool) {
         let join = |name: &str| {
             if base_path.ends_with('/') {
@@ -306,63 +392,65 @@ impl LogFiles {
             }
         };
         base_path.clone_into(&mut self.base_path);
-        self.paths = if normalized {
+        self.files = if normalized {
             vec![
-                (LogTable::LogContexts, join("duckdb_log_contexts.csv")),
-                (LogTable::LogEntries, join("duckdb_log_entries.csv")),
+                LogFile::new(LogTable::LogContexts, join("duckdb_log_contexts.csv")),
+                LogFile::new(LogTable::LogEntries, join("duckdb_log_entries.csv")),
             ]
         } else if ends_with_csv(base_path) {
-            vec![(LogTable::AllLogs, base_path.to_owned())]
+            vec![LogFile::new(LogTable::AllLogs, base_path.to_owned())]
         } else {
-            vec![(LogTable::LogEntries, join("duckdb_log_entries.csv"))]
+            vec![LogFile::new(LogTable::LogEntries, join("duckdb_log_entries.csv"))]
         };
     }
 
-    /// Appends rows to the table's file, creating it (with a header) if needed
-    /// (`InitializeFile` and the CSV writer's flush).
-    fn append(&self, table: LogTable, rows: &[Vec<Value>], delimiter: &str) -> Result<()> {
-        use std::io::Write as _;
-        let path = self.path(table).ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidConfiguration,
-                "Failed to initialize file log storage table, path wasn't set",
-            )
-        })?;
-        if let Some(parent) = std::path::Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|error| Error::new(ErrorKind::Io, format!("Cannot open file \"{path}\": {error}")))?;
-        let empty = file.metadata().map_or(true, |metadata| metadata.len() == 0);
-        let mut out = ByteString::new();
-        if empty {
-            out.push_bytes(table.column_names().join(delimiter));
-            out.push(b'\n');
-        }
-        for row in rows {
-            for (index, value) in row.iter().enumerate() {
-                if index > 0 {
-                    out.push_bytes(delimiter);
-                }
-                csv_field(value, &mut out)?;
-            }
-            out.push(b'\n');
-        }
-        file.write_all(out.as_bytes())
-            .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))
+    /// Whether a file was opened (`TableWriter::initialized`).
+    fn is_initialized(&self) -> bool {
+        self.files.iter().any(|file| file.file.is_some())
     }
 
-    /// `FileLogStorage::Truncate`: the written files are emptied.
-    fn truncate(&self) -> Result<()> {
-        for (_, path) in &self.paths {
-            if !path.is_empty() && std::path::Path::new(path).exists() {
-                std::fs::write(path, "").map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
+    /// The next flush opens the files again.
+    fn reinitialize(&mut self) {
+        for file in &mut self.files {
+            file.file = None;
+        }
+    }
+
+    /// `CSVLogSink::FlushChunk`: opens the table's file if needed, also without rows, and
+    /// appends `rows`.
+    fn append(&mut self, table: LogTable, rows: &[Vec<Value>], delimiter: &str) -> Result<()> {
+        let Some(target) = self.files.iter_mut().find(|file| file.table == table) else {
+            return Err(missing_path_error());
+        };
+        let mut file = match target.file.take() {
+            Some(file) => file,
+            None => {
+                let database = self
+                    .database
+                    .upgrade()
+                    .ok_or_else(|| Error::internal("the log file is opened after the database closed"))?;
+                let _opener = roastedduck_function::file_system::activate_opener(database.file_opener()?);
+                target.open(delimiter)?
             }
+        };
+        let written = target.write(&mut file, rows, delimiter);
+        target.file = Some(file);
+        written
+    }
+
+    /// `FileLogSink::Truncate`: only the headers remain in the opened files.
+    fn truncate(&mut self, delimiter: &str) -> Result<()> {
+        use std::io::Seek as _;
+        for target in &mut self.files {
+            let Some(mut file) = target.file.take() else {
+                continue;
+            };
+            file.set_len(0)
+                .and_then(|()| file.rewind())
+                .map_err(|error| target.write_error(&error))?;
+            let header = target.table.column_names().join(delimiter);
+            target.append(&mut file, header.as_bytes())?;
+            target.file = Some(file);
         }
         Ok(())
     }
@@ -390,7 +478,7 @@ struct BufferingStorage {
 }
 
 impl BufferingStorage {
-    fn new(kind: StorageKind) -> Self {
+    fn new(kind: StorageKind, database: Weak<DatabaseInstance>) -> Self {
         Self {
             kind,
             normalize: kind != StorageKind::Stdout,
@@ -406,7 +494,10 @@ impl BufferingStorage {
             flush_contexts_on_next_entry_flush: false,
             entries: Vec::new(),
             contexts: Vec::new(),
-            files: LogFiles::default(),
+            files: LogFiles {
+                database,
+                ..LogFiles::default()
+            },
             delimiter: if kind == StorageKind::Stdout { "\t" } else { "," }.to_owned(),
         }
     }
@@ -441,21 +532,20 @@ impl BufferingStorage {
         Ok(())
     }
 
+    /// `FlushInternal` of the entries: they stay buffered if they cannot be written.
     fn flush_entries(&mut self) -> Result<()> {
-        let entries = std::mem::take(&mut self.buffer_entries);
-        if entries.is_empty() {
-            return Ok(());
-        }
         let denormalized = |(entry, context): &(LogEntry, RegisteredContext)| {
             let mut row = context.row();
             row.extend(entry.row().into_iter().skip(1));
             row
         };
         match self.kind {
-            StorageKind::Memory => self.entries.extend(entries.into_iter().map(|(entry, _)| entry)),
+            StorageKind::Memory => self
+                .entries
+                .extend(self.buffer_entries.drain(..).map(|(entry, _)| entry)),
             StorageKind::Stdout => {
                 let mut out = ByteString::new();
-                for row in entries.iter().map(denormalized) {
+                for row in self.buffer_entries.iter().map(denormalized) {
                     for (index, value) in row.iter().enumerate() {
                         if index > 0 {
                             out.push_bytes(&self.delimiter);
@@ -464,7 +554,7 @@ impl BufferingStorage {
                     }
                     out.push(b'\n');
                 }
-                {
+                if !out.is_empty() {
                     use std::io::Write as _;
                     std::io::stdout()
                         .lock()
@@ -472,33 +562,31 @@ impl BufferingStorage {
                         .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
                 }
             }
-            StorageKind::File if self.normalize => {
-                let rows: Vec<Vec<Value>> = entries.iter().map(|(entry, _)| entry.row()).collect();
-                self.files.append(LogTable::LogEntries, &rows, &self.delimiter)?;
-            }
             StorageKind::File => {
-                let rows: Vec<Vec<Value>> = entries.iter().map(denormalized).collect();
-                let table = if self.files.path(LogTable::AllLogs).is_some() {
-                    LogTable::AllLogs
+                let (table, rows): (_, Vec<Vec<Value>>) = if self.normalize {
+                    let rows = self.buffer_entries.iter().map(|(entry, _)| entry.row());
+                    (LogTable::LogEntries, rows.collect())
                 } else {
-                    LogTable::LogEntries
+                    let rows = self.buffer_entries.iter().map(denormalized);
+                    (LogTable::AllLogs, rows.collect())
                 };
                 self.files.append(table, &rows, &self.delimiter)?;
             }
         }
+        self.buffer_entries.clear();
         Ok(())
     }
 
     fn flush_contexts(&mut self) -> Result<()> {
-        let contexts = std::mem::take(&mut self.buffer_contexts);
         match self.kind {
-            StorageKind::Memory => self.contexts.extend(contexts),
-            StorageKind::File if !contexts.is_empty() => {
-                let rows: Vec<Vec<Value>> = contexts.iter().map(RegisteredContext::row).collect();
+            StorageKind::Memory => self.contexts.append(&mut self.buffer_contexts),
+            StorageKind::File => {
+                let rows: Vec<Vec<Value>> = self.buffer_contexts.iter().map(RegisteredContext::row).collect();
                 self.files.append(LogTable::LogContexts, &rows, &self.delimiter)?;
             }
-            _ => {}
+            StorageKind::Stdout => {}
         }
+        self.buffer_contexts.clear();
         Ok(())
     }
 
@@ -507,6 +595,10 @@ impl BufferingStorage {
         if self.only_flush_on_full_buffer {
             return Ok(());
         }
+        self.flush_all_internal()
+    }
+
+    fn flush_all_internal(&mut self) -> Result<()> {
         self.flush_entries()?;
         if self.normalize {
             self.flush_contexts()?;
@@ -529,7 +621,7 @@ impl BufferingStorage {
     fn truncate(&mut self) -> Result<()> {
         self.reset();
         if self.kind == StorageKind::File {
-            self.files.truncate()?;
+            self.files.truncate(&self.delimiter)?;
         }
         Ok(())
     }
@@ -570,14 +662,23 @@ impl BufferingStorage {
                 ),
             ));
         }
-        if !self.files.base_path.is_empty() || delimiter.is_some() {
-            self.flush_all()?;
+        if self.files.is_initialized() {
+            // Entries with their contexts have no file in a directory. DuckDB ignores the new
+            // path here, because it keeps writing to the open file.
+            if !normalize && !path.is_empty() && !ends_with_csv(&path) {
+                return Err(missing_path_error());
+            }
+            self.flush_all_internal()?;
         }
-        if normalize != self.normalize || limit.is_some() {
+        let schema_changed = normalize != self.normalize;
+        if schema_changed || limit.is_some() {
             self.reset();
         }
+        if schema_changed || delimiter.is_some() {
+            self.files.reinitialize();
+        }
         self.normalize = normalize;
-        if !path.is_empty() {
+        if !path.is_empty() && (schema_changed || path != self.files.base_path) {
             self.files.set_paths(&path, normalize);
         }
         if let Some(limit) = limit {
@@ -788,7 +889,6 @@ struct ManagerState {
     /// The client storage in use, if `config.storage` names one; it then receives the
     /// entries instead of `storage`.
     client_storage: Option<Arc<dyn LogStorage>>,
-    log_types: Vec<LogTypeInfo>,
     /// The context of the database's global logger.
     global: RegisteredContext,
 }
@@ -801,12 +901,6 @@ impl ManagerState {
         };
         self.next_context_id += 1;
         registered
-    }
-
-    fn lookup(&self, name: &str) -> Option<&LogTypeInfo> {
-        self.log_types
-            .iter()
-            .find(|log_type| log_type.name.eq_ignore_ascii_case(name))
     }
 
     /// Check at bind and again under the manager lock on execution. A
@@ -880,7 +974,10 @@ impl ManagerState {
         };
         // Prepare the new sink before releasing the existing one. No
         // cloning of the potentially large memory log is necessary.
-        let mut replacement = BufferingStorage::new(kind.unwrap_or(StorageKind::Memory));
+        let mut replacement = BufferingStorage::new(
+            kind.unwrap_or(StorageKind::Memory),
+            self.storage.files.database.clone(),
+        );
         if !options.is_empty() {
             replacement.update_config(options)?;
         }
@@ -986,6 +1083,9 @@ pub(crate) fn setting_value(config: &LogConfig, name: &str) -> Option<Value> {
 #[derive(Debug)]
 pub(crate) struct LogManager {
     state: Mutex<ManagerState>,
+    /// The registered log types. They have a lock of their own: opening a log file under
+    /// `state` can load an extension, which registers its types.
+    log_types: Mutex<Vec<LogTypeInfo>>,
     /// `warnings_as_errors`: warnings are raised as errors instead of logged.
     warnings_as_errors: std::sync::atomic::AtomicBool,
 }
@@ -1002,10 +1102,9 @@ impl Default for LogManager {
         let mut state = ManagerState {
             config: LogConfig::default(),
             next_context_id: 0,
-            storage: BufferingStorage::new(StorageKind::Memory),
+            storage: BufferingStorage::new(StorageKind::Memory, Weak::new()),
             client_storages: Vec::new(),
             client_storage: None,
-            log_types: default_log_types(),
             global: RegisteredContext {
                 id: 0,
                 context: LoggingContext::new(ContextScope::Database),
@@ -1014,12 +1113,18 @@ impl Default for LogManager {
         state.global = state.register(LoggingContext::new(ContextScope::Database));
         Self {
             state: Mutex::new(state),
+            log_types: Mutex::new(default_log_types()),
             warnings_as_errors: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
 impl LogManager {
+    /// Sets the database whose file system opens the log files.
+    pub(crate) fn set_database(&self, database: Weak<DatabaseInstance>) {
+        self.lock().storage.files.database = database;
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, ManagerState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1211,11 +1316,11 @@ impl LogManager {
             config.mode = LogMode::EnableSelected;
             config.level = LogLevel::Fatal;
             for name in types {
-                let found = state
-                    .lookup(name)
+                let found = self
+                    .lookup_log_type(name)
                     .ok_or_else(|| Error::invalid_input(format!("Unknown log type: '{name}'")))?;
                 if !config.enabled_log_types.contains(&found.name) {
-                    config.enabled_log_types.push(found.name.clone());
+                    config.enabled_log_types.push(found.name);
                 }
                 config.level = config.level.min(found.level);
             }
@@ -1226,15 +1331,23 @@ impl LogManager {
     }
 
     pub(crate) fn register_type(&self, info: LogTypeInfo) {
-        let mut state = self.lock();
-        if state.lookup(&info.name).is_none() {
-            state.log_types.push(info);
+        let mut log_types = self.log_types.lock().unwrap_or_else(PoisonError::into_inner);
+        if !log_types
+            .iter()
+            .any(|log_type| log_type.name.eq_ignore_ascii_case(&info.name))
+        {
+            log_types.push(info);
         }
     }
 
     /// `LogManager::LookupLogType`.
     pub(crate) fn lookup_log_type(&self, name: &str) -> Option<LogTypeInfo> {
-        self.lock().lookup(name).cloned()
+        self.log_types
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|log_type| log_type.name.eq_ignore_ascii_case(name))
+            .cloned()
     }
 
     /// The flushed entries (`InMemoryLogStorage::Scan` of `LOG_ENTRIES`).

@@ -418,7 +418,7 @@ impl Connection {
         };
         self.begin_query(&query, &prepared.data.unbound_statement)?;
         let started = self.in_query_scope(|connection| {
-            connection.begin_query_logging(&query);
+            connection.begin_query_logging(&query)?;
             if let Some(steps) = steps {
                 return connection.start_expansion(steps.into_iter(), false);
             }

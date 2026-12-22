@@ -423,10 +423,10 @@ fn suggest_file_name(
     context: &ClientContext,
     prefix: &mut String,
     last_pos: &mut usize,
-) -> Vec<AutoCompleteCandidate> {
+) -> Result<Vec<AutoCompleteCandidate>> {
     if !external_access_enabled(context) {
         // With external access disabled the file system is not searched.
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let is_path_absolute = prefix.starts_with('/') || prefix.starts_with("file:/");
     let mut search_dir = String::new();
@@ -440,10 +440,11 @@ fn suggest_file_name(
     } else {
         roastedduck_function::file_system::expand_path(&search_dir)
     };
+    roastedduck_function::file_system::verify_can_access_directory(&search_dir)?;
     let mut result = Vec::new();
     // `LocalFileSystem::ListFiles`: regular files and directories (following links).
     let Ok(entries) = std::fs::read_dir(roastedduck_function::file_system::expand_path(&search_dir)) else {
-        return result;
+        return Ok(result);
     };
     for entry in entries.flatten() {
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -472,7 +473,7 @@ fn suggest_file_name(
             extra_char,
         ));
     }
-    result
+    Ok(result)
 }
 
 /// The suggestion state of the parser's PEG matcher as this crate's.
@@ -541,7 +542,7 @@ pub fn generate_suggestions(
                 Some(SuggestionState::FileName | SuggestionState::Directory) => {
                     if parameters.max_file_suggestion_count > 0 {
                         parameters.suggestion_contains_files = true;
-                        suggest_file_name(context, &mut last_word, &mut suggestion_pos)
+                        suggest_file_name(context, &mut last_word, &mut suggestion_pos)?
                     } else {
                         Vec::new()
                     }
