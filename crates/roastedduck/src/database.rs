@@ -6790,6 +6790,10 @@ impl Connection {
                     self.transactions.set_invalidation_policy(policy);
                 }
                 self.database.instance().set_buffer_setting(name, Some(value))?;
+                if name == "logging_storage" {
+                    // `LoggingStorage::SetGlobal`: the storage used so far gets the warning.
+                    self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;
+                }
                 if crate::logging::is_logging_setting(name) {
                     crate::logging::apply_setting(&self.database.instance().log_manager, name, Some(value))?;
                 }
@@ -6827,10 +6831,6 @@ impl Connection {
                 }
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
                     self.log_warning(&warning)?;
-                }
-                if name == "logging_storage" {
-                    // `LoggingStorage::SetGlobal`.
-                    self.log_warning("the logging_storage setting is deprecated: use logging_sink instead")?;
                 }
                 if is_checkpoint_threshold(name) {
                     self.database.instance().set_checkpoint_threshold(value)?;
