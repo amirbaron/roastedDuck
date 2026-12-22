@@ -14,6 +14,8 @@ use crate::transaction::TransactionData;
 /// A row group as a partition of its table (`PartitionStatistics`).
 #[derive(Clone, Debug)]
 pub struct PartitionStatistics {
+    /// The id of the first row.
+    pub row_start: u64,
     /// The rows the transaction sees.
     pub count: u64,
     /// Whether `count` cannot change before the transaction scans the row group
@@ -26,11 +28,13 @@ pub struct PartitionStatistics {
 impl PartitionStatistics {
     /// The statistics of `node` as `transaction` sees it (`RowGroup::GetPartitionStats`).
     /// Deletes that were not read from the file yet are not read for this.
-    fn new(node: SegmentNode<RowGroup>, transaction: TransactionData) -> Result<Self> {
+    pub(super) fn new(node: SegmentNode<RowGroup>, transaction: TransactionData) -> Result<Self> {
+        let row_start = node.row_start;
         let row_group = node.node;
         let total = row_group.count();
         if row_group.has_unloaded_deletes() {
             return Ok(Self {
+                row_start,
                 count: total,
                 count_is_exact: false,
                 row_group,
@@ -46,6 +50,7 @@ impl PartitionStatistics {
             None => (total, false, false),
         };
         Ok(Self {
+            row_start,
             count,
             count_is_exact: !uncommitted,
             row_group,

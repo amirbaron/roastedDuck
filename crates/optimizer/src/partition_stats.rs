@@ -92,6 +92,14 @@ impl Partition {
         }
     }
 
+    /// The id of the first row in a table.
+    pub const fn row_start(&self) -> Option<u64> {
+        match &self.source {
+            Source::Table(partition) => Some(partition.row_start),
+            Source::Function(_) => None,
+        }
+    }
+
     /// `PartitionRowGroup::HasPendingWrites`; files have none.
     pub fn has_pending_writes(&self) -> bool {
         match &self.source {

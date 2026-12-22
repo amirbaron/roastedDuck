@@ -53,7 +53,11 @@ pub(crate) fn builtin_aggregate(
 }
 
 /// A built-in scalar function the planner adds itself (`error`, `row`).
-fn builtin_scalar(context: &ClientContext, name: &str, children: Vec<Expression>) -> Result<Expression> {
+pub(crate) fn builtin_scalar(
+    context: &ClientContext,
+    name: &str,
+    children: Vec<Expression>,
+) -> Result<Expression> {
     let entry = context
         .get_entry(
             "system",

@@ -1037,6 +1037,30 @@ impl Vector {
         }
     }
 
+    /// Marks the fields of the NULL rows of a flat STRUCT vector NULL. A field may be read
+    /// without its struct, as from storage, so it has to know. Nested structs are not entered.
+    pub fn propagate_nulls(&mut self, count: usize) {
+        let validity = self.validity().clone();
+        if validity.count_valid(0..count) == count {
+            return;
+        }
+        let Some(children) = self.struct_children() else {
+            return;
+        };
+        let lacks_null = |child: &Self| (0..count).any(|row| !validity.is_valid(row) && !child.is_null(row));
+        if !children.iter().any(lacks_null) {
+            return;
+        }
+        for child in self.struct_children_mut().into_iter().flatten() {
+            if lacks_null(child) {
+                child.flatten(count);
+                for row in (0..count).filter(|&row| !validity.is_valid(row)) {
+                    child.set_null(row);
+                }
+            }
+        }
+    }
+
     /// Reads row `row` as a `Value`.
     pub fn get_value(&self, row: usize) -> Value {
         if let Repr::Sequence { start, increment, .. } = self.repr {
@@ -1356,10 +1380,8 @@ impl Vector {
     pub fn select_rows(&self, rows: &[Option<u32>]) -> Self {
         let sel = SelectionVector::new(rows.iter().map(|row| row.unwrap_or(0)).collect::<Vec<_>>());
         let mut selected = self.gather_rows(&sel);
-        if let Repr::Flat(flat) = &mut selected.repr {
-            for (row, _) in rows.iter().enumerate().filter(|(_, row)| row.is_none()) {
-                flat.validity.set_invalid(row, rows.len());
-            }
+        for (row, _) in rows.iter().enumerate().filter(|(_, row)| row.is_none()) {
+            selected.set_null(row);
         }
         selected
     }

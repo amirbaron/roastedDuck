@@ -1,22 +1,22 @@
 # roastedduck conformance dashboard
 
-**6886 of 6919 C++ passes also pass on Rust.**
+**6887 of 6919 C++ passes also pass on Rust.**
 
 | Measure | Files |
 |---|---:|
-| C++ passes without a Rust pass | 33 |
-| Rust passes | 6939 |
+| C++ passes without a Rust pass | 32 |
+| Rust passes | 6940 |
 | Rust passes where C++ skipped | 53 |
 | Rust passes where C++ failed or had no verdict | 0 |
 | Both engines skipped for the same reason | 52 |
-| Rust failures | 33 |
+| Rust failures | 32 |
 | Failures reporting an internal error | 0 |
 | Failures reporting a caught task panic | 0 |
 | Rust crashes | 0 |
 | Rust timeouts | 0 |
 | Missing Rust results | 0 |
 
-The regression check counts Rust passes and matching skips together (6991 of 7024). The last column below uses this count.
+The regression check counts Rust passes and matching skips together (6992 of 7024). The last column below uses this count.
 
 | group | files | C++ pass | C++ skip | C++ fail | Rust passes + matching skips | both pass | Rust pass, C++ skip | both skip | Rust fail | Rust crash/timeout | Rust skip (C++ pass) | Passes + matching skips % |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -76,7 +76,7 @@ The regression check counts Rust passes and matching skips together (6991 of 702
 | test/sql/execution | 5 | 5 | 0 | 0 | 5 | 5 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/explain | 10 | 10 | 0 | 0 | 10 | 10 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/export | 27 | 27 | 0 | 0 | 27 | 27 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| test/sql/extensions | 18 | 14 | 4 | 0 | 14 | 10 | 1 | 3 | 4 | 0 | 0 | 77.8% |
+| test/sql/extensions | 18 | 14 | 4 | 0 | 15 | 11 | 1 | 3 | 3 | 0 | 0 | 83.3% |
 | test/sql/filter | 24 | 24 | 0 | 0 | 24 | 24 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sql/function | 505 | 503 | 2 | 0 | 505 | 503 | 0 | 2 | 0 | 0 | 0 | 100.0% |
 | test/sql/generated_columns | 40 | 40 | 0 | 0 | 40 | 40 | 0 | 0 | 0 | 0 | 0 | 100.0% |
@@ -136,4 +136,4 @@ The regression check counts Rust passes and matching skips together (6991 of 702
 | test/sqlite | 4 | 4 | 0 | 0 | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 100.0% |
 | test/sqlite/tags | 4 | 0 | 4 | 0 | 4 | 0 | 0 | 4 | 0 | 0 | 0 | 100.0% |
 | test/sqlserver | 2 | 2 | 0 | 0 | 2 | 2 | 0 | 0 | 0 | 0 | 0 | 100.0% |
-| **total** | 7024 | 6919 | 105 | 0 | 6991 | 6886 | 53 | 52 | 33 | 0 | 0 | 99.5% |
+| **total** | 7024 | 6919 | 105 | 0 | 6992 | 6887 | 53 | 52 | 32 | 0 | 0 | 99.5% |

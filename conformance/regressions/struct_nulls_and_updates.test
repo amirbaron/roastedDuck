@@ -1,0 +1,106 @@
+# name: conformance/regressions/struct_nulls_and_updates.test
+# description: The fields of a STRUCT column keep their own statistics and NULLs: an update
+#              of the struct widens the statistics of its fields, and a NULL struct that comes
+#              from a window function, a list, a map or a new field stores NULL fields.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT i::INTEGER id, {'x': i::INTEGER} st FROM range(10) r(i);
+
+statement ok
+UPDATE t SET st = {'x': 1000} WHERE id = 3;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id FROM t WHERE st.x > 500)),
+       (SELECT count(*) FROM (SELECT id FROM t WHERE st.x < 500));
+----
+1	9
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i::INTEGER id, {'a': {'x': i::INTEGER}, 's': 'k'} st FROM range(10) r(i);
+
+statement ok
+UPDATE t SET st = {'a': {'x': 1000}, 's': 'zz'} WHERE id = 3;
+
+query II
+SELECT (SELECT count(*) FROM (SELECT id FROM t WHERE st.a.x > 500)),
+       (SELECT count(*) FROM (SELECT id FROM t WHERE st.s < 'l'));
+----
+1	9
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i::INTEGER id, {'x': i::INTEGER} st FROM range(10) r(i);
+
+statement ok
+UPDATE t SET st = NULL WHERE id % 3 = 0;
+
+query I
+DELETE FROM t WHERE st.x < 100;
+----
+6
+
+query II
+SELECT id, st FROM t ORDER BY id;
+----
+0	NULL
+3	NULL
+6	NULL
+9	NULL
+
+# Window functions.
+foreach function lag(st,5) lead(st,5) nth_value(st,6)
+
+statement ok
+CREATE OR REPLACE TABLE t AS
+SELECT id, ${function} OVER (ORDER BY id) st FROM (SELECT i::INTEGER id, {'x': i::INTEGER} st FROM range(10) r(i));
+
+query II
+SELECT count(*) FILTER (st IS NULL), count(*) FILTER (st.x IS NULL) FROM t;
+----
+5	5
+
+query I
+SELECT count(*) FROM t WHERE st.x IS NULL;
+----
+5
+
+query I
+DELETE FROM t WHERE st.x < 100;
+----
+5
+
+endloop
+
+# Lists and maps.
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i, [{'x': 1}][i - 4] st FROM range(10) r(i);
+
+query I
+SELECT count(*) FROM t WHERE st.x IS NULL;
+----
+8
+
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i, map([1], [{'q': [{'x': i}]}])[i] st FROM range(4) r(i);
+
+query I
+SELECT count(*) FROM t WHERE st.q IS NULL;
+----
+3
+
+# The default of a new field.
+statement ok
+CREATE OR REPLACE TABLE t AS SELECT i, CASE WHEN i < 3 THEN {'x': i} END st FROM range(6) r(i);
+
+statement ok
+ALTER TABLE t ADD COLUMN st.z INTEGER DEFAULT 7;
+
+query II
+SELECT count(*) FILTER (st.z IS NULL), count(*) FILTER (st.z = 7) FROM t;
+----
+3	3
+
+query I
+DELETE FROM t WHERE st.z = 7;
+----
+3

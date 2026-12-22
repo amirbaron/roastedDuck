@@ -11,7 +11,7 @@ use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType,
     create_join, extract_join_conditions,
 };
-use roastedduck_types::Value;
+use roastedduck_types::{LogicalType, Value};
 
 use super::{Filter, FilterPushdown, empty_result, table_references};
 use crate::expression_rewriter::ExpressionRewriter;
@@ -478,10 +478,15 @@ impl FilterPushdown<'_> {
         op.resolve_operator_types()?;
         let mut groups: BTreeMap<u64, Vec<Expression>> = BTreeMap::new();
         for (binding, ty) in bindings.iter().zip(&op.types) {
-            groups
-                .entry(binding.table_index)
-                .or_default()
-                .push(Expression::constant(Value::null(ty.clone())));
+            // The input may leave out columns of its tables; the others keep their positions.
+            let columns = groups.entry(binding.table_index).or_default();
+            let position = binding.column_index as usize;
+            if columns.len() <= position {
+                columns.resize_with(position + 1, || {
+                    Expression::constant(Value::null(LogicalType::SQLNULL))
+                });
+            }
+            columns[position] = Expression::constant(Value::null(ty.clone()));
         }
         let mut result: Option<LogicalOperator> = None;
         for (table_index, expressions) in groups {

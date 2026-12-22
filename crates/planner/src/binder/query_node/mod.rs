@@ -22,7 +22,7 @@ use crate::generated::enums::DistinctType;
 use crate::operator::{BoundLimitNode, GroupingSet, LogicalKind, LogicalOperator};
 
 pub use plan_subquery::{RecursiveDependentJoinPlanner, plan_lateral_join, plan_subqueries};
-pub(crate) use plan_subquery::{builtin_aggregate, plan_lateral_join_with};
+pub(crate) use plan_subquery::{builtin_aggregate, builtin_scalar, plan_lateral_join_with};
 
 /// GROUP BY terms and grouping sets (DuckDB's `BoundGroupByNode`).
 #[derive(Clone, Debug, Default)]

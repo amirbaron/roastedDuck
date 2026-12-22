@@ -1,0 +1,25 @@
+# name: conformance/regressions/regexp_unicode_groups.test
+# description: Unicode classes in regular expressions: \p{Name}, \pL, \P and \p{^Name} with RE2's
+#              names, and RE2's errors for others.
+# group: [regressions]
+
+query IIIII
+SELECT regexp_extract('ab Ünï 1', '\p{Lu}\p{L}*'), regexp_replace('a1é', '\P{L}', '_', 'g'),
+       regexp_matches('שלום', '^\p{Hebrew}+$'), regexp_matches('x', '\pL'), regexp_matches('5', '\P{^N}');
+----
+Ünï	a_é	true	true	true
+
+query IIIIII
+SELECT regexp_matches('-', '[\p{L}-z]'), regexp_matches('x', '[^\p{L}]'), regexp_matches('x', '\p{^L}'),
+       regexp_matches('é', '\p{Lu}', 'i'), regexp_matches(chr(10), '\P{L}'), regexp_full_match('ab12', '\p{L}{2}\p{Nd}+');
+----
+true	false	false	true	true	true
+
+foreach group \p{Foo} \p{lu} \p{Letter} \p{L \p{} \p \pé
+
+statement error
+SELECT regexp_matches('x', '${group}');
+----
+Invalid Input Error: invalid character class range: \p
+
+endloop

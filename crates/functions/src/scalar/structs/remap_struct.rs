@@ -698,6 +698,8 @@ fn remap_vectors(
         _ => return remap_values(source, &defaults, remap, target, count),
     }
     result.set_validity(input.validity().clone());
+    // The defaults of added fields are also there for structs that are NULL.
+    result.propagate_nulls(rows);
     if constant {
         result.make_constant();
     }

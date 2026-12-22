@@ -2,10 +2,12 @@
 //! transactions, rollback, write-write conflicts and cleanup.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManager};
-use roastedduck_storage::table::StorageIndex;
+use roastedduck_row::sort::{NullOrder, OrderType};
+use roastedduck_storage::table::{OrderByColumnType, OrderByStatistics, RowGroupOrderOptions, StorageIndex};
 use roastedduck_storage::table_filter::{TableFilter, TableFilterSet};
 use roastedduck_storage::{
     ColumnDefinition, DataTable, TableConstraints, TableIoManager, TableScanState, Transaction,
@@ -334,18 +336,14 @@ fn not_null_constraints_reject_rows() {
     manager.rollback(&t1);
 }
 
-#[test]
-fn large_appends_span_row_groups_and_scan_in_parallel() {
-    let manager = TransactionManager::default();
-    let table = table();
-    let total = 300_000i32;
-    let t1 = manager.begin();
+/// Appends the rows `(i, 'constant')` for `i` in `first..end`.
+fn append_range(table: &Arc<DataTable>, transaction: &Transaction, first: i32, end: i32) {
     let mut state = table
-        .initialize_local_append(&t1, TableConstraints::default())
+        .initialize_local_append(transaction, TableConstraints::default())
         .unwrap();
-    let mut next = 0;
-    while next < total {
-        let count = (total - next).min(2048) as usize;
+    let mut next = first;
+    while next < end {
+        let count = (end - next).min(2048) as usize;
         let mut ints = Vector::flat(LogicalType::INTEGER, count);
         ints.values_mut::<i32>()[..count]
             .iter_mut()
@@ -358,6 +356,54 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
         next += count as i32;
     }
     table.finalize_local_append(state).unwrap();
+}
+
+/// An OFFSET leaves out the row groups the planner chose, although a row group that sorts
+/// before them came in between.
+#[test]
+fn an_offset_skips_the_row_groups_it_was_planned_for() {
+    const ROW_GROUP: i32 = 122_880;
+    let manager = TransactionManager::default();
+    let table = table();
+    for group in 0..3 {
+        let writer = manager.begin();
+        append_range(&table, &writer, group * ROW_GROUP, (group + 1) * ROW_GROUP);
+        manager.commit(&writer).unwrap();
+    }
+    assert_eq!(table.row_group_count(), 3);
+    let order = RowGroupOrderOptions {
+        column: 0,
+        order_by: OrderByStatistics::Max,
+        order_type: OrderType::Descending,
+        null_order: NullOrder::NullsLast,
+        column_type: OrderByColumnType::Numeric,
+        row_limit: None,
+        row_group_offset: 1,
+        leading_null_group_offset: 0,
+        // The second row group was the last one.
+        skipped_row_groups: BTreeSet::from([ROW_GROUP as u64]),
+    };
+    let reader = manager.begin();
+    let parallel = table.initialize_parallel_scan(&reader, Some(&order)).unwrap();
+    let mut state = TableScanState::default();
+    state.initialize(vec![StorageIndex::new(0)], None);
+    let mut first_values = Vec::new();
+    let mut chunk = DataChunk::default();
+    while table.next_parallel_scan(&reader, &parallel, &mut state).unwrap() {
+        table.scan_morsel(&reader, &mut chunk, &mut state).unwrap();
+        first_values.push(chunk.column(0).get_value(0));
+    }
+    assert_eq!(first_values, [Value::integer(2 * ROW_GROUP), Value::integer(0)]);
+    manager.commit(&reader).unwrap();
+}
+
+#[test]
+fn large_appends_span_row_groups_and_scan_in_parallel() {
+    let manager = TransactionManager::default();
+    let table = table();
+    let total = 300_000i32;
+    let t1 = manager.begin();
+    append_range(&table, &t1, 0, total);
     manager.commit(&t1).unwrap();
     assert_eq!(table.row_group_count(), 3);
 

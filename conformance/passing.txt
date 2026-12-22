@@ -2846,6 +2846,7 @@ test/sql/export/parquet/export_parquet_map.test
 test/sql/export/parquet/export_parquet_struct.test
 test/sql/export/parquet/export_parquet_union.test
 test/sql/export/parquet_export.test
+test/sql/extensions/allowed_directories_install.test
 test/sql/extensions/attach_type_alias_conflict.test
 test/sql/extensions/checked_load.test
 test/sql/extensions/concurrent_failed_aliased_load.test

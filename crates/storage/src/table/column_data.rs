@@ -1172,21 +1172,27 @@ impl ColumnData {
         Ok(())
     }
 
-    /// The statistics of every value written by updates of this column and its validity
-    /// (`GetUpdateStatistics`).
+    /// The statistics of every value written by updates of this column, its validity and its
+    /// fields (`GetUpdateStatistics`).
     pub fn update_statistics(&self) -> Option<BaseStatistics> {
-        let own = self.update_segment().map(|segment| segment.statistics());
-        let validity = self.validity_child().and_then(Self::update_statistics);
-        match (own, validity) {
-            (None, None) => None,
-            (own, validity) => {
-                let mut stats = own.unwrap_or_else(|| BaseStatistics::create_empty(self.ty.clone()));
-                if let Some(validity) = validity {
-                    stats.merge(&validity);
+        let empty = || BaseStatistics::create_empty(self.ty.clone());
+        let mut stats = self.update_segment().map(|segment| segment.statistics());
+        if let Some(validity) = self.validity_child().and_then(Self::update_statistics) {
+            stats.get_or_insert_with(empty).merge(&validity);
+        }
+        if let ColumnKind::Struct { fields, .. } = &self.kind {
+            for (index, field) in fields.iter().enumerate() {
+                if let Some(field) = field.update_statistics()
+                    && let Some(merged) = stats
+                        .get_or_insert_with(empty)
+                        .struct_children_mut()
+                        .and_then(|children| children.get_mut(index))
+                {
+                    merged.merge(&field);
                 }
-                Some(stats)
             }
         }
+        stats
     }
 
     /// Return the end of the actual segment that ruled out the match.
@@ -1221,6 +1227,10 @@ impl ColumnData {
                 return field
                     .excluded_segment_end(state.child_states.get_mut(child_index + 1)?, child_filter);
             }
+        }
+        if state.storage_index.pushdown_extract {
+            // A value taken out of a VARIANT. The column's own validity says nothing about it.
+            return None;
         }
         if filter.direct_null_check() {
             let validity = self.validity_child()?;
@@ -2837,9 +2847,10 @@ impl ColumnData {
         if count == 0 {
             return Ok(());
         }
-        let flat;
+        let mut flat;
         let vector = if vector.kind() == VectorKind::Sequence || self.ty.is_nested() {
             flat = vector.flattened(count);
+            flat.propagate_nulls(count);
             &flat
         } else {
             vector
@@ -3320,7 +3331,8 @@ impl ColumnData {
                     &mut validity_registrations,
                 )?;
                 registrations.extend(under_child(0, validity_registrations));
-                let flat_update = update.flattened(row_ids.len());
+                let mut flat_update = update.flattened(row_ids.len());
+                flat_update.propagate_nulls(row_ids.len());
                 let children = flat_update
                     .struct_children()
                     .ok_or_else(|| Error::internal("struct update with a non-struct vector"))?;

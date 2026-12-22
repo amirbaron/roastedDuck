@@ -41,6 +41,7 @@ use self::expression::{
     conjoin, conjoin2, export_constant, is_sql_value_type, order_expression, system_function,
 };
 use crate::ColumnBinding;
+use crate::binder::query_node::builtin_scalar;
 use crate::context::ClientContext;
 use crate::expression::{BoundOrderByNode, Expression, ExpressionKind};
 use crate::generated::enums::LogicalOperatorType;
@@ -951,29 +952,16 @@ impl<'a> ExportContext<'a> {
             alias: relation_alias,
         };
         let plain = plain_scope(&source.relation.query);
-        let mut context = binding_context(&[(&source, plain)]);
+        let context = binding_context(&[(&source, plain)]);
         let mut select = Self::forward_fields(&source, &fields, plain);
         let mut predicates = Vec::new();
         for (key, filter) in &get.table_filters.filters {
-            let Some(column) = get.column_ids.get(*key).filter(|column| !column.is_pushdown_extract()) else {
+            // A filter names a column of the scan, which can be a field of a table column.
+            let Some(field) = source.relation.fields.get(*key) else {
                 return Err(unsupported_feature("The table filter has no scan column"));
             };
-            let name = column_name_alias
-                .get(column.index as usize)
-                .cloned()
-                .unwrap_or_else(|| get.column_name(column));
-            let ty = get.column_type(column);
-            let binding = ColumnBinding::new(u64::MAX - 1, *key as u64);
-            context.entries.insert(
-                binding,
-                ResolvedColumn {
-                    names: vec![source.alias.clone(), name],
-                    ty: ty.clone(),
-                    optimizer_type: None,
-                },
-            );
-            let column = Expression::column_ref(ByteString::new(), ty, binding, 0);
-            if let Some(predicate) = table_filter_expression(filter, &column)? {
+            let column = Expression::column_ref(ByteString::new(), field.ty.clone(), field.binding, 0);
+            if let Some(predicate) = table_filter_expression(self.client, filter, &column)? {
                 predicates.push(predicate);
             }
         }
@@ -1950,9 +1938,27 @@ fn check_mark_conditions(join: &crate::operator::LogicalComparisonJoin) -> Expor
     Ok(())
 }
 
+/// Field `index` of the struct `column`, by its name or its position.
+fn struct_field(client: &ClientContext, column: &Expression, index: usize) -> Option<Expression> {
+    let (name, _) = column.return_type.struct_children()?.get(index)?;
+    let (function, key) = if name.is_empty() {
+        ("array_extract", Value::bigint(index as i64 + 1))
+    } else {
+        (
+            "struct_extract",
+            Value::varchar(String::from_utf8_lossy(name.as_bytes())),
+        )
+    };
+    builtin_scalar(client, function, vec![column.clone(), Expression::constant(key)]).ok()
+}
+
 /// A table filter as a predicate over `column` (`TableFilter::ToExpression`); optional
 /// and dynamic filters only prune and are left out.
-fn table_filter_expression(filter: &TableFilter, column: &Expression) -> ExportResult<Option<Expression>> {
+fn table_filter_expression(
+    client: &ClientContext,
+    filter: &TableFilter,
+    column: &Expression,
+) -> ExportResult<Option<Expression>> {
     use roastedduck_types::compare::CompareOp;
     Ok(match filter {
         TableFilter::ConstantComparison { op, constant } => {
@@ -1983,7 +1989,7 @@ fn table_filter_expression(filter: &TableFilter, column: &Expression) -> ExportR
         TableFilter::And(children) | TableFilter::Or(children) => {
             let mut predicates = Vec::with_capacity(children.len());
             for child in children {
-                if let Some(predicate) = table_filter_expression(child, column)? {
+                if let Some(predicate) = table_filter_expression(client, child, column)? {
                     predicates.push(predicate);
                 } else if matches!(filter, TableFilter::Or(_)) {
                     // An OR with a pruning-only branch filters nothing.
@@ -2010,8 +2016,15 @@ fn table_filter_expression(filter: &TableFilter, column: &Expression) -> ExportR
             Some(Expression::operator(ExpressionType::CompareIn, LogicalType::BOOLEAN, children))
         }
         TableFilter::Optional(_) | TableFilter::SelectivityOptional(_) | TableFilter::Dynamic(_) => None,
-        TableFilter::StructExtract { .. } => {
-            return Err(unsupported_feature("The struct field filter has no SQL spelling in this exporter"));
+        TableFilter::StructExtract {
+            child_index,
+            child_filter,
+            ..
+        } => {
+            let field = struct_field(client, column, *child_index).ok_or_else(|| {
+                unsupported_feature("The struct field filter has no SQL spelling in this exporter")
+            })?;
+            table_filter_expression(client, child_filter, &field)?
         }
         TableFilter::Expression(expression_filter) => {
             let Some(filter) = expression_filter

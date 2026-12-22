@@ -98,3 +98,30 @@ fn nested_limit_subqueries_have_one_producer_each() -> Result<()> {
     );
     Ok(())
 }
+
+/// The scan reads the fields of a struct as columns, or filters a field of the whole struct.
+#[test]
+fn filters_on_struct_fields_keep_their_field() -> Result<()> {
+    let mut con = Database::open_in_memory()?.connect()?;
+    con.query(
+        "CREATE TABLE t AS SELECT i AS id, {'x': i, 'y': 's' || i, 'n': {'z': i % 5}} AS st, row(i, 's' || i) AS u
+         FROM range(1000) r(i)",
+    )?;
+    con.query("CREATE VIEW v AS SELECT * FROM t WHERE id > 3")?;
+    for statement in [
+        "SELECT id FROM t ORDER BY st.x LIMIT 3",
+        "SELECT id FROM t WHERE lower(st.y) = 's7'",
+        "SELECT st.x FROM v WHERE st.n.z = 2 ORDER BY ALL",
+        "SELECT st FROM t WHERE st.x > 990 AND st.n.z > 1 ORDER BY id",
+        "SELECT u FROM t WHERE u[1] < 7 ORDER BY id",
+    ] {
+        let sql = exported(&mut con, statement)?;
+        let (expected, rows) = (con.query(statement)?, con.query(sql.as_str())?);
+        assert!(expected.row_count() > 0, "{statement}");
+        assert_eq!(rows.row_count(), expected.row_count(), "{sql}");
+        for row in 0..rows.row_count() {
+            assert_eq!(rows.value(0, row), expected.value(0, row), "{sql}");
+        }
+    }
+    Ok(())
+}

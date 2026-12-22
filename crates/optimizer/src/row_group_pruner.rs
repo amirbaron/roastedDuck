@@ -7,6 +7,8 @@
 //! any of the first `n + m` rows are not scanned, and row groups an OFFSET skips entirely
 //! are left out with the OFFSET reduced accordingly.
 
+use std::collections::BTreeSet;
+
 use roastedduck_ast::{OrderByNullType, OrderType as AstOrderType};
 use roastedduck_catalog::EntryKind;
 use roastedduck_common::Result;
@@ -235,6 +237,7 @@ fn create_row_group_reorderer_options(
         row_limit: row_limit.map(|limit| limit + row_offset.unwrap_or(0)),
         row_group_offset: 0,
         leading_null_group_offset: 0,
+        skipped_row_groups: BTreeSet::new(),
     };
     if let Some(offset) = row_offset.filter(|&offset| offset > 0)
         && let Some(partitions) = row_group_partitions(optimizer, get, position)?
@@ -245,6 +248,7 @@ fn create_row_group_reorderer_options(
             options.row_limit = row_limit.map(|limit| limit + result.offset_remainder);
             options.row_group_offset = result.pruned_row_group_count;
             options.leading_null_group_offset = result.leading_null_group_offset;
+            options.skipped_row_groups = result.skipped_row_groups;
             return Ok((options, Some(result.offset_remainder)));
         }
     }
@@ -265,13 +269,16 @@ fn row_group_partitions(
     else {
         return Ok(None);
     };
-    let partitions: Vec<_> = partitions(optimizer, get)?
+    let partitions: Option<Vec<_>> = partitions(optimizer, get)?
         .into_iter()
-        .map(|partition| RowGroupPartition {
-            count: partition.count,
-            exact: partition.count_is_exact && partition.min_max_is_exact(&column),
-            stats: partition.column_statistics(&column),
+        .map(|partition| {
+            Some(RowGroupPartition {
+                row_start: partition.row_start()?,
+                count: partition.count,
+                exact: partition.count_is_exact && partition.min_max_is_exact(&column),
+                stats: partition.column_statistics(&column),
+            })
         })
         .collect();
-    Ok((!partitions.is_empty()).then_some(partitions))
+    Ok(partitions.filter(|partitions| !partitions.is_empty()))
 }

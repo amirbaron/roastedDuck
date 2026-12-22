@@ -639,8 +639,10 @@ impl RowGroupCollection {
                     return Ok(false);
                 };
                 if node.node.count() == 0 || node.row_start >= inner.max_row {
-                    scan_state.batch_index = inner.batch_index;
-                    return Ok(false);
+                    // Empty, or appended after the scan began. In the order of the statistics
+                    // it can come before row groups that are still to be scanned.
+                    inner.next_row_group += 1;
+                    continue;
                 }
                 let count = node.node.count();
                 let (vector_index, max_row) = if inner.verify_parallelism {
