@@ -2255,7 +2255,6 @@ dependencies = [
  "rsa",
  "serde_json",
  "snap",
- "ssf-rs",
  "zip",
 ]
 
@@ -3084,15 +3083,6 @@ checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
  "der 0.8.3",
-]
-
-[[package]]
-name = "ssf-rs"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8883087a79cf743fc57e42e84511379dfb26797710cf41bda476cca4a02bf3e3"
-dependencies = [
- "regex",
 ]
 
 [[package]]

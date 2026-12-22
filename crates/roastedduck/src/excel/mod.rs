@@ -1,12 +1,14 @@
 //! Bundled Excel SQL functions and Office Open XML workbook I/O.
 
 mod append;
+mod number_format;
 mod package;
 mod read;
 mod sheet;
 mod write;
 mod xml;
 
+use number_format::NumberFormat;
 use roastedduck_catalog::Catalog;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::registered_files;
@@ -41,17 +43,19 @@ fn io_error(error: &std::io::Error) -> Error {
 }
 
 fn excel_text(input: &DataChunk, _: &mut FunctionState, output: &mut Vector) -> Result<()> {
-    binary::<f64, Str, StrOut>(input, output, |number, format, out| {
-        if format.len() > 4096 {
-            return Err(Error::invalid_input("Excel number format exceeds 4096 bytes"));
+    // Most queries use one format for all rows.
+    let mut parsed: Option<(Vec<u8>, NumberFormat)> = None;
+    binary::<f64, Str, StrOut>(input, output, |number, code, out| {
+        let unformattable = |_| Error::invalid_input("Unexpected result for number format");
+        if parsed.as_ref().is_none_or(|(parsed, _)| parsed != code) {
+            let format = NumberFormat::parse(code).map_err(unformattable)?;
+            parsed = Some((code.to_vec(), format));
         }
-        let format = std::str::from_utf8(format).map_err(|error| Error::invalid_input(error.to_string()))?;
-        // A malformed user-supplied format must stay a SQL error, including
-        // formats that the formatter rejects through an internal assertion.
-        let result = std::panic::catch_unwind(|| ssf_rs::format_str(format, number))
-            .map_err(|_| Error::invalid_input("Invalid Excel number format"))?
-            .map_err(|error| Error::invalid_input(format!("Invalid Excel format: {error}")))?;
-        out.extend_from_slice(result.as_bytes());
+        if let Some((_, format)) = &parsed {
+            let text = format.format(number).map_err(unformattable)?;
+            // A long format can end within a character.
+            out.extend_from_slice(String::from_utf8_lossy(&text).as_bytes());
+        }
         Ok(true)
     })
 }
