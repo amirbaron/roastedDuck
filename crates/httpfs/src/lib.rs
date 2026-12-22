@@ -12,6 +12,8 @@ use ureq::unversioned::transport::{Connector as _, TcpConnector};
 pub mod azure;
 mod body;
 pub mod client_cache;
+mod connection;
+pub use connection::ConnectionParameters;
 mod download;
 pub mod huggingface;
 pub use body::BodyReader;
@@ -335,6 +337,14 @@ impl Parameters {
         Ok(parameters)
     }
 
+    fn tls_connector(&self) -> openssl_tls::TlsConnector {
+        openssl_tls::TlsConnector::new(
+            self.ca.clone(),
+            self.verify,
+            !self.httplib || self.ca.is_empty(),
+        )
+    }
+
     fn agent(&self) -> Result<ureq::Agent> {
         self.agent_with_resolver(proxy::RequestResolver)
     }
@@ -379,11 +389,7 @@ impl Parameters {
         let connector = ()
             .chain(proxy::ProxyConnector)
             .chain(TcpConnector::default())
-            .chain(openssl_tls::TlsConnector::new(
-                self.ca.clone(),
-                self.verify,
-                !self.httplib || self.ca.is_empty(),
-            ))
+            .chain(self.tls_connector())
             .chain(wire_headers::HeaderConnector);
         Ok(ureq::Agent::with_parts(config.build(), connector, resolver))
     }
