@@ -738,6 +738,11 @@ pub fn verify_can_access_file(path: impl AsRef<[u8]>) -> roastedduck_common::Res
     verify_can_access(path.as_ref(), false)
 }
 
+/// `DBConfig::CanAccessFile`: whether the configuration allows accessing the file `path`.
+pub fn can_access_file(path: impl AsRef<[u8]>) -> bool {
+    verify_access_settings(path.as_ref(), false).is_ok()
+}
+
 /// `OpenerFileSystem::VerifyCanAccessDirectory`.
 pub fn verify_can_access_directory(path: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {
     verify_can_access(path.as_ref(), true)

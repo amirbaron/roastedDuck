@@ -335,6 +335,7 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
     let LoadRequest {
         filename,
         requested,
+        alias,
         direct,
         trusted_keys,
         unsigned_error,
@@ -345,9 +346,9 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
         .ok_or_else(|| Error::invalid_input("Extension path has no name"))?;
     let name = basename.as_encoded_bytes();
     let state = database.external_extensions();
-    let lock = state.initialization_lock(name);
+    let lock = state.initialization_lock(alias.unwrap_or(name));
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if state.contains(name) {
+    if state.check_loaded(name, alias)? {
         return Ok(());
     }
     let mut file = File::open(&path).map_err(|error| io_error(&error))?;
@@ -377,6 +378,7 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
         database.load_extension("httpfs")?;
         state.finish_load(roastedduck::external_extensions::ExternalExtensionRecord {
             name: name.into(),
+            alias: alias.map(Into::into),
             version: meta.version,
             path: filename.into(),
         });
@@ -464,6 +466,7 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
     }
     state.finish_load(roastedduck::external_extensions::ExternalExtensionRecord {
         name: name.into(),
+        alias: alias.map(Into::into),
         version: meta.version,
         path: filename.into(),
     });

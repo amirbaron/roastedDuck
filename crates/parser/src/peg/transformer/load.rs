@@ -14,9 +14,9 @@ impl PegTransformer {
             info.repository = repository_info.name.into();
             info.repo_is_alias = repository_info.repository_is_alias;
         }
-        if list.has(3)? {
-            // `LOAD ... AS alias` (`LoadType::LOAD_AS`): loading an extension under another name.
-            return Err(Error::not_implemented("LOAD ... AS is not supported yet"));
+        if let Some(alias) = list.optional(3)? {
+            // `TransformExtensionAlias`: `AS Identifier`.
+            info.alias = alias.list()?.identifier(1)?.into();
         }
         Ok(SqlStatement::new(SqlStatementKind::Load(info)))
     }

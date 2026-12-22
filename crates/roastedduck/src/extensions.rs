@@ -166,6 +166,61 @@ const REPOSITORIES: [(&str, &str); 5] = [
     ("local_build_release", "./build/release/repository"),
 ];
 
+/// The servers that hold the same extensions as a known repository, for when that one is
+/// unavailable (`TryGetBackupRepositoryUrl`).
+const BACKUP_REPOSITORIES: [(&str, &str); 2] = [
+    (
+        "http://extensions.duckdb.org",
+        "http://extensions.duckdb-backup.org",
+    ),
+    (
+        "http://community-extensions.duckdb.org",
+        "http://community-extensions.duckdb-backup.org",
+    ),
+];
+
+/// `ExtensionRepository::IsOfficialRepositoryUrl`, over http or https.
+fn is_official_repository_url(url: &[u8]) -> bool {
+    let Some(location) = url
+        .strip_prefix(b"http://")
+        .or_else(|| url.strip_prefix(b"https://"))
+    else {
+        return false;
+    };
+    let known = REPOSITORIES.iter().map(|(_, url)| *url);
+    let backups = BACKUP_REPOSITORIES.iter().map(|(_, backup)| *backup);
+    known
+        .chain(backups)
+        .filter_map(|url| url.strip_prefix("http://"))
+        .any(|host| {
+            location
+                .strip_prefix(host.as_bytes())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        })
+}
+
+/// `VerifyCanDownloadExtension`: with external access disabled, only the official
+/// repositories and those in `allowed_directories` or `allowed_paths` may be contacted.
+fn verify_can_download(url: &[u8]) -> Result<()> {
+    use roastedduck_function::file_system::can_access_file;
+    // With httpfs loaded http repositories are read over https, so either form may be allowed.
+    let allowed = is_official_repository_url(url)
+        || can_access_file(url)
+        || url
+            .strip_prefix(b"https://")
+            .is_some_and(|rest| can_access_file(byte_format!("http://{rest}")));
+    if allowed {
+        return Ok(());
+    }
+    Err(Error::new_bytes(
+        ErrorKind::Permission,
+        byte_format!(
+            "Cannot download extension from \"{url}\" - external access is disabled by configuration. \
+             Add the repository to allowed_directories to allow it"
+        ),
+    ))
+}
+
 #[allow(
     clippy::unnecessary_wraps,
     reason = "non-Unix native path conversion is fallible"
@@ -474,6 +529,7 @@ pub(crate) fn autoload_resource_provider(connection: &crate::Connection, name: &
     install_from_source(&info, &config, database, false, Some(&repositories), None)?;
     try_initial_load(
         name.as_bytes(),
+        None,
         b"",
         &config,
         database,
@@ -626,6 +682,7 @@ fn install_from_source(
         if extension.starts_with(b"http://") {
             install_from_http_url(
                 extension,
+                None,
                 &name,
                 &local_path,
                 None,
@@ -643,16 +700,23 @@ fn install_from_source(
         return Err(Error::internal("INSTALL without a repository"));
     };
     let mut url = repository_url(&repository.path, &name, &info.version);
+    let mut backup_url = BACKUP_REPOSITORIES
+        .iter()
+        .find(|(primary, _)| primary.as_bytes() == repository.path.as_bytes())
+        .map(|(_, backup)| repository_url(backup.as_bytes(), &name, &info.version));
     // InstallFromRepository promotes HTTP once the HTTPFS HTTPUtil is loaded.
     // The recorded repository origin itself remains unchanged.
-    if database.httpfs_loaded()
-        && let Some(rest) = url.strip_prefix(b"http://")
-    {
-        url = byte_format!("https://{rest}");
+    if database.httpfs_loaded() {
+        for url in std::iter::once(&mut url).chain(&mut backup_url) {
+            if let Some(rest) = url.strip_prefix(b"http://") {
+                *url = byte_format!("https://{rest}");
+            }
+        }
     }
     if repository.path.starts_with(b"http://") || repository.path.starts_with(b"https://") {
         install_from_http_url(
             &url,
+            backup_url.as_deref(),
             &name,
             &local_path,
             Some(&repository),
@@ -713,7 +777,8 @@ fn direct_install(
     // Local INSTALL explicitly uses C++'s local filesystem, which reads `file:` urls as the
     // paths they name (`GetFileUrlOffset`). Recognized remote schemes go through the
     // registered filesystem selected for the statement.
-    let local_path = |path: &[u8]| native_path(roastedduck_function::file_system::strip_file_url(path));
+    use roastedduck_function::file_system::{strip_file_url, verify_can_access_file};
+    let local_path = |path: &[u8]| native_path(strip_file_url(path));
     let exists_at = |path: &[u8]| -> Result<bool> {
         let backend = roastedduck_storage::file_system::DatabaseFileSystem::for_path(path);
         if is_remote_file(path) && backend.is_registered() {
@@ -727,9 +792,11 @@ fn direct_install(
             .unwrap_or_else(|| Error::new(ErrorKind::Io, error.to_string()))
     };
     let mut file = ByteString::from(path);
+    verify_can_access_file(&file)?;
     let mut exists = exists_at(&file)?;
     if !exists && let Some(stripped) = file.strip_suffix(b".gz") {
         file = stripped.into();
+        verify_can_access_file(&file)?;
         exists = exists_at(&file)?;
     }
     if !exists && !is_remote_file(&file) {
@@ -879,10 +946,34 @@ fn write_installed_extension(
     result
 }
 
-/// `InstallFromHttpUrl`, using C++'s retry statuses and nonredirecting transport.
+/// Why an extension could not be downloaded.
+enum DownloadFailure {
+    /// The request never completed.
+    Request(String),
+    Response {
+        status: u16,
+        reason: ByteString,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    },
+}
+
+impl DownloadFailure {
+    /// `ServerUnavailable`: the server cannot answer, as opposed to not having the extension.
+    fn server_unavailable(&self) -> bool {
+        match self {
+            Self::Request(_) => true,
+            Self::Response { status, .. } => *status >= 500,
+        }
+    }
+}
+
+/// `InstallFromHttpUrl`: `backup_url` is tried if the server of `url` is unavailable. If that
+/// fails as well, the error is the one of `url`, which the user asked for.
 #[allow(clippy::too_many_arguments)]
 fn install_from_http_url(
     url: &[u8],
+    backup_url: Option<&[u8]>,
     name: &[u8],
     destination: &[u8],
     repository: Option<&Repository>,
@@ -891,7 +982,6 @@ fn install_from_http_url(
     force: bool,
     use_etags: bool,
 ) -> Result<()> {
-    use std::sync::atomic::Ordering;
     let info_path = byte_format!("{destination}.info");
     let installed = if native_path(&info_path)?.is_file() {
         match read_install_info(&info_path, name) {
@@ -902,7 +992,72 @@ fn install_from_http_url(
     } else {
         None
     };
-    let mut last = Err("Could not establish connection".to_owned());
+    let etag = installed
+        .as_ref()
+        .filter(|info| use_etags && !info.etag.is_empty())
+        .map(|info| info.etag.as_bytes());
+    let download = |url: &[u8]| {
+        download_extension(
+            url,
+            name,
+            destination,
+            repository,
+            database,
+            trust,
+            installed.is_some(),
+            etag,
+        )
+    };
+    let Some(failure) = download(url)? else {
+        return Ok(());
+    };
+    if let Some(backup_url) = backup_url
+        && failure.server_unavailable()
+        && download(backup_url)?.is_none()
+    {
+        return Ok(());
+    }
+    let (mut message, _) = create_suggestions(name);
+    message.push_bytes("\nFor more info, visit ");
+    message.push_bytes(documentation_link(name));
+    Err(match failure {
+        DownloadFailure::Request(request_error) => Error::new_bytes(
+            ErrorKind::Io,
+            byte_format!(
+                "Failed to download extension \"{name}\" at URL \"{url}\"\n{message} (ERROR {request_error})"
+            ),
+        ),
+        DownloadFailure::Response {
+            status,
+            reason,
+            headers,
+            body,
+        } => Error::new_bytes(
+            ErrorKind::Http,
+            byte_format!(
+                "Failed to download extension \"{name}\" at URL \"{url}\" (HTTP {status})\n{message}"
+            ),
+        )
+        .with_http_response(status, body, headers, reason),
+    })
+}
+
+/// Downloads and installs the extension at `url` unless the installed one, with the tag
+/// `etag`, is current. Uses C++'s retry statuses and nonredirecting transport.
+#[allow(clippy::too_many_arguments)]
+fn download_extension(
+    url: &[u8],
+    name: &[u8],
+    destination: &[u8],
+    repository: Option<&Repository>,
+    database: &crate::Database,
+    trust: Trust<'_>,
+    installed: bool,
+    etag: Option<&[u8]>,
+) -> Result<Option<DownloadFailure>> {
+    use std::sync::atomic::Ordering;
+    verify_can_download(url)?;
+    let mut last = DownloadFailure::Request("Could not establish connection".to_owned());
     for attempt in 0..=3 {
         if attempt >= 2 {
             std::thread::sleep(std::time::Duration::from_millis(if attempt == 2 {
@@ -911,20 +1066,16 @@ fn install_from_http_url(
                 400
             }));
         }
-        let etag = installed
-            .as_ref()
-            .filter(|info| use_etags && !info.etag.is_empty())
-            .map(|info| info.etag.as_bytes());
         let mut response = match crate::extension_http::get(url, database, etag) {
             Ok(response) => response,
             Err(error) => {
-                last = Err(error);
+                last = DownloadFailure::Request(error);
                 continue;
             }
         };
         let status = response.status;
-        if status == 304 && installed.is_some() {
-            return Ok(());
+        if status == 304 && installed {
+            return Ok(None);
         }
         if (200..300).contains(&status) || status == 304 {
             let metadata = InstallInfo {
@@ -947,41 +1098,29 @@ fn install_from_http_url(
                 crate::extension_http::decompress(&mut response.body, output)
             });
             if !response.failed.load(Ordering::Relaxed) {
-                return result;
+                return result.map(|()| None);
             }
-            last = Err("Failed to read connection".to_owned());
+            last = DownloadFailure::Request("Failed to read connection".to_owned());
             continue;
         }
         // Failed downloads expose their response body through HTTPException.
         // Successful extension data above remains streamed to its destination.
         let mut body = Vec::new();
         if response.body.read_to_end(&mut body).is_err() {
-            last = Err("Failed to read connection".to_owned());
+            last = DownloadFailure::Request("Failed to read connection".to_owned());
             continue;
         }
-        last = Ok((status, response.reason, response.headers, body));
+        last = DownloadFailure::Response {
+            status,
+            reason: response.reason,
+            headers: response.headers,
+            body,
+        };
         if !matches!(status, 408 | 418 | 429 | 500 | 503 | 504) {
             break;
         }
     }
-    let (mut message, _) = create_suggestions(name);
-    message.push_bytes("\nFor more info, visit ");
-    message.push_bytes(documentation_link(name));
-    Err(match last {
-        Err(request_error) => Error::new_bytes(
-            ErrorKind::Io,
-            byte_format!(
-                "Failed to download extension \"{name}\" at URL \"{url}\"\n{message} (ERROR {request_error})"
-            ),
-        ),
-        Ok((status, reason, headers, body)) => Error::new_bytes(
-            ErrorKind::Http,
-            byte_format!(
-                "Failed to download extension \"{name}\" at URL \"{url}\" (HTTP {status})\n{message}"
-            ),
-        )
-        .with_http_response(status, body, headers, reason),
-    })
+    Ok(Some(last))
 }
 
 /// Runs `LOAD` / `INSTALL`.
@@ -1018,9 +1157,10 @@ pub(crate) fn load_extension(
         }
     }
     // `ExtensionManager::BeginLoad`: an extension already loaded is not loaded again.
+    let alias = (!info.alias.is_empty()).then_some(info.alias.as_bytes());
     if database
         .external_extensions()
-        .contains(&extension_name(extension))
+        .check_loaded(&extension_name(extension), alias)?
     {
         return Ok(None);
     }
@@ -1028,7 +1168,7 @@ pub(crate) fn load_extension(
         repositories: Some(repositories),
         allow_community: config.allow_community,
     };
-    try_initial_load(extension, &repository_name, config, database, trust).inspect_err(|error| {
+    try_initial_load(extension, alias, &repository_name, config, database, trust).inspect_err(|error| {
         database.instance().log_manager.log_global(
             "",
             roastedduck_function::logging::LogLevel::Info,
@@ -1090,6 +1230,7 @@ fn find_user_repository_installs(
 /// from and the keys trusted to have signed it, and hands it to the C extension adapter.
 fn try_initial_load(
     extension: &[u8],
+    alias: Option<&[u8]>,
     repository_name: &[u8],
     config: &ExtensionConfig,
     database: &crate::Database,
@@ -1249,6 +1390,7 @@ fn try_initial_load(
         &crate::external_extensions::LoadRequest {
             filename: &filename,
             requested: extension,
+            alias,
             direct,
             trusted_keys: &trusted_keys,
             unsigned_error: &unsigned_error,
@@ -1738,7 +1880,7 @@ pub(crate) fn extension_rows(
         }
     }
     for external in external_extensions {
-        let name = std::str::from_utf8(&external.name)
+        let name = std::str::from_utf8(external.loaded_name())
             .map_err(|_| Error::invalid_input("Invalid UTF8 in extension name"))?;
         // The installed copy it was loaded from, else its name's row.
         let key = installed_paths

@@ -3,7 +3,7 @@
 #![cfg(unix)]
 #![allow(clippy::unwrap_used)]
 
-use roastedduck::{Config, Database, Value};
+use roastedduck::{Config, Connection, Database, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -100,6 +100,43 @@ fn stable_table_for_direct_and_installed_extensions() {
         db.connect().unwrap().query("LOAD v1probe").unwrap();
         check_callback(&db);
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// `LOAD ... AS`: the extension is known by its alias, and can be loaded again under another.
+#[test]
+fn an_extension_loads_under_an_alias() {
+    duckdb::register_extension_loader();
+    let root = std::env::temp_dir().join(format!("roastedduck-alias-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = package(&root, &compile(&root, 2, 0), "C_STRUCT", "v1.2.0");
+    let db = database(&root, false);
+    let mut con = db.connect().unwrap();
+    let load = |con: &mut Connection, alias: &str| {
+        con.query(format!("LOAD {}{alias}", quoted(&path)))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    load(&mut con, " AS demo").unwrap();
+    check_callback(&db);
+    let taken = load(&mut con, " AS Demo").unwrap_err();
+    assert!(
+        taken.contains("Alias \"Demo\" already exists for extension 'v1probe'"),
+        "{taken}"
+    );
+    let known = load(&mut con, "").unwrap_err();
+    assert!(
+        known.contains("Extension 'v1probe' already exists under alias 'demo'"),
+        "{known}"
+    );
+    con.query(format!("INSTALL {}", quoted(&path))).unwrap();
+    let rows = con
+        .query(
+            "SELECT string_agg(extension_name || loaded || installed, ' ' ORDER BY extension_name) \
+             FROM duckdb_extensions() WHERE extension_name IN ('demo', 'v1probe')",
+        )
+        .unwrap();
+    assert_eq!(rows.value(0, 0), Value::varchar("demotruefalse v1probefalsetrue"));
     std::fs::remove_dir_all(root).unwrap();
 }
 
