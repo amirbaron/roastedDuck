@@ -401,7 +401,7 @@ with both engines; `scripts/quack-interop.py` names the ones it meets.
 - `enable_external_access = false` also stops clients that pin a certificate. DuckDB checks the
   setting for the others only.
 - The server refuses types that are nested more than about 2,000 levels deep. DuckDB's parser stops at
-  1,000 (`max_expression_depth`), and its server crashes from about 1,000 levels on.
+  1,000 (`max_expression_depth`), and its clients and servers crash now and then from about 600 on.
 - Text from the other side that is not valid UTF-8 is an error. DuckDB finds it only when it stores
   the text.
 
