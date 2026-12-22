@@ -562,6 +562,22 @@ error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck retu
 - `OFFSET` skips a number of row groups. If another connection appends row groups between planning
   and the scan, it skips the wrong ones.
 
+## SEMI joins that DuckDB 2.0.1 counts too often
+
+A SEMI join whose condition refers to its right side only becomes a cross product with `LIMIT 1` of
+that side. If the right side is a join itself, DuckDB's join order optimizer can take its relations out
+from under the `LIMIT`, which is lost. A row then appears once for every match. roastedDuck keeps an
+operator that limits or removes rows, and what is below it, as one relation
+(`crates/roastedduck/tests/joins.rs`):
+
+```sql
+CREATE TABLE a AS SELECT i AS id FROM range(3) r(i);
+CREATE TABLE b AS SELECT i AS id FROM range(4) r(i);
+CREATE TABLE d AS SELECT i AS id FROM range(5) r(i);
+SELECT count(*) FROM (SELECT id, count(*) c FROM a GROUP BY id) y
+SEMI JOIN (b CROSS JOIN d) ON b.id > 1 WHERE y.id <= y.c;  -- 2; DuckDB: 20
+```
+
 ## Shell
 
 - `.last` shows the last result, or its full plan if that query was profiled. DuckDB keeps showing the

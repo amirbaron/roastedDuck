@@ -238,3 +238,15 @@ fn range_join_keeps_later_candidates_and_null_safe_keys() {
         assert_eq!(result.value(1, 0).to_varchar().unwrap(), "11");
     }
 }
+
+/// A SEMI join whose condition refers to its right side only becomes a cross product with
+/// `LIMIT 1` of that side. DuckDB 2.0.1 moves the relations below the LIMIT into the join
+/// tree above it, where the LIMIT is gone: it counts 50.
+#[test]
+fn limit_of_a_one_sided_semi_join_stays_below_the_join_tree() {
+    expect(
+        "SELECT count(*) FROM (SELECT k, count(*) c FROM l GROUP BY k) y \
+         SEMI JOIN (trades t CROSS JOIN prices p) ON t.ts > 5 WHERE y.k <= y.c",
+        "5",
+    );
+}

@@ -1,0 +1,47 @@
+# name: conformance/regressions/join_order_estimates.test
+# description: Estimates that decide which side of a join is built.
+# group: [regressions]
+
+statement ok
+PRAGMA explain_output = PHYSICAL_ONLY;
+
+statement ok
+CREATE TABLE a AS SELECT i, i % 100 AS k FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE target(id BIGINT);
+
+statement ok
+CREATE TABLE copies(id BIGINT, k BIGINT);
+
+# The rows of RETURNING. DuckDB 2.0.1 estimates none.
+query II
+EXPLAIN WITH new_rows AS (INSERT INTO target SELECT i FROM range(5000) r(i) RETURNING id)
+SELECT count(*) FROM new_rows JOIN a ON new_rows.id = a.i;
+----
+physical_plan	<REGEX>:.*CTE.Scan.*~5,000 rows.*
+
+# The rows of a trigger's transition table are such rows, too.
+statement ok
+CREATE TRIGGER copy_rows AFTER INSERT ON target REFERENCING NEW TABLE AS new_rows FOR EACH STATEMENT
+INSERT INTO copies SELECT id, k FROM new_rows JOIN a ON new_rows.id = a.i;
+
+query II
+EXPLAIN INSERT INTO target SELECT i FROM range(5000) r(i);
+----
+physical_plan	<REGEX>:.*CTE.Scan.*~5,000 rows.*
+
+# A cast that the statistics of the table prove to succeed is not computed for the join filter.
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM (SELECT i::SMALLINT AS i FROM a) x JOIN (SELECT i FROM a WHERE k = 5) y USING (i);
+----
+analyzed_plan	<!REGEX>:.*TRY_CAST.*
+
+# If it can fail, the rows it fails for still have to raise the error.
+statement ok
+INSERT INTO a VALUES (100000, 0);
+
+statement error
+SELECT count(*) FROM (SELECT i::SMALLINT AS i FROM a) x JOIN (SELECT i FROM a WHERE k = 5) y USING (i);
+----
+<REGEX>:Conversion Error.*out of range.*
