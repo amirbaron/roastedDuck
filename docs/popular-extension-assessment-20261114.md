@@ -88,6 +88,10 @@ checks; emulator success is not complete identity or ADLS evidence.
 
 ## ICU: maintain the existing Rust port
 
+> Superseded for DuckDB 2.0.1, which no longer embeds ICU: `crates/icu` now ports the
+> extension's own collation (`collation/`) and date and time (`datetime/`) code, and
+> `icu4c/` is gone.
+
 ICU is linked already. `crates/icu/src/icu4c` ports the relevant ICU 66 calendar,
 timezone and collation behavior; the directory name does not mean it loads ICU
 C++. Reuse this implementation. Recheck the pinned ICU SQL suite, collation keys,
