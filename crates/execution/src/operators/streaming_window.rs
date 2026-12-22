@@ -633,7 +633,7 @@ impl PhysicalOperator for PhysicalStreamingWindow {
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
-        let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.alias.as_bytes()).collect();
+        let projections: Vec<&[u8]> = self.select_list.iter().map(|w| w.name.as_bytes()).collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projections, b"\n"),

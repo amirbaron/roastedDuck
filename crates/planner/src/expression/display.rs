@@ -200,8 +200,19 @@ fn window_text(expression: &Expression, window: &super::BoundWindowExpression) -
         }
         result.push_bytes(child.to_bytes());
     }
-    for extra in [&window.offset_expr, &window.default_expr].into_iter().flatten() {
-        result.push_bytes(bytes!(", ", extra.to_bytes()));
+    if matches!(
+        expression.expression_type,
+        ExpressionType::WindowLead | ExpressionType::WindowLag
+    ) {
+        // Both have a default, which the text shows too.
+        match &window.offset_expr {
+            Some(offset) => result.push_bytes(bytes!(", ", offset.to_bytes())),
+            None => result.push_bytes(", 1"),
+        }
+        match &window.default_expr {
+            Some(default) => result.push_bytes(bytes!(", ", default.to_bytes())),
+            None => result.push_bytes(bytes!(", NULL::", expression.return_type.to_string())),
+        }
     }
     if !window.arg_orders.is_empty() {
         result.push_bytes(bytes!(" ORDER BY ", order_list(&window.arg_orders)));
