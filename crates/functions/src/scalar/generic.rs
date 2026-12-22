@@ -13,7 +13,8 @@ use roastedduck_row::hash::hash_columns;
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType, create_sort_keys, decode_sort_key, sort_key_type_for,
 };
-use roastedduck_types::{LogicalType, LogicalTypeId, StringT, Value, Vector};
+use roastedduck_types::compare::SqlOrd;
+use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, StringT, Value, Vector};
 
 use crate::scalar::executor::addressable;
 use crate::scalar::nested::all_constant;
@@ -366,8 +367,38 @@ pub fn hash_functions() -> ScalarFunctionSet {
     set("hash", vec![function])
 }
 
-/// `least`/`greatest`: the smallest/largest non-NULL argument (DuckDB's `least.cpp`), compared
-/// through sort keys whose NULL placement makes NULLs lose.
+/// The least or greatest value of each row, and the first of equal ones: 0 and -0 are equal,
+/// but not the same.
+fn least_greatest_native<T: SqlOrd>(columns: &[Vector], rows: usize, greatest: bool, out: &mut Vector) {
+    let mut found = vec![false; rows];
+    for column in columns {
+        let input = column.unified::<T>();
+        let best = out.values_mut::<T>();
+        for (row, found) in found.iter_mut().enumerate() {
+            let slot = input.slot(row);
+            if !input.validity.is_valid(slot) {
+                continue;
+            }
+            let value = input.values[slot];
+            let (high, low) = if greatest {
+                (value, best[row])
+            } else {
+                (best[row], value)
+            };
+            if !*found || high.sql_gt(low) {
+                *found = true;
+                best[row] = value;
+            }
+        }
+    }
+    for (row, _) in found.iter().enumerate().filter(|(_, found)| !**found) {
+        out.set_null(row);
+    }
+}
+
+/// `least`/`greatest`: the smallest/largest non-NULL argument (DuckDB's `least.cpp`). The types
+/// that DuckDB does not compare as they are go through sort keys, whose NULL placement makes
+/// NULLs lose.
 fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         name,
@@ -380,6 +411,29 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
             }
             let constant = all_constant(args.columns());
             let rows = if constant { 1 } else { args.len() };
+            let columns: Vec<Vector> = args
+                .columns()
+                .iter()
+                .map(|column| addressable(column, rows).into_owned())
+                .collect();
+            let mut out = Vector::flat(result.logical_type().clone(), rows.max(1));
+            let native = match out.logical_type().physical_type() {
+                PhysicalType::Int8 => Some(least_greatest_native::<i8> as fn(&[Vector], _, _, &mut Vector)),
+                PhysicalType::Int16 => Some(least_greatest_native::<i16> as _),
+                PhysicalType::Int32 => Some(least_greatest_native::<i32> as _),
+                PhysicalType::Int64 => Some(least_greatest_native::<i64> as _),
+                PhysicalType::Int128 => Some(least_greatest_native::<i128> as _),
+                PhysicalType::Double => Some(least_greatest_native::<f64> as _),
+                _ => None,
+            };
+            if let Some(native) = native {
+                native(&columns, rows, greatest, &mut out);
+                if constant {
+                    out.make_constant();
+                }
+                *result = out;
+                return Ok(());
+            }
             // Ascending keys; NULLs last for `least` and first for `greatest`, so they never win.
             let modifiers = OrderModifiers::new(
                 OrderType::Ascending,
@@ -389,16 +443,10 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
                     NullOrder::NullsLast
                 },
             );
-            let columns: Vec<Vector> = args
-                .columns()
-                .iter()
-                .map(|column| addressable(column, rows).into_owned())
-                .collect();
             let keys = columns
                 .iter()
                 .map(|column| create_sort_keys(&[column], &[modifiers], rows))
                 .collect::<Result<Vec<_>>>()?;
-            let mut out = Vector::flat(result.logical_type().clone(), rows.max(1));
             for row in 0..rows {
                 let mut best: Option<usize> = None;
                 for (index, column) in columns.iter().enumerate() {
@@ -800,6 +848,32 @@ mod tests {
         (function.kernel)(&args, &mut FunctionState::default(), &mut result).unwrap();
         assert_eq!(result.get_value(0), Value::varchar("BIGINT"));
     }
+
+    #[test]
+    fn the_first_of_equal_numbers_is_the_least_and_the_greatest() {
+        let null = Value::null(LogicalType::DOUBLE);
+        let arguments = [
+            (Value::double(-0.0), Value::double(0.0)),
+            (null.clone(), Value::double(-0.0)),
+            (null.clone(), null),
+        ];
+        for (mut set, name) in [(least_functions(), "least"), (greatest_functions(), "greatest")] {
+            let function = set.functions.remove(0);
+            for (left, right) in &arguments {
+                let columns = [left, right].map(|value| Vector::constant(value).unwrap());
+                let args = roastedduck_types::DataChunk::new(columns.to_vec(), 1);
+                let mut result = Vector::flat(LogicalType::DOUBLE, 1);
+                (function.kernel)(&args, &mut FunctionState::default(), &mut result).unwrap();
+                let expected = if left.is_null() { right } else { left };
+                assert_eq!(
+                    result.get_value(0).to_varchar(),
+                    expected.to_varchar(),
+                    "{name}({left:?}, {right:?})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn typeof_binding_preserves_native_value_errors() {
         let function = &typeof_functions().functions[0];

@@ -1,193 +1,260 @@
-use super::catalog::scan::{self, Columns, Data};
-use super::catalog::{PgCatalog, type_options};
-use roastedduck_common::{Error, Result};
+//! `postgres_query` and `postgres_execute`, which run what the user has written
+//! (`postgres_query.cpp`).
+use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::{
-    FunctionClient, FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
-    TableFunctionSet,
+    BindReuse, StatementReturnType, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
 };
-use roastedduck_postgres::codec::Codec;
-use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
-use std::any::Any;
+use roastedduck_postgres::types::{self, PostgresType, TypeName};
+use roastedduck_postgres::{Column, parameters};
+use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 use std::sync::Arc;
 
-fn context<'a>(input: &'a TableFunctionBindInput<'_>) -> Result<&'a roastedduck_planner::ClientContext> {
-    input
-        .binder
-        .and_then(|b| b.downcast_ref::<roastedduck_planner::ClientContext>())
-        .ok_or_else(|| Error::internal("Postgres function requires client context"))
-}
-fn catalog(context: &roastedduck_planner::ClientContext, name: &str) -> Result<Arc<PgCatalog>> {
-    let database = crate::Database::from_instance(&crate::database::instance_state(context)?.instance())
-        .ok_or_else(|| Error::internal("Postgres function after shutdown"))?;
-    let attached = database.instance().databases.get(name).ok_or_else(|| {
-        Error::binder(format!(
-            "Failed to find attached database \"{name}\" referenced in postgres_query"
-        ))
-    })?;
-    match &attached.storage {
-        crate::attached::DatabaseStorage::Postgres(catalog) => Ok(catalog.clone()),
-        _ => Err(Error::binder(format!(
-            "Attached database \"{name}\" does not refer to a Postgres database"
-        ))),
-    }
-}
-fn use_transaction(input: &TableFunctionBindInput<'_>) -> Result<bool> {
+use super::scan::{self, Main, QueryOptions, ScanColumn, ScanData, Source};
+use super::settings::{self, QueryMode};
+
+fn named<'a>(input: &TableFunctionBindInput<'a>, name: &str) -> Option<&'a Value> {
     input
         .named_parameters
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case(b"use_transaction"))
-        .map_or(Ok(true), |(_, v)| {
-            v.as_bool()
-                .ok_or_else(|| Error::binder("use_transaction cannot be NULL"))
-        })
+        .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name.as_bytes()))
+        .map(|(_, value)| value)
 }
 
-// The pinned StringUtil::RTrim treats nonpositive C char bytes as trailing.
-fn rtrim(value: &str) -> &str {
-    let end = value
-        .as_bytes()
+fn flag(input: &TableFunctionBindInput<'_>, name: &str, default: bool) -> bool {
+    named(input, name).and_then(Value::as_bool).unwrap_or(default)
+}
+
+/// The query without the semicolons behind it, so that it can be part of another one.
+fn without_semicolons(sql: &str) -> &str {
+    // `StringUtil::RTrim` also takes a zero byte for space.
+    sql.trim_end_matches(|c: char| c == ';' || c == '\0' || c == '\x0b' || c.is_ascii_whitespace())
+}
+
+fn parameter_values(input: &TableFunctionBindInput<'_>) -> Result<Vec<Value>> {
+    let Some(values) = named(input, "params") else {
+        return Ok(Vec::new());
+    };
+    if values.is_null() {
+        return Err(Error::binder("Parameters to postgres_query cannot be NULL"));
+    }
+    if !matches!(
+        values.logical_type().id(),
+        LogicalTypeId::Struct | LogicalTypeId::Tuple
+    ) {
+        return Err(Error::binder("Query parameters must be specified in a STRUCT"));
+    }
+    Ok(values.children().unwrap_or_default().to_vec())
+}
+
+fn preliminary_queries(input: &TableFunctionBindInput<'_>) -> Result<Vec<String>> {
+    let Some(queries) = named(input, "preliminary_queries") else {
+        return Ok(Vec::new());
+    };
+    if queries.is_null() {
+        return Err(Error::binder(
+            "Specified preliminary queries LIST must be not NULL",
+        ));
+    }
+    queries
+        .children()
+        .ok_or_else(|| Error::binder("Preliminary queries must be specified in a LIST"))?
         .iter()
-        .rposition(|b| {
-            (*b as std::ffi::c_char) > 0 && !matches!(*b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
-        })
-        .map_or(0, |p| p + 1);
-    &value[..end]
-}
-fn query() -> TableFunction {
-    let mut function = scan::function("postgres_query",vec![LogicalType::VARCHAR;2],false).with_bind(|input| {
-        if input.inputs.iter().any(Value::is_null) { return Err(Error::binder("Parameters to postgres_query cannot be NULL")); }
-        let context = context(input)?;
-        let catalog = catalog(context,&input.inputs[0].to_varchar()?)?;
-        let mut sql = input.inputs[1].to_varchar()?;
-        sql.truncate(rtrim(&sql).len());
-        while sql.ends_with(';') { sql.pop(); sql.truncate(rtrim(&sql).len()); }
-        let use_transaction = use_transaction(input)?;
-        let mut values = Vec::new();
-        if let Some((_,value)) = input.named_parameters.iter().find(|(n,_)| n.eq_ignore_ascii_case(b"params")) {
-            if value.is_null() { return Err(Error::binder("Parameters to postgres_query cannot be NULL")); }
-            if value.logical_type().id() != roastedduck_types::LogicalTypeId::Struct { return Err(Error::binder("Query parameters must be specified in a STRUCT")); }
-            values = value.children().unwrap_or_default().to_vec();
-        }
-        let description = catalog.transaction(&context.function_client,&context.transaction)?.describe_query(&sql,use_transaction)?;
-        if description.columns.is_empty() { return Err(Error::binder(format!("No fields returned by query \"{sql}\" - the query must be a SELECT statement that returns at least one column"))); }
-        let options = type_options(&context.function_client);
-        let codecs = description.columns.iter().map(|c| Codec::for_query(&c.data_type,c.type_modifier,options)).collect::<Result<Vec<_>>>()?;
-        if values.len() != description.parameter_types.len() { return Err(Error::binder(format!("Incorrect number of parameters specified, expected: {}, actual: {}, query: \"{sql}\"",description.parameter_types.len(),values.len()))); }
-        let parameters=values.iter().map(roastedduck_postgres::parameters::encode).collect::<Result<Vec<_>>>()?;
-        let names = description.columns.into_iter().map(|c| c.name).collect::<Vec<_>>();
-        Ok(TableFunctionBindOutput { return_types: codecs.iter().map(|c| c.logical_type.clone()).collect(), names: names.iter().map(|n| n.as_str().into()).collect(),
-            bind_data: Some(Arc::new(Data::query(catalog, context.function_client.clone(),&sql,Columns{names,codecs},parameters,use_transaction))) })
-    });
-    // PGQueryFunction only inherits scan callbacks and projection pushdown.
-    function.cardinality = None;
-    function.static_explain = None;
-    function.named_parameters = vec![
-        ("use_transaction".into(), LogicalType::BOOLEAN),
-        ("params".into(), LogicalType::ANY),
-    ];
-    function
-}
-
-#[derive(Debug)]
-struct ExecuteData {
-    catalog: Arc<PgCatalog>,
-    client: Arc<FunctionClient>,
-    sql: String,
-    use_transaction: bool,
-}
-impl FunctionData for ExecuteData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-fn execute() -> TableFunction {
-    let mut function = TableFunction::new("postgres_execute", vec![LogicalType::VARCHAR; 2])
-        .with_bind(|input| {
-            if input.inputs.iter().any(Value::is_null) {
-                return Err(Error::binder("Parameters to postgres_execute cannot be NULL"));
+        .map(|query| {
+            if query.is_null() {
+                return Err(Error::binder("All preliminary queries must be not NULL"));
             }
-            let context = context(input)?;
-            Ok(TableFunctionBindOutput {
-                return_types: vec![LogicalType::BOOLEAN],
-                names: vec!["Success".into()],
-                bind_data: Some(Arc::new(ExecuteData {
-                    catalog: catalog(context, &input.inputs[0].to_varchar()?)?,
-                    client: context.function_client.clone(),
-                    sql: input.inputs[1].to_varchar()?,
-                    use_transaction: use_transaction(input)?,
-                })),
-            })
-        })
-        .with_scan(|data, _, state, output| {
-            *output = DataChunk::new(vec![Vector::flat(LogicalType::BOOLEAN, 0)], 0);
-            if state.position != 0 {
-                return Ok(false);
-            }
-            let data = data
-                .and_then(|d| d.as_any().downcast_ref::<ExecuteData>())
-                .ok_or_else(|| Error::internal("Postgres execute without data"))?;
-            data.catalog
-                .current(&data.client)?
-                .execute(&data.sql, data.use_transaction)?;
-            state.position = 1;
-            Ok(false)
-        });
-    function.named_parameters = vec![("use_transaction".into(), LogicalType::BOOLEAN)];
-    function
-}
-
-#[derive(Debug)]
-struct ClearData(Vec<Arc<PgCatalog>>);
-impl FunctionData for ClearData {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-fn clear_cache() -> TableFunction {
-    TableFunction::new("pg_clear_cache", vec![])
-        .with_bind(|input| {
-            let context = context(input)?;
-            let database =
-                crate::Database::from_instance(&crate::database::instance_state(context)?.instance())
-                    .ok_or_else(|| Error::internal("Postgres cache clear after shutdown"))?;
-            let catalogs = database
-                .instance()
-                .databases
-                .all()
-                .iter()
-                .filter_map(|d| match &d.storage {
-                    crate::attached::DatabaseStorage::Postgres(p) => Some(p.clone()),
-                    _ => None,
-                })
-                .collect();
-            Ok(TableFunctionBindOutput {
-                return_types: vec![LogicalType::BOOLEAN],
-                names: vec!["Success".into()],
-                bind_data: Some(Arc::new(ClearData(catalogs))),
-            })
-        })
-        .with_scan(|data, _, state, output| {
-            *output = DataChunk::new(vec![Vector::flat(LogicalType::BOOLEAN, 0)], 0);
-            if state.position != 0 {
-                return Ok(false);
-            }
-            let data = data
-                .and_then(|d| d.as_any().downcast_ref::<ClearData>())
-                .ok_or_else(|| Error::internal("Postgres cache clear without data"))?;
-            for catalog in &data.0 {
-                catalog.clear_cache();
-            }
-            state.position = 1;
-            Ok(false)
-        })
-}
-pub(crate) fn query_functions() -> Vec<TableFunctionSet> {
-    [query(), execute(), clear_cache()]
-        .into_iter()
-        .map(|function| {
-            let mut set = TableFunctionSet::new(function.name.clone());
-            set.add(function);
-            set
+            query.to_varchar()
         })
         .collect()
+}
+
+fn pinned_connection(input: &TableFunctionBindInput<'_>) -> Result<Option<u64>> {
+    let Some(id) = named(input, "connection") else {
+        return Ok(None);
+    };
+    let id = id
+        .as_u64()
+        .ok_or_else(|| Error::binder("Specified connection must be not null"))?;
+    Ok((id > 0).then_some(id))
+}
+
+/// How the rows are asked for (`ResolveQueryMode`).
+fn query_mode(
+    input: &TableFunctionBindInput<'_>,
+    client: &roastedduck_function::FunctionClient,
+    has_parameters: bool,
+) -> Result<QueryMode> {
+    if let Some(mode) = named(input, "query_mode").filter(|mode| !mode.is_null()) {
+        let mode = QueryMode::parse(mode)?;
+        if mode != QueryMode::Auto {
+            return Ok(mode);
+        }
+    }
+    Ok(match QueryMode::of(client)? {
+        QueryMode::Auto if settings::flag(client, "pg_use_text_protocol", false) => QueryMode::PlainQueryText,
+        QueryMode::Auto if has_parameters => QueryMode::PlainQueryBinary,
+        mode => mode,
+    })
+}
+
+fn bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
+    let [name, sql] = input.inputs else {
+        return Err(Error::internal("postgres_query takes two arguments"));
+    };
+    if name.is_null() || sql.is_null() {
+        return Err(Error::binder("Parameters to postgres_query cannot be NULL"));
+    }
+    let context = super::context(input)?;
+    let client = &context.function_client;
+    let database = name.to_varchar_bytes()?;
+    let catalog = super::find(context, &database)?;
+    let sql = without_semicolons(&sql.to_varchar()?).to_owned();
+    let values = parameter_values(input)?;
+    let mut options = QueryOptions {
+        outside_transaction: !flag(input, "use_transaction", true),
+        preliminary: preliminary_queries(input)?,
+        pinned: pinned_connection(input)?,
+        clear_cache: flag(input, "clear_catalog_cache", false),
+        modifies_database: named(input, "modifies_database").and_then(Value::as_bool),
+        ..QueryOptions::default()
+    };
+    let main = Main::of(&catalog, client, &options)?;
+    let connection = main.connection()?;
+    let mut result = Vec::new();
+    if flag(input, "prepare", true) {
+        let (prepared, description) = connection.prepare(&sql)?;
+        options.prepared = Some(Arc::new(prepared));
+        let expected = description.parameters.len();
+        if expected != values.len() {
+            return Err(Error::binder(format!(
+                "Incorrect number of parameters specified, expected: {expected}, actual: {}",
+                values.len()
+            )));
+        }
+        options.parameters = description
+            .parameters
+            .iter()
+            .zip(&values)
+            .map(|(oid, value)| parameters::encode(*oid, value))
+            .collect::<Result<_>>()?;
+        result = description.columns;
+    } else if !values.is_empty() {
+        return Err(Error::binder(
+            "query parameters cannot be used with 'prepare=FALSE'",
+        ));
+    }
+    options.is_command = result.is_empty();
+    let columns = if options.is_command {
+        options.return_type = if flag(input, "suppress_dml_output", false) {
+            StatementReturnType::Nothing
+        } else if flag(input, "return_changed_rows", false) {
+            StatementReturnType::ChangedRows
+        } else {
+            StatementReturnType::QueryResult
+        };
+        vec![ScanColumn {
+            name: "rowcount".into(),
+            logical_type: LogicalType::BIGINT,
+            postgres: PostgresType::default(),
+            is_text: false,
+        }]
+    } else {
+        let options = settings::type_options(client);
+        result
+            .iter()
+            .map(|column| scan_column(column, options, catalog.version.redshift()))
+            .collect::<Result<_>>()?
+    };
+    let mut names: Vec<ByteString> = columns.iter().map(|column| column.name.as_str().into()).collect();
+    roastedduck_planner::deduplicate_columns(&mut names);
+    let mut renamed = false;
+    let mut columns = columns;
+    for (column, name) in columns.iter_mut().zip(&names) {
+        let name = name
+            .to_str()
+            .map_err(|_| Error::internal("a column name that is no text"))?;
+        renamed |= column.name != name;
+        name.clone_into(&mut column.name);
+    }
+    let return_types = columns.iter().map(|column| column.logical_type.clone()).collect();
+    let mode = query_mode(input, client, !values.is_empty())?;
+    let source = Source::Query {
+        database,
+        sql,
+        renamed,
+    };
+    let mut data = ScanData::new(catalog.clone(), client.clone(), source, columns, mode, 0, false);
+    data.options = options;
+    Ok(TableFunctionBindOutput {
+        return_types,
+        names,
+        bind_data: Some(Arc::new(data)),
+    })
+}
+
+/// A column of the result, whose type is known by its number only.
+fn scan_column(column: &Column, options: types::TypeOptions, redshift: bool) -> Result<ScanColumn> {
+    let ty = TypeName {
+        name: types::oid_to_name(column.oid, redshift).into(),
+        schema: String::new(),
+        modifier: i64::from(column.modifier),
+        dimensions: 0,
+        redshift,
+    };
+    let (logical_type, mut postgres) = types::logical_type(&ty, options, &|_, _| Ok(None))?;
+    postgres.oid = column.oid;
+    Ok(ScanColumn {
+        name: column.name.clone(),
+        logical_type,
+        postgres,
+        is_text: false,
+    })
+}
+
+fn function(name: &str) -> TableFunction {
+    let mut function = scan::function(name, vec![LogicalType::VARCHAR; 2]).with_bind(bind);
+    function.bind_reuse = BindReuse::Always;
+    function.named_parameters = [
+        ("use_transaction", LogicalType::BOOLEAN),
+        ("params", LogicalType::ANY),
+        ("suppress_dml_output", LogicalType::BOOLEAN),
+        ("prepare", LogicalType::BOOLEAN),
+        ("query_mode", LogicalType::VARCHAR),
+        ("connection", LogicalType::UBIGINT),
+        ("preliminary_queries", LogicalType::list(LogicalType::VARCHAR)),
+        ("clear_catalog_cache", LogicalType::BOOLEAN),
+        ("return_changed_rows", LogicalType::BOOLEAN),
+        ("modifies_database", LogicalType::BOOLEAN),
+    ]
+    .into_iter()
+    .map(|(name, ty)| (name.into(), ty))
+    .collect();
+    function
+}
+
+pub(super) fn query_function() -> TableFunction {
+    let mut function = function("postgres_query");
+    function.static_explain = Some(Arc::new(|data| {
+        let Some(data) = ScanData::of(data) else {
+            return Vec::new();
+        };
+        let mut attributes = Vec::new();
+        if !data.options.preliminary.is_empty() {
+            let queries = data.options.preliminary.join("\n");
+            attributes.push(("Preliminary Queries".into(), queries.into()));
+        }
+        if let Source::Query { sql, .. } = &data.source {
+            attributes.push(("SQL".into(), sql.as_str().into()));
+        }
+        attributes
+    }));
+    function
+}
+
+pub(super) fn execute_function() -> TableFunction {
+    let mut function = function("postgres_execute");
+    function
+        .named_parameters
+        .retain(|(name, _)| name != "suppress_dml_output");
+    function
 }

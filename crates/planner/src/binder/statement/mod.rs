@@ -28,6 +28,7 @@ pub(super) mod modify;
 mod table;
 pub(crate) use table::bind_constraints;
 
+pub(crate) use create::bind_create_table_info;
 pub use create::{bind_remote_table, bind_view, rebind_table_dependencies};
 pub use create_index::bind_index_expressions;
 
@@ -35,12 +36,21 @@ use super::query_node::{bind_node, bind_statement_with_ctes};
 use super::{BindScope, Binder, BoundStatement};
 use crate::expression::BoundParameterData;
 use crate::expression_binder::{ConstantBinder, ExpressionBinder};
-use crate::operator::{LogicalKind, LogicalOperator};
+use crate::operator::{LogicalGet, LogicalKind, LogicalOperator};
 use crate::planner::Planner;
 use crate::prepared::StatementReturnType;
 
 fn success(plan: LogicalOperator) -> BoundStatement {
     BoundStatement::new(plan, vec!["Success".into()], vec![LogicalType::BOOLEAN])
+}
+
+/// The table function of a plan that only passes on its rows (`GetPassthroughTableFunctionGet`).
+fn passthrough_get(plan: &LogicalOperator) -> Option<&LogicalGet> {
+    match (&plan.kind, plan.children.as_slice()) {
+        (LogicalKind::Get(get), _) => Some(get),
+        (LogicalKind::Projection { .. }, [child]) => passthrough_get(child),
+        _ => None,
+    }
 }
 
 /// Binds any statement (DuckDB's `Binder::Bind(SQLStatement &)`).
@@ -51,7 +61,16 @@ pub fn bind_statement(scope: &mut BindScope<'_>, statement: &mut SqlStatement) -
             // after this (`Bind(SelectStatement &)`): without `RETURNING`, the statement
             // returns changed rows.
             scope.with_properties(|properties| properties.return_type = StatementReturnType::QueryResult);
-            bind_node(scope, &mut select.node)
+            let bound = bind_node(scope, &mut select.node)?;
+            // A command that a function runs elsewhere has no rows to show.
+            let return_type = passthrough_get(&bound.plan)
+                .and_then(|get| get.bind_data.as_deref())
+                .map(roastedduck_function::FunctionData::call_return_type)
+                .unwrap_or_default();
+            if return_type != StatementReturnType::QueryResult {
+                scope.with_properties(|properties| properties.return_type = return_type);
+            }
+            Ok(bound)
         }
         SqlStatementKind::Explain(explain) => bind_explain(scope, explain),
         SqlStatementKind::Set(set) => bind_set(scope, set),

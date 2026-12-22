@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{FunctionData, ScanMetrics, TableFunction, TablePartitionInfo, TableScanState};
-use roastedduck_storage::table_filter::DynamicTableFilterSet;
+use roastedduck_storage::table_filter::{DynamicTableFilterSet, TableFilter};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::operator::{
@@ -339,8 +339,17 @@ impl Source for PhysicalTableScan {
 
     fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<TableScanGlobal> {
         let mut bind_data = self.bind_data.clone();
+        // A filter that comes from a join is not needed for the result: a function that
+        // cannot apply it does without.
+        let is_supported = |position: usize, filter: &TableFilter| {
+            let (Some(supports), Some(data)) = (&self.function.filter_support, &self.bind_data) else {
+                return true;
+            };
+            let column = self.column_ids.get(position).copied().map(usize::try_from);
+            column.is_some_and(|column| supports(data.as_ref(), column.unwrap_or(usize::MAX), filter))
+        };
         if let (Some(pushdown), Some(data)) = (&self.function.pushdown_filters, &bind_data)
-            && let Some(filters) = self.explain.applied_filters(ctx, self)
+            && let Some(filters) = self.explain.applied_filters(ctx, self, is_supported)
         {
             let pruned = self.prune_files(data.as_ref(), &filters)?;
             let data = pruned.as_ref().unwrap_or(data);

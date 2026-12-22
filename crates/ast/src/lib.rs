@@ -21,6 +21,8 @@
 
 mod alter_info;
 mod alter_sql;
+pub mod build;
+pub mod children;
 mod create_info;
 mod create_sql;
 mod deep_clone;

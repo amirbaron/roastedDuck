@@ -164,7 +164,7 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
     }
     if stmt.on_conflict_info.is_some() {
         // ON CONFLICT is bound as the equivalent MERGE INTO.
-        let mut merge_into = super::merge_into::generate_merge_into(stmt, &found.entry)?;
+        let mut merge_into = super::merge_into::generate_merge_into(&scope.context, stmt, &found.entry)?;
         return super::merge_into::bind_merge_into(scope, &mut merge_into);
     }
     let entry = Arc::clone(&found.entry);

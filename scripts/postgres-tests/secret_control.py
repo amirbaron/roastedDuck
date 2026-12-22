@@ -12,7 +12,7 @@ attach_control.CASES = [
     ('null-option-is-string', "CREATE SECRET cfg(TYPE POSTGRES,APPLICATION_NAME NULL); ATTACH 'dbname=postgresscanner' AS q(TYPE POSTGRES,SECRET cfg); SELECT * FROM postgres_query('q','SELECT current_setting(''application_name'')')", None),
     ('path-overrides-config', "CREATE SECRET cfg(TYPE POSTGRES,DBNAME 'not_a_database',APPLICATION_NAME 'configured'); ATTACH 'dbname=postgresscanner application_name=override' AS q(TYPE POSTGRES,SECRET cfg); SELECT * FROM postgres_query('q','SELECT current_setting(''application_name'')')", None),
     ('default-secret', "CREATE SECRET(TYPE POSTGRES,DBNAME 'postgresscanner',APPLICATION_NAME 'default-secret'); ATTACH '' AS q(TYPE POSTGRES); SELECT * FROM postgres_query('q','SELECT current_setting(''application_name'')')", None),
-    ('wrong-provider', "CREATE SECRET cfg(TYPE POSTGRES,PROVIDER env)", "Secret provider 'env' not found"),
+    ('wrong-provider', "CREATE SECRET cfg(TYPE POSTGRES,PROVIDER env)", 'Secret provider "env" not found'),
     ('uri-conflict', "CREATE SECRET cfg(TYPE POSTGRES,URI 'unused',HOST 'also-unused'); ATTACH '' AS q(TYPE POSTGRES,SECRET cfg)", "'URI' option"),
     ('secret-name-ambiguity', "CREATE SECRET cfg(TYPE POSTGRES); CREATE PERSISTENT SECRET cfg(TYPE POSTGRES); ATTACH 'dbname=postgresscanner' AS q(TYPE POSTGRES,SECRET cfg)", 'Ambiguity detected'),
     ('store-rollback-create', STORE + "BEGIN;" + SECRET + COUNT + "ROLLBACK;" + COUNT, None),

@@ -7,11 +7,12 @@ use roastedduck_ast::visit::{VisitorMut, walk_expression};
 use roastedduck_ast::{
     FunctionExpression, ParsedExpression, ParsedExpressionKind, QualifiedName, QueryNode, TableRef,
 };
+use roastedduck_catalog::backend::RemotePart;
 use roastedduck_catalog::{CatalogType, EntryKind};
 use roastedduck_common::Result;
 use roastedduck_function::Stability;
 
-use super::{Names, Reference, RemotePushdown, server};
+use super::{Names, Optimizer, Reference, pushdown};
 use crate::binder::Binder;
 use crate::expression_binder::{ConstantBinder, ExpressionBinder};
 
@@ -38,7 +39,7 @@ enum Folded {
     Fails,
 }
 
-impl RemotePushdown<'_> {
+impl Optimizer<'_> {
     pub(super) fn expression(
         &self,
         names: &Names<'_>,
@@ -52,7 +53,7 @@ impl RemotePushdown<'_> {
         names: &Names<'_>,
         expressions: &mut [ParsedExpression],
     ) -> Result<Reference> {
-        let mut reference = Reference::Nothing;
+        let mut reference = Reference::NOTHING;
         for expression in expressions {
             reference = reference.merge(self.expression(names, expression)?);
         }
@@ -65,7 +66,7 @@ impl RemotePushdown<'_> {
         names: &Names<'_>,
         expressions: &mut [ParsedExpression],
     ) -> Result<Reference> {
-        let mut reference = Reference::Nothing;
+        let mut reference = Reference::NOTHING;
         for expression in expressions {
             reference = reference.merge(self.expression_in(names, expression, Folding::Children)?);
         }
@@ -79,7 +80,7 @@ impl RemotePushdown<'_> {
     ) -> Result<Reference> {
         match expression {
             Some(expression) => self.expression(names, expression),
-            None => Ok(Reference::Nothing),
+            None => Ok(Reference::NOTHING),
         }
     }
 
@@ -103,13 +104,13 @@ impl RemotePushdown<'_> {
         expression: &mut ParsedExpression,
         folding: Folding,
     ) -> Result<Rewritten> {
-        let mut reference = Reference::Nothing;
+        let mut reference = Reference::NOTHING;
         let mut foldable = Vec::new();
         for_each_child(expression, |child| {
             foldable.push(match self.rewrite_expression(names, child, Folding::All)? {
                 Rewritten::Foldable => true,
                 Rewritten::Done(child) => {
-                    reference = std::mem::replace(&mut reference, Reference::Nothing).merge(child);
+                    reference = std::mem::replace(&mut reference, Reference::NOTHING).merge(child);
                     false
                 }
             });
@@ -123,11 +124,12 @@ impl RemotePushdown<'_> {
         for_each_child(expression, |child| {
             if foldable.next() == Some(true) {
                 let child = self.fold(names, child)?;
-                reference = std::mem::replace(&mut reference, Reference::Nothing).merge(child);
+                reference = std::mem::replace(&mut reference, Reference::NOTHING).merge(child);
             }
             Ok(())
         })?;
-        Ok(Rewritten::Done(reference.merge(own)))
+        let reference = self.judge(reference.merge(own), RemotePart::Expression(expression));
+        Ok(Rewritten::Done(reference))
     }
 
     /// What an expression refers to by itself, without its children, and whether it can be
@@ -148,8 +150,8 @@ impl RemotePushdown<'_> {
             | ParsedExpressionKind::Between(_)
             | ParsedExpressionKind::Conjunction(_)
             | ParsedExpressionKind::Operator(_)
-            | ParsedExpressionKind::Case(_) => (Reference::Nothing, true),
-            _ => (Reference::Nothing, false),
+            | ParsedExpressionKind::Case(_) => (Reference::NOTHING, true),
+            _ => (Reference::NOTHING, false),
         })
     }
 
@@ -177,7 +179,7 @@ impl RemotePushdown<'_> {
                 let is_local = self
                     .context
                     .catalog(&entry.catalog)
-                    .is_none_or(|catalog| server(catalog).is_none());
+                    .is_none_or(|catalog| pushdown(catalog).is_none());
                 (if is_local { Reference::Other } else { reference }, is_plain)
             }
             // The overload is only known once the call is bound.
@@ -196,7 +198,7 @@ impl RemotePushdown<'_> {
     fn qualification(&self, name: &QualifiedName) -> Result<Reference> {
         let (catalog, _) = self.resolve(name)?;
         if catalog.is_empty() {
-            return Ok(Reference::Nothing);
+            return Ok(Reference::NOTHING);
         }
         Ok(self
             .server_catalog(&catalog)
@@ -205,13 +207,15 @@ impl RemotePushdown<'_> {
 
     /// Replaces an expression by its value.
     fn fold(&self, names: &Names<'_>, expression: &mut ParsedExpression) -> Result<Reference> {
+        let constant =
+            |expression: &_| Ok(self.judge(Reference::NOTHING, RemotePart::Expression(expression)));
         if matches!(expression.kind, ParsedExpressionKind::Constant(_)) {
-            return Ok(Reference::Nothing);
+            return constant(expression);
         }
         match self.value_of(expression)? {
             Folded::Value(value) => {
                 *expression = value;
-                Ok(Reference::Nothing)
+                constant(expression)
             }
             Folded::No => self.expression_in(names, expression, Folding::Children),
             // The statement stays here, where it fails with the message of the client.

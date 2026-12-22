@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use roastedduck_ast::{
+    build,
     CommonTableExpressionInfo, CreateInfo, CreateInfoKind, CteMaterialize, DependencySet, DropInfo,
     ExtraDropInfo, LogicalDependency, OnCreateConflict, OnEntryNotFound, QualifiedName, QueryNodeKind,
     TableRefKind, TriggerEventType, TriggerForEach, TriggerTiming,
@@ -44,16 +45,16 @@ fn validation_cte(
     schema: &roastedduck_ast::SchemaKey,
     table: &[u8],
 ) -> CommonTableExpressionInfo {
-    let mut select = crate::binder::query_node::build::select_node();
-    select.select_list.push(crate::binder::query_node::build::star());
-    *select.from_table = crate::binder::query_node::build::base_table(QualifiedName::from_parts(
+    let mut select = build::select_node();
+    select.select_list.push(build::star());
+    *select.from_table = build::base_table(QualifiedName::from_parts(
         ByteString::from(catalog),
         schema,
         ByteString::from(table),
     ));
     CommonTableExpressionInfo {
         aliases: Vec::new(),
-        query_node: Box::new(crate::binder::query_node::build::query_node(QueryNodeKind::Select(
+        query_node: Box::new(build::query_node(QueryNodeKind::Select(
             Box::new(select),
         ))),
         materialized: CteMaterialize::CteMaterializeDefault,
@@ -78,7 +79,7 @@ pub(super) fn bind_create_trigger(scope: &mut BindScope<'_>, info: &mut CreateIn
     let TableRefKind::BaseTable(base) = &trigger.base_table.kind else {
         return Err(Error::binder("CREATE TRIGGER requires a base table"));
     };
-    let mut table_ref = crate::binder::query_node::build::base_table(base.qualified_name.clone());
+    let mut table_ref = build::base_table(base.qualified_name.clone());
     let bound_table = bind_table_ref(scope, &mut table_ref)?;
     let LogicalKind::Get(get) = &bound_table.plan.kind else {
         return Err(Error::binder(
@@ -342,7 +343,7 @@ pub(super) fn bind_drop_trigger(scope: &mut BindScope<'_>, drop: &mut DropInfo) 
     if let Some(extra) = drop.extra_drop_info.as_deref_mut()
         && let ExtraDropInfo::Trigger(extra) = extra
     {
-        extra.base_table = Some(Box::new(crate::binder::query_node::build::base_table(
+        extra.base_table = Some(Box::new(build::base_table(
             QualifiedName::from_parts(drop.catalog.clone(), &drop.schema, found.entry.name().clone()),
         )));
     }

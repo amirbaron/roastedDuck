@@ -1,6 +1,7 @@
 //! `COPY ... TO` / `COPY ... FROM` (DuckDB 2.0.1's `bind_copy.cpp` and `bind_helpers.cpp`).
 
 use roastedduck_ast::{
+    build,
     AggregateHandling, CommonTableExpressionMap, CopyInfo, ExpressionType, InsertColumnOrder,
     InsertStatement, ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind, SelectNode,
     StarExpression, TableRef, TableRefKind,
@@ -1230,9 +1231,9 @@ fn bind_copy_from(
     // `INSERT INTO table (columns) SELECT * FROM <empty rows> AS __copy_from`.
     let empty = roastedduck_types::ColumnDataCollection::new(expected_types.clone(), Vec::new());
     let source = std::sync::Arc::clone(empty.chunks());
-    let mut select = crate::binder::query_node::build::select_node();
-    select.select_list.push(crate::binder::query_node::build::star());
-    let mut from = crate::binder::query_node::build::table_ref(roastedduck_ast::TableRefKind::ColumnData(
+    let mut select = build::select_node();
+    select.select_list.push(build::star());
+    let mut from = build::table_ref(roastedduck_ast::TableRefKind::ColumnData(
         roastedduck_ast::ColumnDataRef {
             expected_names: expected_names.clone(),
             collection: Some(Box::new(empty)),
@@ -1242,7 +1243,7 @@ fn bind_copy_from(
     *select.from_table = from;
     let mut insert = InsertStatement {
         select_statement: Some(Box::new(roastedduck_ast::SelectStatement {
-            node: Box::new(crate::binder::query_node::build::query_node(
+            node: Box::new(build::query_node(
                 roastedduck_ast::QueryNodeKind::Select(Box::new(select)),
             )),
             named_param_map: CaseInsensitiveMap::default(),

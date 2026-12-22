@@ -522,21 +522,7 @@ impl StaticExtension {
             system.register_pragma_functions(set)?;
         }
         match self {
-            Self::Postgres => {
-                system.register_table_functions(crate::postgres::pool::function())?;
-                system.register_copy_function(crate::postgres::binary_file::copy_function())?;
-                system.register_table_functions(crate::postgres::binary_file::table_function())?;
-                for set in crate::postgres::hstore::functions() {
-                    system.register_scalar_functions(set)?;
-                }
-                system.register_table_functions(crate::postgres::attach_function())?;
-                for set in crate::postgres::query_functions() {
-                    system.register_table_functions(set)?;
-                }
-                for set in crate::postgres::scan_functions() {
-                    system.register_table_functions(set)?;
-                }
-            }
+            Self::Postgres => crate::postgres::register(system)?,
             Self::Aws => crate::aws::register(system)?,
             // legacy_parser: the parser override and its option are registered by the database
             Self::Httpfs | Self::Azure | Self::LegacyParser => {}
@@ -1080,7 +1066,7 @@ impl DatabaseInstance {
             }
             if extension == StaticExtension::Postgres {
                 self.secrets.register_postgres_type();
-                for option in crate::postgres::options() {
+                for option in crate::postgres::settings::options() {
                     self.add_extension_option(option)?;
                 }
             }
@@ -1117,7 +1103,7 @@ impl DatabaseInstance {
                 self.log_manager
                     .register_type(crate::postgres::logging::log_type());
                 self.optimizer_rules
-                    .register(Arc::new(crate::postgres::catalog::scan::Rule))?;
+                    .register(Arc::new(crate::postgres::optimizer::Rule))?;
             }
             if extension == StaticExtension::Quack {
                 self.secrets.register_quack_type();
@@ -4432,9 +4418,7 @@ impl Connection {
         self.use_database(&attached)?;
         let transaction = self.transactions.current();
         if let crate::attached::DatabaseStorage::Postgres(catalog) = &attached.storage {
-            return catalog
-                .transaction(&self.function_client, &transaction)?
-                .execute("CHECKPOINT", true);
+            return catalog.checkpoint(&self.function_client, &transaction);
         }
         // Explicit checkpoints bind the indexes first, so the written indexes hold
         // the changes replayed from the WAL (`SingleFileCheckpointWriter::WriteTable`
@@ -4682,20 +4666,10 @@ impl Connection {
         Ok(())
     }
 
+    /// What is known of the tables of a Postgres database depends on some options.
     fn apply_postgres_cache_setting(&self, name: &[u8]) {
-        if [
-            b"pg_use_information_schema_introspection".as_slice(),
-            b"pg_staleness_query_enabled",
-            b"pg_staleness_query",
-        ]
-        .iter()
-        .any(|option| name.eq_ignore_ascii_case(option))
-        {
-            for database in self.database.instance.databases.all() {
-                if let crate::attached::DatabaseStorage::Postgres(pg) = &database.storage {
-                    pg.clear_cache();
-                }
-            }
+        if crate::postgres::settings::clears_cache(name) {
+            crate::postgres::clear_cache::clear(self.database.instance());
         }
     }
 
@@ -5794,37 +5768,32 @@ impl Connection {
                         "Attaching Postgres databases is disabled through configuration",
                     ));
                 }
-                let mut config = crate::postgres::AttachConfig::parse(info)?;
-                config.pool = crate::postgres::pool::from_client(&self.function_client)?;
+                let config = crate::postgres::attach::AttachConfig::parse(info)?;
                 let instance = &self.database.instance;
-                let name = if config.secret.is_empty() {
-                    "__default_postgres"
-                } else {
-                    &config.secret
+                let transaction = self.transactions.current();
+                let find_secret = |name: &str| -> Result<Option<crate::secrets::KeyValueSecret>> {
+                    let find = |storage| instance.secrets.get_secret_by_name(name, storage, &transaction);
+                    let secret = match find(None)? {
+                        Some(secret) => Some(secret),
+                        None => find(Some("local_file"))?,
+                    };
+                    Ok(secret.map(|entry| entry.secret))
                 };
-                let mut secret =
-                    instance
-                        .secrets
-                        .get_secret_by_name(name, None, &self.transactions.current())?;
-                if secret.is_none() {
-                    secret = instance.secrets.get_secret_by_name(
-                        name,
-                        Some("local_file"),
-                        &self.transactions.current(),
-                    )?;
-                }
-                if secret.is_none() && !config.secret.is_empty() {
-                    return Err(Error::binder(format!(
-                        "Secret with name \"{}\" not found",
-                        config.secret
-                    )));
-                }
-                config.secret_entry = secret.map(|s| s.secret);
+                let secret = if config.secret.is_empty() {
+                    find_secret("__default_postgres")?
+                } else {
+                    let secret = find_secret(&config.secret)?.ok_or_else(|| {
+                        Error::binder(format!("Secret with name \"{}\" not found", config.secret))
+                    })?;
+                    Some(secret)
+                };
                 let attached = instance.databases.attach_postgres(
                     info,
                     path,
                     &options,
-                    config,
+                    &config,
+                    secret.as_ref(),
+                    find_secret,
                     instance,
                     &self.function_client,
                 )?;
@@ -6303,7 +6272,9 @@ impl Connection {
         // `CreatePreparedStatementInternal`: binding is all the planner does here.
         let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
         let binding_timer = profiling::start_timer(metric::PLANNER_BINDING_TIME);
-        let planned = planner.create_plan(statement);
+        let planned = crate::postgres::clear_cache::plan(self.database.instance(), statement, |statement| {
+            planner.create_plan(statement)
+        });
         drop((binding_timer, planner_timer));
         let planned = planned?;
         if self.transactions.is_invalidated() && planned.properties.requires_valid_transaction {
@@ -7425,12 +7396,17 @@ fn collect_modified_databases(
         }
     };
     // The database whose catalog holds the table: one the transaction uses (the statement
-    // was bound to it), else an attached one.
+    // was bound to it), else an attached one. A server's table is only known by its catalog.
     let table_database =
-        |entry: &roastedduck_catalog::CatalogEntry| -> Option<roastedduck_common::ByteString> {
+        |entry: &roastedduck_catalog::CatalogEntry,
+         catalog: &roastedduck_common::ByteString|
+         -> Option<roastedduck_common::ByteString> {
             let roastedduck_catalog::EntryKind::Table(table) = &entry.kind else {
                 return None;
             };
+            if table.backend.is_some() {
+                return Some(catalog.clone());
+            }
             let storage = table.storage.as_ref()?;
             match used.with_io(storage.io()) {
                 Some(database) => Some((&*database.name()).into()),
@@ -7439,17 +7415,17 @@ fn collect_modified_databases(
         };
     match &plan.kind {
         LogicalKind::Insert(insert) => {
-            if let Some(name) = table_database(&insert.table) {
+            if let Some(name) = table_database(&insert.table, &insert.catalog) {
                 push(&name);
             }
         }
         LogicalKind::Delete(delete) => {
-            if let Some(name) = table_database(&delete.table) {
+            if let Some(name) = table_database(&delete.table, &delete.catalog) {
                 push(&name);
             }
         }
         LogicalKind::Update(update) => {
-            if let Some(name) = table_database(&update.table) {
+            if let Some(name) = table_database(&update.table, &update.catalog) {
                 push(&name);
             }
         }
@@ -7463,7 +7439,7 @@ fn collect_modified_databases(
                         | roastedduck_ast::MergeActionType::MergeInsert
                 )
             });
-            if modifies && let Some(name) = table_database(&merge.table) {
+            if modifies && let Some(name) = table_database(&merge.table, &merge.catalog) {
                 push(&name);
             }
         }
@@ -7471,7 +7447,7 @@ fn collect_modified_databases(
         LogicalKind::Create { info, .. } if info.catalog.is_empty() => push(default_catalog),
         LogicalKind::Create { info, .. } => push(&info.catalog),
         LogicalKind::CreateIndex(index) => {
-            if let Some(name) = table_database(&index.table) {
+            if let Some(name) = table_database(&index.table, &index.info.catalog) {
                 push(&name);
             }
         }

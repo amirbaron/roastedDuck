@@ -35,4 +35,4 @@ CREATE SECRET bad(TYPE rds,CHAIN 'env',REGION 'us-east-1')
 statement error
 CREATE SECRET bad(TYPE rds,UNRECOGNIZED true)
 ----
-with default provider 'credential_chain'
+with default provider "credential_chain"

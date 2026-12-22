@@ -5,26 +5,29 @@
 //! binding only looks. The bind of `quack_query` runs its query, though, as its columns are not
 //! known earlier: bound twice, a remote `INSERT` would insert twice. A prepared statement
 //! therefore keeps what such binds returned, and an execution for which DuckDB would run the
-//! prepared plan takes it from there.
+//! prepared plan takes it from there. So do those of `postgres_query`, whose bind asks the
+//! server for the columns.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use roastedduck_common::{ByteString, Result};
-use roastedduck_function::{TableFunction, TableFunctionBindInput, TableFunctionBindOutput};
+use roastedduck_function::{
+    BindReuse, FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
+};
 use roastedduck_types::Value;
 
 use crate::binder::Binder;
 
-/// One call whose bind ran it, and what the bind returned.
+/// One call, and what its bind returned.
 #[derive(Clone, Debug)]
 pub struct KeptBind {
     function: Arc<str>,
     inputs: Vec<Value>,
     named_parameters: Vec<(ByteString, Value)>,
     output: TableFunctionBindOutput,
-    /// Whether an execution took it already. The query ran once, for one execution.
-    taken: Arc<AtomicBool>,
+    /// Whether an execution took it already, if it is for one only.
+    taken: Option<Arc<AtomicBool>>,
 }
 
 impl KeptBind {
@@ -32,6 +35,12 @@ impl KeptBind {
         self.function == function.name
             && self.inputs == input.inputs
             && self.named_parameters == input.named_parameters
+    }
+
+    fn take(&self) -> bool {
+        self.taken
+            .as_ref()
+            .is_none_or(|taken| !taken.swap(true, Ordering::AcqRel))
     }
 }
 
@@ -77,20 +86,28 @@ impl Binder {
         input: &TableFunctionBindInput<'_>,
         bind: impl FnOnce(&TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput>,
     ) -> Result<TableFunctionBindOutput> {
-        if !function.bind_runs_query {
+        if function.bind_reuse == BindReuse::Never {
             return bind(input);
         }
         let reused = self.with_kept_binds(|binds| {
             binds
                 .available
                 .iter()
-                .find(|bind| bind.is_of(function, input) && !bind.taken.swap(true, Ordering::AcqRel))
+                .find(|bind| bind.is_of(function, input) && bind.take())
                 .map(|bind| bind.output.clone())
         });
         let output = match reused {
             Some(output) => output,
             None => bind(input)?,
         };
+        if function.bind_reuse == BindReuse::Always
+            && output
+                .bind_data
+                .as_deref()
+                .is_some_and(FunctionData::reads_database)
+        {
+            return Ok(output);
+        }
         self.with_kept_binds(|binds| {
             if let Some(kept) = &mut binds.kept {
                 kept.push(KeptBind {
@@ -98,7 +115,7 @@ impl Binder {
                     inputs: input.inputs.to_vec(),
                     named_parameters: input.named_parameters.to_vec(),
                     output: output.clone(),
-                    taken: Arc::default(),
+                    taken: (function.bind_reuse == BindReuse::Once).then(Arc::default),
                 });
             }
         });

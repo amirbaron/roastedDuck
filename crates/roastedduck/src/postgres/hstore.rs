@@ -1,6 +1,6 @@
-//! Byte-oriented hstore scalar functions from the pinned PostgreSQL extension.
+//! Functions for the text of `hstore` values (`postgres_hstore.cpp`).
 use roastedduck_common::{Error, Result, byte_format};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{FunctionState, ScalarFunction};
 use roastedduck_functions::scalar::executor::{Str, StrOut, binary, unary};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
@@ -158,20 +158,18 @@ fn to_json(args: &DataChunk, _: &mut FunctionState, result: &mut Vector) -> Resu
     })
 }
 
-pub(crate) fn functions() -> Vec<ScalarFunctionSet> {
-    let mut get_set = ScalarFunctionSet::new("postgres_hstore_get");
-    get_set.functions.push(ScalarFunction::new(
+pub(super) fn functions() -> [ScalarFunction; 2] {
+    let get = ScalarFunction::new(
         "postgres_hstore_get",
         vec![LogicalType::VARCHAR; 2],
         LogicalType::VARCHAR,
         get,
-    ));
-    let mut json_set = ScalarFunctionSet::new("postgres_hstore_to_json");
-    json_set.functions.push(ScalarFunction::new(
+    );
+    let to_json = ScalarFunction::new(
         "postgres_hstore_to_json",
         vec![LogicalType::VARCHAR],
         roastedduck_json::json_type(),
         to_json,
-    ));
-    vec![get_set, json_set]
+    );
+    [get.fallible(), to_json.fallible()]
 }

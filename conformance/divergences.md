@@ -516,6 +516,85 @@ first was not done, it fails with `Result has been closed`, or with `No active d
 sending rows. DuckDB can also end it earlier, with `superseded by a new query`. Attach the server twice
 to run both.
 
+## PostgreSQL
+
+Where roastedDuck differs from the postgres_scanner extension of DuckDB 2.0.1.
+
+**A query that the server runs** returns what it would return on local tables. DuckDB sends the
+same queries, but in these cases gets other rows from the server than it would make itself:
+
+- `NaN` in a column that is read as `DECIMAL` is NULL. The server takes it for the greatest number.
+- `/`, `round`, `pow`, `sign`, `sin`, `cos`, `tan`, `epoch` and casts to `DECIMAL` or `TIME`
+  with infinite, NaN or -0 arguments; `FLOAT` with a number of another type, which is a `DOUBLE` for
+  the server; `round(2.675, 2)`, which is 2.67.
+- `avg` of exact numbers and `stddev` of large ones, of which the server only keeps about 16
+  or fewer digits; `corr` and `regr_slope` of equal values, which are NaN; `median` and
+  `quantile_cont` between infinite values.
+- Dates before the year 1, their text, and `decade`, `century` and `millennium` in `date_trunc`
+  and `date_diff`; parts of infinite dates, which are NULL; `epoch_ms`, which rounds.
+- `greatest` and `least` of intervals. DuckDB sends them; they run here, because the result here is
+  in another form than any of the arguments.
+- `trim` without characters, which removes the spaces of Unicode but no tabs. `lower` in a database with
+  an ICU locale runs here.
+- `VARCHAR` to integer casts with a fraction or an exponent.
+- Whether a row of NULLs `IS NULL`: for a composite value of the server it is, for a STRUCT
+  it is not.
+- `count_if` without any value, which is NULL. DuckDB gets 0 from the server.
+- `SMALLINT` arithmetic that overflows. It is an error here, and an `INTEGER` for the server.
+- Operands of set operations with different types, aliases for the columns of a table without one for the
+  table, and a CTE with the name of a table that is used next to it.
+
+In these cases both engines send the query, and the result can differ from that on local tables:
+
+- Numbers beyond the range of a type can be an error of the server (`value out of range:
+  overflow`, `bigint out of range`), where the result here is infinite or a larger type. The
+  other way round, a sum of `DECIMAL(38)` that is too large is an error here only.
+- Of intervals that are equal, as `1 day` and `24:00:00`, any can stand for a group.
+- The last digits of `stddev`, `covar_pop`, `corr` and the like differ, as the formulas do. `var_pop`
+  of a single `NaN` is `NaN` from the server, and 0 here.
+- In the totals of `GROUP BY ROLLUP` or `CUBE`, a constant with a type that is grouped by is NULL
+  from the server, and the constant here.
+
+**Scans and filters**
+
+- `rowid IS NULL` and other filters on the row id are applied here. DuckDB sends some as `WHERE FALSE`.
+- A filter on a column of a type that is read as text, such as `inet`, compares that text.
+- A filter that is only there to save time is left out if it cannot be written in Postgres SQL. DuckDB
+  leaves out the ones next to it as well.
+- In the text protocol, structs and arrays with quotes, NULLs or commas in them, and `-inf`, have
+  the values that the binary one has.
+- `LIMIT` on a `postgres_query` whose text has one, and results with two columns of the same name,
+  work.
+- Two statements over one connection take turns. In DuckDB the second one can end a `COPY` that is
+  still read, and the first one fails.
+- A statement that changes a table and reads several others reads all its rows first, so it cannot
+  see its own changes.
+
+**Writes**
+
+- An `INSERT` that is written as text has the time zone of a `TIMESTAMP WITH TIME ZONE`, and
+  quotes for `nan` and `inf`. Lists of strings in a text `COPY` have quotes where they need them.
+- An `UPDATE` or `DELETE` that does not run at the server as a whole changes the right rows of a partitioned
+  table, and of one that other tables inherit from. DuckDB identifies a row by its `ctid` only, and also
+  changes the rows of other partitions with the same one.
+- `CREATE OR REPLACE TABLE t AS` with a query that reads `t` works.
+- Names that are words of Postgres' own grammar only are quoted.
+
+**Catalog and pool**
+
+- Passwords, tokens and other secrets of the string that `ATTACH` gets are shown as `redacted`: in the path
+  of `duckdb_databases()` and `PRAGMA database_list`, and in the error of a failed connection. If it is
+  not clear what a password is in it, because of a mistake or a `/` that is not encoded, nothing of it is
+  shown. DuckDB shows passwords as they are. In its prompt, a part of a password that looks like `host=` can appear.
+- A failed `ATTACH` makes one attempt to connect. DuckDB makes two, which is for a problem of OpenSSL
+  that Rustls does not have.
+- After a rolled-back `CREATE` or `DROP`, the catalog is read again.
+- With `pg_staleness_query_enabled`, a table is also found to be changed if only its last column did.
+- The settings of the pool count for the database, not for the session that read them last.
+- `postgres_pin_connection` and `postgres_close_pinned_connection` do their work for each row of
+  their input. DuckDB does it for the first one.
+- `postgres_query` keeps characters at the end of its text that are not ASCII.
+
 ## AWS
 
 Where roastedDuck differs from the aws extension that DuckDB publishes for 2.0.1 (`9ba41b09a0`). The

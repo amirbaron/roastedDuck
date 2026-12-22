@@ -1,4 +1,8 @@
 //! TLS policies corresponding to PostgreSQL connection options.
+mod stream;
+
+pub(crate) use stream::{Connector, Stream};
+
 use crate::config::Parameters;
 use roastedduck_common::{Error, Result};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -83,7 +87,7 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
-pub(crate) fn connector(parameters: &Parameters) -> Result<tokio_postgres_rustls::MakeRustlsConnect> {
+pub(crate) fn connector(parameters: &Parameters) -> Result<Connector> {
     let io = |error: &dyn std::fmt::Display| Error::new(roastedduck_common::ErrorKind::Io, error.to_string());
     let mode = parameters.get("sslmode").unwrap_or("prefer");
     let default_root = std::env::var("HOME")
@@ -179,5 +183,25 @@ pub(crate) fn connector(parameters: &Parameters) -> Result<tokio_postgres_rustls
     if parameters.get("sslnegotiation") == Some("direct") {
         config.alpn_protocols = vec![b"postgresql".to_vec()];
     }
-    Ok(tokio_postgres_rustls::MakeRustlsConnect::new(config))
+    Ok(Connector::new(config))
+}
+
+/// The error of a handshake with `host`, in the words of libpq.
+pub(crate) fn error_message(error: &rustls::Error, host: &str) -> String {
+    use rustls::CertificateError as C;
+    match error {
+        rustls::Error::InvalidCertificate(C::NotValidForNameContext { presented, .. })
+            if !presented.is_empty() =>
+        {
+            let name = presented[0].split('"').nth(1).unwrap_or(&presented[0]);
+            let others = match presented.len() - 1 {
+                0 => String::new(),
+                1 => " (and 1 other name)".into(),
+                count => format!(" (and {count} other names)"),
+            };
+            format!("server certificate for \"{name}\"{others} does not match host name \"{host}\"\n")
+        }
+        rustls::Error::InvalidCertificate(_) => "SSL error: certificate verify failed\n".into(),
+        error => format!("SSL error: {error}\n"),
+    }
 }
