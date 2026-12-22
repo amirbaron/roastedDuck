@@ -12,11 +12,15 @@ impl Value {
 
     /// DuckDB's `Value::ToSQLString`, including exceptions from VARCHAR conversion.
     pub fn try_to_sql_string(&self) -> Result<ByteString> {
+        let ty = self.logical_type();
         if self.is_null() {
-            return Ok("NULL".into());
+            return Ok(if ty.id() == LogicalTypeId::SqlNull {
+                "NULL".into()
+            } else {
+                format!("NULL::{ty}")
+            });
         }
         let text = || self.to_varchar_bytes();
-        let ty = self.logical_type();
         Ok(match ty.id() {
             LogicalTypeId::Uuid
             | LogicalTypeId::Date
@@ -30,7 +34,9 @@ impl Value {
             | LogicalTypeId::TimestampMs
             | LogicalTypeId::TimestampNs
             | LogicalTypeId::Interval
-            | LogicalTypeId::Blob => format!("'{}'::{ty}", text()?),
+            | LogicalTypeId::Blob
+            | LogicalTypeId::Bit
+            | LogicalTypeId::Geometry => format!("'{}'::{ty}", text()?),
             LogicalTypeId::Varchar | LogicalTypeId::Enum => {
                 let text = text()?;
                 if text == "\0" {
@@ -153,6 +159,27 @@ impl Value {
                 "CAST(CAST({} AS {ty}) AS VARIANT)",
                 self.try_to_sql_string()?
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{LogicalType, Value};
+
+    #[test]
+    fn a_literal_has_the_type_of_its_value() {
+        let list = Value::list(
+            LogicalType::BIGINT,
+            vec![Value::bigint(1), Value::null(LogicalType::BIGINT)],
+        );
+        for (value, sql) in [
+            (Value::null(LogicalType::SQLNULL), "NULL"),
+            (Value::null(LogicalType::DATE), "NULL::DATE"),
+            (list, "[1, NULL::BIGINT]"),
+            (Value::varchar("it's"), "'it''s'"),
+        ] {
+            assert_eq!(value.to_sql_string(), sql);
         }
     }
 }

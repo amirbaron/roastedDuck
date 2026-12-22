@@ -23,6 +23,7 @@ use crate::{Config, MaterializedResult};
 
 mod active_query;
 mod appender;
+mod attach_aws;
 mod connect;
 mod prepared_statement;
 mod registration;
@@ -536,9 +537,7 @@ impl StaticExtension {
                     system.register_table_functions(set)?;
                 }
             }
-            Self::Aws => {
-                system.register_table_functions(crate::aws::removed_function())?;
-            }
+            Self::Aws => crate::aws::register(system)?,
             // legacy_parser: the parser override and its option are registered by the database
             Self::Httpfs | Self::Azure | Self::LegacyParser => {}
             Self::Avro => crate::avro::register(system)?,
@@ -1088,6 +1087,9 @@ impl DatabaseInstance {
                 for option in crate::aws::options() {
                     self.add_extension_option(option)?;
                 }
+                for resource in crate::aws::resource_types() {
+                    self.external_resource_types.add(resource)?;
+                }
             }
             if extension == StaticExtension::Httpfs {
                 self.register_http_file_system()?;
@@ -1425,13 +1427,17 @@ impl DatabaseInstance {
         unrecognized.push((name.to_owned(), value));
     }
 
-    /// Whether a loaded extension registers a parser override (DuckDB's
-    /// `ParserExtension::Register`; the `legacy_parser` extension's 1.5 parser).
-    fn has_parser_extension(&self) -> bool {
+    fn is_loaded(&self, extension: StaticExtension) -> bool {
         self.loaded_extensions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(&StaticExtension::LegacyParser)
+            .contains(&extension)
+    }
+
+    /// Whether a loaded extension registers a parser override (DuckDB's
+    /// `ParserExtension::Register`; the `legacy_parser` extension's 1.5 parser).
+    fn has_parser_extension(&self) -> bool {
+        self.is_loaded(StaticExtension::LegacyParser)
     }
 
     /// The extension providing pragma `name`, if one is loaded.
@@ -3118,7 +3124,7 @@ impl Database {
 
     /// HTTPFS is bundled, so this can load an available provider without
     /// installing anything, including for a read-only database.
-    fn try_load_httpfs(&self) -> Result<bool> {
+    pub(crate) fn try_load_httpfs(&self) -> Result<bool> {
         Ok(self.httpfs_loaded()
             || (self.global_flag("autoload_known_extensions", true)?
                 && self.register_http_file_system().is_ok()))
@@ -5708,6 +5714,14 @@ impl Connection {
         }
         let duckdb_type = db_type.as_deref() == Some(b"duckdb".as_slice());
         if let Some(db_type) = db_type.filter(|db_type| db_type != "duckdb") {
+            if db_type == "arn" {
+                self.database.load_extension(StaticExtension::Aws.name())?;
+            }
+            if let Some(storage) = crate::aws::StorageType::of(&db_type)
+                && self.database.instance.is_loaded(StaticExtension::Aws)
+            {
+                return self.attach_with_aws(storage, info, path, &options);
+            }
             self.load_storage_extension(&db_type)?;
             if db_type.eq_ignore_ascii_case(b"postgres") || db_type.eq_ignore_ascii_case(b"postgres_scanner")
             {
@@ -5773,7 +5787,21 @@ impl Connection {
                 "Unrecognized storage type \"{db_type}\""
             )));
         }
-        let attached = if !duckdb_type && crate::attached::is_open_file(path)? {
+        let is_open_file = |path: &[u8]| {
+            use roastedduck_function::file_system;
+            if path.is_empty() || path == b":memory:" {
+                return Ok(false);
+            }
+            crate::attached::is_open_file(&if file_system::is_remote_file(path) {
+                file_system::canonicalize_path_bytes(path)
+            } else {
+                file_system::canonicalize_local_path_bytes(path)
+            })
+        };
+        // A name that is taken is all that `IF NOT EXISTS` needs to know: the file is not read.
+        let exists = info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict
+            && self.database.instance.databases.get(&info.name).is_some();
+        let attached = if !duckdb_type && !exists && is_open_file(path)? {
             self.database
                 .attach_open_file(&info.name, path, &options, info.on_conflict)?
         } else {

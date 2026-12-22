@@ -81,7 +81,7 @@ def main():
                 if case=='sql-session-ignored':options+=",SESSION_NAME 'should-be-ignored'"
                 success=case not in ['denied','malformed','empty-key'] and not args.bad_ca and not args.bad_host
                 test="require aws\n\nrequire httpfs\n\nstatement "+('ok' if success else 'error')+"\nCREATE SECRET a(TYPE s3,PROVIDER credential_chain"+options+")"+('' if success else '\n----\nSecret Validation Failure')+'\n\n'
-                test+='query I\nSELECT count(*) FROM duckdb_secrets()\n----\n'+('1' if success else '0')+'\n'
+                test+='query I\nSELECT count(*) FROM duckdb_secrets() WHERE name=\'a\'\n----\n'+('1' if success else '0')+'\n'
                 if success:
                     test+="\nquery I\nSELECT count(*) FROM duckdb_secrets(redact=false) WHERE secret_string LIKE '%key_id=assumed-access%' AND secret_string LIKE '%secret=assumed-secret%'\n----\n1\n"
                     if case in ['sql-region','env-region-precedence']:test+="\nquery I\nSELECT count(*) FROM duckdb_secrets() WHERE secret_string LIKE '%region="+('us-west-2' if case=='sql-region' else 'us-east-1')+"%'\n----\n1\n"

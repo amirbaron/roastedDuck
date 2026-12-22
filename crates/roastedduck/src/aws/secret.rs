@@ -53,7 +53,7 @@ impl Options {
     }
 }
 
-fn configuration_error(message: impl Into<String>) -> Error {
+pub(super) fn configuration_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidConfiguration, message.into())
 }
 

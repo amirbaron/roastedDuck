@@ -215,13 +215,14 @@ impl RedshiftServerless {
         database: &str,
         seconds: i32,
     ) -> Result<DbCredentials, CallError> {
-        let mut input = json!({ "workgroupName": workgroup });
+        let mut input = json!({});
         if !database.is_empty() {
             input["dbName"] = database.into();
         }
         if seconds > 0 {
             input["durationSeconds"] = seconds.into();
         }
+        input["workgroupName"] = workgroup.into();
         let answer = self.call("GetCredentials", &input)?;
         Ok(DbCredentials {
             user: text(&answer["dbUser"]),

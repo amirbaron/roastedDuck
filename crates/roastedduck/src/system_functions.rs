@@ -2610,7 +2610,7 @@ fn entry_function_rows(
                     macro_definition: null_text(),
                     has_side_effects: Value::null(LogicalType::BOOLEAN),
                     stability: null_text(),
-                    description: None,
+                    description: describe_overload(info, None, &function.arguments).1,
                 })
             })
             .collect(),
@@ -2743,12 +2743,14 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             _ => 99,
         });
         for entry in entries {
-            // Built-in scalar and aggregate functions carry their function list entry.
+            // Built-in scalar and aggregate functions carry their function list entry. DuckDB
+            // describes no table function of its own, only those of extensions.
             let info = (entry.internal
-                && matches!(
-                    entry.kind,
-                    EntryKind::ScalarFunction(_) | EntryKind::AggregateFunction(_)
-                ))
+                && match entry.kind {
+                    EntryKind::ScalarFunction(_) | EntryKind::AggregateFunction(_) => true,
+                    EntryKind::TableFunction(_) => !entry.extension_name.is_empty(),
+                    _ => false,
+                })
             .then(|| roastedduck_function::function_descriptions::function_info(entry.name()))
             .flatten();
             for row in entry_function_rows(&entry, info.as_ref())? {

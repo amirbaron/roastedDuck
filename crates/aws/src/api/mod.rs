@@ -181,7 +181,7 @@ impl Client {
             ("amz-sdk-request".to_owned(), progress),
             ("x-amz-api-version".to_owned(), service.api_version.to_owned()),
         ];
-        if !call.body.is_empty() {
+        if !call.body.is_empty() || call.method == "PUT" {
             headers.push(("content-length".to_owned(), call.body.len().to_string()));
         }
         if let Some(target) = &call.target {

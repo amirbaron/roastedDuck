@@ -276,7 +276,7 @@ async fn resolve_async(
         credentials = if request.profile_only {
             context.shared_credentials()
         } else {
-            context.default_chain(&crt_profile()).await
+            context.default_chain(&crt_profile(), None).await
         };
         // The extension tries the config chain when the default chain or the profile has no
         // credentials. This also changes the chain in validation errors.
@@ -297,7 +297,7 @@ async fn resolve_async(
                 Provider::Process => context.process(&context.configuration, &context.profile).await,
                 Provider::Instance => crate::metadata::instance().await,
                 Provider::Container => context.container().await,
-                Provider::WebIdentity => context.web_identity(request).await,
+                Provider::WebIdentity => context.web_identity(request, None).await,
                 Provider::Sso => context.sso(&context.profile).await,
             };
             if credentials.is_some() {
@@ -348,14 +348,15 @@ impl Context {
         access_key(self.credentials.get_profile(&self.profile)?)
     }
 
-    /// `DefaultAWSCredentialsProviderChain`, whose second provider looks at `profile`.
-    async fn default_chain(&self, profile: &str) -> Material {
+    /// `DefaultAWSCredentialsProviderChain`, whose second provider looks at `profile`. `region` is
+    /// that of the client which the credentials are for, if the chain is not for the secret itself.
+    async fn default_chain(&self, profile: &str, region: Option<&Region>) -> Material {
         let mut credentials = environment_credentials().await;
         if credentials.is_none() {
             credentials = self.profile_chain(profile).await;
         }
         if credentials.is_none() {
-            credentials = self.web_identity(&Request::default()).await;
+            credentials = self.web_identity(&Request::default(), region).await;
         }
         if credentials.is_none() {
             credentials = self.sso(&self.sdk_profile).await;
@@ -441,7 +442,7 @@ impl Context {
         crate::metadata::ecs(&self.providers, &self.sdk).await
     }
 
-    async fn web_identity(&self, request: &Request) -> Material {
+    async fn web_identity(&self, request: &Request, client_region: Option<&Region>) -> Material {
         let explicit = !request.chain.is_empty();
         // The C++ default constructor supplies values from its selected profile;
         // the explicit provider leaves resolution to CRT, which uses AWS_PROFILE.
@@ -474,7 +475,9 @@ impl Context {
                 }
             })
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().to_ascii_uppercase());
-        let region = if explicit {
+        let region = if let Some(region) = client_region {
+            Some(region.to_string())
+        } else if explicit {
             None
         } else {
             environment("AWS_DEFAULT_REGION").or_else(|| field(primary, "region"))
@@ -543,7 +546,7 @@ impl Context {
 
     /// `STSAssumeRoleCredentialsProvider`, whose own requests use the default chain.
     async fn assume_role(&self, role: &str, external: &str) -> Material {
-        let credentials = self.default_chain(&self.sdk_profile).await?;
+        let credentials = self.default_chain(&self.sdk_profile, self.sdk.region()).await?;
         let millis = std::time::UNIX_EPOCH.elapsed().ok()?.as_millis();
         let session = format!("aws-sdk-cpp-{millis}");
         let credentials = self

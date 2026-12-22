@@ -303,6 +303,11 @@ impl ExtensionConfig {
         }
     }
 
+    /// Whether the extension `name` of the user-provided repository `repository` is installed.
+    pub(crate) fn is_installed_from(&self, repository: &str, name: &str) -> Result<bool> {
+        Ok(self.extension_path(Some(repository), name.as_bytes())?.1)
+    }
+
     /// The first existing candidate in the directories, or the first path for a missing-file
     /// error, and whether it exists.
     fn extension_path(&self, repository: Option<&str>, name: &[u8]) -> Result<(ByteString, bool)> {

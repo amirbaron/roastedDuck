@@ -73,6 +73,7 @@ pub(crate) fn startup_options(config: &Config, path: &[u8]) -> AttachOptions {
         encryption_key: None,
         encryption_cipher: roastedduck_crypto::CipherType::Invalid,
         encryption_version: roastedduck_crypto::EncryptionVersion::None,
+        storage_error: None,
     }
 }
 

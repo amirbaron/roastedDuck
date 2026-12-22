@@ -9,6 +9,7 @@
 //! assert_eq!(result.value(0, 0).to_varchar().unwrap(), "42");
 //! ```
 
+mod action_function;
 mod attached;
 mod available_metrics;
 mod avro;

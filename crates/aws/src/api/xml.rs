@@ -46,7 +46,8 @@ impl Element {
     }
 
     pub(super) fn flag(&self, name: &str) -> bool {
-        self.text(name).trim().eq_ignore_ascii_case("true")
+        let text = self.text(name).trim();
+        text == "1" || text.eq_ignore_ascii_case("true")
     }
 }
 

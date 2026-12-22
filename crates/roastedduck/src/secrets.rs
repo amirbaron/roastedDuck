@@ -264,7 +264,7 @@ impl std::fmt::Debug for HttpSecretLookup {
     }
 }
 
-fn http_user_agent() -> String {
+pub(crate) fn http_user_agent() -> String {
     let mut value = format!(
         "duckdb/{}({})",
         crate::Database::library_version(),
@@ -1030,6 +1030,14 @@ impl SecretManager {
         Ok(result.pop())
     }
 
+    /// The secret for what the default credential chain finds, unless the settings rule it out
+    /// (`AwsDefaultSecretStorage::GetDefaultAwsSecret`).
+    pub fn default_aws_secret(&self) -> Result<Option<KeyValueSecret>> {
+        let defaults = self.lock().aws_defaults.clone();
+        let entry = defaults.map_or(Ok(None), |defaults| defaults.lookup("aws"))?;
+        Ok(entry.map(|entry| entry.secret))
+    }
+
     /// The directory persistent secrets are stored in (`SecretDirectorySetting::GetSetting`).
     pub fn secret_directory(&self) -> String {
         self.lock().config.secret_path.clone()
@@ -1133,6 +1141,10 @@ impl SecretManager {
             // secret readers must not wait on the catalog lock during that I/O.
             drop(state);
             let secret = crate::aws::create_secret(input)?;
+            // The type of the secret belongs to another extension than its provider.
+            if !self.secret_types().iter().any(|known| known.name == secret.secret_type) {
+                return Err(type_not_found(&secret.secret_type));
+            }
             return Self::register_created(self.lock(), secret, input, transaction);
         }
         if state.azure_registered && input.secret_type == "azure" {

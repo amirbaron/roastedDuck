@@ -70,7 +70,7 @@ def main():
                     config=(profile/'config').read_text().split('[sso-session')[0]
                     if case=='legacy-no-refresh':config=config.replace('sso_session=owned-session\n','')
                     (profile/'config').write_text(config)
-                refresh=near;success=case not in ['refresh-failed-expired','expired-response','write-failed-expired','missing-token','empty-token','inline-conflict','explicit-no-profile']
+                refresh=near;success=case not in ['refresh-failed-expired','expired-response','write-failed-expired','missing-token','empty-token','inline-conflict']
                 new_token=case in ['refresh-window','refresh','expired-refresh','registration-expired','refresh-reuse']
                 for server in [tls,plain]:
                     server.case=case;server.engine=engine;server.expected_token='refreshed-token' if new_token else 'fixture-sso-token';server.oidc_body={k:v for k,v in [('clientId',cached.get('clientId')),('clientSecret',cached.get('clientSecret')),('refreshToken',cached.get('refreshToken')),('grantType','refresh_token')] if v}
@@ -90,7 +90,7 @@ def main():
                 sql="CREATE SECRET a(TYPE s3,PROVIDER credential_chain"+options+")"
                 test="require aws\n\nrequire httpfs\n\nstatement "+('ok' if success else 'error')+"\n"+sql+('' if success else '\n----\nSecret Validation Failure')+'\n\n'
                 if case=='refresh-reuse':test+="statement ok\nCREATE SECRET b(TYPE s3,PROVIDER credential_chain"+options+")\n\n"
-                test+="query I\nSELECT count(*) FROM duckdb_secrets()\n----\n"+('2' if case=='refresh-reuse' else '1' if success else '0')+'\n'
+                test+="query I\nSELECT count(*) FROM duckdb_secrets() WHERE storage != 'aws_default'\n----\n"+('2' if case=='refresh-reuse' else '1' if success else '0')+'\n'
                 reference=directory/'reference';reference.mkdir();(reference/'control.test').write_text(test)
                 before=len(requests);command=[str(args.slt.resolve()),'run','--engine',engine,'--root',str(reference),'--jobs','1','--timeout-secs','40','--out',str(directory/'result.jsonl'),'--log-dir',str(directory/'logs'),'control.test']
                 if engine=='cpp':command+=['--shim',str(args.shim.resolve())]

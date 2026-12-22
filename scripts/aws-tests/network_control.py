@@ -147,8 +147,8 @@ def main():
                     if case == 'profile-copy':
                         sql += f"COPY (SELECT 42 AS value) TO 's3://fixture/{engine}.parquet' (FORMAT parquet); SELECT value FROM read_parquet('s3://fixture/{engine}.parquet');"
                     else:
-                        sql += "SELECT secret_string LIKE '%key_id=new-key%' FROM duckdb_secrets(redact=false); SELECT count(*) FROM duckdb_logs WHERE message LIKE 'Successfully refreshed secret: fixture, new key_id:%';"
-                    run = subprocess.run([str(cli.resolve()), '-batch', '-bail', '-csv', '-noheader', '-unredacted', '-init', '/dev/null', ':memory:'],
+                        sql += "SELECT secret_string LIKE '%key_id=new-key%' FROM duckdb_secrets(redact=false) WHERE name = 'fixture'; SELECT count(*) FROM duckdb_logs WHERE message LIKE 'Successfully refreshed secret: \"fixture\", new key_id:%';"
+                    run = subprocess.run([str(cli.resolve()), '-batch', '-bail', '-csv', '-noheader', '-unredacted', '-unsigned', '-no-agent', '-init', '/dev/null', ':memory:'],
                                          input=sql, env=fixture.environment, text=True, capture_output=True, timeout=90)
                     passed = run.returncode == 0 and run.stdout.strip().splitlines() == expected
                     if case == 'refresh':

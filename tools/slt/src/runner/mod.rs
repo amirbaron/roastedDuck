@@ -1098,7 +1098,7 @@ impl<'a, E: Engine> Runner<'a, E> {
 
     /// The harness's connection-level part of loading `name` after the engine reported
     /// `loaded`: an extension that is already loaded or that `SLT_REQUIRE_EXTENSION_PATHS`
-    /// supplies, and the fixture settings of loaded extensions. Without the `SLT_*` variables of
+    /// supplies, and the transport of `azure`. Without the `SLT_*` variables of
     /// fixture runs this only re-checks `duckdb_extensions()`.
     fn connection_extension_setup(
         &self,
@@ -1114,43 +1114,15 @@ impl<'a, E: Engine> Runner<'a, E> {
         if loaded != ExtensionLoad::Loaded {
             return Ok(loaded);
         }
-        let fixture_setting = |variable: &str, extension: &str| {
-            (name == extension)
-                .then(|| std::env::var(variable).ok())
-                .flatten()
-        };
-        let mut settings = Vec::new();
-        if let Some(transport) = fixture_setting("SLT_AZURE_TRANSPORT", "azure") {
+        if name == "azure"
+            && let Ok(transport) = std::env::var("SLT_AZURE_TRANSPORT")
+        {
             if !matches!(transport.as_str(), "default" | "curl") {
                 return Err("Invalid SLT_AZURE_TRANSPORT".into());
             }
-            settings.push(format!(
+            let sql = format!(
                 "SET GLOBAL azure_transport_option_type='{transport}'; SET SESSION azure_transport_option_type='{transport}'"
-            ));
-        }
-        if let Some(client) = fixture_setting("SLT_HTTPFS_CLIENT_IMPLEMENTATION", "httpfs") {
-            if !matches!(client.as_str(), "default" | "curl" | "httplib") {
-                return Err("Invalid SLT_HTTPFS_CLIENT_IMPLEMENTATION".to_owned());
-            }
-            // Fixture configuration, applied equally to both engines. The
-            // original SQL remains unchanged and may override it afterward.
-            settings.push(format!(
-                "SET GLOBAL httpfs_client_implementation='{client}'; SET SESSION httpfs_client_implementation='{client}'"
-            ));
-        }
-        if let Some(style) = fixture_setting("SLT_S3_URL_STYLE", "httpfs") {
-            if !matches!(style.as_str(), "path" | "vhost") {
-                return Err("Invalid SLT_S3_URL_STYLE".to_owned());
-            }
-            settings.push(format!(
-                "SET GLOBAL s3_url_style='{style}'; SET SESSION s3_url_style='{style}'"
-            ));
-        }
-        if let Some(proxy) = fixture_setting("SLT_HTTP_PROXY", "httpfs") {
-            let proxy = proxy.replace('\'', "''");
-            settings.push(format!("SET GLOBAL http_proxy='{proxy}'"));
-        }
-        for sql in settings {
+            );
             let result = self.engine.query(connection, &sql);
             if let Some(error) = crate::backend::QueryResult::error(&result) {
                 return Err(error.to_owned());
