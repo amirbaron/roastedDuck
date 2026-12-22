@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManager};
 use roastedduck_storage::index::IndexConstraintType;
-use roastedduck_storage::table::StorageIndex;
+use roastedduck_storage::table::{RowGroupAppendMode, RowGroupCollection, StorageIndex};
 use roastedduck_storage::table_filter::{TableFilter, TableFilterSet};
 use roastedduck_storage::{
     BoundForeignKey, ColumnDefinition, DataTable, ForeignKeyKind, TableConstraints, TableIoManager,
@@ -633,4 +633,29 @@ fn many_rows_with_primary_key() {
     let tx = manager.begin();
     assert_eq!(values(&t, &tx).len(), 200_000);
     manager.commit(&tx).unwrap();
+}
+
+/// A checkpoint that finishes suggests a new row group, which a table whose indexes keep
+/// its row ids ignores. That must not take back what a commit appending meanwhile
+/// required: the checkpoint's statistics do not cover rows added to a row group it wrote.
+#[test]
+fn finishing_checkpoint_keeps_a_required_row_group() {
+    let rows = RowGroupCollection::new(io(), vec![LogicalType::INTEGER, LogicalType::VARCHAR], 0);
+    let transaction = Transaction::system();
+    let append = |value: i32| {
+        let mut state = rows
+            .initialize_append_with_indexes(transaction.data(), true)
+            .unwrap();
+        rows.append(&chunk(&[(Some(value), "x")]), &mut state).unwrap();
+        rows.finalize_append(transaction.data(), &mut state);
+        rows.row_group_count()
+    };
+    assert_eq!(append(1), 1);
+    rows.set_append_mode(RowGroupAppendMode::SuggestNew);
+    assert_eq!(append(2), 1);
+    rows.set_append_mode(RowGroupAppendMode::RequireNew);
+    rows.set_append_mode(RowGroupAppendMode::SuggestNew);
+    assert_eq!(append(3), 2);
+    // The new row group met the requirement.
+    assert_eq!(append(4), 2);
 }

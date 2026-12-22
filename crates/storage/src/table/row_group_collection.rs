@@ -43,8 +43,9 @@ impl RowGroupSegmentTree {
     }
 }
 
-/// Whether appends start a new row group (DuckDB's `RowGroupAppendMode`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Whether appends start a new row group (DuckDB's `RowGroupAppendMode`), from the
+/// weakest request to the strongest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RowGroupAppendMode {
     AppendToExisting,
     /// Start a new row group unless that hurts indexes.
@@ -348,14 +349,18 @@ impl RowGroupCollection {
     }
 
     /// `SetRowGroupAppendMode`: `SuggestNew` becomes `RequireNew` when appends cannot
-    /// go to checkpointed row groups.
+    /// go to checkpointed row groups. A stronger request stays until a new row group
+    /// starts: a checkpoint that finishes suggests one while a commit may already require
+    /// one, and rows appended to a row group the checkpoint wrote would be missing from
+    /// the statistics it installs.
     pub fn set_append_mode(&self, mode: RowGroupAppendMode) {
         let mode = if mode == RowGroupAppendMode::SuggestNew && !self.can_append_to_checkpointed_row_group {
             RowGroupAppendMode::RequireNew
         } else {
             mode
         };
-        *self.append_mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        let mut current = self.append_mode.lock().unwrap_or_else(PoisonError::into_inner);
+        *current = mode.max(*current);
     }
 
     fn append_mode(&self) -> RowGroupAppendMode {
@@ -370,7 +375,7 @@ impl RowGroupCollection {
             data_type_for(start_row),
         ));
         row_groups.tree.push(start_row, Arc::clone(&row_group));
-        self.set_append_mode(RowGroupAppendMode::AppendToExisting);
+        *self.append_mode.lock().unwrap_or_else(PoisonError::into_inner) = RowGroupAppendMode::AppendToExisting;
         SegmentNode {
             row_start: start_row,
             node: row_group,
