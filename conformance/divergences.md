@@ -410,6 +410,11 @@ Where roastedDuck differs from the httpfs extension of DuckDB 2.0.1:
   that one fails. In DuckDB both do.
 - **Header names are sent in lower case**, also those of `EXTRA_HTTP_HEADERS`. They mean the same
   in any case.
+- **An empty `ca_cert_file`** only stops HTTPS. In DuckDB it stops plain HTTP as well.
+- **`httplib` keeps `ca_cert_file`** when HTTP redirects to HTTPS. DuckDB forgets the file there, and
+  refuses the server that the file vouches for.
+- **`connection_cache_hit` in the log** means that a request used an open connection. DuckDB also
+  writes it when it has to connect again, because the server closed the connection.
 - **`EXPLAIN` shows `sum_no_overflow`** for a Parquet file whose statistics rule an overflow out.
   DuckDB only uses the faster sum for tables.
 
@@ -466,6 +471,42 @@ there. The second waits until the first has its first rows, and then ends what i
 first was not done, it fails with `Result has been closed`, or with `No active data stream` if it was
 sending rows. DuckDB can also end it earlier, with `superseded by a new query`. Attach the server twice
 to run both.
+
+## AWS
+
+Where roastedDuck differs from the aws extension that DuckDB publishes for 2.0.1 (`9ba41b09a0`). The
+first group was seen with both engines, against a local server in place of AWS.
+
+- `TYPE redshift` and `TYPE athena` say that the extension of that name from `aws.amazon.com` has to
+  be installed, but it cannot be loaded here: it is built for DuckDB's C++ classes. `TYPE
+  redshift_postgres` works for clusters, workgroups and namespaces of Redshift.
+- An ARN of S3 Tables needs the `iceberg` extension, which roastedDuck does not have.
+- With `enable_external_access = false`, no function of the extension calls AWS. DuckDB only checks
+  the setting in the `s3_*` functions for buckets, and in `ATTACH`.
+- A prepared call of a function that changes something does so each time it runs. In DuckDB the second
+  `EXECUTE` returns no rows and does nothing.
+- An `ATTACH` for a name that is taken fails before anything is asked of AWS. DuckDB finds out last.
+- An error of `TYPE redshift_postgres` never shows the password. DuckDB leaves it in when it has a quote
+  or a backslash and the server could not be reached.
+- The tag `created-by-version` has the version of roastedDuck. DuckDB's has the commit of its extension.
+- Names of buckets are escaped in requests: `a/b` is one bucket, whose name AWS then refuses. DuckDB asks
+  for the object `b` of the bucket `a`. A name with a dot also works with an endpoint that is an IP
+  address.
+- `journal_expiration_days` above 2,147,483,647 and a `max_duration` that is too long for a date are
+  errors. In DuckDB the numbers wrap around.
+- `__aws__s3tables__bucket__create(NULL)` makes a bucket with a name of its own, and a stack without a
+  status is an error of the statement. Both raise an internal error in DuckDB, and the second one
+  makes the database unusable.
+
+These follow from the source of the extension:
+
+- `duckdb_secrets()` does not look for the default credentials: the secrets of the storage
+  `aws_default` stay `lazy` until something needs them.
+- STS is reached at `AWS_ENDPOINT_URL` and `AWS_ENDPOINT_URL_STS` as well.
+- Credentials of `aws login` cannot be the ones that a role is assumed with.
+- Directory buckets, access points and Outposts are refused where a bucket is expected.
+- When a function fails or is interrupted halfway, it removes what it made. DuckDB does not after an
+  interrupt.
 
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 

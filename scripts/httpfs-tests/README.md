@@ -9,8 +9,10 @@
   `tools/httpfs-unittest/shim.hpp`, which puts our engine in the place of DuckDB. A server in
   these tests records every request. The script prints each failure that is not a
   [known difference](../../conformance/divergences.md#http-and-s3-requests), and fails if there is one.
+- `certificate_control.py` compares both shells on certificate files, access settings and TLS
+  versions, with local servers. It declares the cases that are meant to differ.
 
-Both write to a new directory given by `--out`; put it on a disk with room.
+The first two write to a new directory given by `--out`; put it on a disk with room.
 
 ## DuckDB 1.5.6
 

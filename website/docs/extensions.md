@@ -11,7 +11,7 @@
 | avro | `LOAD avro;` | `read_avro`, `avro_metadata` and Avro `COPY ... TO` |
 | excel | `LOAD excel;` | XLSX import, export and number formatting |
 | httpfs | `LOAD httpfs;` | HTTP(S), S3, R2, GCS and HuggingFace (`hf://`) reads; S3 writes and globbing; HTTP and S3 secrets; metadata and connection caching |
-| aws | `LOAD aws;` | `PROVIDER credential_chain` for S3 secrets: environment, profiles, processes, SSO, STS assume-role, web identity, container and instance metadata; `load_aws_credentials` |
+| aws | `LOAD aws;` | `PROVIDER credential_chain` for S3 secrets: environment, profiles, processes, SSO, STS assume-role, web identity, container and instance metadata; functions for S3 buckets, S3 Tables and CloudFormation stacks; `ATTACH` of RDS and Redshift databases |
 | azure | `LOAD azure;` | `az://`, `azure://`, `abfs://` and `abfss://` reads, writes and globbing; connection strings, SAS, SharedKey and the Azure identity providers |
 | icu | `LOAD icu;` | Collations such as `COLLATE de`, time zones, calendars and ICU date functions |
 | postgres_scanner | `LOAD postgres;` | `ATTACH ... (TYPE postgres)`, `postgres_scan`, `postgres_query`, `postgres_execute`, writes and DDL, pooling, RDS IAM and OAuth tokens |
