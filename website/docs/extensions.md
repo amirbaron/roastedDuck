@@ -164,11 +164,12 @@ A server only takes connections from its own machine, over plain HTTP. For other
 
 ```sql
 CALL quack_serve('quack:0.0.0.0', allow_other_hostname = true, token = 'a long secret',
-    ssl_cert_file = 'cert.pem', ssl_key_file = 'key.pem');
+    ssl_cert_file = 'server.pem', ssl_key_file = 'private_key.pem');
 ```
 
-`quack_generate_keys` makes a certificate for that. No authority vouches for it, so clients name
-its fingerprint: `ATTACH 'quack:db.example' AS shop (SSL_FINGERPRINT '...')`.
+`CALL quack_generate_keys(directory = '.');` makes these two files and returns the certificate's
+fingerprint. No authority vouches for the certificate, so clients name the fingerprint:
+`ATTACH 'quack:db.example' AS shop (SSL_FINGERPRINT '...')`.
 
 Two statements that run at the same time over one attached server end each other. Attach the server
 once more for the second.
