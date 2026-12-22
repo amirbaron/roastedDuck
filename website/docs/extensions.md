@@ -82,8 +82,8 @@ COPY refunds TO 'report.xlsx' (FORMAT XLSX, HEADER true, SHEET 'Refunds', MODE '
 ```
 
 Import supports Office Open XML (`.xlsx`) and uses the cached results of formulas.
-`text` is an alias for `excel_text`, which uses a Rust spreadsheet number
-formatter. Some format strings render differently from DuckDB.
+`text` is an alias for `excel_text`. Both render numbers, dates and times by a
+spreadsheet format code, like DuckDB.
 
 ## Remote files
 

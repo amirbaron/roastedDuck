@@ -358,6 +358,19 @@ Where roastedDuck differs from the excel extension of DuckDB 2.0.1:
   the style, which shifts the styles after it.
 - The relationship namespace of `xl/workbook.xml` may have any prefix. DuckDB only finds `r:id`.
 
+`text` and `excel_text` give DuckDB's text, also where that is odd: `text(-0.4, '0')` is `-0`.
+They differ where DuckDB's text is garbage or it fails:
+
+- Negative numbers with a text format: `text(-5.5, '@')` is `-5.5`. DuckDB returns `+.,&`.
+- Counts of 2³¹ and more, as in `text(29643.75, '[s]')` or a fraction without a whole number.
+  DuckDB prints them as negative numbers.
+- Numbers near the end of the range, such as `text(1e300, '0')`, have all their digits. DuckDB
+  writes past a buffer.
+- `*é` and `_é` take the whole character. DuckDB takes its first byte and returns invalid UTF-8.
+- Fractions of `-0.0` and `NaN` start with `0` and `NaN`, in DuckDB with `-0` and `nan`.
+- A format that DuckDB fails on is an Invalid Input Error. There it is an internal error, after
+  which the database cannot be used. Formats over 65,535 bytes are rejected too.
+
 ## Statement verification and debug settings of DuckDB 2.0.1
 
 DuckDB 2.0.1 replaced 1.5.6's query verification: `PRAGMA enable_verification`,
