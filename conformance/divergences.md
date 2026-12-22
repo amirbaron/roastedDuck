@@ -395,6 +395,24 @@ opens the file twice for the scan. `test/sql/azure.test` of the azure extension 
 number. `scripts/azure-tests/upstream_cloud.py` checks the rest of that file in a copy that
 expects three.
 
+## HTTP and S3 requests
+
+Where roastedDuck differs from the httpfs extension of DuckDB 2.0.1:
+
+- **`NULL` for `s3_url_style`, `httpfs_client_implementation` or `httpfs_connection_caching`** is
+  refused. In DuckDB it raises an internal error, after which the database cannot be used.
+- **A writer that is dropped before it is closed** aborts its multipart upload. DuckDB leaves the
+  parts in the bucket, where they cost money until a lifecycle rule removes them.
+- **Parts are uploaded while the writer goes on.** When one fails, the next write or the end of
+  the file reports it. In DuckDB the write that filled the part does.
+- **A large write is split** into parts of the planned size. DuckDB sends it as one part.
+- **Two writes at a time** to one file take turns. When the second one is at a wrong offset, only
+  that one fails. In DuckDB both do.
+- **Header names are sent in lower case**, also those of `EXTRA_HTTP_HEADERS`. They mean the same
+  in any case.
+- **`EXPLAIN` shows `sum_no_overflow`** for a Parquet file whose statistics rule an overflow out.
+  DuckDB only uses the faster sum for tables.
+
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 
 For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or
