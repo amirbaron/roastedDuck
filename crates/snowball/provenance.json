@@ -1,215 +1,189 @@
 {
-  "upstream": "https://github.com/snowballstem/snowball",
-  "commit": "896281c2d89c9347f83426d37ad9b36fc4742d5b",
-  "duckdb": "1.5.6",
-  "modules_sha256": "e2ac8ee9bde31a79193eb431d9621edd05d2d2c47783f8e85b7cd7f2b2d92902",
-  "compiler_sources": {
-    "compiler/analyser.c": "a468be587522ba54b4a3fdfcfa90e0b35a5ff9907a15c1294114701f9858dd67",
-    "compiler/driver.c": "27a9b24e858dcb7214d1d2ad878cb13ee23e9d0e1aadfb0303c91832ad09efad",
-    "compiler/generator.c": "bdca862f6df0928b422d46119bb8e58fb52ad7fabbdb42815f13474c0d6e11f3",
-    "compiler/generator_ada.c": "d6735cc50bc162a0f85aee296f87d579263bc3fd75c7b6b542031fc64613debf",
-    "compiler/generator_csharp.c": "53cfde28613cf351e16df71cba803fde819991d5dff941e04f62cd148e2b395a",
-    "compiler/generator_go.c": "f3225b789bedb1474dd0d6ea0617ab9b06ca70ccc17657a1816e5105099c4736",
-    "compiler/generator_java.c": "8269019f2fc5a9e91c918c6451a1c315f0eb72ae77c5691ef37c7f526e2336c0",
-    "compiler/generator_js.c": "f95d87558f59477dedbfcfafdc525e29923b901a5722cf79cf4058c1467dfc0e",
-    "compiler/generator_pascal.c": "226436ab5537c57a7fe412e531fffaadf193868771267784aa4367ddc2a1af55",
-    "compiler/generator_python.c": "caf9e0ddc076b64207cee3d8b5707f094fd3bb3cb985c4a338d25626ea841e4c",
-    "compiler/generator_rust.c": "56d4ea1c1c7388dbd5361759d87809684f39404881228e42fc9012ac6aba495d",
-    "compiler/header.h": "0dafff2521e6e578ad7b10747a300fe25071081b1418a6703e78a53c3c127042",
-    "compiler/space.c": "a28de9c3bd16ec14a51fa70375c1c8c01c56b25a00cc872e5d9a6d2af1b2ad55",
-    "compiler/syswords.h": "6a1852e5b94a70ce3eaf1450f343ab99aa3ac01ecc1e5b1fdd590c4f2354045d",
-    "compiler/syswords2.h": "8a1cf8487ae8a6bcd9e1b043b138eff7aebbd882f86bc223ee3e967885e60dc7",
-    "compiler/tokeniser.c": "41b47ec93fd44533a013506dac448a57a662b64fe3a96744b9f06999cd305d81"
-  },
+  "upstream": "https://github.com/duckdb/duckdb-fts",
+  "commit": "623ee80e0bd5a771347f7dd320915cc3ef2fb965",
+  "directory": "third_party/snowball",
+  "modules_sha256": "18c054ae201cab7ce48d03b90bb4ab182cbe095c3b106889893ee54e05cb47a4",
+  "runtime_sha256": "9d9386a3c8b6063242c19005dc53c423888c2a4ee055db829082eca1715b840e",
   "algorithms": [
     {
       "name": "arabic",
-      "definition_sha256": "a35de153c23da0f9376805093251e79f8550a02bcf3f969f616ed2f29fd00f11",
-      "duckdb_c_sha256": "858ea87670599553bfaf0adf4f759856a2ea43fc5a1d8a9f60b59993537857b7",
-      "generated_c_matches": true,
-      "rust_sha256": "a778f3358e2658b5cfad501932f685925c7a475142a0d1a773dda05464f29935"
+      "c_sha256": "5e2d7779dd4af5269d5b6cc927b05124655a7a5b4c3fc83ef3bd27c8e5b94cde",
+      "rust_sha256": "81decd32708b256f05454f6598960024b9d77264b37cb58aa52828c6bcb6a2cd"
+    },
+    {
+      "name": "armenian",
+      "c_sha256": "ddf6a08a05b6b1672f2160fb83a0c81abc239c5419495124aa8afb328a4df040",
+      "rust_sha256": "ca01e7a7a6d0588d48afea85ae74559b0da5046b0499622ffb3637759676b49a"
     },
     {
       "name": "basque",
-      "definition_sha256": "ed3f8dcbd348ddc5ff524165cb75646409522124e6c2cb55b2eb56184e9170d2",
-      "duckdb_c_sha256": "e2e36da3c92f610193fc2728fa4b8cd81910b061027e6c2b26f81518c3c5654a",
-      "generated_c_matches": true,
-      "rust_sha256": "9528ebb3dbb3891eb6a48df4a164cee13ad94357f95cd3e3fffe87f18e08d429"
+      "c_sha256": "9947e8940dd6a358271fa3cab272ea477dd9330d30b54f7bca08c03a4c4c67b5",
+      "rust_sha256": "c3a2f361756c24dcd2892f48c8ce69615f6124e9e4eb7109a8b2a985b1b03be6"
     },
     {
       "name": "catalan",
-      "definition_sha256": "e8fb73948aed7bb6a742681e2f807a082d3bd9f566e2c2303ed50962502925d3",
-      "duckdb_c_sha256": "daa45d2570e98d669b356b63dd8e755beabea0816af1e8192ebea2cca5511ef0",
-      "generated_c_matches": true,
-      "rust_sha256": "6884dcd9057b521f2d9d992c99b4215149284ed31518ffcef5c1d5ddfb29e114"
+      "c_sha256": "19c94becf05b92a3a06eef8f29c33e3c39f726b2274da1b3be1edfb33e3cee79",
+      "rust_sha256": "2f6e4d60e752a5cbb9df42820cf67c2440fad6a6c2536f216321223e15f9e67b"
+    },
+    {
+      "name": "czech",
+      "c_sha256": "9189d11a4df701d199303d0a176053e3bddf36ee6cf46bf5f83869e1a39d447e",
+      "rust_sha256": "a2e2dc02fc722b1534a2f49551a53260661bd07323c980c7852b517d041974f2"
     },
     {
       "name": "danish",
-      "definition_sha256": "03e163d32c78f976afc6455f287083cc78b339afa271d73b575e711c04cacc19",
-      "duckdb_c_sha256": "0957f6b508401a04c3ca940bf5dd579d44321bed8a6883b26619d7ef16ce2992",
-      "generated_c_matches": true,
-      "rust_sha256": "c8bd5d1be01a4d4a89d53ab705e55d2714e4a1fbb7c14ae0c3589bdb9e1c2109"
+      "c_sha256": "27f1b344747166229a7db809997fe50cf70c0056d82f3c0a5b8945762fab4e57",
+      "rust_sha256": "80ff85259fe60651a7244fee6350c8a5be7423d40327278b069d4018c2b36f96"
     },
     {
       "name": "dutch",
-      "definition_sha256": "2552f3db19f94bb352df84f31be5db25103bdb5d6577932be6ea4220ca7910ee",
-      "duckdb_c_sha256": "6edd7448a60dd5732d50ee36e6dbeb062bbda3f889f60cf3a8176eb0699cc3a7",
-      "generated_c_matches": true,
-      "rust_sha256": "07098551cd4bce58c9e02ae9bb2792b673a0f8b65144f3044e350dd503d065b9"
+      "c_sha256": "7c090ac824e3d36308cbb249365d71429d75cb5f592805d9dfba55a524de60a4",
+      "rust_sha256": "ec3797006b121a95ad88dd41dc650268c50bf0e59d48e38ea495f54c27ed32f6"
+    },
+    {
+      "name": "dutch_porter",
+      "c_sha256": "bbdd131d9e5c3fff2faa6bf61047e976b939fc5438f9eca87b151f2ffdc98174",
+      "rust_sha256": "693b44111c6163b9f1677509bbc07de0c6c2ca14907702adae990c47a912f761"
     },
     {
       "name": "english",
-      "definition_sha256": "10493352edae52d38759a442168e929635d9e731e444b1bdc79eb30e2da60cb1",
-      "duckdb_c_sha256": "5ad4f80f1753f8b29972bfc144edf9be3c62a9a647b4444d2ad8ccac3708f064",
-      "generated_c_matches": true,
-      "rust_sha256": "027f675c3487ae4aac26708e4c82b53b65e1ce626844cd9cbf633c840b8abd24"
+      "c_sha256": "3d3a9f22ed9e03355a67bc4eece48213cc9f6bc00d04c5487a29a2893fd4a3dd",
+      "rust_sha256": "c35eb49ca167374a72a5c224d436854d9b18d87a4d6ad5969b8c032b1f898984"
+    },
+    {
+      "name": "esperanto",
+      "c_sha256": "a8872f80708850531b8bd24f314eb9264578fb78643e5191aab63b5913fbb408",
+      "rust_sha256": "ef64aac1f5ae9e9029649f591863ec8031a329c46e77732f9934950806c0a987"
+    },
+    {
+      "name": "estonian",
+      "c_sha256": "4f0f1c94eb24a7e6da5acb5872b0686d8b03cffc3dde9f8570b2b7d657649a7a",
+      "rust_sha256": "9cc25592cd587f245ed1c28b867fff87fcb01882db4b9579ba4260985dba3964"
     },
     {
       "name": "finnish",
-      "definition_sha256": "917156c9da56a18b1e81b8d8051bcf2d1ea58f5dc09b35a38dbff8d74ae7920b",
-      "duckdb_c_sha256": "acc6c22795feb1a5685fb7ec2fbbad21c7c23c8d8d194351f3e8bddf2e3403ee",
-      "generated_c_matches": true,
-      "rust_sha256": "b71194583ad86351538a0ce8e4c50eba967888f932ea1e47dad319e7d2560c57"
+      "c_sha256": "83307552f02f96272ac655a16beecd98a9b8ec7823f6f9a40b15ea66063fed1f",
+      "rust_sha256": "b8957aeb98c6e7911bd699fb3a3e945d668e925c9b1cec9ec331e5bbede2661b"
     },
     {
       "name": "french",
-      "definition_sha256": "119074de7759bbbb3e1472382dac93b6017426732034bd85962635cc5a707e5b",
-      "duckdb_c_sha256": "a3293549ac7f79ff5f339aa80db8389c33a1cdd0c317334e2a2689470511a16a",
-      "generated_c_matches": true,
-      "rust_sha256": "4876753ab1f3c96f4d1a9096907713b3377c65e54ccfbfbb30967450e313b310"
+      "c_sha256": "74383ac337816dbb2e71afeb78863e8c3b72d6f305bcadee40369d2c4a6f6eb2",
+      "rust_sha256": "64854a7482ccde3fbbe179cfc156e44c9dc41fdae6cc02a94af42f138c5a3d07"
     },
     {
       "name": "german",
-      "definition_sha256": "da77e92ed1b84507204e307ccfc4df1e163108994e987a82aa9e63e8cbc89d78",
-      "duckdb_c_sha256": "be07378bd3716d3e7dee088cf604341f33ab7b49d62c4c25fc88903c007f077c",
-      "generated_c_matches": true,
-      "rust_sha256": "13cde0422f5bfb8c805955b4a11e91d7893d6ad6e7ecda8e960691a4b63d7e9d"
+      "c_sha256": "636807c2919c49b80f6408374ae2062ec9156589a7437eb9ea30a04ab3a8b33b",
+      "rust_sha256": "478bb18e093aaf2d6e81901aded0f27b7ed00499d77c5d328ca47bbabc0cd642"
     },
     {
       "name": "greek",
-      "definition_sha256": "a7c9d65644e5a0ea6c1f7d8abc669bc3069a618174ba88a6909a7959a99189cb",
-      "duckdb_c_sha256": "836c6f8b49d61192dd8e1139e674e96fb219b7df0231a7afd361f3fd025b2c08",
-      "generated_c_matches": true,
-      "rust_sha256": "881001877ffdb99df36f9d6dc6a5834b40a8ca32e7458dcaea38f60417a8c583"
+      "c_sha256": "2e554e06bd2ae1a77b14d74daee0405621f77e7aa0ff3ff9cea6b7bba2f1016e",
+      "rust_sha256": "3845cb86d2315cb2df1482610d7a097a1c5375fbc9d06c9e7bd9c72a9ea59745"
     },
     {
       "name": "hindi",
-      "definition_sha256": "02f7d9915c0e167bea2560dd75db44dbd9034c607eea2b79b5baf6968c14dfab",
-      "duckdb_c_sha256": "bb66e20f8a08b518602740492b24a8c813819f88c215a8984bcf6c116bd475ce",
-      "generated_c_matches": true,
-      "rust_sha256": "75800da596a71957776334685783b2407a5719e08740d8687d91bf256b1935b2"
+      "c_sha256": "90b15ee72ee7c0ac6f80361a64a7821538aeb2067ef8cf3ab5b64cc6678015fe",
+      "rust_sha256": "627dfbd60d5d424801bc5216e71ecefcadaf4a495d81de6a387dfec2955e951b"
     },
     {
       "name": "hungarian",
-      "definition_sha256": "b3a1a2c5121b6522054f1191c1627e34afd73baa7ec448af2095ea6e14fe1df3",
-      "duckdb_c_sha256": "d4e43dfb3fb643566bd47a031a65c9c6fea0fbd5f848095fbae06a4dc21ec44d",
-      "generated_c_matches": true,
-      "rust_sha256": "74d3185a4898d618f9171f1e906a96b9aec66e6ba113f309029382c97803c54b"
+      "c_sha256": "d331e1b5e3d963b45d51ad559280e51820c93f038d3aa9f72f634ac4b3d48ef1",
+      "rust_sha256": "4153d9185dad304cce925feeb6639340a3b834ea2a975353a656efffcb21e5ac"
     },
     {
       "name": "indonesian",
-      "definition_sha256": "9cc3325f3f440628a8fcb886c4d4f06dbb8679f40b20666a8e027132c6504ac4",
-      "duckdb_c_sha256": "9c003298c0be78926f1f220e7d3a41b5798cc9c84c602553d96941370724d973",
-      "generated_c_matches": true,
-      "rust_sha256": "cb8f762f33a01d86dfa9062200d3202a88fc5b79e71a51ea13d41a5277a89715"
+      "c_sha256": "8f3c53d489292ef21949495096c0671611f32294c946ddde1059c2c831c27875",
+      "rust_sha256": "f12d04ae1f32cc28bff7d5e37eb55341c65d42995ff2f3507166cd44216582fb"
     },
     {
       "name": "irish",
-      "definition_sha256": "524820ff444a21c590e04f89909b683139f2bd5faac2336529067577900dff87",
-      "duckdb_c_sha256": "a60da9ff44eda1338bcf1dab892ef1b94006a4a4e8880397666717964e76c3ae",
-      "generated_c_matches": true,
-      "rust_sha256": "c8d43172e7096d4aaa56d705862ba3475b40da5c2b300d220753b4ee92b5367e"
+      "c_sha256": "7618dee8a0213149a457c7143079fbe034edd438c9c8bfc64c5dc1147879349b",
+      "rust_sha256": "cdca61220d9c4889e787b4b0976a1101e2d6320c14ae34c8bb8b541b21d73986"
     },
     {
       "name": "italian",
-      "definition_sha256": "5046fbe37e26938a32d7782266479358e3e61cd24831afb0eb0c2573421381c6",
-      "duckdb_c_sha256": "52e8b60000a93184690e8c6ecc9abbe8b02a24d452c76e822e2d36c0dbd1b3ff",
-      "generated_c_matches": true,
-      "rust_sha256": "ec400e0088535daf97778c7150175475c5e7686d714d1621ecfa13fe010f3b10"
+      "c_sha256": "baed380b731b45311274c939c201b729b63ead1df47ad5651c174a16053f0a8d",
+      "rust_sha256": "547228d11044e2fc2c34fb86e17a156f2b944bbd3261a563433491f7a8f6aae1"
     },
     {
       "name": "lithuanian",
-      "definition_sha256": "a03da5b6336c7373eb330ff9014536c4f733512d7830512c7c4d9236fefe23ea",
-      "duckdb_c_sha256": "9d3cde7d3efebe2a969dfcc3c409b9b9d1c709d0f50a0de163b07f862ec8dedc",
-      "generated_c_matches": true,
-      "rust_sha256": "30a89a38a296ca762cff727d91f253ddf8d8308e0e339f8deede17074b518ce1"
+      "c_sha256": "6dbf3a7c552accf5cbea795d353cda5943337ddcfccdda3c03f366f952507f2a",
+      "rust_sha256": "f5c2fe03f4d85a156d0dad26765baa34144582821b88712af7e3639f549f42e7"
     },
     {
       "name": "nepali",
-      "definition_sha256": "319c2df01434172cae97f1f140920e25a57921f0ca8b765e9dea6e8f4deecc40",
-      "duckdb_c_sha256": "c9603c693b34ce465cb6ad037f2f6c8e8afdb98366538b2c7b24e6aa9480c410",
-      "generated_c_matches": true,
-      "rust_sha256": "fdc359a766407f1f331a7461c4c6ea66a2b8e4f2732195d87c7a2dfc772bd4e2"
+      "c_sha256": "d38c47d6a365facf4d375010c20054403cf9cb4452d206140682227e9769c9c9",
+      "rust_sha256": "e764d1e75f7641d82b6e83c75dd0765f3da6ba11ea290da868fe0a0f8fe0dfc8"
     },
     {
       "name": "norwegian",
-      "definition_sha256": "7cfa1644a3fce7b14e027a790281bcf2ac84d198845b7ef06ad8a3236c23e69f",
-      "duckdb_c_sha256": "7eb235865aa2af20854f896e8e39c9e51a597768e65a2233830edd46f9d8fc7c",
-      "generated_c_matches": true,
-      "rust_sha256": "a973a275aba5d41036219af4c7ada7c7a1ce2030b053b72b855ce12a5031eeb7"
+      "c_sha256": "ee1906413e2a37e412d5c0f7e4d3f9f8d4601a445acc2b157f909f2e13458ae1",
+      "rust_sha256": "aee608a3a5d0fc8e191c5f04a52b1190e64745bb11110e6557114fbabcea34df"
+    },
+    {
+      "name": "persian",
+      "c_sha256": "c4a393c362e09d176cedac6299d70266b024b3814a15f9a230253baad7f1f65e",
+      "rust_sha256": "d12c5a9dfbb7066053e2c522c9fc2246c0d87d14eaef835b062a3cea6f995d03"
+    },
+    {
+      "name": "polish",
+      "c_sha256": "991cd67432bdd7db1294adac211818c939c89ca1d6ea58c039599abf384f424d",
+      "rust_sha256": "2b4af89608b445e7e0f511c275d4b6dcf8c1f22e34d8cf6f6495b1a5cf550a86"
     },
     {
       "name": "porter",
-      "definition_sha256": "ba1dacc8105ff952e3b1034a1b38de1ebeb8f55ebb637bda7abbdefe5cdb1183",
-      "duckdb_c_sha256": "75297cfc344a37a2b3d4b6558453119248dc58a2afe7eef9963517dd64fc5967",
-      "generated_c_matches": true,
-      "rust_sha256": "18ca153914f7db70ea6ca9b9a0bcf00bdbdb5d2f03be5415a1e7da5541d018e1"
+      "c_sha256": "e6dd39a1ab5a151f5754879376317eb137661570d9ad85f19454df93e0173883",
+      "rust_sha256": "35fb3479442c1847cecc75f394ee12a1d139a84781d7fb419d1d75a7a0f7243a"
     },
     {
       "name": "portuguese",
-      "definition_sha256": "5709ba2a1ca960ffd2a53185ed53bef03cd42de74d869ed94493917fe1eb8135",
-      "duckdb_c_sha256": "f89c41b4226e6acf09f73ce8ff0b49175c6a87bc8994114604878234db0a2e75",
-      "generated_c_matches": true,
-      "rust_sha256": "f8d9578420e1358116fea17a9549eeb3110fcd991cd6a8bf38ddf906a56a2039"
+      "c_sha256": "47fa0ffbc4faa848c830e3b27215ea80c1f66dd8968830b22ee0a7884b471c82",
+      "rust_sha256": "fedecd326f4904dcf780bf26a5899d2a3b3248c90aed3eea22d3242012f782ca"
     },
     {
       "name": "romanian",
-      "definition_sha256": "2bcdf2d072d0a718652c22f9c1e4e5636e37c534467bfd6f31ecbdcd72f58ca0",
-      "duckdb_c_sha256": "794a83a60d5ef71072bb7ff3e6dd7a47cd16c0637a4bd5690942acaccff547e9",
-      "generated_c_matches": true,
-      "rust_sha256": "4df3e2f615b35bb4913da421721d1b157df3d7bac40bcaf90b1efe8fb822b082"
+      "c_sha256": "9795d5d4aafe9cc38c9999b5eddd2921979012023730408f69c749ce53c12171",
+      "rust_sha256": "5de7d0a68426048237eea2a15849099195e1301e1818939a093730f4114f304e"
     },
     {
       "name": "russian",
-      "definition_sha256": "f1b54ea9315b434c4595529e95dd6ad024490785aa56d5013de988a0d3d27fc9",
-      "duckdb_c_sha256": "8dcd4d220d246cf27c6415cb5a243d9f5aca89354e1c3fb89d9c03753d797506",
-      "generated_c_matches": true,
-      "rust_sha256": "5f6ae64766893c50935cb1c6feb601bae7952729de187b8ca61084a66b7724d5"
+      "c_sha256": "e7c1fe22576bc77d8d9f37c1486662e3f42bb68b4b76d65e949411943819d2a4",
+      "rust_sha256": "3cd809d87b05a3f4bc6eb5ce2853429aff5a1b3e629c8e3c54cac41c17a74194"
     },
     {
       "name": "serbian",
-      "definition_sha256": "08d8bc64c088ba8fbfe25be2c931150d5883aee38de39019b4229cab95489223",
-      "duckdb_c_sha256": "9e6d934ec4f90af178b11ca3a10be6056e7cb7edcb1910b4ed2bc6bdc51f8687",
-      "generated_c_matches": true,
-      "rust_sha256": "684dd52316a712a9d9f270a0622697f2fae28b7f640fa817dd1d9dc639d772ee"
+      "c_sha256": "dc61a0778d96a7a6dde0a6445f733087f0faa4d0e312b190059262950b878d84",
+      "rust_sha256": "943d3e056b79e3451022ad067d96e348189ffa1f3cb7b0cbee800d9e75d088f0"
+    },
+    {
+      "name": "sesotho",
+      "c_sha256": "e578bd3df92893b7c6961f733cbc02ada729433fe803cee359c2cd05469c71be",
+      "rust_sha256": "470bb5cd9126d03560fb04a772a12202b29b71f64405653a4e88c7bf5159dec2"
     },
     {
       "name": "spanish",
-      "definition_sha256": "f75c503f8c669da762b1e7692ff18e31c3858b20e77a8937546b3870b0585cfe",
-      "duckdb_c_sha256": "af9030125b9583a4820e526d9501de414aa3e93c7f8494c8cf07a738426ffb1c",
-      "generated_c_matches": true,
-      "rust_sha256": "adc8bd562d7f4790b6cc10a5073293f6fcb8a35f4f228eb593380b6f051b9171"
+      "c_sha256": "85645bb2731edd8d5c46219493f3b547032805e56bfbebd0be8f33dbf91278d0",
+      "rust_sha256": "8bc2cd71d3145a41ff5d66ebc832d85f3b52b15d116dec49cbde5e5d35165061"
     },
     {
       "name": "swedish",
-      "definition_sha256": "cf877514abf1f67f1f91ac2c50d3b0f06bdb7006a514e4976c96c5fc8f5622be",
-      "duckdb_c_sha256": "bcfa300d2d508ed74850f565664c91ed352529dce3777213b230124ea2f9ca4b",
-      "generated_c_matches": true,
-      "rust_sha256": "f4ba661330ddb37940ebb09d95ae212fa2104facff18ce13851b4571a57a3714"
+      "c_sha256": "22e15f66697accb28fcbd80449915f830d88743008df4efbad93dcf53ebc97ac",
+      "rust_sha256": "17121a3b4466a8366fac1c43467399ea9ff20ffad69ea817bc102e58578540fc"
     },
     {
       "name": "tamil",
-      "definition_sha256": "1668bbc10932aa76ed663718528452a4ce26e85536dfe66745c5044e766a5b41",
-      "duckdb_c_sha256": "d1cc4342090ebd9098193f1a4884bbfb96b872793f0afe617e551e93df53eead",
-      "generated_c_matches": true,
-      "rust_sha256": "7fd6719d958257c20f4b2b6c7e4427a55c82b4d827e9388b8602480400505b77"
+      "c_sha256": "5f75dc86072343d791291c9286d941dd814efb03af14c0c1ec4174a8ee14db28",
+      "rust_sha256": "6d060b93669bff86bb3c03496ac9729bd8c10e8f35fe41f5836ff95bc74a5d60"
     },
     {
       "name": "turkish",
-      "definition_sha256": "62b0aaceb1cdcbf28032c467b37ca6d9c5c206097da802dd7fe3a4cdd38bacdd",
-      "duckdb_c_sha256": "2467f87909d059911a411e4cce490dac42d4b8698a2d26b3f87766f8ae71be75",
-      "generated_c_matches": true,
-      "rust_sha256": "6c619910ec60cd9166c6265ac413c8d1c9fcfe5149b4ad9accdfaea49ed94eea"
+      "c_sha256": "62132985e5cd534fcdbd1e83ec4e32c06d54d60ef61804c3b4ded792129618a1",
+      "rust_sha256": "9b6565e52fc91e593b00f2eff42815f55d0866dd2b00962d7ab90154cd23d143"
+    },
+    {
+      "name": "yiddish",
+      "c_sha256": "cab828a0be0c8a4c648f138afcba08efdd8afd3ced93f65f7a738e348d301e28",
+      "rust_sha256": "e66e253de9f0165fb84628bdd83258f768a5fd37d0bebab69b7310247e1022d5"
     }
   ],
   "aliases": [
@@ -224,6 +198,14 @@
     [
       "arabic",
       "arabic"
+    ],
+    [
+      "arm",
+      "armenian"
+    ],
+    [
+      "armenian",
+      "armenian"
     ],
     [
       "baq",
@@ -244,6 +226,22 @@
     [
       "catalan",
       "catalan"
+    ],
+    [
+      "ces",
+      "czech"
+    ],
+    [
+      "cs",
+      "czech"
+    ],
+    [
+      "cze",
+      "czech"
+    ],
+    [
+      "czech",
+      "czech"
     ],
     [
       "da",
@@ -274,6 +272,10 @@
       "dutch"
     ],
     [
+      "dutch_porter",
+      "dutch_porter"
+    ],
+    [
       "el",
       "greek"
     ],
@@ -294,6 +296,14 @@
       "english"
     ],
     [
+      "eo",
+      "esperanto"
+    ],
+    [
+      "epo",
+      "esperanto"
+    ],
+    [
       "es",
       "spanish"
     ],
@@ -302,12 +312,36 @@
       "spanish"
     ],
     [
+      "esperanto",
+      "esperanto"
+    ],
+    [
+      "est",
+      "estonian"
+    ],
+    [
+      "estonian",
+      "estonian"
+    ],
+    [
+      "et",
+      "estonian"
+    ],
+    [
       "eu",
       "basque"
     ],
     [
       "eus",
       "basque"
+    ],
+    [
+      "fa",
+      "persian"
+    ],
+    [
+      "fas",
+      "persian"
     ],
     [
       "fi",
@@ -386,6 +420,14 @@
       "hungarian"
     ],
     [
+      "hy",
+      "armenian"
+    ],
+    [
+      "hye",
+      "armenian"
+    ],
+    [
       "id",
       "indonesian"
     ],
@@ -412,6 +454,10 @@
     [
       "italian",
       "italian"
+    ],
+    [
+      "kraaij_pohlmann",
+      "dutch"
     ],
     [
       "lit",
@@ -456,6 +502,26 @@
     [
       "norwegian",
       "norwegian"
+    ],
+    [
+      "pers",
+      "persian"
+    ],
+    [
+      "persian",
+      "persian"
+    ],
+    [
+      "pl",
+      "polish"
+    ],
+    [
+      "pol",
+      "polish"
+    ],
+    [
+      "polish",
+      "polish"
     ],
     [
       "por",
@@ -506,6 +572,14 @@
       "serbian"
     ],
     [
+      "sesotho",
+      "sesotho"
+    ],
+    [
+      "sot",
+      "sesotho"
+    ],
+    [
       "spa",
       "spanish"
     ],
@@ -520,6 +594,10 @@
     [
       "srp",
       "serbian"
+    ],
+    [
+      "st",
+      "sesotho"
     ],
     [
       "sv",
@@ -556,6 +634,18 @@
     [
       "turkish",
       "turkish"
+    ],
+    [
+      "yi",
+      "yiddish"
+    ],
+    [
+      "yid",
+      "yiddish"
+    ],
+    [
+      "yiddish",
+      "yiddish"
     ]
   ]
 }

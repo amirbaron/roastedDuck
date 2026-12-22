@@ -1,26 +1,15 @@
-//! Byte-oriented Snowball runtime, ported from DuckDB 1.5.6's bundled runtime.
-//! The generated Rust backend uses boolean grouping calls; the underlying UTF-8
-//! traversal and byte comparisons retain the C runtime's semantics.
+//! Snowball's runtime (`runtime/utilities.c` of the bundled Snowball), over bytes as in C: a word may
+//! hold NUL bytes, and characters are found from the lead bytes alone.
+//!
+//! As in the C code, a negative result is an error or the end of the text, and a stemmer returns it.
 
-type AmongCallback<T> = dyn Fn(&mut SnowballEnv, &mut T) -> bool + Sync;
+/// A string of a lookup table: its text, how far away the next shorter match is (0 if there is none),
+/// the result of the match, and the condition to check (0 if there is none).
+#[derive(Debug)]
+pub(crate) struct Among(pub &'static str, pub i32, pub i32, pub i32);
 
-pub(crate) struct Among<T: 'static>(
-    pub &'static str,
-    pub i32,
-    pub i32,
-    pub Option<&'static AmongCallback<T>>,
-);
-
-impl<T> std::fmt::Debug for Among<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Among")
-            .field(&self.0)
-            .field(&self.1)
-            .field(&self.2)
-            .field(&self.3.is_some())
-            .finish()
-    }
-}
+/// Checks the condition of `SnowballEnv::among_function`.
+type Condition<T> = fn(&mut SnowballEnv, &mut T) -> i32;
 
 #[derive(Debug)]
 pub(crate) struct SnowballEnv {
@@ -30,6 +19,11 @@ pub(crate) struct SnowballEnv {
     pub limit_backward: i32,
     pub bra: i32,
     pub ket: i32,
+    pub among_function: i32,
+}
+
+fn is_continuation(byte: u8) -> bool {
+    (0x80..0xc0).contains(&byte)
 }
 
 impl SnowballEnv {
@@ -40,347 +34,324 @@ impl SnowballEnv {
             limit: value.len() as i32,
             limit_backward: 0,
             bra: 0,
-            ket: value.len() as i32,
+            ket: 0,
+            among_function: 0,
         }
+    }
+
+    pub fn byte(&self, index: i32) -> i32 {
+        i32::from(self.current[index as usize])
     }
 
     pub fn len_utf8(&self) -> i32 {
         self.current
             .iter()
-            .filter(|&&b| !(0x80..0xc0).contains(&b))
+            .filter(|&&byte| !is_continuation(byte))
             .count() as i32
+    }
+
+    /// The position `count` characters after the cursor, or -1.
+    pub fn skip_utf8(&self, count: i32) -> i32 {
+        let mut position = self.cursor;
+        for _ in 0..count {
+            if position >= self.limit {
+                return -1;
+            }
+            let lead = self.current[position as usize];
+            position += 1;
+            if lead >= 0xc0 {
+                while position < self.limit && is_continuation(self.current[position as usize]) {
+                    position += 1;
+                }
+            }
+        }
+        position
+    }
+
+    /// The position `count` characters before the cursor, or -1.
+    pub fn skip_b_utf8(&self, count: i32) -> i32 {
+        let mut position = self.cursor;
+        for _ in 0..count {
+            if position <= self.limit_backward {
+                return -1;
+            }
+            position -= 1;
+            if self.current[position as usize] >= 0x80 {
+                while position > self.limit_backward && self.current[position as usize] < 0xc0 {
+                    position -= 1;
+                }
+            }
+        }
+        position
+    }
+
+    /// The character at the cursor and its width.
+    fn decode_forward(&self) -> Option<(i32, i32)> {
+        let rest = self.current.get(self.cursor as usize..self.limit as usize)?;
+        let low = |index: usize| i32::from(rest[index] & 0x3f);
+        let lead = i32::from(*rest.first()?);
+        Some(if lead < 0xc0 || rest.len() == 1 {
+            (lead, 1)
+        } else if lead < 0xe0 || rest.len() == 2 {
+            ((lead & 0x1f) << 6 | low(1), 2)
+        } else if lead < 0xf0 || rest.len() == 3 {
+            ((lead & 0xf) << 12 | low(1) << 6 | low(2), 3)
+        } else {
+            ((lead & 0x7) << 18 | low(1) << 12 | low(2) << 6 | low(3), 4)
+        })
+    }
+
+    /// The character before the cursor and its width.
+    fn decode_backward(&self) -> Option<(i32, i32)> {
+        let text = self
+            .current
+            .get(self.limit_backward as usize..self.cursor as usize)?;
+        let byte = |back: usize| i32::from(text[text.len() - back]);
+        if text.is_empty() {
+            return None;
+        }
+        let last = byte(1);
+        if last < 0x80 || text.len() == 1 {
+            return Some((last, 1));
+        }
+        let mut character = last & 0x3f;
+        if byte(2) >= 0xc0 || text.len() == 2 {
+            return Some(((byte(2) & 0x1f) << 6 | character, 2));
+        }
+        character |= (byte(2) & 0x3f) << 6;
+        if byte(3) >= 0xe0 || text.len() == 3 {
+            return Some(((byte(3) & 0xf) << 12 | character, 3));
+        }
+        Some(((byte(4) & 0x7) << 18 | (byte(3) & 0x3f) << 12 | character, 4))
+    }
+
+    /// Moves over one character, or with `repeat` over all, that are in the set (`inside`) or not in it.
+    /// Returns -1 at the end of the text, and the width of the first other character.
+    fn grouping(
+        &mut self,
+        set: &[u8],
+        min: i32,
+        max: i32,
+        repeat: bool,
+        backward: bool,
+        inside: bool,
+    ) -> i32 {
+        loop {
+            let decoded = if backward {
+                self.decode_backward()
+            } else {
+                self.decode_forward()
+            };
+            let Some((character, width)) = decoded else {
+                return -1;
+            };
+            let member = (min..=max).contains(&character) && {
+                let bit = character - min;
+                set[(bit >> 3) as usize] & (1 << (bit & 7)) != 0
+            };
+            if member != inside {
+                return width;
+            }
+            self.cursor += if backward { -width } else { width };
+            if !repeat {
+                return 0;
+            }
+        }
+    }
+
+    pub fn in_grouping(&mut self, set: &[u8], min: i32, max: i32, repeat: bool) -> i32 {
+        self.grouping(set, min, max, repeat, false, true)
+    }
+
+    pub fn out_grouping(&mut self, set: &[u8], min: i32, max: i32, repeat: bool) -> i32 {
+        self.grouping(set, min, max, repeat, false, false)
+    }
+
+    pub fn in_grouping_b(&mut self, set: &[u8], min: i32, max: i32, repeat: bool) -> i32 {
+        self.grouping(set, min, max, repeat, true, true)
+    }
+
+    pub fn out_grouping_b(&mut self, set: &[u8], min: i32, max: i32, repeat: bool) -> i32 {
+        self.grouping(set, min, max, repeat, true, false)
     }
 
     pub fn eq_s(&mut self, value: impl AsRef<[u8]>) -> bool {
         let value = value.as_ref();
-        let end = self.cursor as usize + value.len();
-        if end > self.limit as usize || self.current.get(self.cursor as usize..end) != Some(value) {
-            return false;
+        let found = self.current[self.cursor as usize..self.limit as usize].starts_with(value);
+        if found {
+            self.cursor += value.len() as i32;
         }
-        self.cursor = end as i32;
-        true
+        found
     }
 
     pub fn eq_s_b(&mut self, value: impl AsRef<[u8]>) -> bool {
         let value = value.as_ref();
-        if self.cursor - self.limit_backward < value.len() as i32 {
-            return false;
+        let found = self.cursor - self.limit_backward >= value.len() as i32
+            && self.current[..self.cursor as usize].ends_with(value);
+        if found {
+            self.cursor -= value.len() as i32;
         }
-        let start = self.cursor as usize - value.len();
-        if &self.current[start..self.cursor as usize] != value {
-            return false;
-        }
-        self.cursor = start as i32;
-        true
+        found
     }
 
-    pub fn byte_index_for_hop(&self, delta: i32) -> i32 {
-        let mut c = self.cursor;
-        if delta >= 0 {
-            for _ in 0..delta {
-                if c >= self.limit {
-                    return -1;
-                }
-                let b = self.current[c as usize];
-                c += 1;
-                if b >= 0xc0 {
-                    while c < self.limit && (0x80..0xc0).contains(&self.current[c as usize]) {
-                        c += 1;
-                    }
+    /// The result of the longest string of the table that the text at the cursor starts with and whose
+    /// condition holds, or 0. The strings are sorted.
+    pub fn find_among<T>(
+        &mut self,
+        table: &[Among],
+        context: &mut T,
+        condition: Option<Condition<T>>,
+    ) -> i32 {
+        let start = self.cursor;
+        let text = &self.current[start as usize..self.limit as usize];
+        let (index, common) = search(table, |entry, common| {
+            compare(
+                entry.0.as_bytes()[common..].iter(),
+                text.get(common..).unwrap_or_default().iter(),
+            )
+        });
+        self.first_match(table, index, common, context, condition, |length| start + length)
+    }
+
+    /// As `find_among`, for the text before the cursor and strings sorted from their ends.
+    pub fn find_among_b<T>(
+        &mut self,
+        table: &[Among],
+        context: &mut T,
+        condition: Option<Condition<T>>,
+    ) -> i32 {
+        let start = self.cursor;
+        let text = &self.current[self.limit_backward as usize..start as usize];
+        let (index, common) = search(table, |entry, common| {
+            compare(
+                entry.0.as_bytes()[..entry.0.len() - common].iter().rev(),
+                text[..text.len() - common].iter().rev(),
+            )
+        });
+        self.first_match(table, index, common, context, condition, |length| start - length)
+    }
+
+    fn first_match<T>(
+        &mut self,
+        table: &[Among],
+        mut index: usize,
+        common: usize,
+        context: &mut T,
+        condition: Option<Condition<T>>,
+        end: impl Fn(i32) -> i32,
+    ) -> i32 {
+        loop {
+            let Among(text, shorter, result, function) = &table[index];
+            if common >= text.len() {
+                self.cursor = end(text.len() as i32);
+                let Some(condition) = condition.filter(|_| *function != 0) else {
+                    return *result;
+                };
+                self.among_function = *function;
+                if condition(self, context) != 0 {
+                    self.cursor = end(text.len() as i32);
+                    return *result;
                 }
             }
-        } else {
-            for _ in delta..0 {
-                if c <= self.limit_backward {
-                    return -1;
-                }
-                c -= 1;
-                if self.current[c as usize] >= 0x80 {
-                    while c > self.limit_backward {
-                        let b = self.current[c as usize];
-                        if b >= 0xc0 {
-                            break;
-                        }
-                        c -= 1;
-                    }
-                }
+            if *shorter == 0 {
+                return 0;
             }
+            index = index.wrapping_add_signed(*shorter as isize);
         }
-        c
-    }
-
-    pub fn next_char(&mut self) {
-        self.cursor = self.byte_index_for_hop(1);
-    }
-    pub fn previous_char(&mut self) {
-        self.cursor = self.byte_index_for_hop(-1);
-    }
-
-    fn decode_forward(&self) -> Option<(u32, i32)> {
-        let mut c = self.cursor as usize;
-        let end = self.limit as usize;
-        if c >= end {
-            return None;
-        }
-        let b0 = u32::from(self.current[c]);
-        c += 1;
-        if b0 < 0xc0 || c == end {
-            return Some((b0, 1));
-        }
-        let b1 = u32::from(self.current[c] & 0x3f);
-        c += 1;
-        if b0 < 0xe0 || c == end {
-            return Some((((b0 & 0x1f) << 6) | b1, 2));
-        }
-        let b2 = u32::from(self.current[c] & 0x3f);
-        c += 1;
-        if b0 < 0xf0 || c == end {
-            return Some((((b0 & 0xf) << 12) | (b1 << 6) | b2, 3));
-        }
-        Some((
-            ((b0 & 0xe) << 18) | (b1 << 12) | (b2 << 6) | u32::from(self.current[c] & 0x3f),
-            4,
-        ))
-    }
-
-    fn decode_backward(&self) -> Option<(u32, i32)> {
-        let mut c = self.cursor;
-        if c <= self.limit_backward {
-            return None;
-        }
-        c -= 1;
-        let mut b = u32::from(self.current[c as usize]);
-        if b < 0x80 || c == self.limit_backward {
-            return Some((b, 1));
-        }
-        let mut a = b & 0x3f;
-        c -= 1;
-        b = u32::from(self.current[c as usize]);
-        if b >= 0xc0 || c == self.limit_backward {
-            return Some((((b & 0x1f) << 6) | a, 2));
-        }
-        a |= (b & 0x3f) << 6;
-        c -= 1;
-        b = u32::from(self.current[c as usize]);
-        if b >= 0xe0 || c == self.limit_backward {
-            return Some((((b & 0xf) << 12) | a, 3));
-        }
-        c -= 1;
-        Some((
-            (u32::from(self.current[c as usize] & 0xe) << 18) | ((b & 0x3f) << 12) | a,
-            4,
-        ))
-    }
-
-    fn grouping(&mut self, chars: &[u8], min: u32, max: u32, backward: bool, inside: bool) -> bool {
-        let Some((ch, width)) = (if backward {
-            self.decode_backward()
-        } else {
-            self.decode_forward()
-        }) else {
-            return false;
-        };
-        let member =
-            ch >= min && ch <= max && (chars[((ch - min) >> 3) as usize] & (1 << ((ch - min) & 7))) != 0;
-        if member != inside {
-            return false;
-        }
-        self.cursor += if backward { -width } else { width };
-        true
-    }
-
-    pub fn in_grouping(&mut self, chars: &[u8], min: u32, max: u32) -> bool {
-        self.grouping(chars, min, max, false, true)
-    }
-    pub fn out_grouping(&mut self, chars: &[u8], min: u32, max: u32) -> bool {
-        self.grouping(chars, min, max, false, false)
-    }
-    pub fn in_grouping_b(&mut self, chars: &[u8], min: u32, max: u32) -> bool {
-        self.grouping(chars, min, max, true, true)
-    }
-    pub fn out_grouping_b(&mut self, chars: &[u8], min: u32, max: u32) -> bool {
-        self.grouping(chars, min, max, true, false)
     }
 
     fn replace(&mut self, bra: i32, ket: i32, value: &[u8]) -> i32 {
         let adjustment = value.len() as i32 - (ket - bra);
         self.current
             .splice(bra as usize..ket as usize, value.iter().copied());
-        self.limit += adjustment;
-        if self.cursor >= ket {
-            self.cursor += adjustment;
-        } else if self.cursor > bra {
-            self.cursor = bra;
+        if adjustment != 0 {
+            self.limit += adjustment;
+            if self.cursor >= ket {
+                self.cursor += adjustment;
+            } else if self.cursor > bra {
+                self.cursor = bra;
+            }
         }
         adjustment
     }
 
-    pub fn slice_from(&mut self, value: impl AsRef<[u8]>) -> bool {
-        if self.bra < 0
-            || self.bra > self.ket
-            || self.ket > self.limit
-            || self.limit > self.current.len() as i32
-        {
-            return false;
+    fn slice_is_valid(&self) -> bool {
+        0 <= self.bra
+            && self.bra <= self.ket
+            && self.ket <= self.limit
+            && self.limit <= self.current.len() as i32
+    }
+
+    pub fn slice_from_s(&mut self, value: impl AsRef<[u8]>) -> i32 {
+        if !self.slice_is_valid() {
+            return -1;
         }
-        self.replace(self.bra, self.ket, value.as_ref());
-        true
+        let value = value.as_ref();
+        self.replace(self.bra, self.ket, value);
+        self.ket = self.bra + value.len() as i32;
+        0
     }
-    pub fn slice_del(&mut self) -> bool {
-        self.slice_from([])
+
+    pub fn slice_del(&mut self) -> i32 {
+        self.slice_from_s([])
     }
-    pub fn slice_to(&self) -> Vec<u8> {
-        self.current[self.bra as usize..self.ket as usize].to_vec()
+
+    pub fn slice_to(&self, target: &mut Vec<u8>) -> i32 {
+        if !self.slice_is_valid() {
+            return -1;
+        }
+        target.clear();
+        target.extend_from_slice(&self.current[self.bra as usize..self.ket as usize]);
+        0
     }
-    pub fn insert(&mut self, bra: i32, ket: i32, value: impl AsRef<[u8]>) {
+
+    pub fn insert(&mut self, bra: i32, ket: i32, value: impl AsRef<[u8]>) -> i32 {
         let adjustment = self.replace(bra, ket, value.as_ref());
-        if bra <= self.bra {
-            self.bra += adjustment;
-        }
         if bra <= self.ket {
             self.ket += adjustment;
+            if bra <= self.bra {
+                self.bra += adjustment;
+            }
+        }
+        0
+    }
+}
+
+/// How many more bytes of the entry the text has, and whether the text sorts before the entry.
+fn compare<'a>(entry: impl Iterator<Item = &'a u8>, mut text: impl Iterator<Item = &'a u8>) -> (usize, bool) {
+    let mut equal = 0;
+    for expected in entry {
+        match text.next() {
+            Some(byte) if byte == expected => equal += 1,
+            Some(byte) => return (equal, byte < expected),
+            None => return (equal, true),
         }
     }
-    pub fn find_among<T>(&mut self, amongs: &[Among<T>], context: &mut T) -> i32 {
-        use std::cmp::min;
-        let mut lower: i32 = 0;
-        let mut upper: i32 = amongs.len() as i32;
+    (equal, false)
+}
 
-        let cursor = self.cursor;
-        let limit = self.limit;
-
-        let mut common_i = 0i32;
-        let mut common_j = 0i32;
-
-        let mut first_key_inspected = false;
-        loop {
-            let middle = lower + ((upper - lower) >> 1);
-            let mut diff: i32 = 0;
-            let mut common = min(common_i, common_j);
-            let candidate = &amongs[middle as usize];
-            let first_unmatched = common;
-            for lvar in first_unmatched..candidate.0.len() as i32 {
-                if cursor + common == limit {
-                    diff = -1;
-                    break;
-                }
-                diff = self.current[(cursor + common) as usize] as i32
-                    - candidate.0.as_bytes()[lvar as usize] as i32;
-                if diff != 0 {
-                    break;
-                }
-                common += 1;
-            }
-            if diff < 0 {
-                upper = middle;
-                common_j = common;
-            } else {
-                lower = middle;
-                common_i = common;
-            }
-            if upper - lower <= 1 {
-                if lower > 0 {
-                    break;
-                }
-                if upper == lower {
-                    break;
-                }
-                if first_key_inspected {
-                    break;
-                }
-                first_key_inspected = true;
-            }
+/// The last entry that does not sort after the text, and how many bytes they share.
+fn search(table: &[Among], compare: impl Fn(&Among, usize) -> (usize, bool)) -> (usize, usize) {
+    let (mut low, mut high) = (0, table.len());
+    let (mut common_low, mut common_high) = (0, 0);
+    let mut first_inspected = false;
+    loop {
+        let middle = low + (high - low) / 2;
+        let common = common_low.min(common_high);
+        let (equal, before) = compare(&table[middle], common);
+        if before {
+            high = middle;
+            common_high = common + equal;
+        } else {
+            low = middle;
+            common_low = common + equal;
         }
-
-        loop {
-            let candidate = &amongs[lower as usize];
-            if common_i >= candidate.0.len() as i32 {
-                self.cursor = cursor + candidate.0.len() as i32;
-                if let Some(ref method) = candidate.3 {
-                    let res = method(self, context);
-                    self.cursor = cursor + candidate.0.len() as i32;
-                    if res {
-                        return candidate.2;
-                    }
-                } else {
-                    return candidate.2;
-                }
+        if high - low <= 1 {
+            // The search ends without looking at the first entry unless it goes round once more.
+            if low > 0 || high == low || first_inspected {
+                return (low, common_low);
             }
-            lower = candidate.1;
-            if lower < 0 {
-                return 0;
-            }
-        }
-    }
-
-    pub fn find_among_b<T>(&mut self, amongs: &[Among<T>], context: &mut T) -> i32 {
-        let mut lower: i32 = 0;
-        let mut upper: i32 = amongs.len() as i32;
-
-        let cursor = self.cursor;
-        let lb = self.limit_backward;
-
-        let mut common_i = 0i32;
-        let mut common_j = 0i32;
-
-        let mut first_key_inspected = false;
-
-        loop {
-            let middle = lower + ((upper - lower) >> 1);
-            let mut diff: i32 = 0;
-            let mut common = if common_i < common_j { common_i } else { common_j };
-            let candidate = &amongs[middle as usize];
-            for lvar in (0..candidate.0.len() - common as usize).rev() {
-                if cursor - common == lb {
-                    diff = -1;
-                    break;
-                }
-                diff =
-                    self.current[(cursor - common - 1) as usize] as i32 - candidate.0.as_bytes()[lvar] as i32;
-                if diff != 0 {
-                    break;
-                }
-                // Count up commons. But not one character but the byte width of that char
-                common += 1;
-            }
-            if diff < 0 {
-                upper = middle;
-                common_j = common;
-            } else {
-                lower = middle;
-                common_i = common;
-            }
-            if upper - lower <= 1 {
-                if lower > 0 {
-                    break;
-                }
-                if upper == lower {
-                    break;
-                }
-                if first_key_inspected {
-                    break;
-                }
-                first_key_inspected = true;
-            }
-        }
-        loop {
-            let candidate = &amongs[lower as usize];
-            if common_i >= candidate.0.len() as i32 {
-                self.cursor = cursor - candidate.0.len() as i32;
-                if let Some(ref method) = candidate.3 {
-                    let res = method(self, context);
-                    self.cursor = cursor - candidate.0.len() as i32;
-                    if res {
-                        return candidate.2;
-                    }
-                } else {
-                    return candidate.2;
-                }
-            }
-            lower = candidate.1;
-            if lower < 0 {
-                return 0;
-            }
+            first_inspected = true;
         }
     }
 }
