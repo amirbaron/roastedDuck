@@ -327,6 +327,39 @@ fn lateral_joins_give_the_exact_rows() -> Result<()> {
     Ok(())
 }
 
+/// A search finds the nearest rows of a vector, not those of another group.
+#[test]
+fn only_groups_of_a_vector_use_the_index() -> Result<()> {
+    let mut connection = line()?;
+    let pairs = "WITH d AS MATERIALIZED (SELECT q FROM queries WHERE q IS NOT NULL GROUP BY q),
+        pairs AS (SELECT id, label, q, array_distance(q, vec) AS distance FROM d, points)";
+    let window = |group: &str| {
+        format!(
+            "{pairs} SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY {group} ORDER BY distance) AS n
+             FROM pairs) WHERE n <= 1 ORDER BY id"
+        )
+    };
+    let aggregate = |group: &str| {
+        format!("{pairs} SELECT arg_min(id, distance) AS id FROM pairs GROUP BY {group} ORDER BY id")
+    };
+    for (sql, expected, uses_index) in [
+        (window("q"), vec!["10", "99"], true),
+        (aggregate("q"), vec!["10", "99"], true),
+        (window("label"), vec!["10", "11", "99"], false),
+        (aggregate("label"), vec!["10", "11", "99"], false),
+        (window("q, label"), vec!["9", "10", "11", "97", "98", "99"], false),
+        (window("1"), vec!["99"], false),
+    ] {
+        assert_eq!(rows(&mut connection, &sql)?, expected, "{sql}");
+        assert_eq!(
+            explain(&mut connection, "", &sql)?.contains(JOIN),
+            uses_index,
+            "{sql}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn the_macros_of_the_extension_join_two_tables() -> Result<()> {
     let mut connection = line()?;

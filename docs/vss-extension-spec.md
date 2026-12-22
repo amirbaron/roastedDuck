@@ -30,8 +30,10 @@ The optimizer uses an index for:
 - `min_by(row, distance, k)` without groups;
 - both of these with a filter that the scan can take, and with a longer `column IN (constants)`, when
   `hnsw_prefilter` is on;
-- `LATERAL` joins whose inner side is one of these, and joins grouped by the outer row. The plan has
-  the operator `HNSW_INDEX_JOIN`.
+- `LATERAL` joins whose inner side is one of these, and joins with a window or `arg_min` over the
+  distance, partitioned or grouped by the vector that is searched for. The plan has the operator
+  `HNSW_INDEX_JOIN`. With another partition or group, the nearest rows of a vector are not the
+  answer, so the join computes all distances.
 
 ## The graph
 

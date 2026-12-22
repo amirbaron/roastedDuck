@@ -80,9 +80,12 @@ fn valid_limit(expression: &Expression) -> Option<usize> {
     (1..STANDARD_VECTOR_SIZE).contains(&limit).then_some(limit)
 }
 
-/// `row_number() OVER (PARTITION BY vector ORDER BY distance) <= limit`: the limit, and the
-/// column of the distance.
-fn window_limit(filter: &LogicalOperator, window: &LogicalOperator) -> Option<(usize, ColumnBinding)> {
+/// `row_number() OVER (PARTITION BY vector ORDER BY distance) <= limit`: the limit, the
+/// column of the distance and the partition.
+fn window_limit<'a>(
+    filter: &LogicalOperator,
+    window: &'a LogicalOperator,
+) -> Option<(usize, ColumnBinding, &'a [Expression])> {
     let LogicalKind::Window { window_index } = window.kind else {
         return None;
     };
@@ -104,7 +107,29 @@ fn window_limit(filter: &LogicalOperator, window: &LogicalOperator) -> Option<(u
     {
         return None;
     }
-    Some((valid_limit(&comparison.right)?, column(&order.expression)?))
+    Some((
+        valid_limit(&comparison.right)?,
+        column(&order.expression)?,
+        over.partitions.as_slice(),
+    ))
+}
+
+/// Whether `groups` are all columns of `vectors` and nothing else. Only then is a group the
+/// rows of one search.
+fn is_group_per_vector(
+    groups: &[Expression],
+    vectors: &LogicalOperator,
+    definitions: &HashMap<ColumnBinding, Definition<'_>>,
+) -> bool {
+    let origin = |group| {
+        let mut binding = column(group)?;
+        while let Some(Definition::Expression(definition)) = definitions.get(&binding) {
+            binding = column(definition)?;
+        }
+        Some(binding)
+    };
+    let groups: Option<HashSet<_>> = groups.iter().map(origin).collect();
+    groups.is_some_and(|groups| groups == HashSet::from_iter(vectors.column_bindings()))
 }
 
 impl<'a> TopK<'a> {
@@ -123,8 +148,7 @@ impl<'a> TopK<'a> {
             }
             node = only_child(node)?;
         }
-        let (limit, distance, input) = if let LogicalKind::Aggregate(aggregate) = &node.kind {
-            // The one group is the vector.
+        let (limit, distance, groups, input) = if let LogicalKind::Aggregate(aggregate) = &node.kind {
             let ([_], [call]) = (aggregate.groups.as_slice(), node.expressions.as_slice()) else {
                 return None;
             };
@@ -145,15 +169,20 @@ impl<'a> TopK<'a> {
             };
             define(&mut definitions, aggregate.group_index, &aggregate.groups);
             definitions.insert(ColumnBinding::new(aggregate.aggregate_index, 0), row);
-            (limit, column(distance)?, only_child(node)?)
+            (
+                limit,
+                column(distance)?,
+                aggregate.groups.as_slice(),
+                only_child(node)?,
+            )
         } else {
             let window = only_child(node)?;
-            let (limit, distance) = window_limit(node, window)?;
+            let (limit, distance, partition) = window_limit(node, window)?;
             let LogicalKind::Window { window_index } = window.kind else {
                 return None;
             };
             definitions.insert(ColumnBinding::new(window_index, 0), Definition::RowNumber);
-            (limit, distance, only_child(window)?)
+            (limit, distance, partition, only_child(window)?)
         };
         let LogicalKind::Projection { table_index } = input.kind else {
             return None;
@@ -172,7 +201,7 @@ impl<'a> TopK<'a> {
             (_, LogicalKind::Get(inner)) => (inner, left),
             _ => return None,
         };
-        Some(Self {
+        is_group_per_vector(groups, vectors, &definitions).then_some(Self {
             limit,
             distance,
             vectors,

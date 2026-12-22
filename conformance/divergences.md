@@ -316,6 +316,9 @@ from the vss extension of DuckDB 2.0.1:
   `LATERAL (SELECT ... FROM v WHERE label = 'a' ORDER BY ... LIMIT 2)`. DuckDB ends with a fatal internal
   error or ignores the condition. roastedDuck applies it as in a scan. A `LEFT JOIN` with an empty inner
   table keeps its outer rows.
+- **Joins grouped by something other than the vector**, as in
+  `SELECT label, arg_min(id, array_distance(q, vec)) ... GROUP BY label` over a CTE of vectors. DuckDB uses
+  the index and loses groups. roastedDuck computes all distances.
 - **`USING hnsw` in lower case** makes an index that DuckDB never uses, because it compares the name with
   `HNSW`. roastedDuck ignores the case.
 - **`min_by(x, distance, NULL)`** has the same error with and without an index. DuckDB raises an internal
