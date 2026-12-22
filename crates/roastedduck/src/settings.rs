@@ -3,6 +3,7 @@
 //! connection's [`PlannerConfig`]; other known options are accepted and remembered.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use roastedduck_ast::{OrderType, SetScope};
 use roastedduck_common::{Error, ErrorKind, Result};
@@ -24,19 +25,38 @@ fn check_user_adjustable(option: &str) -> Result<()> {
     Ok(())
 }
 
+/// The options by name and alias, all in lower case, sorted. Every statement looks up dozens
+/// of options.
+static OPTIONS_BY_NAME: LazyLock<Vec<(&str, &SettingDefinition)>> = LazyLock::new(|| {
+    let option = |name: &str| SETTINGS.iter().find(|definition| definition.name == name);
+    let mut options: Vec<(&str, &SettingDefinition)> = SETTINGS
+        .iter()
+        .map(|definition| (definition.name, definition))
+        .chain(
+            ALIASES
+                .iter()
+                .filter_map(|&(alias, name)| Some((alias, option(name)?))),
+        )
+        .collect();
+    options.sort_unstable_by_key(|(name, _)| *name);
+    options
+});
+
 /// The option `name` names, resolving aliases, case-insensitively (DuckDB's
 /// `DBConfig::GetOptionByName`).
 pub(crate) fn find_option(name: impl AsRef<[u8]>) -> Option<&'static SettingDefinition> {
     let name = name.as_ref();
-    SETTINGS
-        .iter()
-        .find(|definition| definition.name.as_bytes().eq_ignore_ascii_case(name))
-        .or_else(|| {
-            ALIASES
-                .iter()
-                .find(|(alias, _)| alias.as_bytes().eq_ignore_ascii_case(name))
-                .and_then(|(_, option)| SETTINGS.iter().find(|definition| definition.name == *option))
-        })
+    let find = |name: &[u8]| {
+        let index = OPTIONS_BY_NAME
+            .binary_search_by(|(option, _)| option.as_bytes().cmp(name))
+            .ok()?;
+        Some(OPTIONS_BY_NAME[index].1)
+    };
+    if name.iter().any(u8::is_ascii_uppercase) {
+        find(&name.to_ascii_lowercase())
+    } else {
+        find(name)
+    }
 }
 
 /// DuckDB's option names (`DBConfig::GetOptionNames`): the options, then the aliases.
@@ -1943,6 +1963,27 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_are_found_by_every_name_in_any_case() {
+        assert_eq!(OPTIONS_BY_NAME.len(), SETTINGS.len() + ALIASES.len());
+        assert!(OPTIONS_BY_NAME.is_sorted_by(|left, right| left.0 < right.0));
+        assert!(
+            OPTIONS_BY_NAME
+                .iter()
+                .all(|(name, _)| !name.bytes().any(|byte| byte.is_ascii_uppercase()))
+        );
+        for (name, definition) in OPTIONS_BY_NAME.iter() {
+            let found = find_option(name.to_uppercase()).expect("a known option");
+            assert_eq!(found.name, definition.name);
+        }
+        assert_eq!(
+            find_option("Memory_Limit").map(|option| option.name),
+            Some("max_memory")
+        );
+        assert!(find_option("memory_limi").is_none());
+        assert!(find_option("").is_none());
+    }
 
     #[test]
     fn unknown_options_suggest_similar_names() {
