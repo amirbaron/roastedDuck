@@ -371,6 +371,45 @@ They differ where DuckDB's text is garbage or it fails:
 - A format that DuckDB fails on is an Invalid Input Error. There it is an internal error, after
   which the database cannot be used. Formats over 65,535 bytes are rejected too.
 
+## Quack
+
+Where roastedDuck differs from the quack extension of DuckDB 2.0.1. The first group was seen
+with both engines; `scripts/quack-interop.py` names the ones it meets.
+
+- `duckdb_columns()` and `SHOW ALL TABLES` list the columns of a server's views. DuckDB lists
+  the views, but not their columns.
+- `COPY FROM DATABASE q TO memory` copies a server's tables. DuckDB has no plan for more than
+  one scan of a server in a statement that writes, and fails.
+- `quack_stop` ends the server's connections too. In DuckDB, a client that is connected can go
+  on with a server that was stopped.
+- `quack_connection_id` returns the connection for every row. DuckDB sets the first row only, and
+  the others hold what was in memory.
+- A prepared statement that reads from `quack_serve` and the like does its work each time it
+  runs. In DuckDB it does so once, and returns no rows after that.
+- The options in `duckdb_databases()` come in the order of the statement. DuckDB's order is that
+  of a hash table.
+- A client tries again, up to three times in two seconds, when a server has too many connections:
+  if it closes a new one without an answer, or answers 429 or 503. DuckDB fails at once. A
+  statement only goes again if it cannot have run already.
+
+These follow from the source of the extension:
+
+- `extra_http_headers` of a secret are sent with a pinned certificate too. DuckDB's client for
+  that case ignores them.
+- An interrupt ends every wait for the network, and the query at the server with it. DuckDB
+  looks for one between the messages. If a `COMMIT` failed or was interrupted, a `ROLLBACK`
+  follows, so that the server does not keep the transaction.
+- A client reads large batches ahead only as far as they fit into
+  `quack_server_stream_buffer_bytes`, 256 MiB. DuckDB reads as many as it has threads for, four
+  per core, of 32 MiB each.
+- The server refuses rows of an `INSERT` whose types are not those of the statement, and requests
+  that claim to be larger than what a client without a connection may send.
+- Closing a connection that ran `CONNECT` with an address detaches the database it made for that.
+
+As in DuckDB, two statements that run at the same time over one attached server share a session
+there. The second ends the first, which fails with `superseded by a new query`. Attach the server
+twice to run both.
+
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 
 For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or
