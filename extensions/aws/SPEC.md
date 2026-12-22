@@ -1,38 +1,35 @@
-# aws: DuckDB 1.5.6 contract
+# aws: DuckDB 2.0.1 contract
 
 Implementation: roastedDuck's compatible implementation.
 
-Upstream: https://github.com/duckdb/duckdb-aws/tree/28c853c084a6e3acd36d7b8018c42438bb8c5a33
+Upstream: https://github.com/duckdb/duckdb-aws/tree/1b96925856ded7c9cbde7403fdb3d467d0cdf779
 
-Pin is taken from DuckDB v1.5.6 `.github/config/extensions/aws.cmake`.
-The adjacent `upstream.json` inventories 21 original SQL files and all
-source hashes. Sources/archives are retained under `.context/artifacts/popular-extensions/`.
+Pin is taken from DuckDB v2.0.1 `.github/config/extensions/aws.cmake`. What changed since the
+pin of DuckDB 1.5.6, the design and the checks are in `docs/v2.0-extensions.md`. The
+checkpoints below are from November and describe DuckDB 1.5.6.
 
 ## Surface
 
-Credential-chain providers for s3, aws, r2, gcs and rds; explicit chain/profile, config/env/process/STS/SSO/instance/web identity, override parameters, validation, refresh and redaction; load_aws_credentials with optional profile and set_region/redact_secret arguments. Match the pinned SDK-facing behavior with Rust code, including expiry, failed refresh and persistent secrets.
+- Secrets: the `credential_chain` provider for s3, aws, r2, gcs and rds, with the chain items env,
+  config, process, sts, sso, instance, container and web_identity; the provider `none` for all but
+  rds; the storage `aws_default`.
+- Settings: `aws_default_credentials`, `aws_network_calls_via_duckdb`.
+- Functions for S3 buckets, S3 metadata tables, S3 table buckets, CloudFormation stacks and AWS
+  system tables, and `duckdb_aws_session_id()`.
+- External resource types `aws.s3.bucket`, `aws.cloudformation.stack`, `aws.s3tables.bucket` and
+  `aws.system-table`.
+- `ATTACH` types `arn`, `rds`, `redshift_postgres` and `redshift`.
+- `load_aws_credentials` only as an error that names its replacement.
 
 ## Acceptance
 
-The pinned vcpkg baseline resolves aws-sdk-cpp 1.11.702. The default constructor's
-provider order is environment, profile, process, web identity, SSO, then container
-credentials or instance metadata. Its configured constructor also includes login
-credentials; the extension's default call does not use that constructor. Preserve
-this distinction instead of adopting a newer Rust SDK's default chain unchanged.
-The reference provider source is retained as `aws-provider-chain.cpp` in the
-external artifact directory; it is not shipped or compiled into roastedDuck.
+aws-sdk-cpp 1.11.820 is the reference for the order of the providers, retries, endpoints and error
+names. Its sources are not shipped or compiled into roastedDuck.
 
-Run unchanged upstream SQL against C++ DuckDB 1.5.6 and Rust. Keep missing-service
-prerequisites explicit; skips do not qualify a feature. Add differential controls
-for auth, scope, cancellation, transactions and errors where applicable. Use local emulator/disposable-service
-integration in addition to protocol fixtures, as authorized by the owner on
-November 14. Record live-cloud behavior separately as unverified until exercised. Run scripts/conformance.sh
-after integration merges, then verify normal Python and Homebrew packages.
-No new C/C++ dependencies, binary adapters, default-off gates or public plugin ABI.
-
-## Status
-
-Contract recorded; not a claim that new functionality passes acceptance.
+Run the upstream SQL tests unchanged on DuckDB 2.0.1 and Rust. Compare the requests of both
+engines against a scripted local server, and both against local emulators. Missing services stay
+explicit; a skip does not qualify a feature. Never use a real AWS account; live behaviour is
+recorded as unverified. No new C/C++ dependencies, binary adapters or default-off gates.
 
 ## Assume-role, web identity and TLS (November 15)
 
