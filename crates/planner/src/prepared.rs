@@ -7,22 +7,12 @@ use roastedduck_ast::{SqlStatement, StatementType};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
+pub use roastedduck_function::StatementReturnType;
+
 use crate::expression::{
     BoundParameterData, BoundParameterExpression, Expression, ExpressionKind, SharedParameterData,
 };
 use crate::kept_binds::{KeptBind, KeptBinds};
-
-/// What kind of result a statement returns (DuckDB's `StatementReturnType`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatementReturnType {
-    /// A query result with rows.
-    #[default]
-    QueryResult,
-    /// The number of changed rows.
-    ChangedRows,
-    /// Nothing.
-    Nothing,
-}
 
 /// Properties of a bound statement (DuckDB's `StatementProperties`).
 // Mirrors DuckDB's `StatementProperties` field for field, flags included.

@@ -1,83 +1,167 @@
-//! Remote inserts materialize input with the engine's normal spillable allocator,
-//! then transfer it in one provider operation. Input scans cannot overlap COPY IN.
+//! Changes of a table that a server owns (`postgres_insert.cpp`, `postgres_update.cpp`,
+//! `postgres_delete.cpp` of `DuckDB`'s postgres extension). The rows go to the server while
+//! they arrive, unless a scan of the statement would then see them.
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
 use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult};
+use roastedduck_ast::{CreateInfo, CreateInfoKind, OnCreateConflict};
 use roastedduck_catalog::backend::{TableBackend, TableMutation};
-use roastedduck_catalog::{Catalog, EntryKind, Transaction};
-use roastedduck_common::{Error, Result};
+use roastedduck_catalog::{Catalog, CatalogEntry, CatalogType, EntryKind, Transaction};
+use roastedduck_common::tree_renderer::RenderParams;
+use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::FunctionClient;
 use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection};
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug)]
 pub enum RemoteModifyTarget {
-    Insert(Arc<dyn TableBackend>),
-    Update(Arc<dyn TableBackend>, bool),
-    Delete(Arc<dyn TableBackend>, usize),
-    Create {
+    Insert,
+    /// The updated columns, and whether one of them gets its default.
+    Update(Vec<usize>, bool),
+    /// The column of the input with the row id.
+    Delete(usize),
+}
+
+#[derive(Debug)]
+enum Statement {
+    Modify {
+        table: Arc<dyn TableBackend>,
+        name: ByteString,
+        target: RemoteModifyTarget,
+    },
+    CreateTableAs {
         catalog: Arc<Catalog>,
-        info: Box<roastedduck_ast::CreateInfo>,
+        info: Box<CreateInfo>,
     },
 }
+
 #[derive(Debug)]
 pub struct PhysicalRemoteModify {
     child: [PhysicalRef; 1],
-    target: RemoteModifyTarget,
-    columns: Vec<usize>,
+    statement: Statement,
     transaction: Arc<Transaction>,
     client: Arc<FunctionClient>,
     types: Vec<LogicalType>,
-    streaming: bool,
+    buffered: bool,
 }
+
 impl PhysicalRemoteModify {
+    /// Fails if `entry` is not a table of a server.
     pub fn new(
         child: PhysicalRef,
+        entry: &CatalogEntry,
         target: RemoteModifyTarget,
-        columns: Vec<usize>,
+        transaction: Arc<Transaction>,
+        client: Arc<FunctionClient>,
+    ) -> Result<Self> {
+        let statement = Statement::Modify {
+            table: backend(entry)?,
+            name: entry.name().clone(),
+            target,
+        };
+        Ok(Self::of(child, statement, transaction, client))
+    }
+
+    pub fn create_table_as(
+        child: PhysicalRef,
+        catalog: Arc<Catalog>,
+        info: CreateInfo,
+        transaction: Arc<Transaction>,
+        client: Arc<FunctionClient>,
+    ) -> Self {
+        let info = Box::new(info);
+        Self::of(
+            child,
+            Statement::CreateTableAs { catalog, info },
+            transaction,
+            client,
+        )
+    }
+
+    fn of(
+        child: PhysicalRef,
+        statement: Statement,
         transaction: Arc<Transaction>,
         client: Arc<FunctionClient>,
     ) -> Self {
         Self {
             child: [child],
-            target,
-            columns,
+            statement,
             transaction,
             client,
             types: vec![LogicalType::BIGINT],
-            streaming: false,
+            buffered: false,
         }
     }
+
+    /// Reads all input before the server changes anything.
     #[must_use]
-    pub fn with_streaming(mut self) -> Self {
-        self.streaming = true;
+    pub fn with_buffered_input(mut self, buffered: bool) -> Self {
+        self.buffered = buffered;
         self
     }
-    fn begin(&self, table: &Arc<dyn TableBackend>) -> Result<Box<dyn TableMutation>> {
-        match &self.target {
-            RemoteModifyTarget::Insert(_) => {
-                table.begin_insert(&self.client, &self.transaction, &self.columns)
+
+    /// `None` if there is nothing to do, as the table exists.
+    fn begin(&self) -> Result<Option<Box<dyn TableMutation>>> {
+        let (client, transaction) = (&self.client, &*self.transaction);
+        match &self.statement {
+            Statement::Modify { table, target, .. } => match target {
+                RemoteModifyTarget::Insert => table.begin_insert(client, transaction),
+                RemoteModifyTarget::Update(columns, defaults) => {
+                    table.begin_update(client, transaction, columns, *defaults)
+                }
+                RemoteModifyTarget::Delete(row_id) => table.begin_delete(client, transaction, *row_id),
+            },
+            Statement::CreateTableAs { catalog, info } => {
+                let backend_catalog = catalog
+                    .backend()
+                    .ok_or_else(|| Error::internal("CREATE TABLE AS for a catalog without a server"))?;
+                if info.on_conflict == OnCreateConflict::IgnoreOnConflict {
+                    let table = created_name(info)?;
+                    let existing =
+                        catalog.lookup_entry(client, transaction, CatalogType::Table, &info.schema, table)?;
+                    if existing.is_some() {
+                        return Ok(None);
+                    }
+                }
+                let entry = backend_catalog
+                    .create(client, transaction, info)?
+                    .ok_or_else(|| Error::internal("CREATE TABLE AS without a table"))?;
+                backend(&entry)?.begin_insert(client, transaction)
             }
-            RemoteModifyTarget::Update(_, defaults) => {
-                table.begin_update(&self.client, &self.transaction, &self.columns, *defaults)
-            }
-            RemoteModifyTarget::Delete(_, row_id) => {
-                table.begin_delete(&self.client, &self.transaction, *row_id)
-            }
-            RemoteModifyTarget::Create { .. } => Err(Error::internal("CTAS cannot stream remote mutations")),
         }
+        .map(Some)
     }
 }
+
+fn backend(entry: &CatalogEntry) -> Result<Arc<dyn TableBackend>> {
+    match &entry.kind {
+        EntryKind::Table(table) => table.backend.clone(),
+        _ => None,
+    }
+    .ok_or_else(|| Error::internal("the change of a table that has no server"))
+}
+
+fn created_name(info: &CreateInfo) -> Result<&ByteString> {
+    match &info.kind {
+        CreateInfoKind::Table(table) => Ok(&table.table),
+        _ => Err(Error::internal("CREATE TABLE AS without a table definition")),
+    }
+}
+
 impl PhysicalOperator for PhysicalRemoteModify {
     fn sink_order_dependent(&self) -> bool {
         true
     }
     fn name(&self) -> &'static str {
-        match self.target {
-            RemoteModifyTarget::Update(..) => "PG_UPDATE",
-            RemoteModifyTarget::Delete(..) => "PG_DELETE",
-            _ => "INSERT",
+        match &self.statement {
+            Statement::CreateTableAs { .. } => "PG_CREATE_TABLE_AS",
+            Statement::Modify { target, .. } => match target {
+                RemoteModifyTarget::Insert => "PG_INSERT",
+                RemoteModifyTarget::Update(..) => "PG_UPDATE",
+                RemoteModifyTarget::Delete(_) => "PG_DELETE",
+            },
         }
     }
     fn types(&self) -> &[LogicalType] {
@@ -92,66 +176,59 @@ impl PhysicalOperator for PhysicalRemoteModify {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    fn params_to_string(&self, _estimated_cardinality: u64) -> RenderParams {
+        let mut params = RenderParams::default();
+        let name = match &self.statement {
+            Statement::Modify { name, .. } => Some(name),
+            Statement::CreateTableAs { info, .. } => created_name(info).ok(),
+        };
+        if let Some(name) = name {
+            params.insert("Table Name", name.clone());
+        }
+        params
+    }
 }
+
 #[derive(Debug)]
 pub struct Global {
-    input: Mutex<(ColumnDataCollection, ColumnDataAppendState)>,
-    table: Option<Arc<dyn TableBackend>>,
-    skip: bool,
+    /// The rows of a statement that reads all of them first.
+    input: Option<Mutex<(ColumnDataCollection, ColumnDataAppendState)>>,
+    /// `None` if there is nothing to do.
+    mutation: Option<Mutex<Box<dyn TableMutation>>>,
     count: AtomicU64,
-    mutation: Mutex<Option<Box<dyn TableMutation>>>,
 }
+
+fn lock<T: ?Sized>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl Sink for PhysicalRemoteModify {
     type Global = Global;
     type Local = ();
+
     fn global_sink_state(&self, context: &ExecutionContext) -> Result<Global> {
-        let (table, skip) = match &self.target {
-            RemoteModifyTarget::Insert(table)
-            | RemoteModifyTarget::Update(table, _)
-            | RemoteModifyTarget::Delete(table, _) => (Some(table.clone()), false),
-            RemoteModifyTarget::Create { catalog, info } => {
-                let skip = if info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict {
-                    let roastedduck_ast::CreateInfoKind::Table(table) = &info.kind else {
-                        return Err(Error::internal("Remote CTAS without table definition"));
-                    };
-                    catalog
-                        .lookup_entry(
-                            &self.client,
-                            &self.transaction,
-                            roastedduck_catalog::CatalogType::Table,
-                            &info.schema,
-                            &table.table,
-                        )?
-                        .is_some()
-                } else {
-                    false
-                };
-                (None, skip)
-            }
-        };
-        let mutation = if self.streaming {
-            table.as_ref().map(|t| self.begin(t)).transpose()?
+        let input = if self.buffered {
+            let rows = ColumnDataCollection::new(
+                context.env.buffer_manager.clone(),
+                self.child[0].types().to_vec(),
+                roastedduck_buffer::MemoryTag::ColumnData,
+            )?;
+            Some(Mutex::new((rows, ColumnDataAppendState::default())))
         } else {
             None
         };
+        let mutation = if self.buffered { None } else { self.begin()? };
         Ok(Global {
-            mutation: Mutex::new(mutation),
-            table,
-            skip,
+            input,
+            mutation: mutation.map(Mutex::new),
             count: AtomicU64::new(0),
-            input: Mutex::new((
-                ColumnDataCollection::new(
-                    context.env.buffer_manager.clone(),
-                    self.child[0].types().to_vec(),
-                    roastedduck_buffer::MemoryTag::ColumnData,
-                )?,
-                ColumnDataAppendState::default(),
-            )),
         })
     }
+
     fn local_sink_state(&self, _: &ExecutionContext, _: &Global) -> Result<()> {
         Ok(())
     }
+
     fn sink(
         &self,
         _: &ExecutionContext,
@@ -159,90 +236,55 @@ impl Sink for PhysicalRemoteModify {
         global: &Global,
         (): &mut (),
     ) -> Result<SinkResult> {
-        if global.skip {
+        if let Some(input) = &global.input {
+            let (rows, state) = &mut *lock(input);
+            rows.append(state, chunk)?;
+        } else if let Some(mutation) = &global.mutation {
+            lock(mutation).sink(chunk)?;
+        } else {
             return Ok(SinkResult::Finished);
         }
-        if self.streaming {
-            global
-                .mutation
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_mut()
-                .ok_or_else(|| Error::internal("Remote streaming mutation has no state"))?
-                .sink(chunk)?;
-            return Ok(SinkResult::NeedMoreInput);
-        }
-        let mut input = global.input.lock().unwrap_or_else(PoisonError::into_inner);
-        let (collection, state) = &mut *input;
-        collection.append(state, chunk)?;
         Ok(SinkResult::NeedMoreInput)
     }
+
     fn combine(&self, _: &ExecutionContext, _: &Global, (): ()) -> Result<()> {
         Ok(())
     }
+
     fn finalize(&self, _: &ExecutionContext, global: &mut Global) -> Result<SinkFinalize> {
-        if global.skip {
-            return Ok(SinkFinalize::Ready);
-        }
-        if self.streaming {
-            let count = global
-                .mutation
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_mut()
-                .ok_or_else(|| Error::internal("Remote streaming mutation has no state"))?
-                .finish()?;
-            global.count.store(count, Ordering::Release);
-            return Ok(SinkFinalize::Ready);
-        }
-        // A replacing CTAS must finish reading the old relation before DROP/CREATE.
-        // Buffered input also prevents nested source scans from overlapping COPY IN.
-        if let RemoteModifyTarget::Create { catalog, info } = &self.target {
-            let backend = catalog
-                .backend()
-                .ok_or_else(|| Error::internal("Remote CREATE without backend"))?;
-            global.table = match backend.create(&self.client, &self.transaction, info)? {
-                Some(entry) => match &entry.kind {
-                    EntryKind::Table(table) => table.backend.clone(),
-                    _ => return Err(Error::internal("Remote CREATE returned a non-table")),
-                },
-                None => None,
+        let count = if let Some(input) = &global.input {
+            let Some(mut mutation) = self.begin()? else {
+                return Ok(SinkFinalize::Ready);
             };
-        }
-        if let Some(table) = &global.table {
-            let input = global.input.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut state = input.0.initialize_scan();
-            let mut chunks = std::iter::from_fn(|| input.0.scan(&mut state).transpose());
-            let count = if matches!(
-                self.target,
-                RemoteModifyTarget::Insert(_) | RemoteModifyTarget::Create { .. }
-            ) {
-                table.insert(&self.client, &self.transaction, &self.columns, &mut chunks)?
-            } else {
-                let mut mutation = self.begin(table)?;
-                for chunk in chunks {
-                    mutation.sink(&chunk?)?;
-                }
-                mutation.finish()?
-            };
-            global.count.store(count, Ordering::Release);
-        }
+            let (rows, _) = &*lock(input);
+            let mut state = rows.initialize_scan();
+            while let Some(chunk) = rows.scan(&mut state)? {
+                mutation.sink(&chunk)?;
+            }
+            mutation.finish()?
+        } else if let Some(mutation) = &global.mutation {
+            lock(mutation).finish()?
+        } else {
+            0
+        };
+        global.count.store(count, Ordering::Release);
         Ok(SinkFinalize::Ready)
     }
 }
+
 impl Source for PhysicalRemoteModify {
     type Global = (SinkState, AtomicBool);
     type Local = ();
+
     fn global_source_state(&self, _: &ExecutionContext, sink: Option<&SinkState>) -> Result<Self::Global> {
-        Ok((
-            sink.ok_or_else(|| Error::internal("Remote INSERT without sink state"))?
-                .clone(),
-            AtomicBool::new(false),
-        ))
+        let sink = sink.ok_or_else(|| Error::internal("a remote change without a sink state"))?;
+        Ok((sink.clone(), AtomicBool::new(false)))
     }
+
     fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
         Ok(())
     }
+
     fn get_data(
         &self,
         _: &ExecutionContext,
@@ -256,13 +298,9 @@ impl Source for PhysicalRemoteModify {
         }
         let global = sink
             .downcast_ref::<Global>()
-            .ok_or_else(|| Error::internal("Invalid remote INSERT state"))?;
-        *chunk = DataChunk::new(
-            vec![Vector::constant(&Value::bigint(
-                global.count.load(Ordering::Acquire) as i64,
-            ))?],
-            1,
-        );
+            .ok_or_else(|| Error::internal("a remote change with another sink state"))?;
+        let count = Value::bigint(global.count.load(Ordering::Acquire).cast_signed());
+        *chunk = DataChunk::new(vec![Vector::constant(&count)?], 1);
         Ok(SourceResult::Finished)
     }
 }

@@ -362,6 +362,20 @@ pub struct KeywordParameter {
     pub default: Option<Value>,
 }
 
+/// Whether the executions of a prepared statement use what binding a call returned when the
+/// statement was prepared, if DuckDB would run the prepared plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BindReuse {
+    /// Every execution binds the call again: that only looks.
+    #[default]
+    Never,
+    /// The bind already runs what the scan returns (`quack_query`), for one execution.
+    Once,
+    /// Every execution does (`postgres_query`), unless the bind data says that it reads tables of
+    /// a database: DuckDB binds again then, as they can have changed.
+    Always,
+}
+
 /// One overload of a table function.
 #[derive(Clone)]
 #[allow(
@@ -465,9 +479,8 @@ pub struct TableFunction {
     /// Whether the planner can round-trip this scan and expose it through
     /// json_serialize_plan. A legacy wire reader does not imply support.
     pub verify_serialization: bool,
-    /// Whether the bind already runs what the scan returns (`quack_query`): a prepared
-    /// statement then binds the call once and hands the result to its first execution.
-    pub bind_runs_query: bool,
+    /// For how many executions a prepared statement binds the call once.
+    pub bind_reuse: BindReuse,
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback); without it a plan holds the call's arguments.
     pub serialize: Option<TableFunctionSerialize>,
@@ -532,7 +545,7 @@ impl TableFunction {
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             verify_serialization: true,
-            bind_runs_query: false,
+            bind_reuse: BindReuse::Never,
             serialize: None,
             deserialize: None,
         }

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use roastedduck_ast::{
     CommonTableExpressionInfo, CteMaterialize, QueryNode, QueryNodeKind, SampleOptions, SqlStatementKind,
+    build,
 };
 use roastedduck_common::Result;
 use roastedduck_types::LogicalType;
@@ -96,8 +97,6 @@ struct BoundCteData {
     setop_index: u64,
     bind_state: Arc<Mutex<CteBindState>>,
 }
-
-pub(crate) mod build;
 
 /// Binds and plans a query node with its CTEs (DuckDB's `Binder::BindNode(QueryNode &)`).
 ///

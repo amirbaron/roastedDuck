@@ -9,66 +9,121 @@
 //! query of an `INSERT` or a `CREATE TABLE AS`.
 //!
 //! The walk looks up tables, functions and macros by name but knows no columns. Where it cannot
-//! tell what a name means, the statement stays here.
+//! tell what a name means, the statement stays here. It also does if the server says that it
+//! does not know a part of it ([`RemotePushdown::refusal`]).
 
 mod expression;
+mod local;
 pub(crate) mod strip_catalog;
+
+pub use local::{BoundQuery, bind_new_table, bind_query};
 
 use std::cell::OnceCell;
 use std::sync::Arc;
 
 use roastedduck_ast::{
     AlterInfo, AlterInfoKind, CatalogType as AstCatalogType, CreateInfo, CreateInfoKind, DropInfo,
-    InsertQueryNode, OrdinalityType, ParsedExpression, ParsedExpressionKind, QualifiedName, QueryNode,
-    QueryNodeKind, ResultModifier, SchemaKey, SelectStatement, SqlStatement, SqlStatementKind,
-    TableFunctionRef, TableRef, TableRefKind, UpdateSetInfo,
+    OrdinalityType, ParsedExpression, ParsedExpressionKind, QualifiedName, QueryNode, QueryNodeKind,
+    ResultModifier, SchemaKey, SelectStatement, SqlStatement, SqlStatementKind, TableFunctionRef, TableRef,
+    TableRefKind, UpdateSetInfo, build,
 };
-use roastedduck_catalog::backend::{RemoteServer, RemoteStatement};
+use roastedduck_catalog::backend::{RemotePart, RemotePushdown, RemoteServer};
 use roastedduck_catalog::{Catalog, CatalogType, EntryKind};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 
 use self::expression::Folding;
 use crate::binder::Binder;
-use crate::binder::query_node::build;
 use crate::context::ClientContext;
 
 /// Rewrites `statement` if it, or a part of it, can run at an attached server.
 pub(crate) fn rewrite(binder: &Binder, statement: &mut SqlStatement) -> Result<()> {
     let context = &binder.context;
-    if !context.config.remote_pushdown || !context.catalogs.iter().any(|catalog| server(catalog).is_some()) {
+    if !context.config.remote_pushdown {
         return Ok(());
     }
-    let pushdown = RemotePushdown {
+    let servers: Vec<_> = context
+        .catalogs
+        .iter()
+        .filter(|catalog| pushdown(catalog).is_some())
+        .cloned()
+        .collect();
+    if servers.is_empty() {
+        return Ok(());
+    }
+    let optimizer = Optimizer {
         binder,
         context,
+        servers,
         search_path: OnceCell::new(),
     };
-    pushdown.statement(&mut statement.kind)
+    optimizer.statement(&mut statement.kind)
 }
 
 fn server(catalog: &Catalog) -> Option<&dyn RemoteServer> {
     catalog.backend().and_then(|backend| backend.server())
 }
 
+fn pushdown(catalog: &Catalog) -> Option<&dyn RemotePushdown> {
+    server(catalog).and_then(RemoteServer::pushdown)
+}
+
 /// What a part of a statement refers to (`CatalogPushdownResult`).
 #[derive(Clone)]
 enum Reference {
-    /// Nothing that lives in a catalog.
-    Nothing,
+    /// Nothing that lives in a catalog. It can run at any server but those that refuse a part
+    /// of it.
+    Nothing(Vec<Refusal>),
     /// One catalog that has a server.
     Server(Arc<Catalog>),
     /// Something from here, several servers, or something unknown.
     Other,
 }
 
+/// What a server said of a part that it does not know.
+#[derive(Clone)]
+struct Refusal {
+    server: Arc<Catalog>,
+    note: String,
+}
+
 impl Reference {
+    const NOTHING: Self = Self::Nothing(Vec::new());
+
     fn merge(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Nothing, reference) | (reference, Self::Nothing) => reference,
+            (Self::Nothing(mut left), Self::Nothing(right)) => {
+                for refusal in right {
+                    if !left
+                        .iter()
+                        .any(|known| Arc::ptr_eq(&known.server, &refusal.server))
+                    {
+                        left.push(refusal);
+                    }
+                }
+                Self::Nothing(left)
+            }
+            (Self::Nothing(refusals), Self::Server(catalog))
+            | (Self::Server(catalog), Self::Nothing(refusals)) => {
+                match refusals
+                    .iter()
+                    .find(|refusal| Arc::ptr_eq(&refusal.server, &catalog))
+                {
+                    Some(refusal) => refused(&catalog, &refusal.note),
+                    None => Self::Server(catalog),
+                }
+            }
             (Self::Server(left), Self::Server(right)) if Arc::ptr_eq(&left, &right) => Self::Server(left),
             _ => Self::Other,
         }
     }
+}
+
+/// The reference of a part that would run at the server of `catalog` if that knew it.
+fn refused(catalog: &Catalog, note: &str) -> Reference {
+    if let Some(pushdown) = pushdown(catalog) {
+        pushdown.log_refusal(note);
+    }
+    Reference::Other
 }
 
 /// The names a part of a statement can refer to besides those in catalogs.
@@ -118,20 +173,22 @@ enum Target {
     Existing,
 }
 
-struct RemotePushdown<'a> {
+struct Optimizer<'a> {
     binder: &'a Binder,
     context: &'a ClientContext,
+    /// The catalogs whose servers run parts of statements.
+    servers: Vec<Arc<Catalog>>,
     search_path: OnceCell<SearchPath>,
 }
 
-impl RemotePushdown<'_> {
+impl Optimizer<'_> {
     fn statement(&self, kind: &mut SqlStatementKind) -> Result<()> {
         let names = &mut Names::default();
         match kind {
             SqlStatementKind::Explain(explain) => return self.statement(&mut explain.statement.kind),
             SqlStatementKind::Select(select) => {
                 if let Reference::Server(catalog) = self.node(names, &mut select.node)? {
-                    *kind = select_from(run_query(&catalog, &mut select.node)?);
+                    *kind = select_from(self.run_query(&catalog, &mut select.node)?);
                 }
             }
             SqlStatementKind::Insert(_)
@@ -143,28 +200,16 @@ impl RemotePushdown<'_> {
                     .into_dml_node()
                     .ok_or_else(|| Error::internal("a statement without a query node"))?;
                 *kind = match self.node(names, &mut node)? {
-                    Reference::Server(catalog) => select_from(run_query(&catalog, &mut node)?),
+                    Reference::Server(catalog) => select_from(self.run_query(&catalog, &mut node)?),
                     _ => node
                         .into_dml_statement()
                         .ok_or_else(|| Error::internal("a query node without a statement"))?,
                 };
             }
-            SqlStatementKind::Create(info) => {
-                if let Reference::Server(catalog) = self.create(names, info)? {
-                    strip_catalog::strip_create(info, &catalog.name());
-                    *kind = run_definition(&catalog, info.to_sql())?;
-                }
-            }
-            SqlStatementKind::Drop(info) => {
-                if let Reference::Server(catalog) = self.drop_target(info)? {
-                    strip_catalog::strip_drop(info, &catalog.name());
-                    *kind = run_definition(&catalog, info.to_sql_bytes())?;
-                }
-            }
-            SqlStatementKind::Alter(info) => {
-                if let Reference::Server(catalog) = self.alter_target(info)? {
-                    strip_catalog::strip_alter(info, &catalog.name());
-                    *kind = run_definition(&catalog, info.to_sql_bytes())?;
+            SqlStatementKind::Create(_) | SqlStatementKind::Drop(_) | SqlStatementKind::Alter(_) => {
+                if let Reference::Server(catalog) = self.definition(names, kind)? {
+                    let definition = std::mem::replace(kind, SqlStatementKind::Disconnect);
+                    *kind = select_from(self.run_definition(&catalog, definition)?);
                 }
             }
             _ => {}
@@ -172,9 +217,35 @@ impl RemotePushdown<'_> {
         Ok(())
     }
 
+    /// The reference of `part`, whose own parts have the reference `reference`: asks the
+    /// servers where it could run whether they know it.
+    fn judge(&self, reference: Reference, part: RemotePart<'_>) -> Reference {
+        let context = &self.binder.context;
+        let refusal =
+            |catalog: &Catalog| pushdown(catalog).and_then(|pushdown| pushdown.refusal(context, part));
+        match reference {
+            Reference::Server(catalog) => match refusal(&catalog) {
+                Some(note) => refused(&catalog, &note),
+                None => Reference::Server(catalog),
+            },
+            Reference::Nothing(mut refusals) => {
+                for server in &self.servers {
+                    if !refusals.iter().any(|known| Arc::ptr_eq(&known.server, server))
+                        && let Some(note) = refusal(server)
+                    {
+                        let server = server.clone();
+                        refusals.push(Refusal { server, note });
+                    }
+                }
+                Reference::Nothing(refusals)
+            }
+            Reference::Other => Reference::Other,
+        }
+    }
+
     fn node(&self, names: &mut Names<'_>, node: &mut QueryNode) -> Result<Reference> {
         // The server gets all CTEs, those nothing refers to included.
-        let mut ctes = Reference::Nothing;
+        let mut ctes = Reference::NOTHING;
         for (name, cte) in node.cte_map.map.iter_mut() {
             let mut reference = self.node(&mut names.child(), &mut cte.query_node)?;
             for key in &mut cte.key_targets {
@@ -182,6 +253,10 @@ impl RemotePushdown<'_> {
             }
             ctes = ctes.merge(reference.clone());
             names.ctes.insert(name.clone(), reference);
+        }
+        if matches!(node.kind, QueryNodeKind::Insert(_)) {
+            let reference = self.insert(names, node)?.merge(ctes);
+            return Ok(self.judge(reference, RemotePart::Query(node)));
         }
         let modifiers = &mut node.modifiers;
         let reference = match &mut node.kind {
@@ -192,7 +267,7 @@ impl RemotePushdown<'_> {
                 reference = reference.merge(self.positional(names, &mut select.group_expressions)?);
                 reference = reference.merge(self.optional(names, &mut select.having)?);
                 reference = reference.merge(self.optional(names, &mut select.qualify)?);
-                reference.merge(self.modifiers(names, modifiers)?.unwrap_or(Reference::Nothing))
+                reference.merge(self.modifiers(names, modifiers)?.unwrap_or(Reference::NOTHING))
             }
             QueryNodeKind::SetOperation(set_operation) => {
                 self.set_operation(names, &mut set_operation.children, modifiers)?
@@ -204,10 +279,9 @@ impl RemotePushdown<'_> {
                 recursive.ctes.insert(cte.cte_name.clone(), left.clone());
                 let right = self.node(&mut recursive.child(), &mut cte.right)?;
                 let keys = self.expressions(names, &mut cte.key_targets)?;
-                let modifiers = self.modifiers(names, modifiers)?.unwrap_or(Reference::Nothing);
+                let modifiers = self.modifiers(names, modifiers)?.unwrap_or(Reference::NOTHING);
                 left.merge(right).merge(keys).merge(modifiers)
             }
-            QueryNodeKind::Insert(insert) => self.insert(names, insert)?,
             QueryNodeKind::Delete(delete) => {
                 let mut reference = self.table(names, &mut delete.table)?;
                 for using in &mut delete.using_clauses {
@@ -237,9 +311,9 @@ impl RemotePushdown<'_> {
                 }
                 reference.merge(self.expressions(names, &mut merge.returning_list)?)
             }
-            QueryNodeKind::Copy(_) => return Ok(Reference::Other),
+            QueryNodeKind::Insert(_) | QueryNodeKind::Copy(_) => return Ok(Reference::Other),
         };
-        Ok(reference.merge(ctes))
+        Ok(self.judge(reference.merge(ctes), RemotePart::Query(node)))
     }
 
     fn set_operation(
@@ -248,7 +322,7 @@ impl RemotePushdown<'_> {
         operands: &mut [QueryNode],
         modifiers: &mut [ResultModifier],
     ) -> Result<Reference> {
-        let mut reference = Reference::Nothing;
+        let mut reference = Reference::NOTHING;
         let mut references = Vec::with_capacity(operands.len());
         for operand in operands.iter_mut() {
             let operand = self.node(&mut names.child(), operand)?;
@@ -266,21 +340,36 @@ impl RemotePushdown<'_> {
         };
         if !matches!(reference, Reference::Server(_)) && !has_modifiers {
             for (operand, reference) in operands.iter_mut().zip(references) {
-                send_part(names, operand, &reference)?;
+                self.send_part(names, operand, &reference)?;
             }
         }
         Ok(reference)
     }
 
-    fn insert(&self, names: &mut Names<'_>, insert: &mut InsertQueryNode) -> Result<Reference> {
+    fn insert(&self, names: &mut Names<'_>, node: &mut QueryNode) -> Result<Reference> {
+        let QueryNodeKind::Insert(insert) = &mut node.kind else {
+            return Err(Error::internal("an INSERT that is none"));
+        };
         let mut reference = self.base_table(&mut names.child(), &insert.qualified_name)?;
-        if let Some(select) = &mut insert.select_statement {
-            let rows = self.node(&mut names.child(), &mut select.node)?;
-            reference = reference.merge(rows.clone());
-            if !matches!(reference, Reference::Server(_)) {
-                send_part(names, &mut select.node, &rows)?;
-            }
+        let rows = match &mut insert.select_statement {
+            Some(select) => self.node(&mut names.child(), &mut select.node)?,
+            None => Reference::NOTHING,
+        };
+        reference = reference.merge(rows.clone());
+        // The rows alone can come from a server that does not run the INSERT.
+        if matches!(rows, Reference::Server(_))
+            && !matches!(
+                self.judge(reference.clone(), RemotePart::Query(node)),
+                Reference::Server(_)
+            )
+            && let QueryNodeKind::Insert(insert) = &mut node.kind
+            && let Some(select) = &mut insert.select_statement
+        {
+            self.send_part(names, &mut select.node, &rows)?;
         }
+        let QueryNodeKind::Insert(insert) = &mut node.kind else {
+            return Err(Error::internal("an INSERT that is none"));
+        };
         if let Some(on_conflict) = &mut insert.on_conflict_info {
             reference = reference.merge(self.optional(names, &mut on_conflict.condition)?);
             if let Some(set_info) = &mut on_conflict.set_info {
@@ -299,7 +388,7 @@ impl RemotePushdown<'_> {
     fn modifiers(&self, names: &Names<'_>, modifiers: &mut [ResultModifier]) -> Result<Option<Reference>> {
         let mut result = None;
         let mut add = |reference| {
-            result = Some(result.take().unwrap_or(Reference::Nothing).merge(reference));
+            result = Some(result.take().unwrap_or(Reference::NOTHING).merge(reference));
         };
         for modifier in modifiers {
             match modifier {
@@ -324,6 +413,22 @@ impl RemotePushdown<'_> {
     }
 
     fn table(&self, names: &mut Names<'_>, table: &mut TableRef) -> Result<Reference> {
+        let reference = self.table_parts(names, table)?;
+        let is_remote = matches!(reference, Reference::Server(_));
+        let reference = self.judge(reference, RemotePart::Table(table));
+        if is_remote
+            && matches!(reference, Reference::Other)
+            && matches!(
+                table.kind,
+                TableRefKind::BaseTable(_) | TableRefKind::TableFunction(_) | TableRefKind::Subquery(_)
+            )
+        {
+            names.has_local_table = true;
+        }
+        Ok(reference)
+    }
+
+    fn table_parts(&self, names: &mut Names<'_>, table: &mut TableRef) -> Result<Reference> {
         match &mut table.kind {
             TableRefKind::BaseTable(base) => self.base_table(names, &base.qualified_name),
             TableRefKind::Join(join) => {
@@ -342,14 +447,14 @@ impl RemotePushdown<'_> {
                 Ok(reference)
             }
             TableRefKind::ExpressionList(list) => {
-                let mut reference = Reference::Nothing;
+                let mut reference = Reference::NOTHING;
                 for row in &mut list.values {
                     reference = reference.merge(self.expressions(names, row)?);
                 }
                 Ok(reference)
             }
-            TableRefKind::TableFunction(function) => self.table_function(names, function),
-            TableRefKind::Empty | TableRefKind::ColumnData(_) => Ok(Reference::Nothing),
+            TableRefKind::TableFunction(_) => self.table_function(names, table),
+            TableRefKind::Empty | TableRefKind::ColumnData(_) => Ok(Reference::NOTHING),
             TableRefKind::Pivot(_) | TableRefKind::Show(_) => Ok(Reference::Other),
         }
     }
@@ -382,14 +487,17 @@ impl RemotePushdown<'_> {
         }
     }
 
-    fn table_function(&self, names: &mut Names<'_>, function: &mut TableFunctionRef) -> Result<Reference> {
-        let ParsedExpressionKind::Function(call) = &mut function.function.kind else {
-            return Err(Error::internal("a table function that is not a function"));
-        };
-        let mut reference = self.function_owner(&call.qualified_name)?;
+    fn table_function(&self, names: &mut Names<'_>, table: &mut TableRef) -> Result<Reference> {
+        let mut reference = self.function_owner(table)?;
         if matches!(reference, Reference::Other) {
             return Ok(names.local_table());
         }
+        let TableRefKind::TableFunction(function) = &mut table.kind else {
+            return Err(Error::internal("a table function that is none"));
+        };
+        let ParsedExpressionKind::Function(call) = &mut function.function.kind else {
+            return Err(Error::internal("a table function that is not a function"));
+        };
         for argument in call.children_mut() {
             // The alias of an argument is the name of a parameter, but a folded expression gets
             // one that says what it was.
@@ -404,9 +512,15 @@ impl RemotePushdown<'_> {
 
     /// Where a table function runs: at a server, or anywhere if it computes its rows from
     /// its arguments alone.
-    fn function_owner(&self, name: &QualifiedName) -> Result<Reference> {
-        let (catalog, schema) = self.resolve(name)?;
-        let function = name.name();
+    fn function_owner(&self, table: &TableRef) -> Result<Reference> {
+        let TableRefKind::TableFunction(function) = &table.kind else {
+            return Err(Error::internal("a table function that is none"));
+        };
+        let ParsedExpressionKind::Function(call) = &function.function.kind else {
+            return Err(Error::internal("a table function that is not a function"));
+        };
+        let (catalog, schema) = self.resolve(&call.qualified_name)?;
+        let function = call.function_name();
         let server = if catalog.is_empty() {
             let path = self.search_path();
             for (catalog, path_schema) in &path.local {
@@ -419,7 +533,7 @@ impl RemotePushdown<'_> {
                 {
                     let set_returning = set.functions.iter().any(|function| function.set_returning);
                     return Ok(if set_returning {
-                        Reference::Nothing
+                        Reference::NOTHING
                     } else {
                         Reference::Other
                     });
@@ -429,28 +543,24 @@ impl RemotePushdown<'_> {
         } else {
             self.server_catalog(&catalog)
         };
-        Ok(server
-            .filter(|catalog| server_runs(catalog, function))
-            .map_or(Reference::Other, Reference::Server))
+        Ok(server.map_or(Reference::Other, |server| {
+            self.judge(Reference::Server(server), RemotePart::Table(table))
+        }))
     }
 
-    fn create(&self, names: &Names<'_>, info: &mut CreateInfo) -> Result<Reference> {
-        let target = match &info.kind {
-            CreateInfoKind::Secret(_) | CreateInfoKind::Trigger(_) => return Ok(Reference::Other),
-            _ if info.temporary => Reference::Other,
-            CreateInfoKind::Schema(_) => {
-                // The path of a new schema starts with a catalog if it has several parts.
-                let catalog = if info.catalog.is_empty() {
-                    ByteString::new()
-                } else {
-                    self.context.resolve_qualification(&info.catalog, &info.schema).0
-                };
-                self.definition_target(&catalog, &SchemaKey::default(), Target::New, None, b"")?
-            }
-            _ => {
-                let (catalog, schema) = self.resolve_parts(&info.catalog, &info.schema)?;
-                self.definition_target(&catalog, &schema, Target::New, None, b"")?
-            }
+    /// Where a change of a catalog runs. The query of a `CREATE TABLE AS` can run elsewhere.
+    fn definition(&self, names: &Names<'_>, kind: &mut SqlStatementKind) -> Result<Reference> {
+        let target = match &*kind {
+            SqlStatementKind::Create(info) => self.create_target(info)?,
+            SqlStatementKind::Drop(info) => self.drop_target(info)?,
+            SqlStatementKind::Alter(info) => self.alter_target(info)?,
+            _ => return Err(Error::internal("a definition that is none")),
+        };
+        let target = self.judge(target, RemotePart::Definition(kind));
+        // The query runs once, so it matters where. Everything else a definition says belongs to
+        // the catalog of the new entry, whatever it names.
+        let SqlStatementKind::Create(info) = kind else {
+            return Ok(target);
         };
         let CreateInfoKind::Table(table) = &mut info.kind else {
             return Ok(target);
@@ -458,14 +568,32 @@ impl RemotePushdown<'_> {
         let Some(query) = &mut table.query else {
             return Ok(target);
         };
-        // The query runs once, so it matters where. Everything else a definition says belongs to
-        // the catalog of the new entry, whatever it names.
         let rows = self.node(&mut names.child(), &mut query.node)?;
         let reference = target.merge(rows.clone());
         if !matches!(reference, Reference::Server(_)) {
-            send_part(names, &mut query.node, &rows)?;
+            self.send_part(names, &mut query.node, &rows)?;
         }
         Ok(reference)
+    }
+
+    fn create_target(&self, info: &CreateInfo) -> Result<Reference> {
+        match &info.kind {
+            CreateInfoKind::Secret(_) | CreateInfoKind::Trigger(_) => Ok(Reference::Other),
+            _ if info.temporary => Ok(Reference::Other),
+            CreateInfoKind::Schema(_) => {
+                // The path of a new schema starts with a catalog if it has several parts.
+                let catalog = if info.catalog.is_empty() {
+                    ByteString::new()
+                } else {
+                    self.context.resolve_qualification(&info.catalog, &info.schema).0
+                };
+                self.definition_target(&catalog, &SchemaKey::default(), Target::New, None, b"")
+            }
+            _ => {
+                let (catalog, schema) = self.resolve_parts(&info.catalog, &info.schema)?;
+                self.definition_target(&catalog, &schema, Target::New, None, b"")
+            }
+        }
     }
 
     fn drop_target(&self, info: &DropInfo) -> Result<Reference> {
@@ -541,7 +669,7 @@ impl RemotePushdown<'_> {
     fn server_catalog(&self, name: &[u8]) -> Option<Arc<Catalog>> {
         self.context
             .catalog(name)
-            .filter(|catalog| server(catalog).is_some())
+            .filter(|catalog| pushdown(catalog).is_some())
             .cloned()
     }
 
@@ -555,7 +683,7 @@ impl RemotePushdown<'_> {
                 let Some(catalog) = self.context.catalog(&name) else {
                     continue;
                 };
-                if server(catalog).is_none() {
+                if pushdown(catalog).is_none() {
                     path.local.push((name, schema));
                 } else if !path.servers.iter().any(|known| Arc::ptr_eq(known, catalog)) {
                     path.servers.push(Arc::clone(catalog));
@@ -584,6 +712,39 @@ impl RemotePushdown<'_> {
         Ok(false)
     }
 
+    fn run_query(&self, catalog: &Catalog, node: &mut QueryNode) -> Result<TableRef> {
+        strip_catalog::strip_query(node, &catalog.name());
+        let node = std::mem::replace(node, select_all(build::table_ref(TableRefKind::Empty)));
+        remote(catalog)?.execute_query(&self.binder.context, node)
+    }
+
+    fn run_definition(&self, catalog: &Catalog, mut statement: SqlStatementKind) -> Result<TableRef> {
+        let name = catalog.name();
+        match &mut statement {
+            SqlStatementKind::Create(info) => strip_catalog::strip_create(info, &name),
+            SqlStatementKind::Drop(info) => strip_catalog::strip_drop(info, &name),
+            SqlStatementKind::Alter(info) => strip_catalog::strip_alter(info, &name),
+            _ => return Err(Error::internal("a definition that is none")),
+        }
+        remote(catalog)?.execute_definition(&self.binder.context, statement)
+    }
+
+    /// Sends `node`, a part of a statement that stays here, if `reference` is a server.
+    fn send_part(&self, names: &Names<'_>, node: &mut QueryNode, reference: &Reference) -> Result<()> {
+        let Reference::Server(catalog) = reference else {
+            return Ok(());
+        };
+        // The part may read a CTE that is defined around it, which the server would not know.
+        let has_ctes = names
+            .ancestors()
+            .flat_map(|names| names.ctes.iter())
+            .any(|(_, cte)| !matches!(cte, Reference::Other));
+        if !has_ctes {
+            *node = select_all(self.run_query(catalog, node)?);
+        }
+        Ok(())
+    }
+
     fn exists(&self, catalog: &[u8], schema: &SchemaKey, kind: CatalogType, name: &[u8]) -> Result<bool> {
         let main = SchemaKey::main();
         let schema = if schema.is_empty() { &main } else { schema };
@@ -604,55 +765,29 @@ fn definable(kind: AstCatalogType) -> Option<CatalogType> {
     }
 }
 
-fn server_runs(catalog: &Catalog, function: &[u8]) -> bool {
-    server(catalog).is_some_and(|server| server.runs_table_function(function))
-}
-
-/// The table that is the result of `sql` at the server of `catalog`.
-fn run(catalog: &Catalog, sql: ByteString, statement: RemoteStatement) -> Result<TableRef> {
-    let server = server(catalog).ok_or_else(|| Error::internal("a catalog without a server"))?;
-    Ok(build::table_ref(TableRefKind::TableFunction(TableFunctionRef {
-        function: Box::new(server.execute(sql, statement)?),
-        column_name_alias: Vec::new(),
-        with_ordinality: OrdinalityType::WithoutOrdinality,
-    })))
-}
-
 /// The query that runs `sql` at the server of `catalog` as it is written, for a client that is
 /// connected to it (`Catalog::RemoteExecute(string)` in `ClientContext::SubmitStatement`).
 pub fn run_as_written(catalog: &Catalog, sql: ByteString) -> Result<SqlStatementKind> {
-    Ok(select_from(run(catalog, sql, RemoteStatement::Verbatim)?))
+    let server = server(catalog).ok_or_else(|| Error::internal("a catalog without a server"))?;
+    Ok(select_from(function_table(server.execute_text(sql)?)))
+}
+
+/// The table that `call`, the call of a table function, returns.
+pub fn function_table(call: ParsedExpression) -> TableRef {
+    build::table_ref(TableRefKind::TableFunction(TableFunctionRef {
+        function: Box::new(call),
+        column_name_alias: Vec::new(),
+        with_ordinality: OrdinalityType::WithoutOrdinality,
+    }))
+}
+
+fn remote(catalog: &Catalog) -> Result<&dyn RemotePushdown> {
+    pushdown(catalog).ok_or_else(|| Error::internal("a catalog without a server"))
 }
 
 /// Whether a client can connect to `catalog` (`RemoteCapability::CONNECT`).
 pub fn can_connect(catalog: &Catalog) -> bool {
     server(catalog).is_some()
-}
-
-fn run_query(catalog: &Catalog, node: &mut QueryNode) -> Result<TableRef> {
-    strip_catalog::strip_query(node, &catalog.name());
-    run(catalog, node.to_sql_bytes(), RemoteStatement::Query)
-}
-
-fn run_definition(catalog: &Catalog, sql: Option<ByteString>) -> Result<SqlStatementKind> {
-    let sql = sql.ok_or_else(|| Error::internal("a definition without SQL"))?;
-    Ok(select_from(run(catalog, sql, RemoteStatement::Definition)?))
-}
-
-/// Sends `node`, a part of a statement that stays here, if `reference` is a server.
-fn send_part(names: &Names<'_>, node: &mut QueryNode, reference: &Reference) -> Result<()> {
-    let Reference::Server(catalog) = reference else {
-        return Ok(());
-    };
-    // The part may read a CTE that is defined around it, which the server would not know.
-    let has_ctes = names
-        .ancestors()
-        .flat_map(|names| names.ctes.iter())
-        .any(|(_, cte)| !matches!(cte, Reference::Other));
-    if !has_ctes {
-        *node = select_all(run_query(catalog, node)?);
-    }
-    Ok(())
 }
 
 /// `SELECT * FROM table`.

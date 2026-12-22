@@ -82,7 +82,7 @@ impl RenderedText {
 // ------------------------------------------------------------------------------------
 
 /// `Utf8Proc::RenderWidth`: the width of the first codepoint of every grapheme cluster.
-fn render_length(text: &[u8]) -> usize {
+pub fn render_length(text: &[u8]) -> usize {
     let mut width = 0;
     let mut offset = 0;
     while offset < text.len() {

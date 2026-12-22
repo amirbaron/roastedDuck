@@ -225,7 +225,7 @@ fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: ro
     };
     let target = std::mem::replace(
         &mut join.right,
-        Box::new(crate::binder::query_node::build::table_ref(TableRefKind::Empty)),
+        Box::new(roastedduck_ast::build::table_ref(TableRefKind::Empty)),
     );
     let target_alias = if !target.alias.is_empty() {
         target.alias.clone()
@@ -238,15 +238,15 @@ fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: ro
         .ranking_expression
         .take()
         .ok_or_else(|| Error::internal("NEAREST join without a ranking expression"))?;
-    let mut select = crate::binder::query_node::build::select_node();
-    select.select_list.push(crate::binder::query_node::build::star());
+    let mut select = roastedduck_ast::build::select_node();
+    select.select_list.push(roastedduck_ast::build::star());
     select.from_table = target;
     // Candidates whose ranking is NULL never rank.
     select.where_clause = Some(Box::new(ParsedExpression::operator(
         roastedduck_ast::ExpressionType::OperatorIsNotNull,
         vec![(*ranking).clone()],
     )));
-    let mut node = crate::binder::query_node::build::query_node(roastedduck_ast::QueryNodeKind::Select(Box::new(select)));
+    let mut node = roastedduck_ast::build::query_node(roastedduck_ast::QueryNodeKind::Select(Box::new(select)));
     node.modifiers.push(ResultModifier::Order(OrderModifier {
         orders: vec![OrderByNode {
             order_type: join.nearest_order_type,
@@ -261,7 +261,7 @@ fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: ro
         offset: None,
         limit_type: LimitValueType::RowCount,
     }));
-    let mut right = crate::binder::query_node::build::table_ref(TableRefKind::Subquery(SubqueryRef {
+    let mut right = roastedduck_ast::build::table_ref(TableRefKind::Subquery(SubqueryRef {
         subquery: Box::new(roastedduck_ast::SelectStatement {
             node: Box::new(node),
             named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
@@ -272,7 +272,7 @@ fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: ro
     let mut lateral = JoinRef {
         left: std::mem::replace(
             &mut join.left,
-            Box::new(crate::binder::query_node::build::table_ref(TableRefKind::Empty)),
+            Box::new(roastedduck_ast::build::table_ref(TableRefKind::Empty)),
         ),
         right: Box::new(right),
         condition: Some(Box::new(ParsedExpression::constant(roastedduck_types::Value::boolean(true)))),

@@ -51,6 +51,18 @@ pub enum Stability {
     ConsistentWithinQuery,
 }
 
+/// What kind of result a statement returns (DuckDB's `StatementReturnType`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StatementReturnType {
+    /// A query result with rows.
+    #[default]
+    QueryResult,
+    /// The number of changed rows.
+    ChangedRows,
+    /// Nothing.
+    Nothing,
+}
+
 /// Data computed when a function is bound, shared by every execution of that expression.
 pub trait FunctionData: Any + Send + Sync + fmt::Debug {
     fn as_any(&self) -> &dyn Any;
@@ -73,6 +85,12 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
     /// in a scalar function's bind).
     fn reads_database(&self) -> bool {
         false
+    }
+
+    /// What a statement that is only a call of a table function returns, if not the rows of
+    /// the function (DuckDB's `TableFunction::call_return_type`, which a bind sets).
+    fn call_return_type(&self) -> StatementReturnType {
+        StatementReturnType::QueryResult
     }
 
     /// The error of preparing the call for execution (what DuckDB's `init_local_state`

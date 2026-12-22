@@ -12,7 +12,7 @@ use roastedduck_function::random::RandomEngine;
 use roastedduck_storage::table::{
     RowGroupOrderOptions, ScanCasts, ScanRandom, ScanSampling, SystemRowSample,
 };
-use roastedduck_storage::table_filter::DynamicTableFilterSet;
+use roastedduck_storage::table_filter::{DynamicTableFilterSet, TableFilter};
 use roastedduck_storage::{
     DataTable, ParallelTableScanState, StorageIndex, TableFilterSet, TableScanState, Transaction,
 };
@@ -145,8 +145,12 @@ impl ScanExplainInfo {
         &self,
         ctx: &ExecutionContext,
         scan: &dyn PhysicalOperator,
+        is_supported: impl Fn(usize, &TableFilter) -> bool,
     ) -> Option<TableFilterSet> {
-        let dynamic = scan.dynamic_filters()?.final_table_filters(None)?;
+        let mut dynamic = scan.dynamic_filters()?.final_table_filters(None)?;
+        dynamic
+            .filters
+            .retain(|position, filter| is_supported(*position, filter));
         if let Some(profiler) = &ctx.profiler {
             profiler.record_extra_info(
                 crate::profiler::operator_key(scan),
@@ -473,7 +477,7 @@ impl Source for PhysicalSeqScan {
         let verify_parallelism = ctx.verify_parallelism();
         let filters = self
             .explain
-            .applied_filters(ctx, self)
+            .applied_filters(ctx, self, |_, _| true)
             .or_else(|| self.filters.clone());
         let total_row_groups = self.table.row_group_count_with_local_storage(&self.transaction) as u64;
         let total_rows = self.table.total_rows();
