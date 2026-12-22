@@ -254,6 +254,10 @@ fn execute(
     sel: Option<&[u32]>,
     count: usize,
 ) -> Result<Vector> {
+    // For no rows, not even a constant is computed: its cast could fail.
+    if count == 0 {
+        return Ok(Vector::flat(expression.return_type.clone(), 0));
+    }
     let mut result = execute_expression(expression, state, input, sel, count)?;
     // `debug_verify_stats`: the result lies within the statistics the optimizer derived.
     if let Some(stats) = &expression.verification_stats {
@@ -414,7 +418,7 @@ fn execute_cast(
     }
     parameters.query_location = expression.query_location;
     // A constant is cast once. For a UNION, a NULL is a value with a tag.
-    let constant = child.is_constant() && count > 0;
+    let constant = child.is_constant();
     if constant && child.is_null(0) && expression.return_type.id() != LogicalTypeId::Union {
         return Ok(Vector::constant_null(expression.return_type.clone()));
     }

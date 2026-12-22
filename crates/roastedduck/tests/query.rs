@@ -495,9 +495,9 @@ fn constant_null_arrays_have_no_elements_to_reject() {
     );
 }
 
-/// A lambda over an empty list casts what it captures for no rows.
+/// A lambda over an empty list computes nothing.
 #[test]
-fn a_constant_is_cast_for_no_rows() {
+fn a_lambda_over_an_empty_list_computes_nothing() {
     let mut con = connect();
     assert_rows(
         &mut con,
