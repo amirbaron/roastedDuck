@@ -1,30 +1,54 @@
-# postgres_scanner: DuckDB 1.5.6 contract
+# postgres_scanner: DuckDB 2.0.1 contract
 
 Implementation: roastedDuck's compatible implementation.
 
-Upstream: https://github.com/duckdb/duckdb-postgres/tree/318dabb2474fc3789b0199301a2e661e19c1b4fc
+Upstream: https://github.com/duckdb/duckdb-postgres/tree/8b9d0bbe8de4c57fb90d9e2530f9ce39f8c4baf3
 
-Pin is taken from DuckDB v1.5.6 `.github/config/extensions/postgres_scanner.cmake`.
-The adjacent `upstream.json` inventories 152 original SQL files and all
-source hashes. Sources/archives are retained under `.context/artifacts/popular-extensions/`.
+Pin is taken from DuckDB v2.0.1 `.github/config/extensions/postgres_scanner.cmake`.
+The adjacent `upstream.json` inventories 199 original SQL files and all source hashes;
+`scripts/update-extension-pin.py` writes it. The checkpoints below are from November and
+describe DuckDB 1.5.6.
+
+Part of the C++ extension is in its submodule `database-connector`: the text of pushed-down
+filters, the connection pool and `postgres_configure_pool`. `upstream.json` records its commit.
 
 ## Surface
 
-ATTACH with postgres/postgres_scanner, remote catalogs/transactions, scans/filter pushdown, writes/DDL; postgres_scan, postgres_scan_pushdown, postgres_attach, pg_clear_cache, postgres_query, postgres_execute, COPY (FORMAT postgres_binary), read_postgres_binary, postgres_configure_pool, hstore functions; postgres and rds secret types, config provider and all pg_* settings. Inventory source names below is authoritative over this prose. No libpq dependency; implement protocol and catalog integration in Rust.
+- **`ATTACH`** with the types `postgres` and `postgres_scanner`, for PostgreSQL 10 and newer and for
+  Redshift. Options: `SCHEMA` (one or a list), `ISOLATION_LEVEL`, `SECRET`, `SECRET_STORAGE_TABLE`,
+  `USE_TEXT_PROTOCOL` (`TRUE`, `FALSE` or `AUTO`) and `CONNECT_DISPLAY`. `CONNECT` works with it.
+- **Whole statements run at the server** where they give what DuckDB would give
+  (`pg_enable_remote_pushdown`, read by `ATTACH`). What cannot be written in Postgres SQL with the
+  same meaning runs here, on scans of the tables. This depends on the version of the server, on
+  whether it is Redshift, and on the collation of the database.
+- **Scans** take filters (`pg_enable_filter_pushdown`), `LIMIT` and `OFFSET`, and run in parallel
+  over CTIDs. `pg_query_mode` chooses between `COPY` and plain queries, in binary or text.
+- **Writes** leave a column with a default or a generated one to the server.
+- **Functions**: `postgres_query` and `postgres_execute`, which share their options (`use_transaction`,
+  `params`, `prepare`, `query_mode`, `connection`, `preliminary_queries`, `clear_catalog_cache`,
+  `return_changed_rows`, `modifies_database`, and `suppress_dml_output` for the first),
+  `postgres_pin_connection`, `postgres_close_pinned_connection`, `postgres_clear_cache`,
+  `postgres_configure_pool`, `read_postgres_binary`, `postgres_hstore_get`,
+  `postgres_hstore_to_json` and `COPY (FORMAT postgres_binary)`.
+- **Secrets**: the type `postgres`, also with tokens of AWS RDS (`AWS_RDS_SECRET`,
+  `AWS_RDS_TOKEN_MAX_AGE_SECONDS`).
+
+DuckDB 2.0 removed `postgres_scan`, `postgres_scan_pushdown`, `postgres_attach` and
+`pg_clear_cache`, and renamed `pg_experimental_filter_pushdown`.
+
+No libpq dependency: the protocol and the catalog integration are in Rust.
 
 ## Acceptance
 
-Run unchanged upstream SQL against C++ DuckDB 1.5.6 and Rust. Keep missing-service
-prerequisites explicit; skips do not qualify a feature. Add differential controls
-for auth, scope, cancellation, transactions and errors where applicable. Use local emulator/disposable-service
-integration in addition to protocol fixtures, as authorized by the owner on
-November 14. Record live-cloud behavior separately as unverified until exercised. Run scripts/conformance.sh
-after integration merges, then verify normal Python and Homebrew packages.
+Run unchanged upstream SQL against C++ DuckDB 2.0.1 and Rust, and compare the statements both
+send to the server. Keep missing-service prerequisites explicit; skips do not qualify a feature.
+Use disposable local clusters only. Live RDS and Redshift stay unverified until exercised. Run
+scripts/conformance.sh after integration merges, then verify normal Python and Homebrew packages.
 No new C/C++ dependencies, binary adapters, default-off gates or public plugin ABI.
 
 ## Status
 
-Contract recorded; not a claim that new functionality passes acceptance.
+The port from 1.5.6 to 2.0.1 is in progress. `docs/v2.0-extensions.md` says when it is done.
 
 ## Version, snapshot and CRL checkpoint (November 15)
 
