@@ -179,7 +179,7 @@ impl Server {
                  again. Original error: \"{original}\""
             )));
         }
-        let mut deserializer = BinaryDeserializer::new(bytes);
+        let mut deserializer = BinaryDeserializer::from_peer(bytes);
         let header = record.header.insert(Header::read(&mut deserializer)?);
         if !Request::is_request(header.message_type) {
             return Err(Error::invalid_input("Unsupported message type for server"));
@@ -391,7 +391,7 @@ impl Received {
 impl Service for Server {
     /// Only a client with a session sends large messages.
     fn admits(&self, front: &[u8]) -> bool {
-        Header::read(&mut BinaryDeserializer::new(front))
+        Header::read(&mut BinaryDeserializer::from_peer(front))
             .is_ok_and(|header| self.session(&header.connection_id).is_some())
     }
 

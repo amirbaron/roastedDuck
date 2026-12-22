@@ -4,7 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, pinned_tls};
@@ -115,34 +115,123 @@ fn a_client_tries_again_while_the_server_is_full() {
     server.close();
 }
 
-#[test]
-fn only_a_repeatable_message_goes_again_without_an_answer() {
-    for (is_repeatable, expected) in [(true, 4), (false, 1)] {
+/// What a [`Peer`] does with a message after it has read it.
+#[derive(Clone, Copy)]
+enum Turn {
+    Answer,
+    /// Answers, and says that the connection closes after so many seconds without a message.
+    AnswerFor(u64),
+    Close,
+    Refuse,
+}
+
+/// A server that reads every message, does with it what its script says, and counts them. After
+/// the script, it answers.
+struct Peer {
+    uri: QuackUri,
+    messages: Arc<AtomicUsize>,
+    connections: Arc<AtomicUsize>,
+}
+
+impl Peer {
+    fn new(script: &[Turn]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let uri = QuackUri::parse(&format!("quack:{}", listener.local_addr().unwrap()), false).unwrap();
-        // Reads each message, and then closes the connection as if it had crashed.
-        let received = std::thread::spawn(move || {
-            let mut received = 0;
-            loop {
-                let mut stream = listener.accept().unwrap().0;
-                let mut start = [0; 4];
-                stream.read_exact(&mut start).unwrap();
-                if &start == b"stop" {
-                    return received;
+        let peer = Self {
+            uri,
+            messages: Arc::default(),
+            connections: Arc::default(),
+        };
+        let (messages, connections) = (Arc::clone(&peer.messages), Arc::clone(&peer.connections));
+        let script = script.to_vec();
+        // Ends with the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                connections.fetch_add(1, Ordering::SeqCst);
+                let mut stream = stream.unwrap();
+                let mut request = [0; 1024];
+                // A short message comes in one piece.
+                while stream.read(&mut request).unwrap_or(0) > 0 {
+                    let turn = script.get(messages.fetch_add(1, Ordering::SeqCst));
+                    let (status, header) = match turn.unwrap_or(&Turn::Answer) {
+                        Turn::Answer => ("200 OK", String::new()),
+                        Turn::AnswerFor(seconds) => ("200 OK", format!("Keep-Alive: timeout={seconds}\r\n")),
+                        Turn::Refuse => ("503 Service Unavailable", String::new()),
+                        Turn::Close => break,
+                    };
+                    let answer = format!("HTTP/1.1 {status}\r\n{header}Content-Length: 0\r\n\r\n");
+                    stream.write_all(answer.as_bytes()).unwrap();
                 }
-                received += 1;
             }
         });
-        let limits = Limits {
-            is_repeatable,
-            ..LIMITS
-        };
-        let error = client(&uri).post(b"a", limits).unwrap_err();
-        assert!(error.raw_message().contains("Server returned nothing"), "{error}");
-        let mut stop = TcpStream::connect((uri.host(), uri.port())).unwrap();
-        stop.write_all(b"stop").unwrap();
-        assert_eq!(received.join().unwrap(), expected);
+        peer
     }
+
+    fn messages(&self) -> usize {
+        self.messages.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn only_a_repeatable_message_goes_twice() {
+    let once = Limits {
+        is_repeatable: false,
+        ..LIMITS
+    };
+    for (end, problem) in [
+        (Turn::Close, "Server returned nothing"),
+        (Turn::Refuse, "HTTP 503"),
+    ] {
+        // Over a new connection, and over one that was in use before.
+        for used in [0, 1, 3] {
+            let mut script = vec![Turn::Answer; used];
+            script.push(end);
+            for (limits, is_sent_again) in [(LIMITS, true), (once, false)] {
+                let peer = Peer::new(&script);
+                let mut client = client(&peer.uri);
+                for _ in 0..used {
+                    client.post(b"a", once).unwrap();
+                }
+                let result = client.post(b"a", limits);
+                assert_eq!(peer.messages(), used + 1 + usize::from(is_sent_again));
+                assert_eq!(result.is_ok(), is_sent_again);
+                if let Err(error) = result {
+                    assert!(error.raw_message().contains(problem), "{error}");
+                    // The next message goes out as if nothing had happened.
+                    client.post(b"b", once).unwrap();
+                }
+            }
+        }
+        let peer = Peer::new(&[end; 9]);
+        assert!(client(&peer.uri).post(b"a", LIMITS).is_err());
+        assert_eq!(peer.messages(), 4);
+    }
+}
+
+#[test]
+fn an_idle_connection_is_not_used_when_the_server_may_close_it() {
+    let once = Limits {
+        is_repeatable: false,
+        ..LIMITS
+    };
+    let peer = Peer::new(&[Turn::AnswerFor(1), Turn::AnswerFor(60)]);
+    let mut client = client(&peer.uri);
+    client.post(b"a", once).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    client.post(b"b", once).unwrap();
+    client.post(b"c", once).unwrap();
+    assert_eq!(peer.connections.load(Ordering::SeqCst), 2);
+    // One that the server has closed already.
+    let (server, _, uri) = start(Options {
+        keep_alive: Duration::from_millis(50),
+        ..options()
+    });
+    let mut client = self::client(&uri);
+    for _ in 0..3 {
+        client.post(b"a", once).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    server.close();
 }
 
 #[test]
@@ -179,6 +268,17 @@ fn bad_requests_are_refused() {
     }
     let endless = format!("GET / HTTP/1.1\r\nX: {}", "x".repeat(200_000));
     assert!(raw(&uri, endless.as_bytes()).starts_with("HTTP/1.1 400 "));
+    let chunked = "POST /quack HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let long = "x".repeat(200_000);
+    // The size of a chunk, what follows its bytes, and what follows the last one.
+    for body in [
+        format!("1;{long}"),
+        format!("1\r\na{long}"),
+        format!("0\r\nX: {long}"),
+        format!("0\r\n{}", "X: y\r\n".repeat(20_000)),
+    ] {
+        assert!(raw(&uri, format!("{chunked}{body}").as_bytes()).starts_with("HTTP/1.1 400 "));
+    }
     // Nobody the server knows may send this much, and nobody at all more than the limit.
     for (length, front) in [(2 << 20, "other"), (50 << 20, "known")] {
         let mut request =

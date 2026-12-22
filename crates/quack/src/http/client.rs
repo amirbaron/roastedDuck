@@ -17,6 +17,10 @@ use crate::uri::{QuackUri, normalize_fingerprint};
 /// How often a waiting request looks whether it was cancelled or is out of time.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
 
+/// The longest time before its end at which an idle connection is not used any more. A message that
+/// meets the end of its connection on the way may or may not have been read.
+const IDLE_MARGIN: Duration = Duration::from_secs(1);
+
 /// The waits before a message goes again to a server that has too many connections.
 const RETRY_WAITS: [Duration; 3] = [
     Duration::from_millis(100),
@@ -100,14 +104,21 @@ struct Answer {
 }
 
 impl Answer {
-    /// Whether the server, or a proxy before it, has no room for the message now and did not
-    /// look at it.
+    /// Whether the server, or a proxy before it, says that it has no room for the message now. That
+    /// is no promise: a proxy may say so after the server got the message.
     const fn is_refusal(&self) -> bool {
         matches!(self.status, 429 | 503)
     }
 
     fn reason(&self) -> &str {
         self.head.first_line.splitn(3, ' ').nth(2).unwrap_or_default()
+    }
+
+    /// How long the server lets the connection be idle, if it tells.
+    fn idle_limit(&self) -> Option<Duration> {
+        let mut parameters = self.head.values("keep-alive").flat_map(|value| value.split(','));
+        let seconds = parameters.find_map(|parameter| parameter.trim().strip_prefix("timeout="))?;
+        seconds.parse().ok().map(Duration::from_secs)
     }
 }
 
@@ -173,13 +184,13 @@ impl Problem {
 
 /// Why a request has no answer.
 enum Failure {
-    /// The server closed the connection before the first byte of an answer. It does so with a
-    /// connection above its limit and with one that was idle for too long.
+    /// The server closed the connection before the first byte of an answer, as it does with a
+    /// connection above its limit.
     Unanswered {
         error: Error,
-        /// Whether it did not get the message, or only by way of a connection that it closed
-        /// because it was idle.
-        is_safe: bool,
+        /// Whether some of the message went out. The server may have acted on it then, whatever
+        /// happened to the connection.
+        was_sent: bool,
     },
     Other(Error),
 }
@@ -204,7 +215,7 @@ impl fmt::Debug for Endpoint {
 #[derive(Clone, Copy)]
 pub struct Limits<'a> {
     pub timeout: Duration,
-    /// Whether it makes no difference if the server gets the message twice.
+    /// Whether it makes no difference if the server gets the message twice. Any other is sent once.
     pub is_repeatable: bool,
     /// Whether the query that waits for the request was cancelled.
     pub is_cancelled: &'a dyn Fn() -> bool,
@@ -234,19 +245,41 @@ pub struct AnswerHead {
     pub headers: Vec<(String, String)>,
 }
 
+/// A connection that waits for the next message.
+#[derive(Debug)]
+struct IdleChannel {
+    channel: Channel,
+    /// When to stop using it, if the server said when it closes it.
+    use_until: Option<Instant>,
+}
+
+impl IdleChannel {
+    fn new(channel: Channel, limit: Option<Duration>) -> Self {
+        // The server's clock started a moment ago.
+        let time = limit.map(|limit| limit.saturating_sub(IDLE_MARGIN.min(limit / 2)));
+        Self {
+            channel,
+            use_until: time.and_then(|time| Instant::now().checked_add(time)),
+        }
+    }
+
+    /// The connection, if a message will still find it open.
+    fn usable(self) -> Option<Channel> {
+        let is_over = self.use_until.is_some_and(|end| Instant::now() >= end);
+        (!is_over && is_open(&self.channel)).then_some(self.channel)
+    }
+}
+
 /// Sends messages to one server, one at a time.
 #[derive(Debug)]
 pub struct HttpClient {
     endpoint: Arc<Endpoint>,
-    channel: Option<Channel>,
+    idle: Option<IdleChannel>,
 }
 
 impl HttpClient {
     pub const fn new(endpoint: Arc<Endpoint>) -> Self {
-        Self {
-            endpoint,
-            channel: None,
-        }
+        Self { endpoint, idle: None }
     }
 
     pub fn endpoint(&self) -> &Endpoint {
@@ -255,10 +288,10 @@ impl HttpClient {
 
     /// Sends a message and returns the answer.
     ///
-    /// A message is sent again if the server had no room for it, which DuckDB reports as an error,
-    /// or closed the connection without a word. After that, it may also have read the message and
-    /// crashed, so one that must not arrive twice only goes again if the connection had been idle:
-    /// a server closes those, and one that crashed does not know the client's session any more.
+    /// If the server says that it has no room, or closes the connection without a word, a message is
+    /// sent again only if it may arrive twice, or if none of it went out. Curl, which DuckDB uses,
+    /// also sends the others again over a connection that was in use before, although the server may
+    /// have acted on them.
     pub fn post(&mut self, message: &[u8], limits: Limits<'_>) -> Result<Vec<u8>> {
         let deadline = Instant::now().checked_add(limits.timeout);
         let patience = || {
@@ -276,8 +309,8 @@ impl HttpClient {
             let answer = self.try_post(message, limits.timeout, &patience);
             observe(started, answer.as_ref(), limits);
             let may_repeat = match &answer {
-                Ok(answer) => answer.is_refusal(),
-                Err(Failure::Unanswered { is_safe, .. }) => *is_safe || limits.is_repeatable,
+                Ok(answer) => limits.is_repeatable && answer.is_refusal(),
+                Err(Failure::Unanswered { was_sent, .. }) => limits.is_repeatable || !was_sent,
                 Err(Failure::Other(_)) => false,
             };
             if let Some(wait) = waits.next().filter(|_| may_repeat) {
@@ -297,23 +330,13 @@ impl HttpClient {
         timeout: Duration,
         patience: Patience<'_>,
     ) -> Result<Answer, Failure> {
-        let idle = self.channel.take().filter(is_open);
-        let was_idle = idle.is_some();
-        let mut channel = match idle {
+        let mut channel = match self.idle.take().and_then(IdleChannel::usable) {
             Some(channel) => channel,
             None => self.connect(timeout, patience)?,
         };
-        let answer = self
-            .exchange(&mut channel, message, patience)
-            .map_err(|failure| match failure {
-                Failure::Unanswered { error, is_safe } => Failure::Unanswered {
-                    error,
-                    is_safe: is_safe || was_idle,
-                },
-                other @ Failure::Other(_) => other,
-            })?;
+        let answer = self.exchange(&mut channel, message, patience)?;
         if answer.keep_alive {
-            self.channel = Some(channel);
+            self.idle = Some(IdleChannel::new(channel, answer.idle_limit()));
         }
         Ok(answer)
     }
@@ -417,7 +440,10 @@ impl HttpClient {
                     let is_closed = failure.error().io_error().is_some_and(is_closed)
                         || failure.error().code() == ErrorCode::ZERO_RETURN;
                     return Err(if is_closed {
-                        Failure::Unanswered { error, is_safe: true }
+                        Failure::Unanswered {
+                            error,
+                            was_sent: false,
+                        }
                     } else {
                         Failure::Other(error)
                     });
@@ -452,7 +478,7 @@ impl HttpClient {
         let broken = |error: io::Error| self.transport_error(&error, Problem::of(&error));
         let unanswered = || Failure::Unanswered {
             error: self.problem(Problem::NoAnswer),
-            is_safe: false,
+            was_sent: true,
         };
         let head = self.request_head(message.len());
         let sent = channel.send(&head, message, patience);

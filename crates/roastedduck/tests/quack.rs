@@ -262,6 +262,45 @@ fn a_connected_session() {
 }
 
 #[test]
+fn a_client_asks_the_access_settings_before_every_request() {
+    let mut pair = Pair::new();
+    let uri = pair.uri.uri().to_owned();
+    let url = format!("{}/quack", pair.uri.http());
+    let denied = format!("Permission Error: Cannot access \"{url}\" - file system operations are disabled");
+    let query = format!("FROM quack_query('{uri}', 'SELECT 1', token := '{TOKEN}')");
+    let attach = format!("ATTACH '{uri}' AS other (TOKEN '{TOKEN}')");
+    let lock = "SET enable_external_access = false";
+    // Also with a server that was attached before.
+    run(&mut pair.client, lock);
+    for sql in [
+        "INSERT INTO q.numbers VALUES (-1, 'no')",
+        "FROM quack_query_by_name('q', 'SELECT 1')",
+        &query,
+        &attach,
+        &format!("CONNECT '{uri}' (TOKEN '{TOKEN}')"),
+    ] {
+        let error = error(&mut pair.client, sql);
+        assert!(error.contains(&denied), "{sql}: {error}");
+    }
+    assert_eq!(rows(&mut pair.server, "SELECT count(*) FROM numbers"), ["300000"]);
+    for (option, address, is_allowed) in [
+        ("allowed_paths", url.as_str(), true),
+        ("allowed_directories", &pair.uri.http(), true),
+        ("allowed_paths", &uri, false),
+        ("allowed_paths", "http://localhost:1/quack", false),
+    ] {
+        let mut client = connection();
+        run(
+            &mut client,
+            &format!("SET allow_persistent_secrets = false; SET {option} = ['{address}']; {lock}"),
+        );
+        for sql in [&query, &attach] {
+            assert_eq!(client.query(sql).is_ok(), is_allowed, "{option} {address}: {sql}");
+        }
+    }
+}
+
+#[test]
 fn the_token_and_the_callbacks_decide() {
     let mut pair = Pair::new();
     let uri = pair.uri.uri().to_owned();

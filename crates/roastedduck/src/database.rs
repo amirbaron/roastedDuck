@@ -1315,6 +1315,11 @@ impl DatabaseInstance {
     /// The current value of global boolean option `name` (`DBConfig::options`): as last
     /// set globally, else as configured at start-up, else `false`.
     pub(crate) fn global_flag(&self, name: &str) -> bool {
+        self.global_flag_or(name, false)
+    }
+
+    /// [`Self::global_flag`] of an option with another default.
+    fn global_flag_or(&self, name: &str, default: bool) -> bool {
         let flag = |value: &Value| {
             value
                 .default_cast_as(&LogicalType::BOOLEAN)
@@ -1324,14 +1329,24 @@ impl DatabaseInstance {
         };
         let globals = self.global_settings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, value)) = globals.values.iter().find(|(option, _)| *option == name) {
-            return value.as_ref().is_some_and(flag);
+            return value.as_ref().map_or(default, flag);
         }
         drop(globals);
         self.config
             .options
             .iter()
             .find(|(option, _)| option.eq_ignore_ascii_case(name))
-            .is_some_and(|(_, value)| flag(value))
+            .map_or(default, |(_, value)| flag(value))
+    }
+
+    /// `HTTPUtil::Request`'s check that the file access settings of the database allow a request to
+    /// `url`. For requests that may belong to no query.
+    pub(crate) fn verify_can_request(self: &Arc<Self>, url: &str) -> Result<()> {
+        if self.global_flag_or("enable_external_access", true) {
+            return Ok(());
+        }
+        let _opener = roastedduck_function::file_system::activate_opener(self.file_opener()?);
+        roastedduck_function::file_system::verify_can_request(url)
     }
 
     /// The global value of the extension option `name`, if it is not NULL

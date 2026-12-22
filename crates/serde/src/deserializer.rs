@@ -18,6 +18,12 @@ pub trait Deserializer {
         Ok(())
     }
 
+    /// Whether a peer sent the data, so that text has to be checked. The files of a database were
+    /// checked when they were written.
+    fn is_from_peer(&self) -> bool {
+        false
+    }
+
     /// The storage version of the database being read, when reading a catalog (DuckDB's
     /// `deserializer.TryGet<Catalog>()` and its storage manager's version).
     fn storage_version(&self) -> Option<crate::StorageVersion> {

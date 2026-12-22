@@ -542,6 +542,7 @@ impl Channel {
         query: &[u8],
         message: &[u8],
     ) -> Result<(roastedduck_quack::message::Header, Response)> {
+        self.check_access()?;
         let idle = self.idle().pop();
         let mut http = idle.unwrap_or_else(|| HttpClient::new(Arc::clone(&self.endpoint)));
         let started = Instant::now();
@@ -587,6 +588,21 @@ impl Channel {
         }
     }
 
+    /// Asks the settings before every request, as they may have changed since the last one. A
+    /// database that is gone has none: the only message then is the one that ends the session.
+    fn check_access(&self) -> Result<()> {
+        let Some(instance) = self.database.upgrade() else {
+            return Ok(());
+        };
+        instance
+            .verify_can_request(&self.url())
+            .map_err(|error| Error::new(ErrorKind::Io, format!("Failed to send message: {error}")))
+    }
+
+    fn url(&self) -> String {
+        format!("{}/quack", self.endpoint.uri.http())
+    }
+
     /// Adds a request to the HTTP log, like those of httpfs.
     fn log_http(&self, logger: &HttpLogger, body_length: usize, request: &Observed<'_>) {
         let headers: Vec<_> = request.answer.map_or_else(
@@ -609,7 +625,7 @@ impl Channel {
         };
         let line = PlainRequest {
             method: "POST",
-            url: &format!("{}/quack", self.endpoint.uri.http()),
+            url: &self.url(),
             headers: &self.endpoint.headers,
             body_length,
         };

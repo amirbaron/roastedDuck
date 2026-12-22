@@ -501,7 +501,7 @@ impl Response {
 
     /// Reads a whole message.
     pub fn decode(bytes: &[u8]) -> Result<(Header, Self)> {
-        let mut deserializer = BinaryDeserializer::new(bytes);
+        let mut deserializer = BinaryDeserializer::from_peer(bytes);
         let header = Header::read(&mut deserializer)?;
         let mut chunk_count = 0;
         let mut response = object(&mut deserializer, |d| {
@@ -768,7 +768,7 @@ mod tests {
     }
 
     fn read_request(bytes: &[u8]) -> Result<(Header, Request)> {
-        let mut deserializer = BinaryDeserializer::new(bytes);
+        let mut deserializer = BinaryDeserializer::from_peer(bytes);
         let header = Header::read(&mut deserializer)?;
         let request = Request::read(&mut deserializer, &header)?;
         Ok((header, request))

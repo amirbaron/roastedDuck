@@ -599,6 +599,11 @@ fn read_fixed_size(
         }
     }
     if let Some(names) = ty.enum_values() {
+        if deserializer.is_from_peer() {
+            for name in names {
+                check_text(name)?;
+            }
+        }
         check_enum_positions(&vector, count, validity, names.len())?;
     }
     Ok(vector)
@@ -620,6 +625,41 @@ fn check_enum_positions(vector: &Vector, count: usize, validity: &ValidityMask, 
     Ok(())
 }
 
+/// Text of a peer has to be UTF-8, which functions rely on.
+fn check_text(bytes: &[u8]) -> Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| invalid_text())
+}
+
+/// [`check_text`] of strings of the given lengths that stand one behind the other. To look at all
+/// of them at once is faster: each is UTF-8 if the whole is, and none ends within a character.
+fn check_texts(bytes: &[u8], lengths: impl Iterator<Item = usize>) -> Result<()> {
+    if bytes.is_ascii() {
+        return Ok(());
+    }
+    let text = check_text(bytes)?;
+    let mut end = 0usize;
+    for length in lengths {
+        end = end.saturating_add(length);
+        // That the lengths fit is not for this function to say.
+        if end < bytes.len() && !text.is_char_boundary(end) {
+            return Err(invalid_text());
+        }
+    }
+    Ok(())
+}
+
+fn invalid_text() -> Error {
+    Error::serialization("Failed to deserialize vector: a string is not valid UTF-8")
+}
+
+/// Whether the values of a type are text, and not bytes that are stored like it.
+fn is_text(ty: &LogicalType) -> bool {
+    matches!(
+        ty.id(),
+        LogicalTypeId::Varchar | LogicalTypeId::Char | LogicalTypeId::StringLiteral
+    )
+}
+
 fn read_strings(
     deserializer: &mut dyn Deserializer,
     ty: &LogicalType,
@@ -627,6 +667,7 @@ fn read_strings(
     validity: &ValidityMask,
     geometry_format: Option<GeometryStorageType>,
 ) -> Result<Vector> {
+    let must_check_text = deserializer.is_from_peer() && is_text(ty);
     // `byte_data_length` (v2.0.0, `optional_idx`): the strings as a blob of lengths and a
     // blob of bytes, else a list. DuckDB writes geometries as a list always.
     let byte_data_length = if geometry_format.is_none() {
@@ -641,6 +682,13 @@ fn read_strings(
             .map_err(|_| Error::serialization("Failed to deserialize vector: count out of range"))?;
         let lengths = read_u32s(deserializer, 108, "length_data", count)?;
         let bytes = read_slots(deserializer, 109, "byte_data", length, 1)?;
+        if must_check_text {
+            let valid = lengths
+                .iter()
+                .enumerate()
+                .filter(|&(row, _)| validity.is_valid(row));
+            check_texts(&bytes, valid.map(|(_, &size)| size as usize))?;
+        }
         let mut vector = Vector::flat(ty.clone(), count.max(1));
         // The strings stay in the buffer they were read into.
         let heap = StringHeap::from_bytes(bytes);
@@ -686,6 +734,9 @@ fn read_strings(
         .enumerate()
         .filter(|&(row, _)| validity.is_valid(row))
     {
+        if must_check_text {
+            check_text(bytes)?;
+        }
         let value = if legacy {
             vector.add_string(&geometry::from_spatial(bytes)?)
         } else {
@@ -808,7 +859,10 @@ mod tests {
     }
 
     fn read(bytes: &[u8]) -> Result<DataChunk> {
-        let mut deserializer = BinaryDeserializer::new(bytes);
+        read_from(BinaryDeserializer::from_peer(bytes))
+    }
+
+    fn read_from(mut deserializer: BinaryDeserializer<'_>) -> Result<DataChunk> {
         deserializer.begin()?;
         let chunk = deserialize_chunk_of(&mut deserializer, STANDARD_VECTOR_SIZE)?;
         deserializer.end()?;
@@ -915,6 +969,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_of_a_peer_is_utf8() {
+        let texts = |texts: &[&[u8]]| {
+            let mut vector = Vector::flat(LogicalType::VARCHAR, texts.len());
+            for (row, text) in texts.iter().enumerate() {
+                let text = vector.add_string(text);
+                vector.values_mut::<StringT>()[row] = text;
+            }
+            write(&DataChunk::new(vec![vector], texts.len()))
+        };
+        assert!(read(&texts(&[b"plain", "\u{5d0}\u{1f986}".as_bytes(), b""])).is_ok());
+        // The halves of a character are no text, though together they are.
+        for bad in [&[b"a".as_slice(), b"\xff\xfe"], &[b"\xd7", b"\x90"]] {
+            let bytes = texts(bad);
+            assert!(
+                read(&bytes)
+                    .unwrap_err()
+                    .raw_message()
+                    .contains("not valid UTF-8")
+            );
+            // A database file was checked when it was written.
+            assert!(read_from(BinaryDeserializer::new(&bytes)).is_ok());
+        }
+        let blob = column(&[Value::blob(b"\xff\xfe")]);
+        assert!(read(&write(&DataChunk::new(vec![blob], 1))).is_ok());
+        let names = LogicalType::enum_type_bytes(vec![b"\xff".as_slice().into()]);
+        let name = Vector::constant_null(names).flattened(1);
+        assert!(read(&write(&DataChunk::new(vec![name], 1))).is_err());
     }
 
     #[test]

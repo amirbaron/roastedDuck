@@ -2,8 +2,8 @@
 //!
 //! Every message is a POST whose answer comes on the same connection, so there is one
 //! request at a time and nothing to multiplex. What comes from the other side is bounded
-//! before memory is spent on it: the head by [`MAX_HEAD_BYTES`], the body by the caller, and
-//! memory grows with the bytes that arrived, not with the length that was promised.
+//! before memory is spent on it: the head by [`MAX_HEAD_BYTES`], the lines between chunks by
+//! [`MAX_CHUNK_LINE_BYTES`], the body by the caller, and memory grows with the bytes that arrived, not with the length that was promised.
 
 pub mod client;
 pub mod server;
@@ -15,6 +15,9 @@ use openssl::ssl::SslStream;
 
 /// The longest head of a request or response.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// The longest line between the chunks of a body: its size, and extensions that nobody sends.
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 
 /// The memory a body gets before any of it arrived.
 const INITIAL_BODY_BYTES: u64 = 1024 * 1024;
@@ -127,13 +130,13 @@ impl Channel {
                 let length = searched + end + 1;
                 *limit = limit
                     .checked_sub(length)
-                    .ok_or_else(|| invalid("the head is too long"))?;
+                    .ok_or_else(|| invalid("a line is too long"))?;
                 self.consume(length);
                 return Ok(line);
             }
             searched = self.buffered().len();
             if searched > *limit {
-                return Err(invalid("the head is too long"));
+                return Err(invalid("a line is too long"));
             }
             if self.fill(patience)? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -179,17 +182,12 @@ impl Channel {
             let step = count.min(ahead);
             body.reserve(step as usize);
             let before = body.len();
-            let result = with_patience(patience, || {
-                // Bytes that came before a timeout are in the body, and count as progress.
-                match (&mut self.socket)
+            // Bytes that came before a timeout are in the body already.
+            with_patience(patience, || {
+                (&mut self.socket)
                     .take(step - (body.len() - before) as u64)
                     .read_to_end(body)
-                {
-                    Err(error) if is_timeout(&error) && body.len() > before => Ok(0),
-                    result => result,
-                }
-            });
-            result?;
+            })?;
             let received = (body.len() - before) as u64;
             if received == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -215,9 +213,8 @@ impl Channel {
                 self.read_into(&mut body, length - first, patience)?;
             }
             Framing::Chunked => {
-                let mut line_limit = usize::MAX;
                 loop {
-                    let line = self.read_line(&mut line_limit, patience)?;
+                    let line = self.read_line(&mut { MAX_CHUNK_LINE_BYTES }, patience)?;
                     let size = line.split(';').next().unwrap_or_default().trim();
                     let size = u64::from_str_radix(size, 16).map_err(|_| invalid("a chunk has no size"))?;
                     if size == 0 {
@@ -225,7 +222,10 @@ impl Channel {
                     }
                     limit(&body, (body.len() as u64).saturating_add(size))?;
                     self.read_into(&mut body, size, patience)?;
-                    if !self.read_line(&mut line_limit, patience)?.is_empty() {
+                    if !self
+                        .read_line(&mut { MAX_CHUNK_LINE_BYTES }, patience)?
+                        .is_empty()
+                    {
                         return Err(invalid("a chunk is longer than its size"));
                     }
                 }
