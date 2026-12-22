@@ -44,7 +44,11 @@ impl Pair {
     /// Waits until the server knows `count` connections.
     fn wait_for_connections(&mut self, count: &str) {
         let deadline = Instant::now() + PATIENCE;
-        while rows(&mut self.server, "SELECT count(*) FROM quack_active_connections()") != [count] {
+        while rows(
+            &mut self.server,
+            "SELECT count(*) FROM quack_active_connections()",
+        ) != [count]
+        {
             assert!(Instant::now() < deadline, "the server keeps its connections");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -365,7 +369,9 @@ fn a_vanished_client_leaves_nothing_behind() {
     pair.wait_for_connections("0");
     let mut raw = Raw::connected(&pair.uri);
     let request = ConnectionRequest::new(TOKEN.into(), "raw client".into(), "test".into(), 3);
-    let answer = raw.post(&Request::Connect(request).encode("", None).unwrap()).unwrap();
+    let answer = raw
+        .post(&Request::Connect(request).encode("", None).unwrap())
+        .unwrap();
     raw.id = Response::decode(&answer).unwrap().0.connection_id;
     let response = raw.send(&prepare("SELECT i, s FROM numbers, range(1000)", 9));
     assert!(matches!(response, Response::Prepared(_)), "{response:?}");
@@ -455,7 +461,10 @@ fn a_server_that_never_answers_keeps_nobody() {
         handle.interrupt();
     });
     let message = within_patience("an interrupted ATTACH", || {
-        error(&mut client, &format!("ATTACH 'quack:{address}' AS q (TOKEN '{TOKEN}')"))
+        error(
+            &mut client,
+            &format!("ATTACH 'quack:{address}' AS q (TOKEN '{TOKEN}')"),
+        )
     });
     assert!(message.contains("Interrupted"), "{message}");
     interrupter.join().unwrap();
@@ -508,7 +517,11 @@ fn stopping_a_server_ends_an_insert() {
     within_patience("the insert", || inserting.join().unwrap());
     // Nothing of the statement stays.
     let deadline = Instant::now() + PATIENCE;
-    while rows(&mut pair.server, "SELECT count(*) FROM quack_active_connections()") != ["0"] {
+    while rows(
+        &mut pair.server,
+        "SELECT count(*) FROM quack_active_connections()",
+    ) != ["0"]
+    {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
