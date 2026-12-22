@@ -2,11 +2,13 @@
 //! `ClientContext` that functions use).
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use roastedduck_common::Result;
+use roastedduck_common::profiling::{LiveMetrics, QueryMetrics};
 use roastedduck_types::{LogicalType, Value};
 
 use crate::random::RandomEngine;
@@ -266,6 +268,41 @@ pub enum ClientRequest {
 /// Connection ids handed out so far (DuckDB's `ConnectionManager` counter).
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(0);
 
+/// The open connections of a database by id, with the metrics of their queries (DuckDB's
+/// `ConnectionManager`).
+#[derive(Debug, Default)]
+pub struct ConnectionRegistry(Mutex<BTreeMap<u64, Arc<QueryMetrics>>>);
+
+impl ConnectionRegistry {
+    fn connections(&self) -> MutexGuard<'_, BTreeMap<u64, Arc<QueryMetrics>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a connection that opened.
+    pub fn add(&self, id: u64, metrics: Arc<QueryMetrics>) {
+        self.connections().insert(id, metrics);
+    }
+
+    /// Removes a connection that closed.
+    pub fn remove(&self, id: u64) {
+        self.connections().remove(&id);
+    }
+
+    /// The number of open connections (`ConnectionManager::GetConnectionCount`).
+    pub fn count(&self) -> u64 {
+        self.connections().len() as u64
+    }
+
+    /// The live metrics of every connection's current query, or of its most recent one if it
+    /// is idle (`ClientContext::GetLiveQueryMetrics`).
+    pub fn live_metrics(&self) -> Vec<(u64, LiveMetrics)> {
+        self.connections()
+            .iter()
+            .map(|(&id, metrics)| (id, metrics.live()))
+            .collect()
+    }
+}
+
 /// HTTP requests issued by one connection's current query, including binding I/O.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HttpStats {
@@ -388,9 +425,8 @@ pub struct FunctionClient {
     connection_id: u64,
     /// The configuration of the statement being run.
     settings: Mutex<Option<Arc<dyn SettingsSource>>>,
-    /// The number of open connections of the database (DuckDB's
-    /// `ConnectionManager::GetConnectionCount`), shared by its connections.
-    connections: Mutex<Option<Arc<AtomicU64>>>,
+    /// The open connections of the database, shared by them.
+    connections: Mutex<Option<Arc<ConnectionRegistry>>>,
     /// The connection's loggers (DuckDB's `ClientContext::GetLogger`).
     logger: Mutex<Option<Arc<dyn crate::logging::ClientLogger>>>,
     /// The database's object cache (`ObjectCache::GetObjectCache`).
@@ -806,18 +842,17 @@ impl FunctionClient {
             .clone()
     }
 
-    /// Shares the database's open-connection counter with this connection.
-    pub fn set_connection_counter(&self, counter: Arc<AtomicU64>) {
-        *self.connections.lock().unwrap_or_else(PoisonError::into_inner) = Some(counter);
+    /// Shares the database's open connections with this connection.
+    pub fn set_connections(&self, connections: Arc<ConnectionRegistry>) {
+        *self.connections.lock().unwrap_or_else(PoisonError::into_inner) = Some(connections);
     }
 
-    /// The number of open connections of the database, if it is tracked.
-    pub fn connection_count(&self) -> Option<u64> {
+    /// The open connections of the database, if the connection belongs to one.
+    pub fn connections(&self) -> Option<Arc<ConnectionRegistry>> {
         self.connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|counter| counter.load(Ordering::Relaxed))
+            .clone()
     }
 
     /// The configuration of the current statement, if the connection provided one.

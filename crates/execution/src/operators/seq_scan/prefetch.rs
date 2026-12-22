@@ -103,7 +103,7 @@ impl Prefetch {
             Budget::new(
                 &buffers,
                 ctx.env.threads().max(1) as u64,
-                client.connection_count().unwrap_or(1),
+                client.connections().map_or(1, |connections| connections.count()),
                 setting("force_external")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),

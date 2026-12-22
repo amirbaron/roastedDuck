@@ -58,7 +58,6 @@ pub use database::{
     QueryResult, StatementIterator, StreamQueryResult, Streaming, TableDescription,
 };
 pub use logging::LogStorage;
-pub use query_profiler::ProfilingTree;
 pub use roastedduck_serde::profile_result::{ProfileResult, ProfileValue};
 pub use result::{MaterializedResult, ResultChunks};
 pub use roastedduck_ast::{SqlStatement, StatementType};

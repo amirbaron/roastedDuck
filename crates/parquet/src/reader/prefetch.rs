@@ -7,7 +7,7 @@ use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_storage::TableFilter;
 use roastedduck_types::{LogicalType, Value};
 
-use super::{ReaderScanState, group_compressed_size, group_offset, group_span};
+use super::{ReaderScanState, column_chunk_bytes, group_compressed_size, group_offset, group_span};
 use crate::file::ReadHead;
 use crate::thrift::{ColumnMetaData, RowGroup};
 
@@ -281,13 +281,13 @@ impl ReaderScanState {
         } else if history.groups != 0 {
             history.matched as f64 > 0.9 * history.groups as f64
         } else if almost_all {
-            let mut bytes = 0;
+            let mut chunks = Vec::new();
             for (position, _) in &self.filters {
-                bytes += self
-                    .root
+                self.root
                     .child_mut(self.column_ids[*position])?
-                    .total_compressed_size();
+                    .gather_column_chunks(&mut chunks);
             }
+            let bytes = column_chunk_bytes(group, chunks);
             bytes == 0 || bytes as f64 > 0.05 * span as f64
         } else {
             true

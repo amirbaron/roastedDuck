@@ -518,6 +518,16 @@ impl PhysicalOperator for PhysicalCteScan {
             "CTE_SCAN"
         }
     }
+    fn profiler_name(&self) -> String {
+        if self.recurring {
+            "RECURSIVE_RECURRING_CTE_SCAN"
+        } else if self.recursive {
+            "RECURSIVE_CTE_SCAN"
+        } else {
+            "CTE_SCAN"
+        }
+        .to_owned()
+    }
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
         result.insert("CTE Index".to_owned(), self.cte_index.to_string());

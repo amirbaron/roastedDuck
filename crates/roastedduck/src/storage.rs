@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use roastedduck_catalog::checkpoint::{checkpoint_in_memory, load_checkpoint, write_checkpoint};
 use roastedduck_catalog::{Catalog, Transaction};
-use roastedduck_common::profiling::MetricType;
+use roastedduck_common::profiling::metric;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_serde::{StorageCompatibility, StorageVersion};
 use roastedduck_storage::storage_manager::{InMemoryStorageManager, StorageManager, StorageOptions};
@@ -187,7 +187,7 @@ pub(crate) fn open_storage(
         )));
     }
     // `SingleFileStorageManager::LoadDatabase` times loading the checkpoint.
-    let timer = roastedduck_common::profiling::start_timer(MetricType::AttachLoadStorageLatency);
+    let timer = roastedduck_common::profiling::start_timer(metric::STORAGE_ATTACH_LOAD_STORAGE_LATENCY);
     load_checkpoint(catalog, &storage)?;
     drop(timer);
     Ok(Arc::new(storage))
@@ -332,7 +332,7 @@ pub(crate) fn create_checkpoint(
     }
     let mut has_wal = false;
     // `SingleFileStorageManager::CreateCheckpoint` times writing the checkpoint.
-    let mut timer = roastedduck_common::profiling::start_timer(MetricType::CheckpointLatency);
+    let mut timer = roastedduck_common::profiling::start_timer(metric::STORAGE_CHECKPOINT_LATENCY);
     let written = guard_panics(|| {
         write_checkpoint(
             catalog,
@@ -467,7 +467,7 @@ pub(crate) fn create_in_memory_checkpoint(
     }
     let vacuum_only = mode == CheckpointMode::Automatic && !storage.compression_is_enabled();
     // `SingleFileStorageManager::CreateCheckpoint` times writing the checkpoint.
-    let mut timer = roastedduck_common::profiling::start_timer(MetricType::CheckpointLatency);
+    let mut timer = roastedduck_common::profiling::start_timer(metric::STORAGE_CHECKPOINT_LATENCY);
     guard_panics(|| {
         checkpoint_in_memory(
             catalog,

@@ -35,6 +35,10 @@ struct SimpleState {
     buffered_count: usize,
     /// A blocked producer has already handed over its finished chunk.
     blocked_sinks: VecDeque<(InterruptState, DataChunk)>,
+    /// The bytes of the blocked producers' chunks.
+    parked_count: usize,
+    /// The most bytes held at once, the blocked producers' chunks included.
+    peak_count: usize,
 }
 
 impl SimpleState {
@@ -45,6 +49,17 @@ impl SimpleState {
     fn append(&mut self, chunk: DataChunk) {
         self.buffered_count += chunk.allocation_size();
         self.chunks.push_back(chunk);
+        self.update_peak();
+    }
+
+    fn park(&mut self, sink: InterruptState, chunk: DataChunk) {
+        self.parked_count += chunk.allocation_size();
+        self.blocked_sinks.push_back((sink, chunk));
+        self.update_peak();
+    }
+
+    fn update_peak(&mut self) {
+        self.peak_count = self.peak_count.max(self.buffered_count + self.parked_count);
     }
 
     /// Reserve space in queue order before waking any producer. The
@@ -56,6 +71,7 @@ impl SimpleState {
                 break;
             }
             let Some((task, chunk)) = self.blocked_sinks.pop_front() else { break };
+            self.parked_count -= chunk.allocation_size();
             self.append(chunk);
             wake.push(task);
         }
@@ -109,7 +125,7 @@ impl SimpleBufferedData {
         if fits {
             state.append(chunk);
         } else {
-            state.blocked_sinks.push_back((interrupt_state.clone(), chunk));
+            state.park(interrupt_state.clone(), chunk);
         }
         let wake = !fits || state.buffered_count >= self.buffer_size;
         drop(state);
@@ -154,6 +170,8 @@ struct BatchedState {
     min_batch: u64,
     /// Verifies that the order is kept.
     lowest_moved_batch: u64,
+    /// The most bytes held at once.
+    peak_byte_count: usize,
 }
 
 impl BatchedBufferedData {
@@ -295,6 +313,9 @@ impl BatchedBufferedData {
             in_progress.chunks.push_back(chunk);
             state.buffer_byte_count += allocation_size;
         }
+        state.peak_byte_count = state
+            .peak_byte_count
+            .max(state.read_queue_byte_count + state.buffer_byte_count);
         Ok(true)
     }
 }
@@ -389,6 +410,15 @@ impl BufferedData {
             Self::Simple(data) => data.unblock_sinks(),
             Self::Batched(data) => data.unblock_sinks(),
         }
+    }
+
+    /// The most bytes the buffer held at once (`PeakStreamingBytes`).
+    pub fn peak_bytes(&self) -> u64 {
+        let bytes = match self {
+            Self::Simple(data) => lock(&data.state).peak_count,
+            Self::Batched(data) => lock(&data.state).peak_byte_count,
+        };
+        bytes as u64
     }
 
     /// The next chunk for the client, `None` when nothing is buffered (`Scan`).

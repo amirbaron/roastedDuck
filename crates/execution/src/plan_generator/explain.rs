@@ -251,18 +251,7 @@ impl PlanGenerator {
             None => self.plan(child)?,
         };
         if explain_type == ExplainType::ExplainAnalyze {
-            let query = self
-                .context
-                .as_ref()
-                .map(|context| context.query.clone())
-                .unwrap_or_default();
-            return Ok(Arc::new(PhysicalExplainAnalyze::new(
-                types,
-                explain_format,
-                query,
-                plan,
-                self.delim_explain.clone(),
-            )));
+            return Ok(Arc::new(PhysicalExplainAnalyze::new(types, explain_format, plan)));
         }
         let physical_plan = render_physical_plan(
             plan.as_ref(),

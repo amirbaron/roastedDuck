@@ -5,8 +5,10 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use roastedduck_common::profiling::TrackedReader;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::logging::FileSystemLogger;
 
@@ -120,6 +122,8 @@ pub struct CsvFileHandle {
     /// The open remote file. `Reset` rewinds it instead of opening it again, so its
     /// read buffer keeps the size sequential reads grew it to.
     remote: Option<Arc<dyn roastedduck_function::registered_files::FileHandle>>,
+    /// The bytes read from the stored file that no scan has counted yet.
+    stored_bytes: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for CsvFileHandle {
@@ -160,6 +164,28 @@ impl Drop for LoggedFile {
     }
 }
 
+/// Adds the bytes read from a stored file, before they are decompressed or decoded, to a
+/// counter shared with the scan (`TakeStoredBytesRead` of the file handles).
+#[derive(Debug)]
+pub struct CountingReader<R> {
+    file: R,
+    stored_bytes: Arc<AtomicU64>,
+}
+
+impl<R> CountingReader<R> {
+    pub fn new(file: R, stored_bytes: Arc<AtomicU64>) -> Self {
+        Self { file, stored_bytes }
+    }
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buffer)?;
+        self.stored_bytes.fetch_add(read as u64, Ordering::Relaxed);
+        Ok(read)
+    }
+}
+
 /// The error of a file that cannot be opened (DuckDB's `LocalFileSystem::OpenFile`).
 pub fn open_error(path: &[u8], error: &std::io::Error) -> Error {
     let reason = match error.kind() {
@@ -191,13 +217,14 @@ const ENCODINGS: [&str; 3] = ["utf-8", "latin-1", "utf-16"];
 impl CsvFileHandle {
     /// `CSVFileHandle::OpenFile`.
     pub fn open(path: &[u8], options: &CsvReaderOptions) -> Result<Self> {
-        Self::open_with(path, options, None)
+        Self::open_with(path, options, None, Arc::default())
     }
 
     fn open_with(
         path: &[u8],
         options: &CsvReaderOptions,
         remote: Option<Arc<dyn roastedduck_function::registered_files::FileHandle>>,
+        stored_bytes: Arc<AtomicU64>,
     ) -> Result<Self> {
         let encoding = options.encoding.to_lowercase();
         if !ENCODINGS.contains(&encoding.as_str()) {
@@ -259,12 +286,13 @@ impl CsvFileHandle {
                 metadata.is_file(),
             )
         };
+        let file = CountingReader::new(TrackedReader(file), Arc::clone(&stored_bytes));
         // CSV buffers already batch plain UTF-8 reads. An additional BufReader
         // would read ahead across the original file-size boundary (notably when
         // reading a CSV log that grows as its own reads are logged).
         let raw: Box<dyn Read + Send> =
             if compression == FileCompressionType::Uncompressed && encoding == "utf-8" {
-                file
+                Box::new(file)
             } else {
                 let mut buffered = BufReader::with_capacity(1 << 16, file);
                 if compression == FileCompressionType::Gzip {
@@ -293,6 +321,7 @@ impl CsvFileHandle {
             can_seek: seekable && compression == FileCompressionType::Uncompressed,
             compression,
             remote: kept,
+            stored_bytes,
         })
     }
 
@@ -352,7 +381,9 @@ impl CsvFileHandle {
 
     /// Reads the file from the start again (`Reset`).
     pub fn reset(&mut self, options: &CsvReaderOptions) -> Result<()> {
-        let mut reopened = Self::open_with(&self.path, options, self.remote.take())?;
+        self.stored_bytes.store(0, Ordering::Relaxed);
+        let stored_bytes = Arc::clone(&self.stored_bytes);
+        let mut reopened = Self::open_with(&self.path, options, self.remote.take(), stored_bytes)?;
         reopened.compression.clone_from(&self.compression);
         *self = reopened;
         Ok(())
@@ -394,7 +425,7 @@ impl CsvBuffer {
     }
 
     fn is_last(&self) -> bool {
-        self.last_buffer.load(std::sync::atomic::Ordering::Acquire)
+        self.last_buffer.load(Ordering::Acquire)
     }
 
     /// `Pin`: a handle that remembers whether this was the last buffer when pinned.
@@ -457,6 +488,8 @@ pub struct CsvBufferManager {
     buffer_size: u64,
     pub skip_rows: u64,
     pub sniffing: Mutex<bool>,
+    /// The counter of the file handle, read without waiting for a buffer being read.
+    stored_bytes: Arc<AtomicU64>,
 }
 
 impl CsvBufferManager {
@@ -468,6 +501,7 @@ impl CsvBufferManager {
 
     pub fn with_handle(options: &CsvReaderOptions, path: &[u8], file_handle: CsvFileHandle) -> Result<Self> {
         let manager = Self {
+            stored_bytes: Arc::clone(&file_handle.stored_bytes),
             state: Mutex::new(ManagerState {
                 file_handle,
                 cached_buffers: Vec::new(),
@@ -514,9 +548,7 @@ impl CsvBufferManager {
             state.last_buffer_is_last = true;
             // The previous buffer becomes the last one.
             if let Some(Some(previous)) = state.cached_buffers.last() {
-                previous
-                    .last_buffer
-                    .store(true, std::sync::atomic::Ordering::Release);
+                previous.last_buffer.store(true, Ordering::Release);
             }
             return Ok(false);
         }
@@ -614,6 +646,12 @@ impl CsvBufferManager {
 
     pub fn file_path(&self) -> &[u8] {
         &self.path
+    }
+
+    /// The bytes read from the stored file since the last call (`TakeStoredBytesRead`);
+    /// the first scan of the file also counts the buffers the sniffer read.
+    pub fn take_stored_bytes(&self) -> u64 {
+        self.stored_bytes.swap(0, Ordering::Relaxed)
     }
 
     pub fn bytes_read(&self) -> u64 {

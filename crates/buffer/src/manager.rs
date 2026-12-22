@@ -265,6 +265,7 @@ impl ManagerShared {
         if buffer.alloc_size() == DEFAULT_BLOCK_ALLOC_SIZE {
             let size = handle.manager.write_buffer(block_id, buffer)?;
             self.evicted(tag).fetch_add(size, Ordering::Relaxed);
+            roastedduck_common::profiling::track_spill(size);
             return Ok(());
         }
         // Other sizes go into a file of their own: [size][header size][buffer], with the
@@ -312,6 +313,7 @@ impl ManagerShared {
         }
         self.evicted(tag)
             .fetch_add(buffer.alloc_size() as u64, Ordering::Relaxed);
+        roastedduck_common::profiling::track_spill(file_size);
         Ok(())
     }
 
@@ -822,10 +824,7 @@ impl BufferManager {
         // `ClientBufferManager::TrackMemoryAllocation`: the block's memory usage counts
         // toward the running query's `system.total_memory_allocated`.
         if tag.counts_toward_query() {
-            roastedduck_common::profiling::add_to_counter(
-                roastedduck_common::profiling::MetricType::TotalMemoryAllocated,
-                alloc_size as u64,
-            );
+            roastedduck_common::profiling::track_memory_allocated(alloc_size as u64);
         }
         Ok(Arc::new(BlockHandle::new(block_id, None, memory)))
     }
@@ -848,10 +847,7 @@ impl BufferManager {
             reservation,
         );
         if tag.counts_toward_query() {
-            roastedduck_common::profiling::add_to_counter(
-                roastedduck_common::profiling::MetricType::TotalMemoryAllocated,
-                size as u64,
-            );
+            roastedduck_common::profiling::track_memory_allocated(size as u64);
         }
         Ok(Arc::new(BlockHandle::new(block_id, None, memory)))
     }

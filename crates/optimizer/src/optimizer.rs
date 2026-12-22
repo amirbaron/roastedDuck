@@ -4,11 +4,10 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use roastedduck_catalog::EntryKind;
 use roastedduck_common::string_util::candidates_error_message;
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, profiling};
 use roastedduck_planner::function_binder::FunctionBinder;
 use roastedduck_planner::{ClientContext, Expression, LogicalKind, LogicalOperator, LogicalOperatorType};
 
@@ -39,6 +38,17 @@ macro_rules! optimizer_types {
             pub const fn name(self) -> &'static str {
                 match self {
                     $(Self::$variant => $name,)*
+                }
+            }
+
+            /// The metric of the time spent in the pass (`Optimizer::StartProfiler`).
+            const fn metric(self) -> &'static str {
+                // Named after the enum value rather than the `disabled_optimizers` name.
+                if matches!(self, Self::RowNumberRewriter) {
+                    return "optimizer.row_number_rewriter";
+                }
+                match self {
+                    $(Self::$variant => concat!("optimizer.", $name),)*
                 }
             }
         }
@@ -218,9 +228,6 @@ pub struct Optimizer {
     pub(crate) config: OptimizerConfig,
     /// The next unused table index (DuckDB's `Binder::GenerateTableIndex`).
     next_table_index: Cell<u64>,
-    /// The time each pass took, in the order they ran (the optimizer phases DuckDB's
-    /// `RunOptimizer` reports to the query profiler).
-    timings: Vec<(OptimizerType, Duration)>,
     /// Compiled-in callbacks captured for this optimizer, in registration order.
     rules: OptimizerRules,
 }
@@ -307,7 +314,6 @@ impl Optimizer {
             context,
             config,
             next_table_index: Cell::new(0),
-            timings: Vec::new(),
             rules,
         }
     }
@@ -319,11 +325,6 @@ impl Optimizer {
     pub fn with_rules(mut self, rules: OptimizerRules) -> Self {
         self.rules = rules;
         self
-    }
-
-    /// The time each pass took, in the order they ran.
-    pub fn timings(&self) -> &[(OptimizerType, Duration)] {
-        &self.timings
     }
 
     /// Continues the table indexes after the `count` the binder generated (DuckDB's
@@ -413,9 +414,9 @@ impl Optimizer {
         if self.optimizer_disabled(ty) {
             return Ok(plan);
         }
-        let start = Instant::now();
+        let mut timer = profiling::start_timer(ty.metric());
         let mut result = pass(self, plan);
-        self.timings.push((ty, start.elapsed()));
+        timer.end();
         // `Optimizer::Verify` after every pass.
         if self.config.verify_column_bindings
             && let Ok(plan) = &mut result
@@ -513,14 +514,9 @@ impl Optimizer {
             aggregate_rewrite::rewrite(self, &mut plan, Phase::FrequencyGroups)?;
         }
         aggregate_rewrite::rewrite(self, &mut plan, Phase::Frequency)?;
-        let plan = self.run(
-            OptimizerType::DistinctAggregateRewrite,
-            plan,
-            |optimizer, mut plan| {
-                aggregate_rewrite::rewrite(optimizer, &mut plan, Phase::Distinct)?;
-                Ok(plan)
-            },
-        )?;
+        if !self.optimizer_disabled(OptimizerType::DistinctAggregateRewrite) {
+            aggregate_rewrite::rewrite(self, &mut plan, Phase::Distinct)?;
+        }
         let plan = self.run(OptimizerType::CteInlining, plan, |optimizer, plan| {
             Ok(crate::cte_inlining::inline_ctes(optimizer, plan))
         })?;

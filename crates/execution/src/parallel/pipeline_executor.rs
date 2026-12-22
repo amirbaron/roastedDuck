@@ -15,6 +15,7 @@ use super::pipeline::{BATCH_INCREMENT, Pipeline, SharedState};
 use crate::operator::{
     ErasedOperator, ErasedSink, ErasedSource, OperatorPartitionInfo, PartitionInfo, PhysicalRef,
 };
+use crate::profiler::{OperatorProfiler, operator_key};
 use crate::{ExecutionContext, OperatorResult, SinkResult, SourceResult};
 
 /// How many chunks a partial execution processes before returning
@@ -91,14 +92,6 @@ pub(crate) struct PipelineStates {
     pub no_output_possible: Vec<bool>,
 }
 
-/// The operators of a profiled pipeline.
-struct Profiling {
-    profiler: Arc<crate::QueryProfiler>,
-    source: usize,
-    operators: Vec<usize>,
-    sink: usize,
-}
-
 /// How far the operators holding rows back have been flushed
 /// (`TryFlushCachingOperators`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +138,8 @@ pub(crate) struct PipelineExecutor {
     /// (`remaining_sink_chunk`).
     remaining_sink_chunk: bool,
     flush: FlushState,
-    profiling: Option<Profiling>,
+    /// What the thread measured of the source, the operators and the sink, in this order.
+    profiler: Option<OperatorProfiler>,
     /// A producer task owns one local state of each synchronous consumer.
     direct_consumers: Vec<PipelineExecutor>,
 }
@@ -211,15 +205,11 @@ impl PipelineExecutor {
                 finished_processing_idx = Some(usize::MAX);
             }
         }
-        let profiling = ctx.profiler.clone().map(|profiler| Profiling {
-            profiler,
-            source: crate::profiler::operator_key(pipeline.source.as_ref()),
-            operators: pipeline
-                .operators
-                .iter()
-                .map(|op| crate::profiler::operator_key(op.as_ref()))
-                .collect(),
-            sink: crate::profiler::operator_key(pipeline.sink.as_ref()),
+        let profiler = ctx.profiler.clone().map(|profiler| {
+            let operators = std::iter::once(&pipeline.source)
+                .chain(&pipeline.operators)
+                .chain(std::iter::once(&pipeline.sink));
+            OperatorProfiler::new(profiler, operators.map(|op| operator_key(op.as_ref())))
         });
         Ok(Self {
             ctx,
@@ -238,7 +228,7 @@ impl PipelineExecutor {
             exhausted_source: false,
             remaining_sink_chunk: false,
             flush: FlushState::NotStarted,
-            profiling,
+            profiler,
             direct_consumers: Vec::new(),
         })
     }
@@ -264,7 +254,7 @@ impl PipelineExecutor {
         } else {
             let started = self.start_timer();
             self.chunks[0].clone_from(chunk);
-            self.record(|p| p.source, Some(0), started);
+            self.record(0, started);
             0
         };
         match self.execute_push_internal(start, &mut ExecutionBudget::new(usize::MAX))? {
@@ -298,19 +288,22 @@ impl PipelineExecutor {
     }
 
     fn start_timer(&self) -> Option<Instant> {
-        self.profiling.as_ref().map(|_| Instant::now())
+        self.profiler.as_ref().map(|_| Instant::now())
     }
 
-    /// Records a profiled call of the operator `key` selects, which produced
-    /// `chunks[output]` (`OperatorProfiler::EndOperator`; a sink produces no chunk).
-    fn record(&self, key: impl FnOnce(&Profiling) -> usize, output: Option<usize>, started: Option<Instant>) {
-        if let (Some(profiling), Some(started)) = (&self.profiling, started) {
-            let elapsed = started.elapsed();
-            let (rows, bytes) = output.map_or((0, 0), |index| {
-                let chunk = &self.chunks[index];
-                (chunk.len() as u64, chunk.allocation_size() as u64)
-            });
-            profiling.profiler.record(key(profiling), rows, elapsed, bytes);
+    /// Records a profiled call of the source (position 0) or an operator (its 1-based
+    /// position), which returned `chunks[position]`.
+    fn record(&mut self, position: usize, started: Option<Instant>) {
+        if let (Some(profiler), Some(started)) = (&mut self.profiler, started) {
+            profiler.record(position, started, Some(&self.chunks[position]));
+        }
+    }
+
+    /// Records a profiled call of the sink.
+    fn record_sink(&mut self, started: Option<Instant>) {
+        let position = self.final_index() + 1;
+        if let (Some(profiler), Some(started)) = (&mut self.profiler, started) {
+            profiler.record(position, started, None);
         }
     }
 
@@ -442,7 +435,7 @@ impl PipelineExecutor {
                         self.intermediate_states[index].as_mut(),
                     )?
                 };
-                self.record(|p| p.operators[index], Some(output), started);
+                self.record(output, started);
             }
             self.flush = FlushState::Flushing {
                 operator: index,
@@ -601,7 +594,7 @@ impl PipelineExecutor {
                         local.as_mut(),
                     )?
                 };
-                self.record(|p| p.sink, None, started);
+                self.record_sink(started);
                 match sink_result {
                     SinkResult::Finished => {
                         self.finish_processing(None);
@@ -672,7 +665,7 @@ impl PipelineExecutor {
                     self.intermediate_states[operator_idx].as_mut(),
                 )?
             };
-            self.record(|p| p.operators[operator_idx], Some(current_idx), started);
+            self.record(current_idx, started);
             match result {
                 OperatorResult::HaveMoreOutput => self.in_process_operators.push(current_idx),
                 // Unlike DuckDB's operators, ours may emit their last rows together with
@@ -701,26 +694,20 @@ impl PipelineExecutor {
 
     /// Records what the source reports once the thread is done with it: parameters for
     /// `EXPLAIN ANALYZE` and what a table scan read (`FinalizeSourceProfiling`).
-    fn finalize_source_profiling(&self) -> Result<()> {
-        let Some(profiling) = &self.profiling else {
+    fn finalize_source_profiling(&mut self) -> Result<()> {
+        let Some(profiler) = &mut self.profiler else {
             return Ok(());
         };
         let source = role(&self.pipeline.source, |op| op.as_source())?;
         let params =
             source.extra_source_params(self.states.source.as_ref(), self.local_source_state.as_ref())?;
         if !params.is_empty() {
-            profiling.profiler.record_extra_info(profiling.source, params);
+            profiler.record_extra_info(0, params);
         }
-        // Our sources may return their last rows with `Finished`: when an operator
-        // finished the pipeline on those rows, DuckDB would not have asked the source
-        // again, so it does not count as exhausted.
-        let exhausted = self.exhausted_source && !self.is_finished();
-        if let Some(metrics) = source.scan_metrics(
-            self.states.source.as_ref(),
-            self.local_source_state.as_ref(),
-            exhausted,
-        )? {
-            profiling.profiler.record_scan(profiling.source, metrics);
+        if let Some(metrics) =
+            source.scan_metrics(self.states.source.as_ref(), self.local_source_state.as_ref())?
+        {
+            profiler.record_scan(0, metrics);
         }
         Ok(())
     }
@@ -750,7 +737,7 @@ impl PipelineExecutor {
                 self.local_source_state.as_mut(),
             )?
         };
-        self.record(|p| p.source, Some(0), started);
+        self.record(0, started);
         self.pipeline
             .sample_progress(&self.states.source, &self.ctx.client, self.chunks[0].len())?;
         Ok(result)
@@ -784,6 +771,9 @@ impl PipelineExecutor {
         })?;
         self.sink()?
             .combine(&self.ctx, self.states.sink.as_ref(), local)?;
-        self.finalize_source_profiling()
+        self.finalize_source_profiling()?;
+        // The measurements join the query's before the pipeline completes.
+        self.profiler = None;
+        Ok(())
     }
 }

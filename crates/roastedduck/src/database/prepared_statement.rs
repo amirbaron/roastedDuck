@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use roastedduck_ast::{SqlStatement, SqlStatementKind, StatementType};
+use roastedduck_common::profiling::{self, metric};
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_execution::operators::QueryResultMemoryType;
 use roastedduck_planner::expression::BoundParameterData;
@@ -500,7 +501,6 @@ impl Connection {
         values: &[(roastedduck_common::ByteString, Value)],
         mode: RunMode,
     ) -> Result<StatementRun> {
-        use roastedduck_common::profiling::MetricType;
         prepared.check_parameter_count(values.len())?;
         let mut parameters = CaseInsensitiveMap::default();
         for (identifier, value) in values {
@@ -508,13 +508,10 @@ impl Connection {
         }
         let transaction = self.transactions.current();
         let planner = Planner::new(prepared.binding_context(self.client_context(transaction)));
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::Planner);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PlannerBinding);
+        let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
+        let binding_timer = profiling::start_timer(metric::PLANNER_BINDING_TIME);
         let rebound = planner.prepare_with_values(prepared, parameters);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler.end_phase(&self.settings.profiler);
+        drop((binding_timer, planner_timer));
         let (rebound, plan) = rebound?;
         // `CheckIfPreparedStatementIsExecutable`
         if self.transactions.is_invalidated() && rebound.properties.requires_valid_transaction {

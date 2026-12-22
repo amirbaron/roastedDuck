@@ -23,7 +23,7 @@ use roastedduck_csv::multi_file::{
 use roastedduck_function::cast::{CastFunctionSet, CastParameters};
 use roastedduck_function::{
     BindInput, FunctionClient, FunctionData, FunctionState, ParallelScanGlobal, ParallelScanLocal,
-    ParallelTableScan, ScalarFunction, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
+    ParallelTableScan, ScalarFunction, ScanMetrics, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
     TableFunctionSet, TablePartitionInfo, TableScanState,
 };
 use roastedduck_function::scan_io::Batch;
@@ -363,9 +363,12 @@ impl FunctionData for ParquetBindData {
         !self.byte_lengths.is_empty()
     }
 
-
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 
@@ -1630,8 +1633,12 @@ struct ParallelLocal {
     batch_index: u64,
     /// Whether a morsel is being read.
     active: bool,
+    /// `rows_scanned`: the rows this thread's readers returned.
+    rows_scanned: u64,
     /// `row_groups_scanned`: the row groups this thread read.
     row_groups_scanned: u64,
+    /// `bytes_scanned`: the compressed bytes of the column chunks this thread scanned.
+    bytes_scanned: u64,
 }
 
 impl ParallelGlobal {
@@ -1763,13 +1770,16 @@ fn read_parquet_parallel_scan(
             && let Some(file) = &local.file
         {
             let count = if let Some(state) = &mut local.state {
-                state.scan(&mut local.scan_output)?
+                let count = state.scan(&mut local.scan_output)?;
+                local.bytes_scanned += state.take_bytes_scanned();
+                count
             } else {
                 let count = local.rows_remaining.min(STANDARD_VECTOR_SIZE as u64) as usize;
                 local.rows_remaining -= count as u64;
                 count
             };
             if count > 0 {
+                local.rows_scanned += count as u64;
                 if let Some(output) = assemble_chunk(
                     data,
                     local.file_index,
@@ -1823,20 +1833,26 @@ fn read_parquet_parallel_scan(
     }
 }
 
-/// `ParquetGetMetrics`: the row groups the thread read, and the row groups of all files
-/// handed out so far.
-fn read_parquet_row_group_metrics(global: &ParallelScanGlobal, local: &ParallelScanLocal) -> (u64, u64) {
-    let scanned = local
-        .downcast_ref::<ParallelLocal>()
-        .map_or(0, |local| local.row_groups_scanned);
-    let total = parallel_global(global).map_or(0, |global| {
+/// `ParquetGetMetrics`: the row groups and bytes the thread read, and the row groups of
+/// all files handed out so far.
+fn read_parquet_metrics(global: &ParallelScanGlobal, local: &ParallelScanLocal) -> ScanMetrics {
+    let (rows_scanned, row_groups_scanned, bytes_scanned) =
+        local.downcast_ref::<ParallelLocal>().map_or((0, 0, 0), |local| {
+            (local.rows_scanned, local.row_groups_scanned, local.bytes_scanned)
+        });
+    let total_row_groups_to_scan = parallel_global(global).map_or(0, |global| {
         global
             .cursor
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .total_row_groups
     });
-    (scanned, total)
+    ScanMetrics {
+        rows_scanned,
+        row_groups_scanned,
+        total_row_groups_to_scan,
+        bytes_scanned: Some(bytes_scanned),
+    }
 }
 
 /// The file filter pushdown of `read_parquet` (`MultiFileComplexFilterPushdown`).
@@ -1917,7 +1933,7 @@ fn read_parquet_parallel() -> ParallelTableScan {
         }),
         partition_data: Some(Arc::new(read_parquet_partition_data)),
         dynamic_to_string: Some(Arc::new(read_parquet_dynamic_to_string)),
-        row_group_metrics: Some(Arc::new(read_parquet_row_group_metrics)),
+        metrics: Some(Arc::new(read_parquet_metrics)),
     }
 }
 

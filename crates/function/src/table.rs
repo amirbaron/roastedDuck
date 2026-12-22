@@ -248,10 +248,22 @@ pub struct ParallelTableScan {
                 + Sync,
         >,
     >,
-    /// The row groups the thread read and the row groups handed out to all threads
-    /// (`get_metrics`: `OPERATOR_ROW_GROUPS_SCANNED`, `OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN`).
-    pub row_group_metrics:
-        Option<Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal) -> (u64, u64) + Send + Sync>>,
+    /// What the thread read so far (`get_metrics`).
+    pub metrics: Option<Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal) -> ScanMetrics + Send + Sync>>,
+}
+
+/// What a thread's table scan read (the scan metrics of DuckDB's `OperatorMetrics`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanMetrics {
+    /// `operator.rows_scanned`: the rows read before filters.
+    pub rows_scanned: u64,
+    /// `operator.row_groups_scanned`.
+    pub row_groups_scanned: u64,
+    /// `operator.total_row_groups_to_scan`: the row groups of the table or files opened so
+    /// far, whichever thread scans them.
+    pub total_row_groups_to_scan: u64,
+    /// `operator.bytes_scanned`: the stored bytes scanned, if the function counts them.
+    pub bytes_scanned: Option<u64>,
 }
 
 impl fmt::Debug for ParallelTableScan {

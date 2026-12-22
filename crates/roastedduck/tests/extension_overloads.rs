@@ -19,9 +19,9 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
             .query("SELECT count(*) FROM duckdb_functions()")?
             .value(0, 0),
         // roastedDuck's own count, pinned so that a change of the function catalog is seen.
-        // C++ 2.0.1 reports 3,338: it also has duckdb_live_query_metrics, and
-        // add_numbers_together of the demo_capi extension.
-        Value::bigint(3336)
+        // C++ 2.0.1 reports 3,338: it also has add_numbers_together of the demo_capi
+        // extension.
+        Value::bigint(3337)
     );
     // Pin the additions by group as well as the total, so replacing a
     // missing signature with an unrelated one cannot satisfy both.
@@ -81,10 +81,9 @@ fn an_icu_placeholder_loads_and_delegates_before_executing_its_kernel() -> Resul
     Ok(())
 }
 
-/// Every fresh database gives its main database the same oid: roastedDuck's own value,
-/// pinned so that a change of the catalog's builtin entries is seen. It is not C++'s: the
-/// oid follows two catalog oids per builtin function entry, and C++ 2.0.1's library, with
-/// other functions (see above), reports 20,746.
+/// Every fresh database gives its main database the same oid, the one C++ 2.0.1's library
+/// reports. It follows two catalog oids per builtin function entry, so a change of the
+/// catalog's builtin entries is seen here.
 #[test]
 fn independently_initialized_main_identities_are_the_same() -> Result<()> {
     for _ in 0..3 {
@@ -93,7 +92,7 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
             connection
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
-            Value::bigint(20744)
+            Value::bigint(20746)
         );
     }
     Ok(())

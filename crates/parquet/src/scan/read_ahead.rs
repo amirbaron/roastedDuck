@@ -55,7 +55,9 @@ impl ReadAhead {
             Some(Budget::new(
                 cache.buffer_manager(),
                 regular,
-                data.client.connection_count().unwrap_or(1),
+                data.client
+                    .connections()
+                    .map_or(1, |connections| connections.count()),
                 force,
             ))
         } else {

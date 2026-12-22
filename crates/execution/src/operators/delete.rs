@@ -131,6 +131,9 @@ impl PhysicalOperator for PhysicalDelete {
     fn name(&self) -> &'static str {
         "DELETE"
     }
+    fn profiler_name(&self) -> String {
+        "DELETE_OPERATOR".to_owned()
+    }
     fn types(&self) -> &[LogicalType] {
         &self.types
     }

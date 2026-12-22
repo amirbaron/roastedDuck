@@ -567,7 +567,7 @@ fn arrow_scan_parallel_scan() -> ParallelTableScan {
         // Partition columns are not supported (`ArrowGetPartitionData` throws).
         partition_data: None,
         dynamic_to_string: None,
-        row_group_metrics: None,
+        metrics: None,
     }
 }
 

@@ -116,14 +116,6 @@ impl StructReader {
             .ok_or_else(|| Error::internal("No projected columns in struct?"))?
             .group_rows_available()
     }
-
-    pub fn total_compressed_size(&self) -> u64 {
-        self.children
-            .iter()
-            .flatten()
-            .map(ColumnReader::total_compressed_size)
-            .sum()
-    }
 }
 
 /// `TypeHasExactRowCount`.
@@ -208,10 +200,6 @@ impl ListReader {
 
     pub fn group_rows_available(&self) -> Result<u64> {
         Ok(self.child.group_rows_available()? + self.overflow_child_count as u64)
-    }
-
-    pub fn total_compressed_size(&self) -> u64 {
-        self.child.total_compressed_size()
     }
 
     pub fn skip(&mut self, num_values: usize) {

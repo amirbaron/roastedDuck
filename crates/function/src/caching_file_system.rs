@@ -150,8 +150,17 @@ impl OpenFile {
         })
     }
 
-    /// `LocalFileSystem::Read` of `buffer.len()` bytes at `location`.
+    /// Reads `buffer.len()` bytes at `location`, counted for the running query
+    /// (`FileHandle::Read`).
     fn read_exact_at(&self, path: &[u8], buffer: &mut [u8], location: u64) -> Result<()> {
+        let started = std::time::Instant::now();
+        self.read_untracked(path, buffer, location)?;
+        roastedduck_common::profiling::track_read(buffer.len() as u64, started.elapsed());
+        Ok(())
+    }
+
+    /// `LocalFileSystem::Read` of `buffer.len()` bytes at `location`.
+    fn read_untracked(&self, path: &[u8], buffer: &mut [u8], location: u64) -> Result<()> {
         let end = location.checked_add(buffer.len() as u64);
         if end.is_none_or(|end| end > self.size) {
             return Err(io_error(roastedduck_common::byte_format!(

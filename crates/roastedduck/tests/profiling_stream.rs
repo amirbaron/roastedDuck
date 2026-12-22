@@ -1,5 +1,8 @@
 //! Profiling must finish real streaming counters without collecting the output again.
-use roastedduck::{Connection, Database, Error, QueryResult, Result, StreamQueryResult, Streaming};
+use roastedduck::{
+    Connection, Database, Error, ProfileResult, ProfileValue, QueryResult, Result, StreamQueryResult,
+    Streaming,
+};
 
 fn stream(connection: &mut Connection, query: &str) -> Result<StreamQueryResult> {
     let statement = roastedduck_parser::parse(query)?
@@ -10,6 +13,21 @@ fn stream(connection: &mut Connection, query: &str) -> Result<StreamQueryResult>
         QueryResult::Stream(stream) => Ok(stream),
         QueryResult::Materialized(_) => Err(Error::internal("Expected a streaming result")),
     }
+}
+
+/// The operator called `name` at or below the listed operators.
+fn find_operator<'a>(operators: &'a ProfileResult, name: &str) -> Option<&'a ProfileResult> {
+    let ProfileResult::List(operators) = operators else {
+        return None;
+    };
+    operators.iter().find_map(|operator| match operator.get("name") {
+        Some(ProfileResult::Value(ProfileValue::Text(text))) if text.as_bytes() == name.as_bytes() => {
+            Some(operator)
+        }
+        _ => operator
+            .get("children")
+            .and_then(|children| find_operator(children, name)),
+    })
 }
 
 #[test]
@@ -24,18 +42,18 @@ fn exhausted_stream_flushes_rows_bytes_and_scan_metrics() -> Result<()> {
     }
     assert_eq!(rows, 10001);
     let profile = connection
-        .profiling_tree()
+        .profiling_result()
         .ok_or_else(|| Error::internal("Missing profile"))?;
-    let metric = |name: &str| {
-        profile
-            .metrics
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.as_str())
+    let scan = profile
+        .get("operator")
+        .and_then(|operators| find_operator(operators, "RANGE"))
+        .ok_or_else(|| Error::internal("Missing scan"))?;
+    let metric = |name: &str| match scan.get(name) {
+        Some(ProfileResult::Value(value)) => Some(value.clone()),
+        _ => None,
     };
-    assert_eq!(metric("ROWS_RETURNED"), Some("10001"));
-    assert_eq!(metric("RESULT_SET_SIZE"), Some("80008"));
-    assert_eq!(metric("CUMULATIVE_ROWS_SCANNED"), Some("10001"));
+    assert_eq!(metric("intermediate_rows"), Some(ProfileValue::UInt(10001)));
+    assert_eq!(metric("intermediate_size_bytes"), Some(ProfileValue::UInt(80008)));
     connection.disable_profiling();
     assert!(
         connection

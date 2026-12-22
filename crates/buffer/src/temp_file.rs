@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
+use roastedduck_common::profiling::{track_read, track_write};
 use roastedduck_common::{Error, Result};
 use roastedduck_crypto::{ENCRYPTED_BUFFER_HEADER_SIZE, EncryptionKeyManager};
 
@@ -905,20 +906,36 @@ impl Drop for TemporaryDirectoryHandle {
     }
 }
 
-#[cfg(unix)]
+/// Writes `data` at `offset`; the running query counts the write.
 pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let started = Instant::now();
+    write_file_at(file, data, offset)?;
+    track_write(data.len() as u64, started.elapsed());
+    Ok(())
+}
+
+/// Fills `data` from `offset` on; the running query counts the read.
+pub(crate) fn read_exact_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let started = Instant::now();
+    read_file_at(file, data, offset)?;
+    track_read(data.len() as u64, started.elapsed());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_file_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(data, offset)
 }
 
 #[cfg(unix)]
-pub(crate) fn read_exact_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
+fn read_file_at(file: &File, data: &mut [u8], offset: u64) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.read_exact_at(data, offset)
 }
 
 #[cfg(windows)]
-pub(crate) fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+fn write_file_at(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !data.is_empty() {
         let written = file.seek_write(data, offset)?;
@@ -929,7 +946,7 @@ pub(crate) fn write_all_at(file: &File, mut data: &[u8], mut offset: u64) -> std
 }
 
 #[cfg(windows)]
-pub(crate) fn read_exact_at(file: &File, mut data: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+fn read_file_at(file: &File, mut data: &mut [u8], mut offset: u64) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !data.is_empty() {
         let read = file.seek_read(data, offset)?;

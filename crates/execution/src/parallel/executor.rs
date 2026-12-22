@@ -201,6 +201,7 @@ impl QueryExecution {
             env,
             client,
             profiler: options.profiler.clone(),
+            metrics: roastedduck_common::profiling::active_metrics(),
             opener,
             client_interrupted: options.client_interrupted.clone(),
             producer,
@@ -543,6 +544,8 @@ pub(crate) struct ExecutorShared {
     /// The client's settings, logger and the plan's estimated cardinalities.
     client: Arc<QueryClient>,
     profiler: Option<Arc<QueryProfiler>>,
+    /// The metrics of the query the threads record into while they work on it.
+    metrics: Option<Arc<roastedduck_common::profiling::QueryMetrics>>,
     /// The client's interrupt flag, if the client can interrupt the query.
     client_interrupted: Option<Arc<AtomicBool>>,
     /// The connection's function state the query runs with: worker threads see it as
@@ -1340,12 +1343,7 @@ impl Task for ExecutorTask {
             return TaskExecutionResult::Error;
         }
         // The thread records into the query's metrics while it works on the query.
-        let _metrics = roastedduck_common::profiling::activate(
-            self.executor
-                .profiler
-                .as_ref()
-                .and_then(|profiler| profiler.query_metrics()),
-        );
+        let _metrics = roastedduck_common::profiling::activate(self.executor.metrics.as_ref());
         let _opener = self
             .executor
             .opener

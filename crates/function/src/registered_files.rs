@@ -290,12 +290,16 @@ impl Output {
     }
 }
 impl Write for Output {
+    /// The running query counts the write (`FileHandle::Write`).
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let started = std::time::Instant::now();
         crate::debug_fs::delay().map_err(std::io::Error::other)?;
-        match self {
+        let written = match self {
             Self::Local(file) => file.write(bytes),
             Self::Registered(file) => file.write(bytes),
-        }
+        }?;
+        roastedduck_common::profiling::track_write(written as u64, started.elapsed());
+        Ok(written)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         match self {

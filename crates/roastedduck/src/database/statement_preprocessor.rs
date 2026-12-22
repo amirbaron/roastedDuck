@@ -76,6 +76,14 @@ impl Connection {
                                 .extension_pragma_query(&name, &parameters.parameters)?
                                 .into(),
                         )
+                    } else if name.eq_ignore_ascii_case("enable_profiling")
+                        || name.eq_ignore_ascii_case("enable_profile")
+                    {
+                        // `PragmaEnableProfilingStatement`: in the format used last.
+                        let format = self.settings.profiler.print_format.name();
+                        Some(roastedduck_common::byte_format!(
+                            "SET enable_profiling='{format}'"
+                        ))
                     } else {
                         crate::system_functions::pragma_query(&name, &parameters.parameters)?.map(Into::into)
                     };

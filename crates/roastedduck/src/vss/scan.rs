@@ -367,7 +367,7 @@ pub(super) fn scan_function() -> TableFunction {
                 .downcast_ref::<ScanGlobal>()
                 .map_or_else(Vec::new, |global| vec![("Execution".into(), global.mode.into())])
         })),
-        row_group_metrics: None,
+        metrics: None,
     });
     function
 }

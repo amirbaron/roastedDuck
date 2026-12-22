@@ -457,7 +457,7 @@ fn c_table_function_scan(projection_pushdown: bool) -> ParallelTableScan {
         }),
         partition_data: None,
         dynamic_to_string: None,
-        row_group_metrics: None,
+        metrics: None,
     }
 }
 

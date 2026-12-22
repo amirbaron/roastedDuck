@@ -63,6 +63,7 @@ pub use scalar::{
 };
 pub use table::{
     FileFilterPushdown, InOutResult, KeywordParameter, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan,
+    ScanMetrics,
     PartitionRowGroup, PartitionStatistics, ProjectionExpression, TableFunction, TableFunctionBind, TableFunctionBindInput,
     TableFunctionBindOutput, TableFunctionBindReplace, TableFunctionFilterSupport,
     TableFunctionPartitionInfo, TableFunctionPartitionStats, TableFunctionPushdownFilters,

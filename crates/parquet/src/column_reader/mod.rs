@@ -521,23 +521,6 @@ impl ColumnReader {
             Self::List(_) | Self::RowNumber(_) => {}
         }
     }
-
-    /// The compressed bytes this reader reads from the current row group.
-    pub fn total_compressed_size(&self) -> u64 {
-        match self {
-            Self::Leaf(leaf) => leaf.total_compressed_size(),
-            Self::Geometry(reader) => reader.blob.total_compressed_size(),
-            Self::Int96Struct(reader) => reader.blob.total_compressed_size(),
-            Self::Variant(reader) => reader
-                .children
-                .iter()
-                .map(ColumnReader::total_compressed_size)
-                .sum(),
-            Self::List(list) => list.total_compressed_size(),
-            Self::Struct(node) => node.total_compressed_size(),
-            Self::RowNumber(_) => 0,
-        }
-    }
 }
 
 /// The struct fields to read below a column (DuckDB's nested `ColumnIndex`).

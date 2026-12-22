@@ -8,8 +8,11 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use roastedduck_common::profiling::TrackedReader;
 use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_csv::buffer::CountingReader;
 use roastedduck_csv::options::FileCompressionType;
 
 use crate::json_enums::{JsonFormat, JsonRecordType, JsonScanType};
@@ -165,140 +168,117 @@ pub(crate) fn read_pipe(path: &[u8]) -> Result<Vec<u8>> {
     Ok(contents)
 }
 
+/// The bytes of `raw` without its compression.
+fn decompressed(raw: impl Read + Send + 'static, compression: &FileCompressionType) -> Box<dyn Read + Send> {
+    match compression {
+        FileCompressionType::Gzip => {
+            Box::new(roastedduck_csv::gzip::Members::new(Box::new(raw) as Box<dyn Read + Send>))
+        }
+        FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(
+            Box::new(raw) as Box<dyn Read + Send>
+        )),
+        _ => Box::new(raw),
+    }
+}
+
+/// Opens the stored file at `path` from byte `start` on; returns it with its size and
+/// whether it is remote.
+fn open_file(
+    path: &[u8],
+    compression: &FileCompressionType,
+    start: u64,
+) -> Result<(Box<dyn Read + Send>, u64, bool)> {
+    let seek_error = |error: std::io::Error| Error::new(ErrorKind::Io, error.to_string());
+    roastedduck_function::file_system::verify_can_access_file(path)?;
+    if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
+        if fs.is_remote() {
+            use roastedduck_function::caching_file_system::CachingFileHandle;
+            use roastedduck_function::external_file_cache::CacheValidationMode;
+            let client = roastedduck_function::file_system::opener();
+            let handle = CachingFileHandle::open(
+                client.as_ref().and_then(|client| client.external_file_cache()),
+                path,
+                CacheValidationMode::of_client(client.as_deref()),
+            )?;
+            let size = handle.file_size()?;
+            let reader = CachedJsonReader {
+                handle,
+                position: start,
+                size,
+                framing: match compression {
+                    FileCompressionType::Gzip if start == 0 => Framing::GzipHeader,
+                    FileCompressionType::Gzip => Framing::GzipBody,
+                    _ => Framing::Plain,
+                },
+            };
+            return Ok((Box::new(reader), size, true));
+        }
+        let handle = fs.open(path, false)?;
+        let size = handle.size()?;
+        let mut cursor = roastedduck_function::registered_files::Cursor::new(handle);
+        cursor.seek(SeekFrom::Start(start)).map_err(seek_error)?;
+        return Ok((Box::new(TrackedReader(cursor)), size, false));
+    }
+    if let Some(file) = roastedduck_function::object_store::lookup(path) {
+        let size = file.bytes.len() as u64;
+        let mut cursor = std::io::Cursor::new(Arc::clone(&file.bytes));
+        cursor.seek(SeekFrom::Start(start)).map_err(seek_error)?;
+        return Ok((Box::new(TrackedReader(cursor)), size, false));
+    }
+    let open_error = |error: std::io::Error| roastedduck_csv::buffer::open_error(path, &error);
+    let mut file =
+        File::open(roastedduck_function::file_system::local_reader_path(path)?).map_err(open_error)?;
+    let metadata = file.metadata().map_err(open_error)?;
+    if metadata.is_dir() {
+        return Err(Error::new_bytes(
+            ErrorKind::Io,
+            roastedduck_common::byte_format!("Could not read from file \"{path}\": Is a directory"),
+        ));
+    }
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).map_err(seek_error)?;
+    }
+    Ok((Box::new(TrackedReader(file)), metadata.len(), false))
+}
+
 impl JsonFileHandle {
     /// Opens `path` (`FileSystem::OpenFile` with the compression of the options); a pipe
-    /// read at bind time is read from its `contents`.
+    /// read at bind time is read from its `contents`. The bytes read from the stored file
+    /// are added to `stored_bytes`.
     pub(crate) fn open(
         path: &[u8],
         compression: FileCompressionType,
         start: u64,
         contents: Option<Arc<[u8]>>,
+        stored_bytes: Arc<AtomicU64>,
     ) -> Result<Self> {
         let compression = compression.for_open(path, false)?;
         if let Some(contents) = contents {
-            let raw: Box<dyn Read + Send> = Box::new(std::io::Cursor::new(contents));
-            let reader: Box<dyn Read + Send> = match compression {
-                FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
-                FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
-                _ => raw,
-            };
+            let raw = CountingReader::new(std::io::Cursor::new(contents), stored_bytes);
             // `GetFileSize` of a pipe.
             return Ok(Self {
-                reader,
+                reader: decompressed(raw, &compression),
                 file_size: 0,
                 plain_remote: None,
             });
         }
-        roastedduck_function::file_system::verify_can_access_file(path)?;
-        if let Some(fs) = roastedduck_function::registered_files::lookup(path) {
-            let gzip_from_start = compression == FileCompressionType::Gzip && start == 0;
-            let (cursor, file_size): (Box<dyn Read + Send>, u64) = if fs.is_remote() {
-                use roastedduck_function::caching_file_system::CachingFileHandle;
-                use roastedduck_function::external_file_cache::CacheValidationMode;
-                let client = roastedduck_function::file_system::opener();
-                let handle = CachingFileHandle::open(
-                    client.as_ref().and_then(|client| client.external_file_cache()),
-                    path,
-                    CacheValidationMode::of_client(client.as_deref()),
-                )?;
-                let size = handle.file_size()?;
-                (
-                    Box::new(CachedJsonReader {
-                        handle,
-                        position: start,
-                        size,
-                        framing: if gzip_from_start {
-                            Framing::GzipHeader
-                        } else if compression == FileCompressionType::Gzip {
-                            Framing::GzipBody
-                        } else {
-                            Framing::Plain
-                        },
-                    }),
-                    size,
-                )
-            } else {
-                let handle = fs.open(path, false)?;
-                let size = handle.size()?;
-                let mut cursor = roastedduck_function::registered_files::Cursor::new(handle);
-                cursor
-                    .seek(SeekFrom::Start(start))
-                    .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
-                (Box::new(cursor), size)
-            };
-            if fs.is_remote() && compression == FileCompressionType::Uncompressed {
-                return Ok(Self {
-                    reader: cursor,
-                    file_size,
-                    plain_remote: Some(start),
-                });
-            }
-            let mut buffered = BufReader::with_capacity(1 << 16, cursor);
-            if gzip_from_start {
-                roastedduck_csv::buffer::verify_gzip_header(&mut buffered, path)?;
-            }
-            let raw: Box<dyn Read + Send> = Box::new(buffered);
-            let reader: Box<dyn Read + Send> = match compression {
-                FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
-                FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
-                _ => raw,
-            };
+        let gzip_from_start = compression == FileCompressionType::Gzip && start == 0;
+        let (file, file_size, remote) = open_file(path, &compression, start)?;
+        let file = CountingReader::new(file, stored_bytes);
+        if remote && compression == FileCompressionType::Uncompressed {
             return Ok(Self {
-                reader,
+                reader: Box::new(file),
                 file_size,
-                plain_remote: None,
+                plain_remote: Some(start),
             });
-        }
-        if let Some(file) = roastedduck_function::object_store::lookup(path) {
-            let file_size = file.bytes.len() as u64;
-            let mut cursor = std::io::Cursor::new(Arc::clone(&file.bytes));
-            cursor
-                .seek(SeekFrom::Start(start))
-                .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
-            let mut buffered = BufReader::with_capacity(1 << 16, cursor);
-            if compression == FileCompressionType::Gzip && start == 0 {
-                roastedduck_csv::buffer::verify_gzip_header(&mut buffered, path)?;
-            }
-            let raw: Box<dyn Read + Send> = Box::new(buffered);
-            let reader: Box<dyn Read + Send> = match compression {
-                FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
-                FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
-                _ => raw,
-            };
-            return Ok(Self {
-                reader,
-                file_size,
-                plain_remote: None,
-            });
-        }
-        let mut file = File::open(roastedduck_function::file_system::local_reader_path(path)?)
-            .map_err(|error| roastedduck_csv::buffer::open_error(path, &error))?;
-        let metadata = file
-            .metadata()
-            .map_err(|error| roastedduck_csv::buffer::open_error(path, &error))?;
-        if metadata.is_dir() {
-            return Err(Error::new_bytes(
-                ErrorKind::Io,
-                roastedduck_common::byte_format!("Could not read from file \"{path}\": Is a directory"),
-            ));
-        }
-        if start > 0 {
-            file.seek(SeekFrom::Start(start))
-                .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
         }
         let mut buffered = BufReader::with_capacity(1 << 16, file);
-        if compression == FileCompressionType::Gzip && start == 0 {
+        if gzip_from_start {
             roastedduck_csv::buffer::verify_gzip_header(&mut buffered, path)?;
         }
-        let raw: Box<dyn Read + Send> = Box::new(buffered);
-        let reader: Box<dyn Read + Send> = match compression {
-            FileCompressionType::Gzip => Box::new(roastedduck_csv::gzip::Members::new(raw)),
-            FileCompressionType::Zstd => Box::new(roastedduck_zstd::StreamDecoder::new(raw)),
-            _ => raw,
-        };
         Ok(Self {
-            reader,
-            file_size: metadata.len(),
+            reader: decompressed(buffered, &compression),
+            file_size,
             plain_remote: None,
         })
     }
@@ -565,6 +545,9 @@ pub(crate) struct JsonReader {
     skip_to_line_start: bool,
     /// The contents of the file if it is a pipe, read when binding.
     pipe_contents: Option<Arc<[u8]>>,
+    /// The bytes read from the stored file, and those of them the scan has counted.
+    stored_bytes: Arc<AtomicU64>,
+    counted_bytes: u64,
 }
 
 impl std::fmt::Debug for JsonReader {
@@ -607,7 +590,22 @@ impl JsonReader {
             first_line_offset: 0,
             skip_to_line_start: range.is_some_and(|range| range.start > 0),
             pipe_contents: options.pipe_contents.get(path),
+            stored_bytes: Arc::default(),
+            counted_bytes: 0,
         }
+    }
+
+    /// The bytes read from the stored file since the last call (`TakeStoredBytesRead`).
+    /// Readers of neighbouring ranges both read the lines at their border; each counts
+    /// its own range only.
+    pub(crate) fn take_stored_bytes(&mut self) -> u64 {
+        let mut read = self.stored_bytes.load(Ordering::Relaxed);
+        if let Some(range) = self.range {
+            read = read.min(range.end - range.start);
+        }
+        let bytes = read - self.counted_bytes;
+        self.counted_bytes = read;
+        bytes
     }
 
     /// The size of the file, once opened.
@@ -627,6 +625,7 @@ impl JsonReader {
             self.compression.clone(),
             start,
             self.pipe_contents.clone(),
+            Arc::clone(&self.stored_bytes),
         )?);
         // Like JSONReaderScanState's BufferAllocator, account for the full
         // double-sized input window before reading any bytes. The Vec grows
@@ -1104,7 +1103,7 @@ fn append_up_to(handle: &mut JsonFileHandle, data: &mut Vec<u8>, size: usize) ->
 /// The number of values (non-blank lines) of a newline-delimited file before `offset`,
 /// for line numbers of errors found by partial readers.
 fn count_lines_before(path: &[u8], offset: u64) -> Result<u64> {
-    let mut handle = JsonFileHandle::open(path, FileCompressionType::Uncompressed, 0, None)?;
+    let mut handle = JsonFileHandle::open(path, FileCompressionType::Uncompressed, 0, None, Arc::default())?;
     let mut remaining = offset;
     let mut buffer = vec![0u8; 1 << 16];
     let mut count = 0;
@@ -1184,7 +1183,7 @@ mod memory_file_tests {
             Arc::from(b"skip{\"i\":42}".as_slice()),
         );
         assert_eq!(file_size(path), 12);
-        let mut reader = JsonFileHandle::open(path, FileCompressionType::Uncompressed, 4, None)?;
+        let mut reader = JsonFileHandle::open(path, FileCompressionType::Uncompressed, 4, None, Arc::default())?;
         assert_eq!(reader.file_size(), 12);
         drop(owner);
         assert!(roastedduck_function::object_store::lookup(path).is_none());
@@ -1211,7 +1210,7 @@ mod memory_file_tests {
             .map_err(|e| Error::new(ErrorKind::Io, e.to_string()))?;
         let path = b"DUCKDB_INTERNAL_OBJECTSTORE://json-gzip";
         let owner = ObjectStore::register(&cache, path.as_slice().into(), Arc::from(compressed));
-        let mut reader = JsonFileHandle::open(path, FileCompressionType::Gzip, 0, None)?;
+        let mut reader = JsonFileHandle::open(path, FileCompressionType::Gzip, 0, None, Arc::default())?;
         drop(owner);
         let mut buffer = [0; 32];
         let size = reader.read(&mut buffer)?;

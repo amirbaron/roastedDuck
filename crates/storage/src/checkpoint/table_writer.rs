@@ -1767,7 +1767,7 @@ fn finalize_table(
     // they are written; the table takes them with the vacuumed row groups.
     let rebuilt_indexes = if rebuild_indexes {
         let _timer = roastedduck_common::profiling::start_timer(
-            roastedduck_common::profiling::MetricType::CumulativeVacuumTime,
+            roastedduck_common::profiling::metric::STORAGE_TOTAL_VACUUM_TIME,
         );
         Some(table.rebuild_indexes(&layout)?)
     } else {
@@ -2011,7 +2011,7 @@ fn install_in_memory_checkpoint(
     // `DataTable::Checkpoint`: with row ids moved, the indexes are built anew.
     let rebuilt_indexes = if checkpointed.rebuild_indexes {
         let _timer = roastedduck_common::profiling::start_timer(
-            roastedduck_common::profiling::MetricType::CumulativeVacuumTime,
+            roastedduck_common::profiling::metric::STORAGE_TOTAL_VACUUM_TIME,
         );
         let layout: Vec<(Arc<RowGroup>, u64)> = nodes
             .iter()
@@ -2286,7 +2286,7 @@ fn vacuum_row_groups(
     };
     use roastedduck_types::{DataChunk, SelectionVector, Vector};
     let _timer = roastedduck_common::profiling::start_timer(
-        roastedduck_common::profiling::MetricType::CumulativeVacuumTime,
+        roastedduck_common::profiling::metric::STORAGE_TOTAL_VACUUM_TIME,
     );
     let row_group_size = collection.row_group_size();
     let types = collection.types();

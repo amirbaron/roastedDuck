@@ -219,6 +219,7 @@ pub(crate) struct PlanExecution {
 impl Drop for PlanExecution {
     /// Dropping the executor drops the physical plan, recursively.
     fn drop(&mut self) {
+        self.report_streaming_peak();
         if let Some(execution) = self.execution.take() {
             roastedduck_common::stack::grow_to(self.stack, move || drop(execution));
         }
@@ -260,6 +261,13 @@ impl PlanExecution {
         }
     }
 
+    /// Tells the profile how much the streaming result buffered.
+    fn report_streaming_peak(&self) {
+        if let (Some(profiler), Some(buffered)) = (&self.profiler, &self.buffered) {
+            profiler.set_peak_streaming_buffer_size(buffered.peak_bytes());
+        }
+    }
+
     /// The stack every step of the plan needs.
     pub(crate) fn stack(&self) -> usize {
         self.stack
@@ -283,7 +291,7 @@ impl PlanExecution {
         self
     }
 
-    /// The executor, names, types, profiler and return type, to finish a materialized run.
+    /// The executor, names, types and return type, to finish a materialized run.
     /// The caller runs on the plan's stack.
     pub(crate) fn into_parts(
         mut self,
@@ -291,18 +299,17 @@ impl PlanExecution {
         QueryExecution,
         Vec<roastedduck_common::ByteString>,
         Vec<LogicalType>,
-        Option<Arc<QueryProfiler>>,
         StatementReturnType,
     ) {
         let execution = self
             .execution
             .take()
             .unwrap_or_else(|| unreachable!("the executor is only taken once"));
+        self.report_streaming_peak();
         (
             execution,
             std::mem::take(&mut self.names),
             std::mem::take(&mut self.types),
-            self.profiler.take(),
             self.return_type,
         )
     }

@@ -861,7 +861,12 @@ fn default_log_types() -> Vec<LogTypeInfo> {
         structured(
             "Metrics",
             LogLevel::Info,
-            vec![("metric", LogicalType::VARCHAR), ("value", LogicalType::VARCHAR)],
+            vec![
+                ("metric", LogicalType::VARCHAR),
+                ("value", LogicalType::VARCHAR),
+                ("start_time", LogicalType::TIMESTAMP_TZ),
+                ("end_time", LogicalType::TIMESTAMP_TZ),
+            ],
         ),
         // `ExternalResourceLogType` (DuckDB 2.0.1): one external resource callback.
         structured(

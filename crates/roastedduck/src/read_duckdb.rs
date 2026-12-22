@@ -17,7 +17,7 @@ use roastedduck_csv::multi_file::{
 };
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet, CastParameters};
 use roastedduck_function::{
-    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, TableFunction,
+    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, ScanMetrics, TableFunction,
     TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
 };
 use roastedduck_planner::ClientContext;
@@ -281,6 +281,10 @@ struct ReadDuckDbData {
 impl FunctionData for ReadDuckDbData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 
@@ -877,6 +881,7 @@ struct ScanLocal {
     has_morsel: bool,
     scan_chunk: DataChunk,
     batch_index: u64,
+    rows_scanned: u64,
 }
 
 /// The global state of a `read_duckdb` scan.
@@ -978,6 +983,7 @@ fn read_duckdb_parallel_scan(
                     if target.is_empty() {
                         continue;
                     }
+                    local.rows_scanned += target.len() as u64;
                     if !file.direct {
                         assemble_chunk(file, &local.scan_chunk, chunk)?;
                     }
@@ -991,6 +997,7 @@ fn read_duckdb_parallel_scan(
                         &mut local.scan_chunk
                     };
                     if file.storage.scan_morsel(transaction, target, &mut local.state)? {
+                        local.rows_scanned += target.len() as u64;
                         if !file.direct {
                             assemble_chunk(file, &local.scan_chunk, chunk)?;
                         }
@@ -1103,7 +1110,12 @@ fn read_duckdb_parallel() -> ParallelTableScan {
         }),
         partition_data: None,
         dynamic_to_string: Some(Arc::new(read_duckdb_dynamic_to_string)),
-        row_group_metrics: None,
+        metrics: Some(Arc::new(|_, local| ScanMetrics {
+            rows_scanned: local
+                .downcast_ref::<ScanLocal>()
+                .map_or(0, |local| local.rows_scanned),
+            ..ScanMetrics::default()
+        })),
     }
 }
 

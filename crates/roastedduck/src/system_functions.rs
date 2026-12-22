@@ -18,6 +18,8 @@ use roastedduck_ast::{
 };
 use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, SchemaEntry, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::profiling::LiveValue;
+use roastedduck_function::cast::ValueCast;
 use roastedduck_function::{
     FunctionData, FunctionState, PragmaFunction, PragmaFunctionSet, ScalarFunction, ScalarFunctionSet,
     Stability, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
@@ -1147,6 +1149,11 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
             "duckdb_connection_count",
             CONNECTION_COUNT_COLUMNS,
             connection_count_rows,
+        ),
+        rows_function(
+            "duckdb_live_query_metrics",
+            LIVE_QUERY_METRIC_COLUMNS,
+            live_query_metrics_rows,
         ),
         rows_function("pragma_collations", COLLATION_COLUMNS, collation_rows),
         rows_function("duckdb_variables", VARIABLE_COLUMNS, variable_rows),
@@ -2341,6 +2348,12 @@ const DATABASE_COUNT_COLUMNS: Columns = &[("approx_count", ubigint)];
 
 const CONNECTION_COUNT_COLUMNS: Columns = &[("count", ubigint)];
 
+const LIVE_QUERY_METRIC_COLUMNS: Columns = &[
+    ("connection_id", ubigint),
+    ("metric_name", varchar),
+    ("metric_value", LogicalType::variant),
+];
+
 const COLLATION_COLUMNS: Columns = &[("collname", varchar)];
 
 const VARIABLE_COLUMNS: Columns = &[("name", varchar), ("value", varchar), ("type", varchar)];
@@ -2504,8 +2517,31 @@ fn collation_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
 /// `duckdb_connection_count()`: the number of open connections
 /// (`ConnectionManager::GetConnectionCount`).
 fn connection_count_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
-    let count = context.function_client.connection_count().unwrap_or(1);
+    let connections = context.function_client.connections();
+    let count = connections.map_or(1, |connections| connections.count());
     Ok(vec![vec![Value::ubigint(count)]])
+}
+
+/// `duckdb_live_query_metrics()`: the live metrics of every open connection, by name.
+fn live_query_metrics_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+    let Some(connections) = context.function_client.connections() else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for (id, metrics) in connections.live_metrics() {
+        for (name, value) in metrics.by_name() {
+            let value = match value {
+                LiveValue::Count(count) => Value::ubigint(count),
+                LiveValue::Seconds(seconds) => Value::double(seconds),
+            };
+            rows.push(vec![
+                Value::ubigint(id),
+                Value::varchar(name),
+                value.default_cast_as(&LogicalType::variant())?,
+            ]);
+        }
+    }
+    Ok(rows)
 }
 
 /// `duckdb_approx_database_count()`: the number of attached database files
@@ -3834,6 +3870,12 @@ pub(crate) fn pragma_query(name: impl AsRef<[u8]>, parameters: &[Value]) -> Resu
             }
             roastedduck_json::execute_serialized_sql_pragma(&first()?)?
         }
+        b"enable_progress_bar" => "SET enable_progress_bar=true".to_owned(),
+        b"disable_progress_bar" => "SET enable_progress_bar=false".to_owned(),
+        b"enable_print_progress_bar" => "SET enable_progress_bar_print=true".to_owned(),
+        b"disable_print_progress_bar" => "SET enable_progress_bar_print=false".to_owned(),
+        b"enable_optimizer" => "SET SESSION enable_optimizer=true".to_owned(),
+        b"disable_optimizer" => "SET SESSION enable_optimizer=false".to_owned(),
         b"version" => "SELECT * FROM pragma_version();".to_owned(),
         b"platform" => "SELECT * FROM pragma_platform();".to_owned(),
         b"extension_versions" => {

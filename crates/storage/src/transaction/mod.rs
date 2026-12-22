@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use roastedduck_common::profiling::{MetricType, start_timer};
+use roastedduck_common::profiling::{metric, start_timer};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 
 use crate::data_table::DataTable;
@@ -575,7 +575,10 @@ impl TransactionManager {
     ) -> Result<()> {
         let wal = wal.filter(|_| !skip_wal);
         let mut commit_state = StorageCommitState::default();
-        let mut commit_timer = start_timer(MetricType::CommitLocalStorageLatency);
+        // `DuckTransaction::WriteToWAL`: only a commit that is logged is timed.
+        let commit_timer = wal
+            .is_some()
+            .then(|| start_timer(metric::STORAGE_COMMIT_LOCAL_STORAGE_LATENCY));
         let force_flush =
             self.force_flush_append_failure.load(Ordering::Acquire) && Self::user_database(transaction);
         transaction.local_storage.commit(
@@ -584,7 +587,7 @@ impl TransactionManager {
             &self.validity,
             force_flush,
         )?;
-        commit_timer.end();
+        drop(commit_timer);
         let mut undo = transaction.undo();
         undo.verify_commit(transaction.start_time)?;
         if !undo.is_empty() {
@@ -597,7 +600,7 @@ impl TransactionManager {
                 Ok(())
             };
             if let Some((wal, guard)) = wal {
-                let mut timer = start_timer(MetricType::WriteToWalLatency);
+                let mut timer = start_timer(metric::STORAGE_WRITE_TO_WAL_LATENCY);
                 // Optimistically written blocks must be durable before
                 // the first WAL bytes referencing them reach disk.
                 if commit_state.has_row_group_data() {
@@ -607,7 +610,7 @@ impl TransactionManager {
                     undo.write_to_wal(batch, transaction.data(), &commit_state)?;
                     timer.end();
                     stamp(&mut undo)?;
-                    timer = start_timer(MetricType::WriteToWalLatency);
+                    timer = start_timer(metric::STORAGE_WRITE_TO_WAL_LATENCY);
                     Ok(())
                 })?;
                 timer.end();

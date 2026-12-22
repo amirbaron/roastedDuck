@@ -1,375 +1,254 @@
-//! Query profiling metrics (DuckDB's `MetricType` / `MetricGroup` / `MetricsUtils` of
-//! `metric_type.hpp`, and the `QueryMetrics` / `ActiveTimer` of `profiling_utils.hpp`).
+//! The metrics of a running query (DuckDB's `QueryMetrics` and `MetricsTimer` of
+//! `profiling_utils.hpp`, `MetricTiming` of `gathered_metrics.hpp`).
 //!
 //! DuckDB reaches the running query's metrics through the `ClientContext` it passes
-//! everywhere (`QueryProfiler::Get(context).AddToCounter(...)`). Storage code here does
-//! not see the connection, so the connection activates its query's [`QueryMetrics`] on
-//! the threads working on the query ([`activate`]), and [`add_to_counter`] /
-//! [`start_timer`] record into the active ones.
+//! everywhere (`QueryProfiler::Get(context).TrackBytesRead(...)`). Storage and file system
+//! code here does not see the connection, so the connection activates its [`QueryMetrics`]
+//! on the threads working on the query ([`activate`]), and the functions of this module
+//! record into the active ones.
+//!
+//! The [`LiveMetrics`] are counted for every query, profiled or not: another connection can
+//! read them while the query runs. Timings and named counters are only kept while the query
+//! is profiled.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-macro_rules! metric_types {
-    ($($variant:ident => $name:literal,)*) => {
-        /// A profiling metric (DuckDB's `MetricType`).
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum MetricType {
-            $($variant,)*
+/// The names of the metrics the engine records itself (`metrics.json`).
+pub mod metric {
+    pub const OPTIMIZER_TOTAL_TIME: &str = "optimizer.total_time";
+    pub const PARSER_TOTAL_TIME: &str = "parser.total_time";
+    pub const PHYSICAL_PLANNER_COLUMN_BINDING: &str = "physical_planner.column_binding";
+    pub const PHYSICAL_PLANNER_CREATE_PLAN: &str = "physical_planner.create_plan";
+    pub const PHYSICAL_PLANNER_RESOLVE_TYPES: &str = "physical_planner.resolve_types";
+    pub const PHYSICAL_PLANNER_TOTAL_TIME: &str = "physical_planner.total_time";
+    pub const PLANNER_BINDING_TIME: &str = "planner.binding_time";
+    pub const PLANNER_TOTAL_TIME: &str = "planner.total_time";
+    pub const QUERY_CPU_TIME: &str = "query.cpu_time";
+    pub const QUERY_SQL: &str = "query.sql";
+    pub const QUERY_TOTAL_BYTES_SCANNED: &str = "query.total_bytes_scanned";
+    pub const QUERY_TOTAL_INTERMEDIATE_ROWS: &str = "query.total_intermediate_rows";
+    pub const QUERY_TOTAL_INTERMEDIATE_SIZE_BYTES: &str = "query.total_intermediate_size_bytes";
+    pub const QUERY_TOTAL_ROW_GROUPS_SCANNED: &str = "query.total_row_groups_scanned";
+    pub const QUERY_TOTAL_ROW_GROUPS_TO_SCAN: &str = "query.total_row_groups_to_scan";
+    pub const QUERY_TOTAL_ROWS_SCANNED: &str = "query.total_rows_scanned";
+    pub const QUERY_TOTAL_TIME: &str = "query.total_time";
+    pub const STORAGE_ATTACH_LOAD_STORAGE_LATENCY: &str = "storage.attach_load_storage_latency";
+    pub const STORAGE_ATTACH_REPLAY_WAL_LATENCY: &str = "storage.attach_replay_wal_latency";
+    pub const STORAGE_CHECKPOINT_LATENCY: &str = "storage.checkpoint_latency";
+    pub const STORAGE_COMMIT_LOCAL_STORAGE_LATENCY: &str = "storage.commit_local_storage_latency";
+    pub const STORAGE_TOTAL_VACUUM_TIME: &str = "storage.total_vacuum_time";
+    pub const STORAGE_WAITING_TO_ATTACH_LATENCY: &str = "storage.waiting_to_attach_latency";
+    pub const STORAGE_WAL_REPLAY_ENTRY_COUNT: &str = "storage.wal_replay_entry_count";
+    pub const STORAGE_WRITE_TO_WAL_LATENCY: &str = "storage.write_to_wal_latency";
+    pub const SYSTEM_BLOCKED_THREAD_TIME: &str = "system.blocked_thread_time";
+    pub const SYSTEM_PEAK_BUFFER_MEMORY: &str = "system.peak_buffer_memory";
+    pub const SYSTEM_PEAK_STREAMING_BUFFER_SIZE: &str = "system.peak_streaming_buffer_size";
+    pub const SYSTEM_PEAK_TEMP_DIR_SIZE: &str = "system.peak_temp_dir_size";
+}
+
+/// A metric's name: `category.name`.
+pub type MetricName = Cow<'static, str>;
+
+/// Microseconds since the Unix epoch (`Timestamp::GetCurrentTimestamp`).
+pub fn current_timestamp() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
+        i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX)
+    })
+}
+
+/// The time spent in a phase of a query, and when it first started and last ended if
+/// known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetricTiming {
+    pub duration: Duration,
+    /// Microseconds since the Unix epoch: the earliest start and the latest end.
+    pub bounds: Option<(i64, i64)>,
+}
+
+impl MetricTiming {
+    fn add(&mut self, duration: Duration, (start, end): (i64, i64)) {
+        self.duration += duration;
+        self.bounds = Some(match self.bounds {
+            Some((first, last)) => (first.min(start), last.max(end)),
+            None => (start, end),
+        });
+    }
+}
+
+/// The metrics other connections can read while the query runs (the ones marked `live` in
+/// `metrics.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LiveMetrics {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub read_operations: u64,
+    /// In seconds.
+    pub read_time: f64,
+    pub write_operations: u64,
+    /// In seconds.
+    pub write_time: f64,
+    pub bytes_spilled: u64,
+    pub memory_allocated: u64,
+}
+
+/// The value of a live metric.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LiveValue {
+    Count(u64),
+    Seconds(f64),
+}
+
+impl LiveMetrics {
+    /// The metrics by name, in name order.
+    pub const fn by_name(&self) -> [(&'static str, LiveValue); 8] {
+        [
+            ("io.total_bytes_read", LiveValue::Count(self.bytes_read)),
+            ("io.total_bytes_written", LiveValue::Count(self.bytes_written)),
+            ("io.total_read_operations", LiveValue::Count(self.read_operations)),
+            ("io.total_read_time", LiveValue::Seconds(self.read_time)),
+            (
+                "io.total_write_operations",
+                LiveValue::Count(self.write_operations),
+            ),
+            ("io.total_write_time", LiveValue::Seconds(self.write_time)),
+            ("system.total_bytes_spilled", LiveValue::Count(self.bytes_spilled)),
+            (
+                "system.total_memory_allocated",
+                LiveValue::Count(self.memory_allocated),
+            ),
+        ]
+    }
+}
+
+/// Requests to a file system: how many there were, the bytes they moved and the time they
+/// took.
+#[derive(Debug, Default)]
+struct Transfers {
+    bytes: AtomicU64,
+    operations: AtomicU64,
+    micros: AtomicU64,
+}
+
+impl Transfers {
+    fn add(&self, bytes: u64, elapsed: Duration) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.operations.fetch_add(1, Ordering::Relaxed);
+        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        self.micros.fetch_add(micros, Ordering::Relaxed);
+    }
+
+    fn reset(&self) {
+        for counter in [&self.bytes, &self.operations, &self.micros] {
+            counter.store(0, Ordering::Relaxed);
         }
-
-        impl MetricType {
-            /// Every metric (`MetricsUtils::GetAllMetrics`).
-            pub const ALL: &'static [Self] = &[$(Self::$variant,)*];
-
-            /// The metric's name (`EnumUtil::ToString`).
-            pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)*
-                }
-            }
-        }
-    };
-}
-
-metric_types! {
-    QueryName => "QUERY_NAME",
-    BlockedThreadTime => "BLOCKED_THREAD_TIME",
-    CpuTime => "CPU_TIME",
-    ExtraInfo => "EXTRA_INFO",
-    CumulativeCardinality => "CUMULATIVE_CARDINALITY",
-    OperatorType => "OPERATOR_TYPE",
-    OperatorCardinality => "OPERATOR_CARDINALITY",
-    CumulativeRowsScanned => "CUMULATIVE_ROWS_SCANNED",
-    OperatorRowsScanned => "OPERATOR_ROWS_SCANNED",
-    OperatorTiming => "OPERATOR_TIMING",
-    ResultSetSize => "RESULT_SET_SIZE",
-    Latency => "LATENCY",
-    RowsReturned => "ROWS_RETURNED",
-    OperatorName => "OPERATOR_NAME",
-    SystemPeakBufferMemory => "SYSTEM_PEAK_BUFFER_MEMORY",
-    SystemPeakTempDirSize => "SYSTEM_PEAK_TEMP_DIR_SIZE",
-    TotalBytesRead => "TOTAL_BYTES_READ",
-    TotalBytesWritten => "TOTAL_BYTES_WRITTEN",
-    AllOptimizers => "ALL_OPTIMIZERS",
-    CumulativeOptimizerTiming => "CUMULATIVE_OPTIMIZER_TIMING",
-    Planner => "PLANNER",
-    PlannerBinding => "PLANNER_BINDING",
-    PhysicalPlanner => "PHYSICAL_PLANNER",
-    PhysicalPlannerColumnBinding => "PHYSICAL_PLANNER_COLUMN_BINDING",
-    PhysicalPlannerResolveTypes => "PHYSICAL_PLANNER_RESOLVE_TYPES",
-    PhysicalPlannerCreatePlan => "PHYSICAL_PLANNER_CREATE_PLAN",
-    OptimizerExpressionRewriter => "OPTIMIZER_EXPRESSION_REWRITER",
-    OptimizerFilterPullup => "OPTIMIZER_FILTER_PULLUP",
-    OptimizerFilterPushdown => "OPTIMIZER_FILTER_PUSHDOWN",
-    OptimizerEmptyResultPullup => "OPTIMIZER_EMPTY_RESULT_PULLUP",
-    OptimizerCteFilterPusher => "OPTIMIZER_CTE_FILTER_PUSHER",
-    OptimizerRegexRange => "OPTIMIZER_REGEX_RANGE",
-    OptimizerInClause => "OPTIMIZER_IN_CLAUSE",
-    OptimizerJoinOrder => "OPTIMIZER_JOIN_ORDER",
-    OptimizerDeliminator => "OPTIMIZER_DELIMINATOR",
-    OptimizerUnnestRewriter => "OPTIMIZER_UNNEST_REWRITER",
-    OptimizerUnusedColumns => "OPTIMIZER_UNUSED_COLUMNS",
-    OptimizerStatisticsPropagation => "OPTIMIZER_STATISTICS_PROPAGATION",
-    OptimizerCommonSubexpressions => "OPTIMIZER_COMMON_SUBEXPRESSIONS",
-    OptimizerCommonAggregate => "OPTIMIZER_COMMON_AGGREGATE",
-    OptimizerColumnLifetime => "OPTIMIZER_COLUMN_LIFETIME",
-    OptimizerBuildSideProbeSide => "OPTIMIZER_BUILD_SIDE_PROBE_SIDE",
-    OptimizerLimitPushdown => "OPTIMIZER_LIMIT_PUSHDOWN",
-    OptimizerTopN => "OPTIMIZER_TOP_N",
-    OptimizerCompressedMaterialization => "OPTIMIZER_COMPRESSED_MATERIALIZATION",
-    OptimizerDuplicateGroups => "OPTIMIZER_DUPLICATE_GROUPS",
-    OptimizerReorderFilter => "OPTIMIZER_REORDER_FILTER",
-    OptimizerSamplingPushdown => "OPTIMIZER_SAMPLING_PUSHDOWN",
-    OptimizerJoinFilterPushdown => "OPTIMIZER_JOIN_FILTER_PUSHDOWN",
-    OptimizerExtension => "OPTIMIZER_EXTENSION",
-    OptimizerMaterializedCte => "OPTIMIZER_MATERIALIZED_CTE",
-    OptimizerSumRewriter => "OPTIMIZER_SUM_REWRITER",
-    OptimizerLateMaterialization => "OPTIMIZER_LATE_MATERIALIZATION",
-    OptimizerCteInlining => "OPTIMIZER_CTE_INLINING",
-    OptimizerRowGroupPruner => "OPTIMIZER_ROW_GROUP_PRUNER",
-    OptimizerTopNWindowElimination => "OPTIMIZER_TOP_N_WINDOW_ELIMINATION",
-    OptimizerCommonSubplan => "OPTIMIZER_COMMON_SUBPLAN",
-    OptimizerJoinElimination => "OPTIMIZER_JOIN_ELIMINATION",
-    OptimizerWindowSelfJoin => "OPTIMIZER_WINDOW_SELF_JOIN",
-    TotalMemoryAllocated => "TOTAL_MEMORY_ALLOCATED",
-    AttachLoadStorageLatency => "ATTACH_LOAD_STORAGE_LATENCY",
-    AttachReplayWalLatency => "ATTACH_REPLAY_WAL_LATENCY",
-    CheckpointLatency => "CHECKPOINT_LATENCY",
-    CommitLocalStorageLatency => "COMMIT_LOCAL_STORAGE_LATENCY",
-    WaitingToAttachLatency => "WAITING_TO_ATTACH_LATENCY",
-    WalReplayEntryCount => "WAL_REPLAY_ENTRY_COUNT",
-    WriteToWalLatency => "WRITE_TO_WAL_LATENCY",
-    OperatorRowGroupsScanned => "OPERATOR_ROW_GROUPS_SCANNED",
-    OperatorTotalRowGroupsToScan => "OPERATOR_TOTAL_ROW_GROUPS_TO_SCAN",
-    CumulativeRowGroupsScanned => "CUMULATIVE_ROW_GROUPS_SCANNED",
-    CumulativeTotalRowGroupsToScan => "CUMULATIVE_TOTAL_ROW_GROUPS_TO_SCAN",
-    CumulativeVacuumTime => "CUMULATIVE_VACUUM_TIME",
-}
-
-/// A named group of metrics (DuckDB's `MetricGroup`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MetricGroup {
-    All,
-    Core,
-    Default,
-    Execution,
-    File,
-    Operator,
-    Optimizer,
-    PhaseTiming,
-}
-
-impl MetricGroup {
-    /// The group called `name` (`EnumUtil::FromString<MetricGroup>`, upper case).
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "ALL" => Self::All,
-            "CORE" => Self::Core,
-            "DEFAULT" => Self::Default,
-            "EXECUTION" => Self::Execution,
-            "FILE" => Self::File,
-            "OPERATOR" => Self::Operator,
-            "OPTIMIZER" => Self::Optimizer,
-            "PHASE_TIMING" => Self::PhaseTiming,
-            _ => return None,
-        })
     }
 
-    /// The group's metrics (`MetricsUtils::GetMetricsByGroupType`).
-    pub fn metrics(self) -> Vec<MetricType> {
-        let in_group: fn(MetricType) -> bool = match self {
-            Self::All => |_| true,
-            Self::Core => MetricType::is_core,
-            Self::Default => MetricType::is_default,
-            Self::Execution => MetricType::is_execution,
-            Self::File => MetricType::is_file,
-            Self::Operator => MetricType::is_operator,
-            Self::Optimizer => MetricType::is_optimizer,
-            Self::PhaseTiming => MetricType::is_phase_timing,
-        };
-        MetricType::ALL
-            .iter()
-            .copied()
-            .filter(|&metric| in_group(metric))
-            .collect()
+    fn seconds(&self) -> f64 {
+        Duration::from_micros(self.micros.load(Ordering::Relaxed)).as_secs_f64()
     }
 }
 
-impl MetricType {
-    /// The metric called `name` (`EnumUtil::FromString<MetricType>`, upper case).
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|metric| metric.name() == name)
-    }
-
-    /// `MetricsUtils::IsCoreMetric`.
-    pub const fn is_core(self) -> bool {
-        matches!(
-            self,
-            Self::CpuTime
-                | Self::CumulativeCardinality
-                | Self::CumulativeRowsScanned
-                | Self::CumulativeRowGroupsScanned
-                | Self::CumulativeTotalRowGroupsToScan
-                | Self::ExtraInfo
-                | Self::Latency
-                | Self::QueryName
-                | Self::ResultSetSize
-                | Self::RowsReturned
-        )
-    }
-
-    /// `MetricsUtils::IsDefaultMetric`.
-    pub const fn is_default(self) -> bool {
-        matches!(
-            self,
-            Self::AttachLoadStorageLatency
-                | Self::AttachReplayWalLatency
-                | Self::BlockedThreadTime
-                | Self::CheckpointLatency
-                | Self::CommitLocalStorageLatency
-                | Self::CpuTime
-                | Self::CumulativeCardinality
-                | Self::CumulativeRowsScanned
-                | Self::ExtraInfo
-                | Self::Latency
-                | Self::OperatorCardinality
-                | Self::OperatorName
-                | Self::OperatorRowsScanned
-                | Self::OperatorTiming
-                | Self::OperatorType
-                | Self::QueryName
-                | Self::ResultSetSize
-                | Self::RowsReturned
-                | Self::SystemPeakBufferMemory
-                | Self::SystemPeakTempDirSize
-                | Self::TotalBytesRead
-                | Self::TotalBytesWritten
-                | Self::TotalMemoryAllocated
-                | Self::WaitingToAttachLatency
-                | Self::WalReplayEntryCount
-                | Self::WriteToWalLatency
-        )
-    }
-
-    /// `MetricsUtils::IsExecutionMetric`.
-    pub const fn is_execution(self) -> bool {
-        matches!(
-            self,
-            Self::BlockedThreadTime
-                | Self::SystemPeakBufferMemory
-                | Self::SystemPeakTempDirSize
-                | Self::TotalMemoryAllocated
-        )
-    }
-
-    /// `MetricsUtils::IsFileMetric`.
-    pub const fn is_file(self) -> bool {
-        matches!(
-            self,
-            Self::AttachLoadStorageLatency
-                | Self::AttachReplayWalLatency
-                | Self::CheckpointLatency
-                | Self::CommitLocalStorageLatency
-                | Self::CumulativeVacuumTime
-                | Self::TotalBytesRead
-                | Self::TotalBytesWritten
-                | Self::WaitingToAttachLatency
-                | Self::WalReplayEntryCount
-                | Self::WriteToWalLatency
-        )
-    }
-
-    /// `MetricsUtils::IsOperatorMetric`.
-    pub const fn is_operator(self) -> bool {
-        matches!(
-            self,
-            Self::OperatorCardinality
-                | Self::OperatorName
-                | Self::OperatorRowsScanned
-                | Self::OperatorRowGroupsScanned
-                | Self::OperatorTiming
-                | Self::OperatorTotalRowGroupsToScan
-                | Self::OperatorType
-        )
-    }
-
-    /// `MetricsUtils::IsOptimizerMetric`: the timing of one optimizer pass.
-    pub fn is_optimizer(self) -> bool {
-        self.name().starts_with("OPTIMIZER_")
-    }
-
-    /// `MetricsUtils::IsPhaseTimingMetric`.
-    pub const fn is_phase_timing(self) -> bool {
-        matches!(
-            self,
-            Self::AllOptimizers
-                | Self::CumulativeOptimizerTiming
-                | Self::PhysicalPlanner
-                | Self::PhysicalPlannerColumnBinding
-                | Self::PhysicalPlannerCreatePlan
-                | Self::PhysicalPlannerResolveTypes
-                | Self::Planner
-                | Self::PlannerBinding
-        )
-    }
-
-    /// `MetricsUtils::IsRootScopeMetric`: metrics only the query root carries.
-    pub const fn is_root_scope(self) -> bool {
-        matches!(
-            self,
-            Self::AttachLoadStorageLatency
-                | Self::AttachReplayWalLatency
-                | Self::BlockedThreadTime
-                | Self::CheckpointLatency
-                | Self::CommitLocalStorageLatency
-                | Self::CumulativeVacuumTime
-                | Self::Latency
-                | Self::QueryName
-                | Self::RowsReturned
-                | Self::TotalBytesRead
-                | Self::TotalBytesWritten
-                | Self::TotalMemoryAllocated
-                | Self::WaitingToAttachLatency
-                | Self::WalReplayEntryCount
-                | Self::WriteToWalLatency
-        )
-    }
-
-    /// The optimizer metric of the pass called `name` in `disabled_optimizers`
-    /// (`MetricsUtils::GetOptimizerMetricByType`).
-    pub fn optimizer_metric(name: &str) -> Option<Self> {
-        // 2.0.1 renamed 1.5.6's sum rewriter.
-        if name.eq_ignore_ascii_case("aggregate_function_rewriter") {
-            return Some(Self::OptimizerSumRewriter);
-        }
-        Self::from_name(&format!("OPTIMIZER_{}", name.to_ascii_uppercase()))
-    }
-
-    /// The pass name of an optimizer metric (`MetricsUtils::GetOptimizerTypeByMetric`).
-    pub fn optimizer_name(self) -> Option<String> {
-        self.name()
-            .strip_prefix("OPTIMIZER_")
-            .map(str::to_ascii_lowercase)
-    }
-
-    /// The slot of an actively tracked metric (`QueryMetrics::GetMetricsIndex`).
-    const fn tracked_index(self) -> Option<usize> {
-        Some(match self {
-            Self::AttachLoadStorageLatency => 0,
-            Self::AttachReplayWalLatency => 1,
-            Self::CheckpointLatency => 2,
-            Self::CommitLocalStorageLatency => 3,
-            Self::CumulativeVacuumTime => 4,
-            Self::Latency => 5,
-            Self::WaitingToAttachLatency => 6,
-            Self::WriteToWalLatency => 7,
-            Self::TotalBytesRead => 8,
-            Self::TotalBytesWritten => 9,
-            Self::TotalMemoryAllocated => 10,
-            Self::WalReplayEntryCount => 11,
-            _ => return None,
-        })
-    }
-}
-
-/// The number of actively tracked metrics (`ACTIVELY_TRACKED_METRICS`).
-const ACTIVELY_TRACKED_METRICS: usize = 12;
-
-/// The counters of a running query (DuckDB's `QueryMetrics::active_metrics`): byte
-/// counts, entry counts and timings in nanoseconds.
+/// The metrics of a connection's current query, or of its most recent one if it is idle
+/// (DuckDB's `QueryMetrics`).
 #[derive(Debug, Default)]
 pub struct QueryMetrics {
-    active: [AtomicU64; ACTIVELY_TRACKED_METRICS],
+    reads: Transfers,
+    writes: Transfers,
+    bytes_spilled: AtomicU64,
+    memory_allocated: AtomicU64,
+    /// Whether the query is profiled: timings and counters are kept.
+    profiled: AtomicBool,
+    timings: Mutex<BTreeMap<MetricName, MetricTiming>>,
+    counters: Mutex<BTreeMap<MetricName, u64>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl QueryMetrics {
-    /// Adds `amount` to `metric` (`QueryMetrics::UpdateMetric`); metrics that are not
-    /// actively tracked are ignored.
-    pub fn update(&self, metric: MetricType, amount: u64) {
-        if let Some(index) = metric.tracked_index() {
-            self.active[index].fetch_add(amount, Ordering::Relaxed);
+    /// The live metrics (`QueryMetrics::GetLiveMetrics`).
+    pub fn live(&self) -> LiveMetrics {
+        LiveMetrics {
+            bytes_read: self.reads.bytes.load(Ordering::Relaxed),
+            bytes_written: self.writes.bytes.load(Ordering::Relaxed),
+            read_operations: self.reads.operations.load(Ordering::Relaxed),
+            read_time: self.reads.seconds(),
+            write_operations: self.writes.operations.load(Ordering::Relaxed),
+            write_time: self.writes.seconds(),
+            bytes_spilled: self.bytes_spilled.load(Ordering::Relaxed),
+            memory_allocated: self.memory_allocated.load(Ordering::Relaxed),
         }
     }
 
-    /// The value of `metric` (`QueryMetrics::GetMetricValue`).
-    pub fn value(&self, metric: MetricType) -> u64 {
-        metric
-            .tracked_index()
-            .map_or(0, |index| self.active[index].load(Ordering::Relaxed))
+    /// Starts the live metrics of a new query (`QueryMetrics::ResetLiveMetrics`). They
+    /// outlive their query, so that an idle connection shows those of its last one.
+    pub fn reset_live(&self) {
+        self.reads.reset();
+        self.writes.reset();
+        self.bytes_spilled.store(0, Ordering::Relaxed);
+        self.memory_allocated.store(0, Ordering::Relaxed);
     }
 
-    /// A timing metric in seconds (`QueryMetrics::GetMetricInSeconds`).
-    pub fn seconds(&self, metric: MetricType) -> f64 {
-        self.value(metric) as f64 / 1e9
+    /// Forgets the timings and counters (`QueryMetrics::Reset`), and keeps those recorded
+    /// from now on if the query is `profiled`.
+    pub fn reset(&self, profiled: bool) {
+        lock(&self.timings).clear();
+        lock(&self.counters).clear();
+        self.set_profiled(profiled);
     }
 
-    /// Clears every counter (`QueryMetrics::Reset`).
-    pub fn reset(&self) {
-        for counter in &self.active {
-            counter.store(0, Ordering::Relaxed);
+    /// Whether timings and counters are kept from now on.
+    pub fn set_profiled(&self, profiled: bool) {
+        self.profiled.store(profiled, Ordering::Release);
+    }
+
+    fn is_profiled(&self) -> bool {
+        self.profiled.load(Ordering::Acquire)
+    }
+
+    /// Adds `duration`, between the timestamps `bounds`, to the timing of `name`
+    /// (`QueryMetrics::UpdateMetric`), if the query is profiled.
+    pub fn add_timing(&self, name: impl Into<MetricName>, duration: Duration, bounds: (i64, i64)) {
+        if self.is_profiled() {
+            lock(&self.timings)
+                .entry(name.into())
+                .or_default()
+                .add(duration, bounds);
+        }
+    }
+
+    /// The timings recorded so far.
+    pub fn timings(&self) -> BTreeMap<MetricName, MetricTiming> {
+        lock(&self.timings).clone()
+    }
+
+    /// The timing of `name` in seconds; 0 if it was not timed.
+    pub fn seconds(&self, name: &str) -> f64 {
+        lock(&self.timings)
+            .get(name)
+            .map_or(0.0, |timing| timing.duration.as_secs_f64())
+    }
+
+    /// The counters recorded so far.
+    pub fn counters(&self) -> BTreeMap<MetricName, u64> {
+        lock(&self.counters).clone()
+    }
+
+    /// Times `name` until the timer ends or is dropped, if the query is profiled
+    /// (`QueryProfiler::StartTimer`).
+    #[must_use]
+    pub fn start_timer(self: &Arc<Self>, name: impl Into<MetricName>) -> MetricsTimer {
+        MetricsTimer {
+            running: self
+                .is_profiled()
+                .then(|| RunningTimer::new(Arc::clone(self), name.into())),
         }
     }
 }
@@ -396,6 +275,7 @@ impl Drop for ActiveMetricsGuard {
 
 /// Makes `metrics` the metrics this thread records into until the guard is dropped;
 /// `None` leaves the thread's metrics as they are.
+#[must_use]
 pub fn activate(metrics: Option<&Arc<QueryMetrics>>) -> ActiveMetricsGuard {
     ActiveMetricsGuard {
         previous: metrics
@@ -403,50 +283,125 @@ pub fn activate(metrics: Option<&Arc<QueryMetrics>>) -> ActiveMetricsGuard {
     }
 }
 
-/// The metrics this thread records into, if a profiled query runs on it.
+/// The metrics this thread records into, if it works on a query.
 pub fn active_metrics() -> Option<Arc<QueryMetrics>> {
     ACTIVE.with(|active| active.borrow().clone())
 }
 
-/// Adds `amount` to `metric` of the running query (`QueryProfiler::AddToCounter`).
-pub fn add_to_counter(metric: MetricType, amount: u64) {
+/// Runs `record` on the metrics of the query this thread works on.
+fn with_active(record: impl FnOnce(&Arc<QueryMetrics>)) {
     ACTIVE.with(|active| {
         if let Some(metrics) = active.borrow().as_ref() {
-            metrics.update(metric, amount);
+            record(metrics);
         }
     });
 }
 
-/// Times `metric` of the running query until the timer ends or is dropped
-/// (`QueryProfiler::StartTimer`).
-pub fn start_timer(metric: MetricType) -> ActiveTimer {
-    ActiveTimer {
-        metrics: active_metrics(),
-        metric,
-        start: Instant::now(),
+/// Counts a read of the running query (`QueryProfiler::TrackBytesRead`).
+pub fn track_read(bytes: u64, elapsed: Duration) {
+    with_active(|metrics| metrics.reads.add(bytes, elapsed));
+}
+
+/// Counts a write of the running query (`QueryProfiler::TrackBytesWritten`).
+pub fn track_write(bytes: u64, elapsed: Duration) {
+    with_active(|metrics| metrics.writes.add(bytes, elapsed));
+}
+
+/// Counts the reads of a file as reads of the running query.
+#[derive(Debug)]
+pub struct TrackedReader<R>(pub R);
+
+impl<R: Read> Read for TrackedReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let started = Instant::now();
+        let read = self.0.read(buffer)?;
+        track_read(read as u64, started.elapsed());
+        Ok(read)
     }
 }
 
-/// A running timer of a query metric (DuckDB's `ActiveTimer`); inactive when no
-/// profiled query runs.
-#[derive(Debug)]
-pub struct ActiveTimer {
-    metrics: Option<Arc<QueryMetrics>>,
-    metric: MetricType,
-    start: Instant,
+/// Counts bytes the running query moved to the temporary directory
+/// (`QueryProfiler::TrackBytesSpilled`).
+pub fn track_spill(bytes: u64) {
+    with_active(|metrics| {
+        metrics.bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
+    });
 }
 
-impl ActiveTimer {
-    /// Stops the timer and records the elapsed time (`ActiveTimer::EndTimer`).
-    pub fn end(&mut self) {
-        if let Some(metrics) = self.metrics.take() {
-            let nanos = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            metrics.update(self.metric, nanos);
+/// Counts memory the running query allocated (`QueryProfiler::TrackTotalMemoryAllocated`).
+pub fn track_memory_allocated(bytes: u64) {
+    with_active(|metrics| {
+        metrics.memory_allocated.fetch_add(bytes, Ordering::Relaxed);
+    });
+}
+
+/// Adds `amount` to the counter `name` of the running query, if it is profiled
+/// (`QueryProfiler::AddToMetricCounter`).
+pub fn add_to_counter(name: impl Into<MetricName>, amount: u64) {
+    with_active(|metrics| {
+        if metrics.is_profiled() {
+            *lock(&metrics.counters).entry(name.into()).or_default() += amount;
+        }
+    });
+}
+
+/// Times `name` of the running query until the timer ends or is dropped, if it is profiled
+/// (`QueryProfiler::StartTimer`).
+#[must_use]
+pub fn start_timer(name: &'static str) -> MetricsTimer {
+    start_timer_with(|| Cow::Borrowed(name))
+}
+
+/// [`start_timer`] for a name that is only worth making for a profiled query.
+#[must_use]
+pub fn start_timer_with(name: impl FnOnce() -> MetricName) -> MetricsTimer {
+    let mut running = None;
+    with_active(|metrics| {
+        if metrics.is_profiled() {
+            running = Some(RunningTimer::new(Arc::clone(metrics), name()));
+        }
+    });
+    MetricsTimer { running }
+}
+
+#[derive(Debug)]
+struct RunningTimer {
+    metrics: Arc<QueryMetrics>,
+    name: MetricName,
+    start: Instant,
+    start_time: i64,
+}
+
+impl RunningTimer {
+    fn new(metrics: Arc<QueryMetrics>, name: MetricName) -> Self {
+        Self {
+            metrics,
+            name,
+            start_time: current_timestamp(),
+            start: Instant::now(),
         }
     }
 }
 
-impl Drop for ActiveTimer {
+/// A running timer of a metric (DuckDB's `MetricsTimer`); idle when the query is not
+/// profiled.
+#[derive(Debug, Default)]
+pub struct MetricsTimer {
+    running: Option<RunningTimer>,
+}
+
+impl MetricsTimer {
+    /// Adds the elapsed time to the metric; the timer then stops.
+    pub fn end(&mut self) {
+        if let Some(timer) = self.running.take() {
+            let elapsed = timer.start.elapsed();
+            let bounds = (timer.start_time, current_timestamp());
+            timer.metrics.add_timing(timer.name, elapsed, bounds);
+        }
+    }
+}
+
+impl Drop for MetricsTimer {
     fn drop(&mut self) {
         self.end();
     }
@@ -457,27 +412,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn groups_follow_duckdb() {
-        assert_eq!(MetricType::ALL.len(), 72);
-        assert_eq!(MetricGroup::Default.metrics().len(), 26);
-        assert_eq!(MetricGroup::Optimizer.metrics().len(), 33);
-        assert_eq!(MetricGroup::PhaseTiming.metrics().len(), 8);
-        assert_eq!(
-            MetricType::optimizer_metric("join_order"),
-            Some(MetricType::OptimizerJoinOrder)
-        );
+    fn live_metrics_are_counted_without_profiling() {
+        let metrics = Arc::new(QueryMetrics::default());
+        track_read(1, Duration::ZERO);
+        {
+            let _active = activate(Some(&metrics));
+            track_read(100, Duration::from_millis(1));
+            track_read(28, Duration::from_millis(1));
+            track_write(5, Duration::ZERO);
+            track_spill(7);
+            track_memory_allocated(9);
+            add_to_counter("storage.entries", 3);
+            drop(start_timer("query.phase"));
+        }
+        track_write(1, Duration::ZERO);
+        let live = metrics.live();
+        assert_eq!((live.bytes_read, live.read_operations), (128, 2));
+        assert_eq!((live.bytes_written, live.write_operations), (5, 1));
+        assert_eq!((live.bytes_spilled, live.memory_allocated), (7, 9));
+        assert!((live.read_time - 0.002).abs() < 1e-9);
+        assert!(metrics.timings().is_empty() && metrics.counters().is_empty());
+        metrics.reset_live();
+        assert_eq!(metrics.live(), LiveMetrics::default());
     }
 
     #[test]
-    fn counters_record_into_the_active_query() {
+    fn a_profiled_query_keeps_timings_and_counters() {
         let metrics = Arc::new(QueryMetrics::default());
-        add_to_counter(MetricType::TotalBytesRead, 5);
-        {
-            let _guard = activate(Some(&metrics));
-            add_to_counter(MetricType::TotalBytesRead, 7);
-            drop(start_timer(MetricType::CheckpointLatency));
-        }
-        add_to_counter(MetricType::TotalBytesRead, 11);
-        assert_eq!(metrics.value(MetricType::TotalBytesRead), 7);
+        metrics.reset(true);
+        let _active = activate(Some(&metrics));
+        add_to_counter("storage.entries", 3);
+        add_to_counter("storage.entries", 4);
+        assert_eq!(metrics.counters()["storage.entries"], 7);
+        metrics.add_timing("phase", Duration::from_secs(1), (10, 20));
+        metrics.add_timing("phase", Duration::from_secs(2), (5, 12));
+        let timing = metrics.timings()["phase"];
+        assert_eq!(timing.duration, Duration::from_secs(3));
+        assert_eq!(timing.bounds, Some((5, 20)));
+        drop(start_timer_with(|| "timed".into()));
+        assert!(metrics.timings().contains_key("timed"));
+        metrics.reset(false);
+        assert!(metrics.timings().is_empty() && metrics.counters().is_empty());
+        drop(start_timer("timed"));
+        assert!(metrics.timings().is_empty());
+    }
+
+    #[test]
+    fn live_metrics_are_sorted_by_name() {
+        let names = LiveMetrics::default().by_name().map(|(name, _)| name);
+        assert!(names.is_sorted());
     }
 }

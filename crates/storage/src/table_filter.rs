@@ -697,13 +697,7 @@ impl TableFilter {
                 format!("({column_name} IN ({list}))")
             }
             // `DynamicFilterScalarFun::ToString`.
-            Self::Dynamic(data) => {
-                if data.get().is_some() {
-                    format!("Dynamic Filter ({column_name})")
-                } else {
-                    "Dynamic Filter".into()
-                }
-            }
+            Self::Dynamic(_) => format!("Dynamic Filter ({column_name})"),
             Self::Expression(expression) => expression.to_sql(column_name),
         }
     }

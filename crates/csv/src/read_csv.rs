@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{
     FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
@@ -21,7 +21,7 @@ use crate::error::CsvError;
 use crate::file_scan::{CsvFileScan, ValidatorLine};
 use crate::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    hive_parse, multi_file_parameters,
+    dynamic_to_string, hive_parse, multi_file_parameters,
 };
 use crate::options::{CsvReaderOptions, MultiFileOptionsView, SNIFF_SIZE};
 use crate::scanner::boundary::CsvIterator;
@@ -149,6 +149,10 @@ pub struct ReadCsvData {
 impl FunctionData for ReadCsvData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 
@@ -1113,6 +1117,7 @@ fn read_csv_scan(
 struct FileOutput {
     sources: Vec<ColumnSource>,
     reader_types: Vec<LogicalType>,
+    buffer_manager: Arc<CsvBufferManager>,
 }
 
 /// A file whose boundaries are handed out or still scanned (`CSVFileScan` with its
@@ -1149,6 +1154,9 @@ struct ParallelCsvLocal {
     output: Option<Arc<FileOutput>>,
     file_idx: usize,
     batch_index: u64,
+    rows_scanned: u64,
+    /// The bytes of the stored files this thread counted (`CountBytesScanned`).
+    bytes_scanned: u64,
 }
 
 /// `CSVMultiFileInfo::InitializeGlobalState` + `MaxThreads`.
@@ -1243,6 +1251,7 @@ fn claim_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut Par
             let output = Arc::new(FileOutput {
                 sources: file.sources.clone(),
                 reader_types: file.reader_types.clone(),
+                buffer_manager: Arc::clone(&file.file_scan.buffer_manager),
             });
             files.insert(
                 file_idx,
@@ -1268,6 +1277,7 @@ fn claim_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut Par
         }
         // `FinishLaunchingTasks`.
         active.exhausted = true;
+        local.bytes_scanned += active.output.buffer_manager.take_stored_bytes();
         active.file.buffer_in_use = None;
         *current = None;
         if active.active_scanners == 0
@@ -1284,7 +1294,9 @@ fn release_scanner(data: &ReadCsvData, global: &ParallelCsvGlobal, local: &mut P
         return Ok(());
     };
     finish_scan(scanner);
-    local.output = None;
+    if let Some(output) = local.output.take() {
+        local.bytes_scanned += output.buffer_manager.take_stored_bytes();
+    }
     let mut inner = global.inner.lock().unwrap_or_else(PoisonError::into_inner);
     let ParallelCsvInner { scan, files, .. } = &mut *inner;
     let Some(active) = files.get_mut(&local.file_idx) else {
@@ -1311,8 +1323,10 @@ fn csv_scan_next(
         if let (Some(scanner), Some(output)) = (local.scanner.as_mut(), local.output.as_ref()) {
             if !scanner.finished_iterator() {
                 let result = scanner.flush(&output.reader_types)?;
+                local.bytes_scanned += output.buffer_manager.take_stored_bytes();
                 if let Some(reader_chunk) = result.filter(|chunk| !chunk.is_empty()) {
                     let rows = reader_chunk.len();
+                    local.rows_scanned += rows as u64;
                     let reader_columns = reader_chunk.into_columns();
                     let columns = output
                         .sources
@@ -1367,6 +1381,26 @@ fn csv_parallel_scan_chunk(
     result
 }
 
+/// `MultiFileGetMetrics`: the number of files opened and the first file names.
+fn csv_dynamic_to_string(
+    bind_data: Option<&dyn FunctionData>,
+    global: &roastedduck_function::ParallelScanGlobal,
+) -> Vec<(ByteString, ByteString)> {
+    let (Some(data), Some(global)) = (
+        bind_data.and_then(|data| data.as_any().downcast_ref::<ReadCsvData>()),
+        global.downcast_ref::<ParallelCsvGlobal>(),
+    ) else {
+        return Vec::new();
+    };
+    let files_loaded = global
+        .inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .scan
+        .file_idx;
+    dynamic_to_string(files_loaded, &data.files.files)
+}
+
 /// The parallel scan of `read_csv`: the threads take the boundaries of the files in order
 /// (`CSVGlobalState`), and a chunk's batch index is its scanner's index.
 fn csv_parallel_scan() -> roastedduck_function::ParallelTableScan {
@@ -1385,8 +1419,17 @@ fn csv_parallel_scan() -> roastedduck_function::ParallelTableScan {
                 .map_or(0, |local| local.batch_index)
         }),
         partition_data: None,
-        dynamic_to_string: None,
-        row_group_metrics: None,
+        dynamic_to_string: Some(Arc::new(csv_dynamic_to_string)),
+        metrics: Some(Arc::new(|_, local| {
+            let (rows_scanned, bytes_scanned) = local
+                .downcast_ref::<ParallelCsvLocal>()
+                .map_or((0, 0), |local| (local.rows_scanned, local.bytes_scanned));
+            roastedduck_function::ScanMetrics {
+                rows_scanned,
+                bytes_scanned: Some(bytes_scanned),
+                ..Default::default()
+            }
+        })),
     }
 }
 

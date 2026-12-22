@@ -696,7 +696,7 @@ pub(crate) fn function(name: &str, arguments: Vec<LogicalType>, filter_pushdown:
         }),
         batch_index: Arc::new(|_, local| local.downcast_ref::<Local>().map_or(0, |l| l.batch)),
         partition_data: None,
-        row_group_metrics: None,
+        metrics: None,
         dynamic_to_string: None,
     });
     function

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_ast::{SetScope, SqlStatement, TransactionType};
 use roastedduck_catalog::{Catalog, Transaction, TransactionManager};
+use roastedduck_common::profiling::{self, metric};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
 use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType};
 use roastedduck_execution::{
@@ -103,8 +104,8 @@ pub(crate) struct DatabaseInstance {
     variant_shredding: std::sync::Mutex<roastedduck_storage::table::VariantShreddingConfig>,
     /// The secrets (DuckDB's `DBConfig::secret_manager`).
     pub(crate) secrets: Arc<crate::secrets::SecretManager>,
-    /// The number of open connections (DuckDB's `ConnectionManager`).
-    connections: Arc<std::sync::atomic::AtomicU64>,
+    /// The open connections (DuckDB's `ConnectionManager`).
+    connections: Arc<roastedduck_function::client::ConnectionRegistry>,
     /// The object cache (DuckDB's `DatabaseInstance::object_cache`).
     object_cache: Arc<roastedduck_function::ObjectCache>,
     /// The cache of external files' ranges (DuckDB's `DatabaseInstance::external_file_cache`).
@@ -2900,10 +2901,11 @@ impl Database {
             Arc::clone(&function_client),
         );
         function_client.set_database(self.instance.default_database_name());
+        let profiler = crate::query_profiler::QueryProfiler::default();
         self.instance
             .connections
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        function_client.set_connection_counter(Arc::clone(&self.instance.connections));
+            .add(function_client.connection_id(), Arc::clone(profiler.metrics()));
+        function_client.set_connections(Arc::clone(&self.instance.connections));
         function_client.set_object_cache(Arc::clone(&self.instance.object_cache));
         function_client.set_external_file_cache(Arc::clone(&self.instance.external_file_cache));
         function_client
@@ -2957,7 +2959,7 @@ impl Database {
             prepared_statements: CaseInsensitiveMap::default(),
             function_client,
             user_variables: CaseInsensitiveMap::default(),
-            profiler: crate::query_profiler::QueryProfiler::default(),
+            profiler,
             log_query_writer: None,
             extension_session: CaseInsensitiveMap::default(),
             bound_casts: Mutex::default(),
@@ -3303,9 +3305,13 @@ impl StatementIterator<'_> {
     /// The next statement as written; submitting it expands it. Pass the same connection
     /// that created the iterator.
     pub fn next_statement(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
-        self.source
+        let started = (std::time::Instant::now(), profiling::current_timestamp());
+        let statement = self
+            .source
             .next(connection)
-            .inspect_err(|error| connection.apply_invalidation_policy(error))
+            .inspect_err(|error| connection.apply_invalidation_policy(error))?;
+        connection.profiler.statement_parsed(started);
+        Ok(statement)
     }
 }
 
@@ -3440,7 +3446,7 @@ impl Drop for Connection {
         self.database
             .instance
             .connections
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .remove(self.function_client.connection_id());
     }
 }
 
@@ -3521,18 +3527,16 @@ impl Connection {
         (self.default_catalog(), schema)
     }
 
-    /// The bytes the latest profiled query read from database files
+    /// The bytes the latest query read from files
     /// (`QueryProfiler::GetBytesRead`).
     pub fn bytes_read(&self) -> u64 {
-        self.profiler
-            .bytes(roastedduck_common::profiling::MetricType::TotalBytesRead)
+        self.profiler.metrics().live().bytes_read
     }
 
-    /// The bytes the latest profiled query wrote to database files
+    /// The bytes the latest query wrote to files
     /// (`QueryProfiler::GetBytesWritten`).
     pub fn bytes_written(&self) -> u64 {
-        self.profiler
-            .bytes(roastedduck_common::profiling::MetricType::TotalBytesWritten)
+        self.profiler.metrics().live().bytes_written
     }
 
     /// The database's casts as this connection binds them (DuckDB's
@@ -3661,16 +3665,8 @@ impl Connection {
         self.profiler.information(&self.settings.profiler, format)
     }
 
-    /// The profile of the latest query (`Connection::GetProfilingTree`): `None` if
-    /// profiling is off or the query was not profiled.
-    pub fn profiling_tree(&self) -> Option<Arc<crate::query_profiler::ProfilingTree>> {
-        if !self.settings.profiler.enable_profiler {
-            return None;
-        }
-        self.profiler.tree().cloned()
-    }
-
-    /// The latest profile in DuckDB's typed result format, shared by JSON and C.
+    /// The profile of the latest query in DuckDB's typed result format, shared by JSON and
+    /// C: `None` if profiling is off or the query was not profiled.
     pub fn profiling_result(&self) -> Option<Arc<crate::ProfileResult>> {
         self.profiler.result(&self.settings.profiler)
     }
@@ -3920,14 +3916,27 @@ impl Connection {
         Ok(())
     }
 
+    /// Whether `statement` is, or executes, an `EXPLAIN ANALYZE`.
+    fn is_explain_analyze(&self, statement: &SqlStatement) -> bool {
+        use roastedduck_ast::SqlStatementKind as K;
+        match &statement.kind {
+            K::Explain(explain) => explain.explain_type == roastedduck_ast::ExplainType::ExplainAnalyze,
+            K::Execute(execute) => self
+                .prepared_statements
+                .get(&execute.name)
+                .is_some_and(|prepared| self.is_explain_analyze(&prepared.unbound_statement)),
+            _ => false,
+        }
+    }
+
     fn start_profiler(&mut self, query: &[u8], statement: &SqlStatement) {
-        let is_explain_analyze = matches!(
-            &statement.kind,
-            roastedduck_ast::SqlStatementKind::Explain(explain)
-                if explain.explain_type == roastedduck_ast::ExplainType::ExplainAnalyze
+        let is_explain_analyze = self.is_explain_analyze(statement);
+        self.profiler.start_query(
+            &self.settings.profiler,
+            query,
+            is_explain_analyze,
+            &self.database.instance().env.buffer_manager,
         );
-        self.profiler
-            .start_query(&self.settings.profiler, query, is_explain_analyze);
     }
 
     /// `ClientContext::AdvanceStatementInternal`: ends the profile of the step that ran and
@@ -3959,9 +3968,8 @@ impl Connection {
             self.function_client
                 .set_transaction_context(Some(Arc::downgrade(&context)));
         }
-        let metrics = self.profiler.active_metrics().cloned();
         QueryScope {
-            _metrics: roastedduck_common::profiling::activate(metrics.as_ref()),
+            _metrics: roastedduck_common::profiling::activate(Some(self.profiler.metrics())),
             _opener: roastedduck_function::file_system::activate_opener(Arc::clone(&self.function_client)),
         }
     }
@@ -4010,8 +4018,7 @@ impl Connection {
         // `EndQueryInternal`: the query's deadline ends with it.
         self.query_deadline = None;
         self.function_client.set_query_deadline(None);
-        let metrics = self.profiler.active_metrics().cloned();
-        let metrics_guard = roastedduck_common::profiling::activate(metrics.as_ref());
+        let metrics_guard = roastedduck_common::profiling::activate(Some(self.profiler.metrics()));
         let _opener_guard =
             roastedduck_function::file_system::activate_opener(Arc::clone(&self.function_client));
         // Functions that changed the connection's configuration did so while running.
@@ -6110,19 +6117,14 @@ impl Connection {
 
     /// Binds and plans `statement` (`CreatePreparedStatementInternal`) and starts its plan.
     fn start_planned(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
-        use roastedduck_common::profiling::MetricType;
         let statement_type = statement.kind.statement_type();
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
-        // `CreatePreparedStatementInternal`: the planner's phase, of which binding is
-        // all here.
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::Planner);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PlannerBinding);
+        // `CreatePreparedStatementInternal`: binding is all the planner does here.
+        let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
+        let binding_timer = profiling::start_timer(metric::PLANNER_BINDING_TIME);
         let planned = planner.create_plan(statement);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler.end_phase(&self.settings.profiler);
+        drop((binding_timer, planner_timer));
         let planned = planned?;
         if self.transactions.is_invalidated() && planned.properties.requires_valid_transaction {
             return Err(TransactionContext::aborted_error());
@@ -6365,7 +6367,7 @@ impl Connection {
         };
         if let Some(operator_type) = operator_type {
             self.profiler
-                .initialize_statement(&self.settings.profiler, operator_type)?;
+                .initialize_statement(&self.settings.profiler, operator_type);
         }
         match &plan.kind {
             LogicalKind::Transaction { info } => {
@@ -6813,33 +6815,10 @@ impl Connection {
                     )?;
                     return Ok(StatementRun::Done(nothing()));
                 }
-                // `PragmaEnableProgressBar` and friends set the client's configuration.
-                let progress_setting = match lower.as_bytes() {
-                    b"enable_progress_bar" => Some(("enable_progress_bar", true)),
-                    b"disable_progress_bar" => Some(("enable_progress_bar", false)),
-                    b"enable_print_progress_bar" => Some(("enable_progress_bar_print", true)),
-                    b"disable_print_progress_bar" => Some(("enable_progress_bar_print", false)),
-                    _ => None,
-                };
-                if let Some((setting, enabled)) = progress_setting {
-                    // They stand for `SET <setting> = ...`, which the lock applies to.
-                    self.settings.check_lock(setting)?;
-                    self.settings.set(setting, &Value::boolean(enabled))?;
-                    return Ok(StatementRun::Done(nothing()));
-                }
                 // `PragmaEnableForceParallelism` / `PragmaDisableForceParallelism`.
                 if lower == "verify_parallelism" || lower == "disable_verify_parallelism" {
                     self.settings.check_lock("verify_parallelism")?;
                     self.settings.verify_parallelism = lower == "verify_parallelism";
-                    return Ok(StatementRun::Done(nothing()));
-                }
-                // `PragmaEnableOptimizer` / `PragmaDisableOptimizer`: `SET SESSION
-                // enable_optimizer = ...`.
-                if lower == "enable_optimizer" || lower == "disable_optimizer" {
-                    let value = Value::boolean(lower == "enable_optimizer");
-                    self.settings.check_lock("enable_optimizer")?;
-                    self.settings.set("enable_optimizer", &value)?;
-                    self.record_setting("enable_optimizer", Some(&value), SetScope::Session);
                     return Ok(StatementRun::Done(nothing()));
                 }
                 // `WarnDeprecatedPragma`: pragmas that no longer do anything.
@@ -6857,17 +6836,9 @@ impl Connection {
                     ))?;
                     return Ok(StatementRun::Done(nothing()));
                 }
-                match lower.as_bytes() {
-                    // `PragmaEnableProfilingStatement`: `SET enable_profiling = <format>`.
-                    b"enable_profiling" | b"enable_profile" => {
-                        self.settings.check_lock("enable_profiling")?;
-                        self.settings.profiler.enable();
-                    }
-                    b"disable_profiling" | b"disable_profile" => {
-                        self.settings.check_lock("enable_profiling")?;
-                        self.settings.profiler.disable();
-                    }
-                    _ => {}
+                if lower == "disable_profiling" || lower == "disable_profile" {
+                    self.settings.check_lock("enable_profiling")?;
+                    self.settings.profiler.disable();
                 }
                 if lower == "disable_checkpoint_on_shutdown" || lower == "enable_checkpoint_on_shutdown" {
                     self.settings.check_lock("checkpoint_on_shutdown")?;
@@ -6952,7 +6923,6 @@ impl Connection {
         types: Vec<LogicalType>,
         mode: RunMode,
     ) -> Result<StatementRun> {
-        use roastedduck_common::profiling::MetricType;
         let transaction = self.transactions.current();
         let client = self.client_context(transaction);
         let mut optimizer_config = self.settings.optimizer_config();
@@ -6965,38 +6935,22 @@ impl Connection {
         let preserve_insertion_order = optimizer_config.preserve_insertion_order;
         let plan_client = Arc::clone(&client);
         let execution_client = Arc::clone(&client);
-        let optimize = optimizer_config.enabled;
-        if optimize {
-            self.profiler
-                .start_phase(&self.settings.profiler, MetricType::AllOptimizers);
-        }
         let sql_export_client = Arc::clone(&client);
-        let mut optimizer = Optimizer::new(client, optimizer_config);
-        let optimized = optimizer.optimize(plan);
-        if optimize {
-            for (pass, time) in optimizer.timings() {
-                self.profiler
-                    .add_optimizer_timing(&self.settings.profiler, *pass, time.as_secs_f64());
-            }
-            self.profiler.end_phase(&self.settings.profiler);
-        }
+        let optimizer_timer = optimizer_config
+            .enabled
+            .then(|| profiling::start_timer(metric::OPTIMIZER_TOTAL_TIME));
+        let optimized = Optimizer::new(client, optimizer_config).optimize(plan);
+        drop(optimizer_timer);
         plan = optimized?;
         // `Planner::Optimize` ends with `RenderSQLExplain`: `EXPLAIN (SQL)` exports the
         // optimized plan.
         roastedduck_planner::sql_export::render_sql_explain(&mut plan, &sql_export_client)?;
         // `PhysicalPlanGenerator::Plan`: the operators' types are already resolved.
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlanner);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerResolveTypes);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerColumnBinding);
-        let resolved = ColumnBindingResolver::resolve(&mut plan);
-        self.profiler.end_phase(&self.settings.profiler);
-        if let Err(error) = resolved {
-            self.profiler.end_phase(&self.settings.profiler);
-            return Err(error);
+        let physical_planner_timer = profiling::start_timer(metric::PHYSICAL_PLANNER_TOTAL_TIME);
+        drop(profiling::start_timer(metric::PHYSICAL_PLANNER_RESOLVE_TYPES));
+        {
+            let _timer = profiling::start_timer(metric::PHYSICAL_PLANNER_COLUMN_BINDING);
+            ColumnBindingResolver::resolve(&mut plan)?;
         }
         seed_samples(&mut plan, &self.function_client);
         let context = PlanContext {
@@ -7012,23 +6966,14 @@ impl Connection {
             client: plan_client,
             debug_verify_vector: self.settings.debug_verify_vector(),
         };
-        self.profiler
-            .start_phase(&self.settings.profiler, MetricType::PhysicalPlannerCreatePlan);
+        let create_timer = profiling::start_timer(metric::PHYSICAL_PLANNER_CREATE_PLAN);
         let physical = create_physical_plan_with(plan, &context);
-        self.profiler.end_phase(&self.settings.profiler);
-        self.profiler.end_phase(&self.settings.profiler);
+        drop((create_timer, physical_planner_timer));
         let roastedduck_execution::PhysicalPlan {
             root: physical,
             estimates,
+            delim_joins,
         } = physical?;
-        // Under `debug_verify_vector`'s operator modes the plan's root verifies the output
-        // of the statement's own root.
-        let statement_root = if physical.name() == "VERIFY_VECTOR" {
-            &physical.children()[0]
-        } else {
-            &physical
-        };
-        let explain_analyze = statement_root.name() == "EXPLAIN_ANALYZE";
         let env = Arc::clone(&self.database.instance().env);
         let streaming = mode.streams();
         let root: PhysicalRef = if streaming {
@@ -7046,18 +6991,9 @@ impl Connection {
         };
         // `Executor::Initialize`; EXPLAIN ANALYZE and profiled queries record what every
         // operator did.
-        self.profiler
-            .initialize(&self.settings.profiler, &root, &estimates)?;
-        let profiler = (explain_analyze || self.profiler.is_running()).then(|| {
-            Arc::new(
-                roastedduck_execution::QueryProfiler::new()
-                    .with_query_metrics(self.profiler.active_metrics().cloned())
-                    .with_json_by_default(crate::query_profiler::QueryProfiler::prints_json(
-                        &self.settings.profiler,
-                    ))
-                    .with_memory(env.buffer_manager.clone()),
-            )
-        });
+        let profiler =
+            self.profiler
+                .initialize(&self.settings.profiler, root.as_ref(), &estimates, &delim_joins);
         let stack = self.statement_stack;
         let operator_memory_limit = self
             .settings
@@ -7098,15 +7034,7 @@ impl Connection {
                 .then(|| self.casts()),
             debug_verify_vector: self.settings.debug_verify_vector(),
         };
-        let execution = match QueryExecution::new(root, env, &options) {
-            Ok(execution) => execution,
-            Err(error) => {
-                if let Some(profiler) = &profiler {
-                    self.profiler.flush(&self.settings.profiler, profiler)?;
-                }
-                return Err(error);
-            }
-        };
+        let execution = QueryExecution::new(root, env, &options)?;
         let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
             .with_context(execution_client);
         match mode {
@@ -7115,16 +7043,11 @@ impl Connection {
         }
     }
 
-    /// Finish an exhausted streaming executor and flush its actual operator counters, on
-    /// the stack the plan needs.
+    /// Finishes an exhausted streaming executor, on the stack the plan needs.
     pub(crate) fn finish_stream(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
         roastedduck_common::stack::grow_to(run.stack(), || {
-            let (execution, _, _, profiler, _) = run.into_parts();
-            let state = execution.finish();
-            if let Some(profiler) = &profiler {
-                self.profiler.flush(&self.settings.profiler, profiler)?;
-            }
-            drop(state?);
+            let (execution, _, _, _) = run.into_parts();
+            drop(execution.finish()?);
             Ok(MaterializedResult::default())
         })
     }
@@ -7133,12 +7056,8 @@ impl Connection {
     /// (`ClientContext::ExecutePendingQueryInternal`), on the stack the plan needs.
     pub(crate) fn finish_execution(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
         roastedduck_common::stack::grow_to(run.stack(), || {
-            let (execution, names, types, profiler, return_type) = run.into_parts();
-            let state = execution.finish();
-            if let Some(profiler) = &profiler {
-                self.profiler.flush(&self.settings.profiler, profiler)?;
-            }
-            let rows = PhysicalResultCollector::take_rows(&state?)?;
+            let (execution, names, types, return_type) = run.into_parts();
+            let rows = PhysicalResultCollector::take_rows(&execution.finish()?)?;
             Ok(MaterializedResult::from_rows(names, types, rows).with_return_type(return_type))
         })
     }
@@ -7415,14 +7334,10 @@ fn needs_vacuum_lock(plan: &LogicalOperator) -> bool {
 
 /// Pragmas without a result that only tune testing or profiling behaviour.
 const NO_OP_PRAGMAS: &[&str] = &[
-    "enable_profiling",
-    "enable_profile",
     "disable_profiling",
     "disable_profile",
     "enable_object_cache",
     "disable_object_cache",
-    "enable_optimizer",
-    "disable_optimizer",
     "enable_checkpoint_on_shutdown",
     "disable_checkpoint_on_shutdown",
     // Nothing to checkpoint while databases live in memory.

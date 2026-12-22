@@ -745,6 +745,14 @@ fn operator_is_supported(op: &LogicalOperator) -> bool {
                 .sum::<usize>()
                 < 1000
         }
+        LogicalKind::Get(get) => {
+            // The arguments of a call identify what it reads, unless there are none.
+            let identified =
+                get.bind_data.is_none() || get.function.serialize.is_some() || !get.parameters.is_empty();
+            // A function that writes but cannot read its bind data fails to serialize.
+            let serializable = get.function.serialize.is_some() == get.function.deserialize.is_some();
+            op.supports_serialization() && (get.is_native_table() || identified && serializable)
+        }
         LogicalKind::Projection { .. }
         | LogicalKind::Filter { .. }
         | LogicalKind::Aggregate(_)
@@ -755,7 +763,6 @@ fn operator_is_supported(op: &LogicalOperator) -> bool {
         | LogicalKind::TopN { .. }
         | LogicalKind::Distinct { .. }
         | LogicalKind::Pivot { .. }
-        | LogicalKind::Get(_)
         | LogicalKind::ExpressionGet { .. }
         | LogicalKind::DummyScan { .. }
         | LogicalKind::AnyJoin { .. }

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use roastedduck_common::Result;
-use roastedduck_types::{DataChunk, LogicalType, Value};
+use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
 use crate::operator::{ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
 use crate::{ExecutionContext, Source, SourceResult};
@@ -66,12 +66,11 @@ impl Source for PhysicalDummyScan {
         if !emitted.swap(true, Ordering::Relaxed) {
             // DuckDB's dummy scan emits a single row without writing it: NULLs here,
             // unless the row is returned.
-            for column in 0..chunk.column_count() {
-                let value = match &self.row {
-                    Some(row) => row[column].clone(),
-                    None => Value::null(self.types[column].clone()),
-                };
-                chunk.column_mut(column).set_value(0, &value)?;
+            for (column, ty) in self.types.iter().enumerate() {
+                match &self.row {
+                    Some(row) => chunk.column_mut(column).set_value(0, &row[column])?,
+                    None => *chunk.column_mut(column) = Vector::constant_null(ty.clone()),
+                }
             }
             chunk.set_len(1);
         }

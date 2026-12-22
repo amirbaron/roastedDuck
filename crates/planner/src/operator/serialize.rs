@@ -7,7 +7,7 @@ use std::sync::Arc;
 use roastedduck_ast::{CatalogType, CreateInfo, DropInfo, OnConflictAction, OnEntryNotFound, ParseInfo};
 use roastedduck_catalog::{CatalogEntry, EntryKind};
 use roastedduck_common::{Error, PhysicalIndex, Result};
-use roastedduck_function::named_parameters_in_map_order;
+use roastedduck_function::{FunctionData, named_parameters_in_map_order};
 use roastedduck_serde::{SerializeObject, Serializer};
 use roastedduck_types::Value;
 
@@ -24,7 +24,14 @@ impl LogicalOperator {
     /// (`LogicalOperator::SupportSerialization`).
     pub fn supports_serialization(&self) -> bool {
         if let LogicalKind::Get(get) = &self.kind {
-            return get.function.verify_serialization;
+            // Without callbacks a plan holds the call's arguments: enough to bind the call
+            // again if its binding only depends on them.
+            return get.function.verify_serialization
+                && (get.function.serialize.is_some()
+                    || get
+                        .bind_data
+                        .as_deref()
+                        .is_none_or(FunctionData::supports_statement_cache));
         }
         !matches!(
             self.kind,

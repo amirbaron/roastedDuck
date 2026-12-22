@@ -367,6 +367,8 @@ impl ParquetReader {
             columns: Vec::new(),
             defines: vec![0; STANDARD_VECTOR_SIZE],
             repeats: vec![0; STANDARD_VECTOR_SIZE],
+            pending_bytes: 0,
+            bytes_scanned: 0,
         })
     }
 }
@@ -528,6 +530,11 @@ pub struct ReaderScanState {
     columns: Vec<Option<Vector>>,
     defines: Vec<u8>,
     repeats: Vec<u8>,
+    /// The bytes of the column chunks to scan of the current row group, until its scan
+    /// starts: a row group read ahead but never scanned does not count.
+    pending_bytes: u64,
+    /// The bytes of the column chunks scanned and not yet taken.
+    bytes_scanned: u64,
 }
 
 /// What a scan needs to prune pages with the page index (`parquet_use_page_index`).
@@ -831,6 +838,11 @@ impl ReaderScanState {
         Ok((STANDARD_VECTOR_SIZE as u64).min(range.end - self.offset_in_group) as usize)
     }
 
+    /// The compressed bytes of the column chunks scanned since the last call.
+    pub(crate) fn take_bytes_scanned(&mut self) -> u64 {
+        std::mem::take(&mut self.bytes_scanned)
+    }
+
     pub(crate) fn is_finished(&self) -> bool {
         self.finished
     }
@@ -884,17 +896,19 @@ impl ReaderScanState {
             )));
         }
         self.group_rows = group.num_rows as u64;
-        let mut to_scan = 0;
+        let mut chunks = Vec::new();
         for &column in &self.column_ids {
             let reader = self.root.child_mut(column)?;
             reader.initialize_read(group_index, group, &self.context)?;
-            to_scan += reader.total_compressed_size();
+            reader.gather_column_chunks(&mut chunks);
         }
+        let to_scan = column_chunk_bytes(group, chunks);
         // The row group statistics could not rule the row group out: the page index
         // may still rule out pages.
         self.prepare_page_index(group_index, group)?;
+        let skipped = self.offset_in_group == self.group_rows;
+        self.pending_bytes = if skipped { 0 } else { to_scan };
         if let Some(logger) = &self.logger {
-            let skipped = self.offset_in_group == self.group_rows;
             logger.log_bytes(
                 "ParquetReader",
                 if skipped { "SkipRowGroup" } else { "ReadRowGroup" },
@@ -931,6 +945,7 @@ impl ReaderScanState {
                     continue;
                 }
             }
+            self.bytes_scanned += std::mem::take(&mut self.pending_bytes);
             self.offset_in_group += count as u64;
             self.columns.clear();
             self.columns.resize(self.column_ids.len(), None);
@@ -1008,6 +1023,17 @@ impl ReaderScanState {
         }
         Ok(vector)
     }
+}
+
+/// The compressed bytes of the column chunks `chunks` of `group`.
+fn column_chunk_bytes(group: &crate::thrift::RowGroup, mut chunks: Vec<usize>) -> u64 {
+    chunks.sort_unstable();
+    chunks.dedup();
+    chunks
+        .into_iter()
+        .filter_map(|chunk| group.columns.get(chunk)?.meta_data.as_ref())
+        .map(|meta| u64::try_from(meta.total_compressed_size).unwrap_or(0))
+        .sum()
 }
 
 /// `GetGroupOffset`: where the group's first column chunk starts.

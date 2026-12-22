@@ -3,9 +3,10 @@ mod prefetch;
 use crate::operator::set_estimated_cardinality;
 use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::ScanMetrics;
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::random::RandomEngine;
 use roastedduck_storage::table::{
@@ -20,7 +21,7 @@ use roastedduck_types::{DataChunk, LogicalType};
 use crate::operator::{
     ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
 };
-use crate::{ExecutionContext, ScanMetrics, Source, SourceResult};
+use crate::{ExecutionContext, Source, SourceResult};
 
 /// Scans a table's storage in parallel, one row group per morsel (DuckDB's
 /// `PhysicalTableScan` running the `seq_scan` table function, `TableScanFunction`).
@@ -48,9 +49,6 @@ pub struct PhysicalSeqScan {
     projection: Vec<usize>,
     /// `index_scan_max_count` and `index_scan_percentage`; `None` disables index scans.
     index_scan: Option<(u64, f64)>,
-    /// Set once a run of the scan used the index (DuckDB's `TableScanBindData::is_index_scan`),
-    /// so `EXPLAIN ANALYZE` shows the scan type.
-    is_index_scan: AtomicBool,
     /// What `EXPLAIN` shows about the scan.
     explain: ScanExplainInfo,
     /// SYSTEM sampling pushed into the scan (DuckDB's `extra_info.sample_options`).
@@ -238,7 +236,6 @@ impl PhysicalSeqScan {
             filters,
             projection,
             index_scan: Some((DEFAULT_INDEX_SCAN_MAX_COUNT, DEFAULT_INDEX_SCAN_PERCENTAGE)),
-            is_index_scan: AtomicBool::new(false),
             explain: ScanExplainInfo::default(),
             sampling: None,
             row_group_order: None,
@@ -372,18 +369,12 @@ impl PhysicalOperator for PhysicalSeqScan {
         "TABLE_SCAN".to_owned()
     }
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
-        let mut result = self.explain.params(
+        self.explain.params(
             &self.projection,
             self.filters.as_ref(),
             None,
             estimated_cardinality,
-        );
-        if self.is_index_scan.load(Ordering::Relaxed)
-            && let Some(scan_type) = result.get_mut("Type")
-        {
-            *scan_type = "Index Scan".into();
-        }
-        result
+        )
     }
 }
 
@@ -493,7 +484,12 @@ impl Source for PhysicalSeqScan {
         // fetched from.
         let vacuum_lock = self.table.io().index_scan_vacuum_guard();
         if let Some(row_ids) = self.index_scan_row_ids(filters.as_ref())? {
-            self.is_index_scan.store(true, Ordering::Relaxed);
+            if let Some(profiler) = &ctx.profiler {
+                profiler.record_extra_info(
+                    crate::profiler::operator_key(self),
+                    vec![("Type".into(), "Index Scan".into())],
+                );
+            }
             // Fetch the indexed rows, then scan only the transaction-local rows.
             let parallel = self.table.initialize_local_parallel_scan(&self.transaction);
             parallel.set_verify_parallelism(verify_parallelism);
@@ -646,14 +642,16 @@ impl Source for PhysicalSeqScan {
 
     /// `TableScanGetMetrics`: the rows and row groups the thread scanned and the row
     /// groups the table had.
-    fn scan_metrics(&self, global: &Self::Global, local: &Self::Local, _: bool) -> Option<ScanMetrics> {
+    fn scan_metrics(&self, global: &Self::Global, local: &Self::Local) -> Option<ScanMetrics> {
         let state = &local.state;
         Some(ScanMetrics {
-            rows_scanned: Some(
-                state.table_state.rows_scanned + state.local_state.rows_scanned + local.index_rows_scanned,
-            ),
-            row_groups_scanned: Some(local.row_groups_scanned),
-            total_row_groups: Some(global.total_row_groups),
+            rows_scanned: state.table_state.rows_scanned
+                + state.local_state.rows_scanned
+                + local.index_rows_scanned,
+            row_groups_scanned: local.row_groups_scanned,
+            total_row_groups_to_scan: global.total_row_groups,
+            // Tables do not count the bytes of the columns they read.
+            bytes_scanned: None,
         })
     }
 

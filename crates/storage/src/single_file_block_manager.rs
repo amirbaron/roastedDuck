@@ -9,11 +9,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use roastedduck_buffer::{BlockId, BlockManager, BlockRegistry, FileBuffer};
 
 use crate::unordered_map::BlockIdMap;
-use roastedduck_common::profiling::{MetricType, add_to_counter};
+use roastedduck_common::profiling::{track_read, track_write};
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionKeyManager, EncryptionVersion};
 use roastedduck_function::logging::FileSystemLogger;
@@ -83,11 +84,17 @@ impl FileHandle {
         Ok(())
     }
 
-    /// Reads `buffer.len()` bytes at `location`; the running query counts them
-    /// (`FileHandle::Read`'s `TOTAL_BYTES_READ`).
+    /// Reads `buffer.len()` bytes at `location`, counted for the running query
+    /// (`FileHandle::Read`).
     fn read_at(&self, buffer: &mut [u8], location: u64) -> Result<()> {
+        let started = Instant::now();
         roastedduck_function::debug_fs::delay()?;
-        add_to_counter(MetricType::TotalBytesRead, buffer.len() as u64);
+        self.read_untracked(buffer, location)?;
+        track_read(buffer.len() as u64, started.elapsed());
+        Ok(())
+    }
+
+    fn read_untracked(&self, buffer: &mut [u8], location: u64) -> Result<()> {
         if let Some(logger) = &self.logger {
             logger.read(buffer.len() as u64, location);
         }
@@ -166,18 +173,24 @@ impl FileHandle {
         }
     }
 
-    /// Writes `buffer` at `location`; the running query counts the bytes
-    /// (`FileHandle::Write`'s `TOTAL_BYTES_WRITTEN`).
+    /// Writes `buffer` at `location`.
     fn write_at(&self, buffer: &[u8], location: u64) -> Result<()> {
         roastedduck_function::debug_fs::delay()?;
         self.write_parts_at(&[], buffer, location)
     }
 
     /// Writes `header` followed by `data` at `location` as one write, as DuckDB writes a
-    /// block together with the checksum in front of it.
+    /// block together with the checksum in front of it. The running query counts it
+    /// (`FileHandle::Write`).
     fn write_parts_at(&self, header: &[u8], data: &[u8], location: u64) -> Result<()> {
+        let started = Instant::now();
+        self.write_untracked(header, data, location)?;
+        track_write((header.len() + data.len()) as u64, started.elapsed());
+        Ok(())
+    }
+
+    fn write_untracked(&self, header: &[u8], data: &[u8], location: u64) -> Result<()> {
         let total = header.len() + data.len();
-        add_to_counter(MetricType::TotalBytesWritten, total as u64);
         if let Some(logger) = &self.logger {
             logger.write(total as u64, location);
         }

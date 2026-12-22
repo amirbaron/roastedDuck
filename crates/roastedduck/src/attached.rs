@@ -1265,7 +1265,7 @@ impl DatabaseManager {
         // `InsertDatabasePath`).
         let mut waiting = (!path.is_empty() && path != b":memory:").then(|| {
             roastedduck_common::profiling::start_timer(
-                roastedduck_common::profiling::MetricType::WaitingToAttachLatency,
+                roastedduck_common::profiling::metric::STORAGE_WAITING_TO_ATTACH_LATENCY,
             )
         });
         let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);

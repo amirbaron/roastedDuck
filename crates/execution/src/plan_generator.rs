@@ -138,14 +138,27 @@ pub fn create_physical_plan_with(mut op: LogicalOperator, context: &PlanContext)
     Ok(PhysicalPlan {
         root,
         estimates: CardinalityEstimates(Arc::new(std::mem::take(&mut generator.estimates))),
+        delim_joins: DelimJoins(std::mem::take(&mut generator.delim_explain)),
     })
 }
 
-/// A physical plan with the planner's estimated cardinality of its operators.
+/// A physical plan with what the planner knows about its operators.
 #[derive(Debug)]
 pub struct PhysicalPlan {
     pub root: PhysicalRef,
     pub estimates: CardinalityEstimates,
+    pub delim_joins: DelimJoins,
+}
+
+/// How the delim joins of a plan are shown, by join.
+#[derive(Debug, Default)]
+pub struct DelimJoins(HashMap<usize, explain::DelimExplain>);
+
+impl DelimJoins {
+    /// How `op` is shown if it is the join of a delim join.
+    pub(crate) fn get(&self, op: &dyn PhysicalOperator) -> Option<&explain::DelimExplain> {
+        self.0.get(&explain::operator_key(op))
+    }
 }
 
 /// The estimated cardinality of the operators of a physical plan (DuckDB keeps it in

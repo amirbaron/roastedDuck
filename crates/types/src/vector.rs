@@ -666,10 +666,15 @@ impl Vector {
         flat.data.len() + flat.validity.words().map_or(0, std::mem::size_of_val) + extra
     }
 
-    /// The bytes `cardinality` rows of this vector occupy, nested children included
-    /// (DuckDB's `Vector::GetAllocationSize`).
+    /// The bytes `cardinality` rows of this vector occupy, validity masks and nested children
+    /// included (DuckDB's `Vector::GetAllocationSize`).
     pub fn allocation_size(&self, cardinality: usize) -> usize {
-        match self.ty.physical_type() {
+        let validity = match &self.repr {
+            Repr::Flat(flat) => flat.validity.words().map_or(0, std::mem::size_of_val),
+            Repr::Dictionary { child, .. } => return child.allocation_size(cardinality),
+            Repr::Constant(_) | Repr::Shredded(_) | Repr::Sequence { .. } => 0,
+        };
+        let data = match self.ty.physical_type() {
             PhysicalType::List => {
                 let child = self
                     .list_child()
@@ -682,13 +687,11 @@ impl Vector {
                     .map_or(0, |child| child.allocation_size(size * cardinality))
             }
             PhysicalType::Struct => self.struct_children().map_or(0, |children| {
-                children
-                    .iter()
-                    .map(|child| child.allocation_size(cardinality))
-                    .sum()
+                children.iter().map(|child| child.allocation_size(cardinality)).sum()
             }),
             physical => physical.size() * cardinality,
-        }
+        };
+        validity + data
     }
 
     pub fn kind(&self) -> VectorKind {

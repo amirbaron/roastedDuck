@@ -7,11 +7,11 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use roastedduck_common::{Error, Result};
-use roastedduck_csv::multi_file::{FileList, MultiFileBindData, MultiFileOptions, hive_parse};
+use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_csv::multi_file::{FileList, MultiFileBindData, MultiFileOptions, dynamic_to_string, hive_parse};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{
-    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, TableScanState,
+    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, ScanMetrics, TableScanState,
 };
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
@@ -66,6 +66,10 @@ pub(crate) struct JsonScanData {
 impl FunctionData for JsonScanData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 
@@ -296,6 +300,9 @@ struct ScanLocal {
     reader: Option<(JsonReader, WorkUnit)>,
     batch: ScanBatch,
     batch_index: u64,
+    rows_scanned: u64,
+    /// The bytes of the stored files read (`CountBytesScanned`).
+    bytes_scanned: u64,
 }
 
 /// The bind data of a scan.
@@ -493,7 +500,9 @@ fn scan_next(
     loop {
         if let Some((reader, unit)) = local.reader.as_mut() {
             let count = reader.scan(&mut local.batch)?;
+            local.bytes_scanned += reader.take_stored_bytes();
             if count > 0 {
+                local.rows_scanned += count as u64;
                 let index = if data.file_keys.is_empty() {
                     0
                 } else {
@@ -551,6 +560,22 @@ fn parallel_scan(
     result
 }
 
+/// `MultiFileGetMetrics`: the number of files opened and the first file names.
+fn scan_dynamic_to_string(
+    bind_data: Option<&dyn FunctionData>,
+    global: &ParallelScanGlobal,
+) -> Vec<(ByteString, ByteString)> {
+    let (Ok(data), Ok(global)) = (scan_data(bind_data), global_state(global)) else {
+        return Vec::new();
+    };
+    let files_loaded = global
+        .queue
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .next_file;
+    dynamic_to_string(files_loaded, &data.files.files)
+}
+
 /// The parallel scan of the JSON readers.
 pub(crate) fn json_parallel_scan() -> ParallelTableScan {
     ParallelTableScan {
@@ -564,8 +589,17 @@ pub(crate) fn json_parallel_scan() -> ParallelTableScan {
                 .map_or(0, |local| local.batch_index)
         }),
         partition_data: None,
-        dynamic_to_string: None,
-        row_group_metrics: None,
+        dynamic_to_string: Some(Arc::new(scan_dynamic_to_string)),
+        metrics: Some(Arc::new(|_, local| {
+            let (rows_scanned, bytes_scanned) = local
+                .downcast_ref::<ScanLocal>()
+                .map_or((0, 0), |local| (local.rows_scanned, local.bytes_scanned));
+            ScanMetrics {
+                rows_scanned,
+                bytes_scanned: Some(bytes_scanned),
+                ..ScanMetrics::default()
+            }
+        })),
     }
 }
 

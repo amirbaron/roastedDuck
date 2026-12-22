@@ -382,7 +382,7 @@ fn extension_types_and_defaults_reopen_from_checkpoint_and_wal() {
 
 #[test]
 fn prepared_checkpoint_flushes_wal_and_profiles_actual_storage_work() {
-    use roastedduck::{PendingExecutionResult, QueryResult, Value};
+    use roastedduck::{PendingExecutionResult, ProfileResult, ProfileValue, QueryResult, Value};
     use roastedduck_common::CaseInsensitiveMap;
 
     let path = temp_path("prepared-checkpoint");
@@ -421,16 +421,15 @@ fn prepared_checkpoint_flushes_wal_and_profiles_actual_storage_work() {
             while con.fetch(&stream).unwrap().is_some() {}
         }
         assert_eq!(wal_size(&path), 0, "prepared checkpoint must actually flush");
-        let profile = con.profiling_tree().expect("checkpoint profile");
+        let profile = con.profiling_result().expect("checkpoint profile");
         let latency = profile
-            .metrics
-            .iter()
-            .find(|(name, _)| name == "CHECKPOINT_LATENCY")
-            .expect("enabled checkpoint metric")
-            .1
-            .parse::<f64>()
-            .unwrap();
-        assert!(latency > 0.0, "profile must include actual checkpoint work");
+            .get("storage")
+            .and_then(|storage| storage.get("checkpoint_latency"))
+            .expect("tracked checkpoint metric");
+        assert!(
+            matches!(latency, ProfileResult::Value(ProfileValue::Double(seconds)) if *seconds > 0.0),
+            "profile must include actual checkpoint work: {latency:?}"
+        );
     }
     assert_eq!(rows(&mut con, "SELECT count(*) FROM t"), vec![vec!["2"]]);
 }

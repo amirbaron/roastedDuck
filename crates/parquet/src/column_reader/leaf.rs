@@ -373,10 +373,6 @@ impl LeafReader {
         self.group_rows_available
     }
 
-    pub fn total_compressed_size(&self) -> u64 {
-        self.total_compressed_size
-    }
-
     /// The index of the column chunk in each row group.
     pub fn column_index(&self) -> usize {
         self.column_index

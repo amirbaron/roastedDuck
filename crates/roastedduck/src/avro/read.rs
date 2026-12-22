@@ -294,6 +294,9 @@ impl FunctionData for AvroScan {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn supports_statement_cache(&self) -> bool {
+        false
+    }
     fn equals(&self, other: &dyn FunctionData) -> bool {
         other.as_any().downcast_ref::<Self>().is_some_and(|other| {
             self.paths == other.paths

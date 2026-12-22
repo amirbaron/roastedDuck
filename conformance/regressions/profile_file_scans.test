@@ -1,0 +1,116 @@
+# name: test/regressions/profile_file_scans.test
+# description: What the profile of a scan of files reports, and which plans can be serialized
+# group: [regressions]
+
+require json
+
+require parquet
+
+statement ok
+COPY (SELECT i, i % 7 AS g FROM range(5000) t(i)) TO '{TEST_DIR}/profile_scan.csv';
+
+statement ok
+COPY (SELECT i, i % 7 AS g FROM range(5000) t(i)) TO '{TEST_DIR}/profile_scan.json';
+
+statement ok
+COPY (SELECT i, i % 7 AS g FROM range(5000) t(i)) TO '{TEST_DIR}/profile_scan.parquet';
+
+statement ok
+SET threads = 1;
+
+foreach format csv json parquet
+
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET profiling_output = '{TEST_DIR}/profile_scan_{format}_out.json';
+
+statement ok
+SELECT sum(i) FROM '{TEST_DIR}/profile_scan.{format}';
+
+statement ok
+PRAGMA disable_profiling;
+
+query III
+SELECT query.total_rows_scanned, query.total_bytes_scanned > 0, to_json(operator)::VARCHAR LIKE '%"Total Files Read":"1"%'
+FROM read_json('{TEST_DIR}/profile_scan_{format}_out.json');
+----
+5000	true	true
+
+endloop
+
+# reading whole files counts them, without the bytes of a table scan
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET profiling_output = '{TEST_DIR}/profile_scan_blob_out.json';
+
+statement ok
+SELECT max(size) FROM read_blob('{TEST_DIR}/profile_scan.*');
+
+statement ok
+PRAGMA disable_profiling;
+
+query II
+SELECT query.total_rows_scanned, to_json(operator)::VARCHAR LIKE '%"Total Files Read":"3"%'
+FROM read_json('{TEST_DIR}/profile_scan_blob_out.json');
+----
+3	true
+
+# the type of an operator is not always its name
+statement ok
+CREATE TABLE tbl AS SELECT range i FROM range(10);
+
+statement ok
+SET enable_profiling = 'json';
+
+statement ok
+SET profiling_coverage = 'ALL';
+
+statement ok
+SET profiling_output = '{TEST_DIR}/profile_delete_out.json';
+
+statement ok
+DELETE FROM tbl WHERE i = 3;
+
+statement ok
+PRAGMA disable_profiling;
+
+query I
+SELECT to_json(operator)::VARCHAR LIKE '%"type":"DELETE_OPERATOR"%'
+FROM read_json('{TEST_DIR}/profile_delete_out.json');
+----
+true
+
+# the files a call reads can change: its plan is neither shared nor serialized
+foreach source '{TEST_DIR}/profile_scan.json' '{TEST_DIR}/profile_scan.parquet' read_blob('{TEST_DIR}/profile_scan.csv') glob('{TEST_DIR}/profile_scan.csv') parquet_schema('{TEST_DIR}/profile_scan.parquet')
+
+query I
+SELECT json_serialize_plan($$SELECT * FROM {source}$$)->>'error_message';
+----
+Operator 'LOGICAL_GET' does not support serialization
+
+endloop
+
+query I
+SELECT json_serialize_plan($$SELECT * FROM range(3)$$)->>'error';
+----
+false
+
+statement ok
+PREPARE read_again AS SELECT count(*) FROM read_text('{TEST_DIR}/profile_scan_new*');
+
+query I
+EXECUTE read_again;
+----
+0
+
+statement ok
+COPY (SELECT 1) TO '{TEST_DIR}/profile_scan_new.csv';
+
+query I
+EXECUTE read_again;
+----
+1

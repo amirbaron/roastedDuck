@@ -344,9 +344,10 @@ fn bind_table_function_internal(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend((0..return_types.len() as u64).map(crate::operator::ColumnIndex::new));
     }
-    // Every reader of files binds what the files hold.
-    if function.empty_column
-        || output.bind_data.as_deref().is_some_and(|data| !data.supports_statement_cache())
+    if output
+        .bind_data
+        .as_deref()
+        .is_some_and(|data| !data.supports_statement_cache())
     {
         scope.binder.set_always_require_rebind();
     }

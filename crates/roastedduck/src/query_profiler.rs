@@ -1,26 +1,26 @@
-//! The connection's query profiler (DuckDB's `QueryProfiler`, `ProfilingInfo`,
-//! `ProfilingNode` and `ProfilingUtils`, and the profiling options of `ClientConfig`
-//! with their `custom_settings.cpp` callbacks).
+//! The connection's query profiler (the connection side of DuckDB's `QueryProfiler`, and the
+//! profiling options of `ClientConfig` with their `custom_settings.cpp` callbacks).
 //!
-//! When profiling is enabled, every statement's profile is built from the physical plan
-//! that ran: a node per operator with the metrics the settings enable, the query root
-//! carrying the query-wide ones (latency, planner and optimizer timings, storage
-//! latencies, bytes read and written, ...). The profile is written after the statement
-//! in the configured format, to the configured file or the terminal.
+//! When profiling is enabled, or the statement is `EXPLAIN ANALYZE`, a [`QueryProfile`]
+//! follows the statement from its start to its end. Unless `EXPLAIN ANALYZE` returned it, it
+//! is then written in the configured format, to the configured file or the terminal.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use roastedduck_common::profiling::{MetricGroup, MetricType, QueryMetrics};
-use roastedduck_common::tree_renderer::{
-    RenderParams, RenderSource, RenderTree, RenderTreeNode, RendererKind,
-};
+use roastedduck_buffer::BufferManager;
+use roastedduck_common::profiling::{QueryMetrics, current_timestamp, metric};
+use roastedduck_common::tree_renderer::RendererKind;
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use roastedduck_execution::{PhysicalOperator, PhysicalRef, operator_key};
+use roastedduck_execution::{
+    CardinalityEstimates, DelimJoins, PhysicalOperator, ProfileOptions, QueryProfiler as QueryProfile,
+};
+use roastedduck_function::client::HttpStats;
 use roastedduck_function::file_system::verify_file_system_enabled;
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
-use roastedduck_optimizer::OptimizerType;
+use roastedduck_serde::profile_result::{ProfileValue, TrackedMetrics};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 // ------------------------------------------------------------------------------------
@@ -52,10 +52,6 @@ pub(crate) struct ProfilerConfig {
     /// `profiler_save_location`: the file profiles are written to, or empty for the
     /// terminal.
     pub save_location: String,
-    /// `profiler_settings`: the enabled metrics.
-    pub metrics: BTreeSet<MetricType>,
-    /// `emit_profiler_output`.
-    pub emit_output: bool,
     /// `profiling_coverage`.
     pub coverage: ProfilingCoverage,
     /// `profiling_renderer_settings`: the renderer options by lowercase name.
@@ -72,8 +68,6 @@ impl Default for ProfilerConfig {
             enable_profiler: false,
             print_format: ProfilerPrintFormat::QueryTree,
             save_location: String::new(),
-            metrics: MetricType::ALL.iter().copied().collect(),
-            emit_output: true,
             coverage: ProfilingCoverage::Select,
             renderer_settings: BTreeMap::new(),
             tracked_metrics: vec!["*".to_owned()],
@@ -134,7 +128,6 @@ impl ProfilerConfig {
     /// `PRAGMA enable_profiling` (`PragmaEnableProfilingStatement`).
     pub fn enable(&mut self) {
         self.enable_profiler = true;
-        self.emit_output = true;
     }
 
     /// `PRAGMA disable_profiling` (`PragmaDisableProfiling`).
@@ -149,7 +142,6 @@ impl ProfilerConfig {
         // format leaves profiling as it was.
         let print_format = ProfilerPrintFormat::from_print_format(&parameter)?;
         self.enable_profiler = true;
-        self.emit_output = true;
         if parameter != "no_output" && !self.save_location.is_empty() {
             verify_file_system_enabled(self.save_location.as_bytes())?;
             let file_type = extract_extension(&self.save_location);
@@ -162,9 +154,6 @@ impl ProfilerConfig {
                 )));
             }
         }
-        if print_format == ProfilerPrintFormat::NoOutput {
-            self.emit_output = false;
-        }
         self.print_format = print_format;
         Ok(())
     }
@@ -174,8 +163,6 @@ impl ProfilerConfig {
         let defaults = Self::default();
         self.print_format = defaults.print_format;
         self.enable_profiler = defaults.enable_profiler;
-        self.emit_output = defaults.emit_output;
-        self.metrics = defaults.metrics;
     }
 
     /// `EnableProfilingSetting::GetSetting`.
@@ -281,6 +268,16 @@ impl ProfilerConfig {
         config
     }
 
+    /// How the settings have profiles written.
+    fn profile_options(&self) -> ProfileOptions {
+        ProfileOptions {
+            tracked: TrackedMetrics::new(&self.tracked_metrics),
+            legacy_format: self.legacy_metrics_format,
+            default_format: self.print_format,
+            text: self.text_renderer(),
+        }
+    }
+
     /// Whether the current format is rendered by the text renderer.
     fn renders_text(&self) -> bool {
         roastedduck_planner::operator::renderer_kind(self.print_format) == RendererKind::Text
@@ -370,855 +367,151 @@ impl ProfilerConfig {
             ProfilingCoverage::All => "ALL",
         })
     }
-
-}
-
-// ------------------------------------------------------------------------------------
-// The profiling tree
-// ------------------------------------------------------------------------------------
-
-/// A metric's value (DuckDB keeps them as `Value`s).
-#[derive(Clone, Debug, PartialEq)]
-enum MetricValue {
-    Double(f64),
-    UBigint(u64),
-    Text(String),
-    /// `EXTRA_INFO`: key-value lines.
-    Map(Vec<(String, String)>),
-}
-
-impl MetricValue {
-    fn as_f64(&self) -> f64 {
-        match self {
-            Self::Double(value) => *value,
-            Self::UBigint(value) => *value as f64,
-            _ => 0.0,
-        }
-    }
-
-    fn as_u64(&self) -> u64 {
-        match self {
-            Self::UBigint(value) => *value,
-            Self::Double(value) => *value as u64,
-            _ => 0,
-        }
-    }
-
-    /// `Value::ToString` of the metric.
-    fn to_value(&self) -> Value {
-        match self {
-            Self::Double(value) => Value::double(*value),
-            Self::UBigint(value) => Value::ubigint(*value),
-            Self::Text(text) => Value::varchar(text),
-            Self::Map(entries) => Value::map(
-                LogicalType::VARCHAR,
-                LogicalType::VARCHAR,
-                entries
-                    .iter()
-                    .map(|(key, value)| (Value::varchar(key), Value::varchar(value)))
-                    .collect(),
-            ),
-        }
-    }
-}
-
-/// Whether a metric holds seconds (the `DOUBLE` metrics of `ProfilingUtils`).
-fn is_timing(metric: MetricType) -> bool {
-    use MetricType as M;
-    metric.is_optimizer()
-        || metric.is_phase_timing()
-        || matches!(
-            metric,
-            M::AttachLoadStorageLatency
-                | M::AttachReplayWalLatency
-                | M::BlockedThreadTime
-                | M::CheckpointLatency
-                | M::CommitLocalStorageLatency
-                | M::CpuTime
-                | M::CumulativeVacuumTime
-                | M::Latency
-                | M::OperatorTiming
-                | M::WaitingToAttachLatency
-                | M::WriteToWalLatency
-        )
-}
-
-/// `ProfilingUtils::SetMetricToDefault`.
-fn default_metric(metric: MetricType) -> MetricValue {
-    use MetricType as M;
-    match metric {
-        M::ExtraInfo => MetricValue::Map(Vec::new()),
-        M::OperatorName | M::QueryName => MetricValue::Text(String::new()),
-        M::OperatorType => MetricValue::Text("INVALID".to_owned()),
-        _ if is_timing(metric) => MetricValue::Double(0.0),
-        _ => MetricValue::UBigint(0),
-    }
-}
-
-/// The metrics of one node (DuckDB's `ProfilingInfo`).
-#[derive(Clone, Debug, Default)]
-struct ProfilingInfo {
-    /// The metrics the node shows.
-    settings: BTreeSet<MetricType>,
-    /// The metrics collected, which include those the shown ones are computed from.
-    expanded_settings: BTreeSet<MetricType>,
-    metrics: BTreeMap<MetricType, MetricValue>,
-}
-
-impl ProfilingInfo {
-    /// `ProfilingInfo(settings, depth)`: operators show the operator metrics, the root
-    /// the query-wide ones.
-    fn new(settings: &BTreeSet<MetricType>, depth: usize) -> Self {
-        let mut settings = settings.clone();
-        if depth > 0 {
-            settings.insert(MetricType::OperatorName);
-            settings.insert(MetricType::OperatorType);
-        }
-        let mut expanded_settings = BTreeSet::new();
-        for &metric in &settings {
-            Self::expand(&mut expanded_settings, metric);
-        }
-        if depth == 0 {
-            settings.retain(|metric| !metric.is_operator());
-        } else {
-            settings.retain(|metric| !metric.is_root_scope());
-        }
-        let metrics = expanded_settings
-            .iter()
-            .map(|&metric| (metric, default_metric(metric)))
-            .collect();
-        Self {
-            settings,
-            expanded_settings,
-            metrics,
-        }
-    }
-
-    /// `ProfilingInfo::Expand`: a metric and those it is computed from.
-    fn expand(settings: &mut BTreeSet<MetricType>, metric: MetricType) {
-        use MetricType as M;
-        settings.insert(metric);
-        match metric {
-            M::CpuTime => {
-                settings.insert(M::OperatorTiming);
-            }
-            M::CumulativeCardinality => {
-                settings.insert(M::OperatorCardinality);
-            }
-            M::CumulativeRowsScanned => {
-                settings.insert(M::OperatorRowsScanned);
-            }
-            M::CumulativeRowGroupsScanned => {
-                settings.insert(M::OperatorRowGroupsScanned);
-            }
-            M::CumulativeTotalRowGroupsToScan => {
-                settings.insert(M::OperatorTotalRowGroupsToScan);
-            }
-            M::CumulativeOptimizerTiming | M::AllOptimizers => {
-                settings.extend(MetricGroup::Optimizer.metrics());
-            }
-            _ => {}
-        }
-    }
-
-    fn collects(&self, metric: MetricType) -> bool {
-        self.expanded_settings.contains(&metric)
-    }
-
-    fn shows(&self, metric: MetricType) -> bool {
-        self.settings.contains(&metric)
-    }
-
-    /// `ProfilingInfo::MetricSum`.
-    fn add_u64(&mut self, metric: MetricType, amount: u64) {
-        let entry = self.metrics.entry(metric).or_insert(MetricValue::UBigint(0));
-        *entry = MetricValue::UBigint(entry.as_u64() + amount);
-    }
-
-    fn add_f64(&mut self, metric: MetricType, amount: f64) {
-        let entry = self.metrics.entry(metric).or_insert(MetricValue::Double(0.0));
-        *entry = MetricValue::Double(entry.as_f64() + amount);
-    }
-
-    fn get(&self, metric: MetricType) -> MetricValue {
-        self.metrics
-            .get(&metric)
-            .cloned()
-            .unwrap_or_else(|| default_metric(metric))
-    }
-
-}
-
-/// A node of the profile (DuckDB's `ProfilingNode`): the query root, then an operator
-/// per physical operator.
-#[derive(Clone, Debug)]
-struct ProfilingNode {
-    info: ProfilingInfo,
-    depth: usize,
-    /// The physical operator the node profiles ([`operator_key`]).
-    operator: Option<usize>,
-    children: Vec<ProfilingNode>,
-}
-
-impl ProfilingNode {
-    /// `QueryProfiler::Finalize`: a UNION produces the rows of its children.
-    fn finalize_unions(&mut self) {
-        for index in 0..self.children.len() {
-            self.children[index].finalize_unions();
-            if self.info.get(MetricType::OperatorType) == MetricValue::Text("UNION".to_owned())
-                && self.info.collects(MetricType::OperatorCardinality)
-            {
-                let rows = self.children[index]
-                    .info
-                    .get(MetricType::OperatorCardinality)
-                    .as_u64();
-                self.info.add_u64(MetricType::OperatorCardinality, rows);
-            }
-        }
-    }
-
-    /// `AggregateMetric` with a sum: `cumulative` of each node is its `metric` plus the
-    /// `cumulative` of its children.
-    fn cumulative(&mut self, cumulative: MetricType, metric: MetricType) {
-        let own = self.info.get(metric);
-        let mut total = own;
-        for child in &mut self.children {
-            child.cumulative(cumulative, metric);
-            let child_total = child.info.get(cumulative);
-            total = match (total, child_total) {
-                (MetricValue::Double(a), b) => MetricValue::Double(a + b.as_f64()),
-                (a, b) => MetricValue::UBigint(a.as_u64() + b.as_u64()),
-            };
-        }
-        self.info.metrics.insert(cumulative, total);
-    }
-}
-
-/// A node of the latest query's profile as clients read it (DuckDB's `ProfilingNode`
-/// behind `duckdb_profiling_info`): the metrics the node shows, by name, with their values
-/// as text (`ProfilingInfo::GetMetricAsString`), and the nodes of its child operators.
-#[derive(Clone, Debug)]
-pub struct ProfilingTree {
-    pub metrics: Vec<(String, String)>,
-    pub children: Vec<ProfilingTree>,
-}
-
-impl ProfilingTree {
-    fn of(node: &ProfilingNode) -> Self {
-        Self {
-            metrics: node
-                .info
-                .settings
-                .iter()
-                .map(|&metric| {
-                    let text = node.info.get(metric).to_value().to_varchar().unwrap_or_default();
-                    (metric.name().to_owned(), text)
-                })
-                .collect(),
-            children: node.children.iter().map(Self::of).collect(),
-        }
-    }
-}
-
-/// Renders the profile as a tree (DuckDB 2.0.1's `CreateNode(ProfilingNode)`): the
-/// operator type as the name, its extra info, the row groups it scanned, its rows and its
-/// time.
-impl RenderSource for &ProfilingNode {
-    fn render_node(&self) -> RenderTreeNode {
-        let info = &self.info;
-        let mut extra_text = RenderParams::new();
-        if let MetricValue::Map(entries) = info.get(MetricType::ExtraInfo) {
-            for (key, value) in entries {
-                extra_text.insert(key.as_bytes(), value.as_bytes());
-            }
-        }
-        let name = match info.get(MetricType::OperatorType) {
-            MetricValue::Text(name) if self.depth > 0 => name,
-            _ => "QUERY".to_owned(),
-        };
-        let total_row_groups = info.get(MetricType::OperatorTotalRowGroupsToScan).as_u64();
-        if total_row_groups > 0 {
-            extra_text.insert(
-                "Row Groups Scanned".to_owned(),
-                format!(
-                    "{} / {total_row_groups}",
-                    info.get(MetricType::OperatorRowGroupsScanned).as_u64()
-                ),
-            );
-        }
-        extra_text.insert(
-            RenderTreeNode::CARDINALITY.to_owned(),
-            info.get(MetricType::OperatorCardinality).as_u64().to_string(),
-        );
-        extra_text.insert(
-            RenderTreeNode::TIMING.to_owned(),
-            format!("{:.2}s", info.get(MetricType::OperatorTiming).as_f64()),
-        );
-        RenderTreeNode::new(name, extra_text)
-    }
-
-    fn render_children(&self) -> Vec<Self> {
-        self.children.iter().collect()
-    }
-}
-
-/// `OperatorRequiresProfiling` with `profiling_coverage = SELECT`: operators of queries.
-fn operator_requires_profiling(name: &str) -> bool {
-    matches!(
-        name,
-        "ORDER_BY"
-            | "RESERVOIR_SAMPLE"
-            | "STREAMING_SAMPLE"
-            | "LIMIT"
-            | "LIMIT_PERCENT"
-            | "STREAMING_LIMIT"
-            | "TOP_N"
-            | "WINDOW"
-            | "UNNEST"
-            | "UNGROUPED_AGGREGATE"
-            | "HASH_GROUP_BY"
-            | "FILTER"
-            | "PROJECTION"
-            | "COPY_TO_FILE"
-            | "TABLE_SCAN"
-            | "CHUNK_SCAN"
-            | "DELIM_SCAN"
-            | "EXPRESSION_SCAN"
-            | "BLOCKWISE_NL_JOIN"
-            | "NESTED_LOOP_JOIN"
-            | "HASH_JOIN"
-            | "CROSS_PRODUCT"
-            | "PIECEWISE_MERGE_JOIN"
-            | "IE_JOIN"
-            | "LEFT_DELIM_JOIN"
-            | "RIGHT_DELIM_JOIN"
-            | "UNION"
-            | "RECURSIVE_CTE"
-            | "RECURSIVE_KEY_CTE"
-            | "EMPTY_RESULT"
-            | "EXTENSION"
-    )
-}
-
-/// `EraseQueryRootSettings`: what the root's children collect.
-fn erase_query_root_settings(settings: &BTreeSet<MetricType>) -> BTreeSet<MetricType> {
-    settings
-        .iter()
-        .copied()
-        .filter(|metric| !(metric.is_optimizer() || metric.is_phase_timing() || metric.is_root_scope()))
-        .collect()
 }
 
 // ------------------------------------------------------------------------------------
 // The query profiler
 // ------------------------------------------------------------------------------------
 
-/// The profiler of a connection (DuckDB's `QueryProfiler`).
+/// The time the parser took for a statement, and when it started and ended.
+#[derive(Clone, Copy, Debug)]
+struct ParserTime {
+    elapsed: Duration,
+    bounds: (i64, i64),
+}
+
+/// The profiler of a connection (DuckDB's `QueryProfiler`): starts and ends the
+/// [profiles](QueryProfile) of its queries and writes them.
 #[derive(Debug, Default)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "mirrors DuckDB's QueryProfiler flags"
-)]
 pub(crate) struct QueryProfiler {
+    /// Whether the current query reset the live metrics.
+    query_started: bool,
     /// Whether a query is being profiled.
     running: bool,
     /// Whether the statement is `EXPLAIN ANALYZE`, which profiles it regardless of the
     /// settings and renders the profile itself.
     is_explain_analyze: bool,
-    query_requires_profiling: bool,
-    metrics_finalized: bool,
-    query_name: ByteString,
-    latency: Option<Instant>,
-    /// The counters the storage records into while the query runs.
-    query_metrics: Arc<QueryMetrics>,
-    /// Query-wide metrics the operators report (`query_global_info`).
-    global_info: BTreeMap<MetricType, MetricValue>,
-    /// Seconds per phase (`phase_timings`) and the phases running (`phase_stack`).
-    phase_timings: HashMap<MetricType, f64>,
-    phase_stack: Vec<MetricType>,
-    phase_start: Option<Instant>,
-    root: Option<ProfilingNode>,
-    /// The finished profile of the latest query, as clients read it.
-    tree: Option<Arc<ProfilingTree>>,
+    /// The metrics of the current query, or of the latest one. Other connections can read the
+    /// live ones at any time.
+    metrics: Arc<QueryMetrics>,
+    /// The profile of the current query, or of the latest profiled one.
+    profile: Option<Arc<QueryProfile>>,
+    /// The parser's time for the statement about to run.
+    parser_time: Option<ParserTime>,
     /// The typed profile exposed to C clients, cached until the next query.
     result: OnceLock<Arc<crate::ProfileResult>>,
-    /// HTTP state captured with this profile, independent of later queries.
-    http_stats: roastedduck_function::client::HttpStats,
 }
 
 impl QueryProfiler {
+    /// The metrics the threads working on the connection's queries record into.
+    pub const fn metrics(&self) -> &Arc<QueryMetrics> {
+        &self.metrics
+    }
+
     /// `QueryProfiler::IsEnabled`.
-    fn is_enabled(&self, config: &ProfilerConfig) -> bool {
+    const fn is_enabled(&self, config: &ProfilerConfig) -> bool {
         self.is_explain_analyze || config.enable_profiler
     }
 
-    /// `QueryProfiler::GetPrintFormat` of the default explain format.
-    fn print_format(config: &ProfilerConfig) -> ProfilerPrintFormat {
-        if config.print_format == ProfilerPrintFormat::NoOutput {
-            ProfilerPrintFormat::QueryTree
-        } else {
-            config.print_format
-        }
-    }
-
-    /// The profile of the latest query, if it was profiled (`QueryProfiler::GetRoot`).
-    pub fn tree(&self) -> Option<&Arc<ProfilingTree>> {
-        self.tree.as_ref()
-    }
-
+    /// The latest profile in the typed form clients read, if its query was profiled.
     pub fn result(&self, config: &ProfilerConfig) -> Option<Arc<crate::ProfileResult>> {
-        if !config.enable_profiler || self.tree.is_none() {
-            return None;
-        }
-        Some(Arc::clone(
-            self.result.get_or_init(|| Arc::new(self.result_tree(config))),
-        ))
+        let profile = self
+            .profile
+            .as_ref()
+            .filter(|profile| config.enable_profiler && !self.running && profile.has_plan())?;
+        Some(Arc::clone(self.result.get_or_init(|| {
+            Arc::new(profile.result_tree(&config.profile_options()))
+        })))
     }
 
     /// `QueryProfiler::Reset`: no profile, as after a statement that failed to prepare.
     pub fn reset(&mut self) {
-        self.root = None;
-        self.tree = None;
+        self.discard();
+        self.query_started = false;
+        self.is_explain_analyze = false;
+    }
+
+    fn discard(&mut self) {
+        if let Some(profile) = self.profile.take() {
+            // Threads that still hold the profile no longer record into it.
+            profile.finalize(ByteString::new());
+        }
         self.result.take();
-        self.http_stats = roastedduck_function::client::HttpStats::default();
-        self.phase_timings.clear();
-        self.phase_stack.clear();
         self.running = false;
-        self.metrics_finalized = false;
     }
 
-    /// Whether the statement is being profiled.
-    pub fn is_running(&self) -> bool {
-        self.running
+    /// The parser returned the next statement; it started at the given times
+    /// (`StatementIterator::Peek`).
+    pub fn statement_parsed(&mut self, (instant, timestamp): (Instant, i64)) {
+        self.parser_time = Some(ParserTime {
+            elapsed: instant.elapsed(),
+            bounds: (timestamp, current_timestamp()),
+        });
     }
 
-    /// The value of counter `metric` of the latest profiled query.
-    pub fn bytes(&self, metric: MetricType) -> u64 {
-        self.query_metrics.value(metric)
-    }
-
-    /// The counters storage records into, while a query is profiled.
-    pub fn active_metrics(&self) -> Option<&Arc<QueryMetrics>> {
-        self.running.then_some(&self.query_metrics)
-    }
-
-    /// `QueryProfiler::StartQuery`.
+    /// `QueryProfiler::StartQuery`, then `AddParserTime`.
     pub fn start_query(
         &mut self,
         config: &ProfilerConfig,
-        query: impl AsRef<[u8]>,
+        query: &[u8],
         is_explain_analyze: bool,
+        buffer_manager: &BufferManager,
     ) {
-        let query = query.as_ref();
-        if is_explain_analyze {
-            self.is_explain_analyze = true;
+        if !self.query_started {
+            self.query_started = true;
+            self.metrics.reset_live();
         }
+        self.is_explain_analyze |= is_explain_analyze;
         if !self.is_enabled(config) || self.running {
             return;
         }
-        // `QueryProfiler::Start` after `Reset`.
-        self.root = None;
-        self.tree = None;
-        self.result.take();
-        self.phase_timings.clear();
-        self.phase_stack.clear();
-        self.global_info.clear();
-        self.query_metrics = Arc::new(QueryMetrics::default());
-        self.metrics_finalized = false;
+        self.discard();
+        let profile = QueryProfile::start(query, config.profile_options(), Arc::clone(&self.metrics))
+            .with_memory(buffer_manager.clone());
+        self.profile = Some(Arc::new(profile));
         self.running = true;
-        self.query_name = query.into();
-        self.latency = Some(Instant::now());
-    }
-
-    /// `QueryProfiler::StartPhase`.
-    pub fn start_phase(&mut self, config: &ProfilerConfig, phase: MetricType) {
-        if !self.is_enabled(config) || !self.running {
-            return;
-        }
-        self.charge_phases();
-        self.phase_stack.push(phase);
-        self.phase_start = Some(Instant::now());
-    }
-
-    /// `QueryProfiler::EndPhase`.
-    pub fn end_phase(&mut self, config: &ProfilerConfig) {
-        if !self.is_enabled(config) || !self.running {
-            return;
-        }
-        self.charge_phases();
-        self.phase_stack.pop();
-        self.phase_start = (!self.phase_stack.is_empty()).then(Instant::now);
-    }
-
-    /// Adds the time since the phase timer started to every running phase.
-    fn charge_phases(&mut self) {
-        if let Some(start) = self.phase_start.take() {
-            let elapsed = start.elapsed().as_secs_f64();
-            for phase in &self.phase_stack {
-                *self.phase_timings.entry(*phase).or_default() += elapsed;
-            }
+        if let Some(time) = self.parser_time.take() {
+            self.metrics
+                .add_timing(metric::PARSER_TOTAL_TIME, time.elapsed, time.bounds);
         }
     }
 
-    /// Records the time of one optimizer pass (`RunOptimizer`'s phase).
-    pub fn add_optimizer_timing(&mut self, config: &ProfilerConfig, optimizer: OptimizerType, seconds: f64) {
-        if !self.is_enabled(config) || !self.running {
-            return;
-        }
-        if let Some(metric) = MetricType::optimizer_metric(optimizer.name()) {
-            *self.phase_timings.entry(metric).or_default() += seconds;
-        }
-    }
-
-    /// `QueryProfiler::Initialize`: the profile of the physical plan rooted at `root`;
-    /// a plan without an operator that requires profiling is not profiled.
+    /// The profile of the plan about to run (`QueryProfiler::Initialize`), which its threads
+    /// record into; `None` if it is not profiled.
     pub fn initialize(
         &mut self,
         config: &ProfilerConfig,
-        root: &PhysicalRef,
-        estimates: &roastedduck_execution::CardinalityEstimates,
-    ) -> Result<()> {
-        if !self.is_enabled(config) || !self.running {
-            return Ok(());
+        root: &dyn PhysicalOperator,
+        estimates: &CardinalityEstimates,
+        delim_joins: &DelimJoins,
+    ) -> Option<Arc<QueryProfile>> {
+        let profile = Arc::clone(self.profile.as_ref().filter(|_| self.running)?);
+        let all_statements = config.coverage == ProfilingCoverage::All;
+        if !profile.initialize(root, estimates, delim_joins, all_statements) {
+            self.stop();
+            // `EXPLAIN ANALYZE` renders the profile, which has no plan to show.
+            return self.is_explain_analyze.then_some(profile);
         }
-        self.query_requires_profiling = false;
-        let tree = self.create_tree(config, root.as_ref(), &config.metrics, 0, estimates)?;
-        self.finish_initialize(tree);
-        Ok(())
+        Some(profile)
     }
 
-    /// [`Self::initialize`] for a statement the connection runs itself: the result
-    /// collector over the statement's operator, of type `operator_type`.
-    pub fn initialize_statement(&mut self, config: &ProfilerConfig, operator_type: &str) -> Result<()> {
-        if !self.is_enabled(config) || !self.running {
-            return Ok(());
-        }
-        self.query_requires_profiling = config.coverage == ProfilingCoverage::All;
-        let mut root = Self::node(
-            &config.metrics,
-            0,
-            None,
-            "RESULT_COLLECTOR",
-            "RESULT_COLLECTOR",
-            &RenderParams::new(),
-        )?;
-        let child_settings = erase_query_root_settings(&config.metrics);
-        root.children.push(Self::node(
-            &child_settings,
-            1,
-            None,
-            operator_type,
-            operator_type,
-            &RenderParams::new(),
-        )?);
-        self.finish_initialize(root);
-        Ok(())
-    }
-
-    fn finish_initialize(&mut self, root: ProfilingNode) {
-        if self.query_requires_profiling {
-            self.root = Some(root);
+    /// [`Self::initialize`] for a statement the connection runs itself: the result collector
+    /// over the statement's operator, of type `operator_type`.
+    pub fn initialize_statement(&mut self, config: &ProfilerConfig, operator_type: &str) {
+        let Some(profile) = self.profile.as_ref().filter(|_| self.running) else {
+            return;
+        };
+        if config.coverage == ProfilingCoverage::All {
+            profile.initialize_statement(operator_type);
         } else {
-            // The query does not require profiling: disable profiling for it.
-            self.running = false;
-            self.root = None;
-            self.phase_timings.clear();
-            self.phase_stack.clear();
+            self.stop();
         }
     }
 
-    /// A node with the given operator metrics.
-    fn node(
-        settings: &BTreeSet<MetricType>,
-        depth: usize,
-        operator: Option<usize>,
-        name: &str,
-        operator_type: &str,
-        params: &RenderParams,
-    ) -> Result<ProfilingNode> {
-        let mut info = ProfilingInfo::new(settings, depth);
-        if depth != 0 {
-            info.metrics
-                .insert(MetricType::OperatorName, MetricValue::Text(name.to_owned()));
-            info.metrics.insert(
-                MetricType::OperatorType,
-                MetricValue::Text(operator_type.to_owned()),
-            );
-        }
-        if info.shows(MetricType::ExtraInfo) {
-            let entries = params
-                .iter()
-                .map(|(key, value)| {
-                    Ok((
-                        Value::try_varchar(key)?.to_varchar()?,
-                        Value::try_varchar(value)?.to_varchar()?,
-                    ))
-                })
-                .collect::<Result<_>>()?;
-            info.metrics
-                .insert(MetricType::ExtraInfo, MetricValue::Map(entries));
-        }
-        Ok(ProfilingNode {
-            info,
-            depth,
-            operator,
-            children: Vec::new(),
-        })
-    }
-
-    /// `QueryProfiler::CreateTree`.
-    fn create_tree(
-        &mut self,
-        config: &ProfilerConfig,
-        op: &dyn PhysicalOperator,
-        settings: &BTreeSet<MetricType>,
-        depth: usize,
-        estimates: &roastedduck_execution::CardinalityEstimates,
-    ) -> Result<ProfilingNode> {
-        let operator_type = op.profiler_name();
-        if config.coverage == ProfilingCoverage::All || operator_requires_profiling(&operator_type) {
-            self.query_requires_profiling = true;
-        }
-        let child_settings = if depth == 0 {
-            erase_query_root_settings(settings)
-        } else {
-            settings.clone()
-        };
-        let mut node = Self::node(
-            settings,
-            depth,
-            Some(operator_key(op)),
-            &op.explain_name(),
-            &operator_type,
-            &op.params_to_string(estimates.get_by_key(operator_key(op))),
-        )?;
-        // The operators inside a secure view are never profiled into the tree (DuckDB's
-        // `HidesChildren`).
-        if op.name() == "SECURE_VIEW" {
-            return Ok(node);
-        }
-        for child in op.children() {
-            let child = self.create_tree(config, child.as_ref(), &child_settings, depth + 1, estimates)?;
-            node.children.push(child);
-        }
-        Ok(node)
-    }
-
-    /// `QueryProfiler::Flush`: adds what the operators did to their nodes.
-    pub fn flush(
-        &mut self,
-        config: &ProfilerConfig,
-        profiler: &roastedduck_execution::QueryProfiler,
-    ) -> Result<()> {
-        if !self.is_enabled(config) || !self.running {
-            return Ok(());
-        }
-        let Some(root) = &mut self.root else {
-            return Ok(());
-        };
-        for (metric, value) in [
-            (MetricType::SystemPeakBufferMemory, profiler.peak_memory()),
-            (MetricType::SystemPeakTempDirSize, profiler.peak_temp_dir_size()),
-        ] {
-            if root.info.collects(metric) {
-                let entry = self.global_info.entry(metric).or_insert(MetricValue::UBigint(0));
-                *entry = MetricValue::UBigint(entry.as_u64().max(value));
-            }
-        }
-        // `Executor::Flush`'s `SetBlockedTime`: the time the query's threads waited for one
-        // of its tasks.
-        if root.info.collects(MetricType::BlockedThreadTime) {
-            self.global_info.insert(
-                MetricType::BlockedThreadTime,
-                MetricValue::Double(profiler.blocked_time().as_secs_f64()),
-            );
-        }
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if let Some(key) = node.operator {
-                Self::flush_node(&mut node.info, key, profiler)?;
-            }
-            stack.extend(node.children.iter_mut());
-        }
-        Ok(())
-    }
-
-    fn flush_node(
-        info: &mut ProfilingInfo,
-        key: usize,
-        profiler: &roastedduck_execution::QueryProfiler,
-    ) -> Result<()> {
-        let profile = profiler.profile_by_key(key);
-        if info.collects(MetricType::OperatorTiming) {
-            info.add_f64(MetricType::OperatorTiming, profile.time.as_secs_f64());
-        }
-        if info.collects(MetricType::OperatorCardinality) {
-            info.add_u64(MetricType::OperatorCardinality, profile.rows);
-        }
-        if info.collects(MetricType::ResultSetSize) {
-            info.add_u64(MetricType::ResultSetSize, profile.result_set_size);
-        }
-        if let Some(scan) = profiler.scan_by_key(key) {
-            if info.collects(MetricType::OperatorRowsScanned)
-                && let Some(rows) = scan.rows_scanned
-            {
-                info.add_u64(MetricType::OperatorRowsScanned, rows);
-            }
-            if info.collects(MetricType::OperatorRowGroupsScanned)
-                && let Some(row_groups) = scan.row_groups_scanned
-            {
-                info.add_u64(MetricType::OperatorRowGroupsScanned, row_groups);
-            }
-            if info.collects(MetricType::OperatorTotalRowGroupsToScan)
-                && let Some(total) = scan.total_row_groups
-            {
-                info.metrics.insert(
-                    MetricType::OperatorTotalRowGroupsToScan,
-                    MetricValue::UBigint(total),
-                );
-            }
-        }
-        if info.collects(MetricType::ExtraInfo) {
-            let reported = profiler.extra_info_by_key(key);
-            if !reported.is_empty()
-                && let Some(MetricValue::Map(entries)) = info.metrics.get_mut(&MetricType::ExtraInfo)
-            {
-                // `MergeOperatorExtraInfo`.
-                for (name, value) in reported {
-                    let name = Value::try_varchar(name.as_bytes())?.to_varchar()?;
-                    let value = Value::try_varchar(value.as_bytes())?.to_varchar()?;
-                    match entries.iter_mut().find(|(existing, _)| *existing == name) {
-                        Some(entry) => entry.1 = value,
-                        None => entries.push((name, value)),
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// `QueryProfiler::FinalizeMetricsInternal`: the query-wide metrics of the root.
-    fn finalize_metrics(&mut self, config: &ProfilerConfig) -> Result<()> {
-        if self.metrics_finalized || !self.is_enabled(config) || self.root.is_none() {
-            return Ok(());
-        }
-        let latency = self.latency.take().map_or(0, |start| {
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
-        });
-        self.query_metrics.update(MetricType::Latency, latency);
-        let Some(root) = &mut self.root else {
-            return Ok(());
-        };
-        if root.info.collects(MetricType::OperatorCardinality)
-            && let Some(child) = root.children.first_mut()
-        {
-            child.finalize_unions();
-        }
-        for (metric, value) in &self.global_info {
-            root.info.metrics.insert(*metric, value.clone());
-        }
-        // `MoveOptimizerPhasesToRoot`.
-        for (phase, timing) in &self.phase_timings {
-            if root.info.collects(*phase) {
-                root.info.metrics.insert(*phase, MetricValue::Double(*timing));
-            }
-        }
-        // An optimizer pass that did not run (disabled, or one roastedDuck does not have)
-        // has no timing: it is left out, as DuckDB lists the passes it timed.
-        let phase_timings = &self.phase_timings;
-        root.info
-            .metrics
-            .retain(|metric, _| !metric.is_optimizer() || phase_timings.contains_key(metric));
-        let child_info = root
-            .children
-            .first()
-            .map(|child| child.info.clone())
-            .unwrap_or_default();
-        if self.query_metrics.value(MetricType::CheckpointLatency) == 0 {
-            root.info.metrics.remove(&MetricType::CheckpointLatency);
-        }
-        let metrics: Vec<MetricType> = root.info.metrics.keys().copied().collect();
-        for metric in metrics {
-            if !root.info.collects(metric) {
-                continue;
-            }
-            Self::collect_metric(metric, &self.query_metrics, &self.query_name, root, &child_info)?;
-        }
-        self.metrics_finalized = true;
-        Ok(())
-    }
-
-    /// `ProfilingUtils::CollectMetrics`.
-    fn collect_metric(
-        metric: MetricType,
-        query_metrics: &QueryMetrics,
-        query_name: &[u8],
-        root: &mut ProfilingNode,
-        child_info: &ProfilingInfo,
-    ) -> Result<()> {
-        use MetricType as M;
-        let value = match metric {
-            M::CpuTime => {
-                return {
-                    root.cumulative(M::CpuTime, M::OperatorTiming);
-                    Ok(())
-                };
-            }
-            M::CumulativeCardinality => {
-                return {
-                    root.cumulative(M::CumulativeCardinality, M::OperatorCardinality);
-                    Ok(())
-                };
-            }
-            M::CumulativeRowsScanned => {
-                return {
-                    root.cumulative(M::CumulativeRowsScanned, M::OperatorRowsScanned);
-                    Ok(())
-                };
-            }
-            M::CumulativeRowGroupsScanned => {
-                return {
-                    root.cumulative(M::CumulativeRowGroupsScanned, M::OperatorRowGroupsScanned);
-                    Ok(())
-                };
-            }
-            M::CumulativeTotalRowGroupsToScan => {
-                return {
-                    root.cumulative(M::CumulativeTotalRowGroupsToScan, M::OperatorTotalRowGroupsToScan);
-                    Ok(())
-                };
-            }
-            M::AttachLoadStorageLatency
-            | M::AttachReplayWalLatency
-            | M::CheckpointLatency
-            | M::CommitLocalStorageLatency
-            | M::CumulativeVacuumTime
-            | M::Latency
-            | M::WaitingToAttachLatency
-            | M::WriteToWalLatency => MetricValue::Double(query_metrics.seconds(metric)),
-            M::TotalBytesRead | M::TotalBytesWritten | M::TotalMemoryAllocated | M::WalReplayEntryCount => {
-                MetricValue::UBigint(query_metrics.value(metric))
-            }
-            M::QueryName => MetricValue::Text(Value::try_varchar(query_name)?.to_varchar()?),
-            M::ResultSetSize => child_info.get(M::ResultSetSize),
-            M::RowsReturned => child_info.get(M::OperatorCardinality),
-            M::CumulativeOptimizerTiming => MetricValue::Double(
-                root.info
-                    .metrics
-                    .iter()
-                    .filter(|(metric, _)| metric.is_optimizer())
-                    .map(|(_, value)| value.as_f64())
-                    .sum(),
-            ),
-            _ => return Ok(()),
-        };
-        root.info.metrics.insert(metric, value);
-        Ok(())
-    }
-
-    /// The profile in the default explain format, for `EXPLAIN ANALYZE`'s default.
-    pub fn prints_json(config: &ProfilerConfig) -> bool {
-        Self::print_format(config) == ProfilerPrintFormat::Json
+    /// Stops profiling a query that does not require it.
+    fn stop(&mut self) {
+        self.running = false;
+        self.metrics.set_profiled(false);
     }
 
     /// `QueryProfiler::EndQuery`: finalizes the profile, logs its metrics and writes it
@@ -1227,189 +520,118 @@ impl QueryProfiler {
         &mut self,
         config: &ProfilerConfig,
         logger: &dyn ClientLogger,
-        http_stats: roastedduck_function::client::HttpStats,
+        http_stats: HttpStats,
     ) -> Result<()> {
-        if !self.is_enabled(config) || !self.running {
+        self.query_started = false;
+        let is_explain_analyze = std::mem::take(&mut self.is_explain_analyze);
+        if !std::mem::take(&mut self.running) {
             return Ok(());
         }
-        self.finalize_metrics(config)?;
-        self.http_stats = http_stats;
-        self.running = false;
-        self.tree = self.root.as_ref().map(|root| Arc::new(ProfilingTree::of(root)));
-        let emit_output = !self.is_explain_analyze && config.emit_output;
-        let save_location = if self.is_explain_analyze {
-            String::new()
-        } else {
-            config.save_location.clone()
-        };
-        self.is_explain_analyze = false;
-        self.to_log(logger);
-        if emit_output {
-            let tree = self.to_string(config)?;
-            if save_location.is_empty() {
-                // `Printer::Print` writes to the terminal's error stream.
-                {
-                    use std::io::Write;
-                    let mut stderr = std::io::stderr().lock();
-                    stderr
-                        .write_all(&tree)
-                        .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
-                    stderr
-                        .write_all(b"\n")
-                        .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
-                }
-            } else {
-                write_to_file(&save_location, &tree)?;
+        let profile = match &self.profile {
+            Some(profile) if is_explain_analyze || config.enable_profiler => profile,
+            // The query turned profiling off.
+            _ => {
+                self.discard();
+                return Ok(());
             }
+        };
+        profile.finalize(http_stats.render());
+        log_metrics(profile, config, logger);
+        if is_explain_analyze || config.print_format == ProfilerPrintFormat::NoOutput {
+            return Ok(());
+        }
+        // A query that failed before it was planned has nothing to print, but its profile
+        // still replaces the saved one.
+        if !config.save_location.is_empty() {
+            let text = profile.to_string(ProfilerPrintFormat::Default, &config.profile_options())?;
+            write_to_file(&config.save_location, &text)?;
+        } else if profile.has_plan() {
+            let mut text = profile.to_string(ProfilerPrintFormat::Default, &config.profile_options())?;
+            text.push_bytes(b"\n\n");
+            // `Printer::Print` writes to the terminal's error stream.
+            std::io::stderr()
+                .write_all(&text)
+                .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
         }
         Ok(())
     }
 
-    /// `QueryProfiler::ToLog`: the root's metrics as `Metrics` log entries.
-    fn to_log(&self, logger: &dyn ClientLogger) {
-        let Some(root) = &self.root else {
-            return;
-        };
-        if !logger.should_log(LogScope::Connection, "Metrics", LogLevel::Info) {
-            return;
+    /// The latest profile in the given format (`QueryProfiler::ToString`).
+    pub fn information(&self, config: &ProfilerConfig, format: ProfilerPrintFormat) -> Result<ByteString> {
+        if !self.is_enabled(config) {
+            return Ok(disabled_text(format).into());
         }
-        for &metric in &root.info.settings {
-            let entry = Value::struct_value(vec![
-                ("metric".to_owned().into(), Value::varchar(metric.name())),
-                (
-                    "value".to_owned().into(),
-                    Value::varchar(root.info.get(metric).to_value().to_varchar().unwrap_or_default()),
-                ),
-            ]);
-            if let Ok(message) = entry.to_varchar() {
-                let _ = logger.write_log(LogScope::Connection, "Metrics", LogLevel::Info, &message);
+        let options = config.profile_options();
+        match &self.profile {
+            Some(profile) => profile.to_string(format, &options),
+            None => {
+                // No query was profiled yet.
+                let empty = QueryProfile::start(b"", ProfileOptions::default(), Arc::default());
+                empty.to_string(format, &options)
             }
         }
     }
+}
 
-    pub(crate) fn information(
-        &self,
-        config: &ProfilerConfig,
-        format: ProfilerPrintFormat,
-    ) -> Result<ByteString> {
-        if !self.is_enabled(config) {
-            return Ok(match format {
-                ProfilerPrintFormat::Json => ByteString::from(
-                    r#"{
+/// `RenderProfilerDisabled` of the format's renderer.
+fn disabled_text(format: ProfilerPrintFormat) -> &'static str {
+    match format {
+        ProfilerPrintFormat::NoOutput => "",
+        ProfilerPrintFormat::Json => {
+            r#"{
     "result": "disabled"
-}"#,
-                ),
-                ProfilerPrintFormat::NoOutput => ByteString::new(),
-                ProfilerPrintFormat::Html => ByteString::from(
-                    r#"
-				<!DOCTYPE html>
-                <html lang="en"><head/><body>
-                  Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling!
-                </body></html>
-			"#,
-                ),
-                ProfilerPrintFormat::Graphviz => ByteString::from(
-                    r#"
+}"#
+        }
+        ProfilerPrintFormat::Html => {
+            r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>DuckDB Query Profile</title></head>
+<body style="font-family: sans-serif; padding: 2rem; color: #1c2127;">
+  Query profiling is disabled. Use <code>PRAGMA enable_profiling;</code> to enable profiling.
+</body></html>"#
+        }
+        ProfilerPrintFormat::Graphviz => {
+            r#"
 				digraph G {
 				    node [shape=box, style=rounded, fontname="Courier New", fontsize=10];
 				    node_0_0 [label="Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling!"];
 				}
-			"#,
-                ),
-                ProfilerPrintFormat::Mermaid => ByteString::from(
-                    "flowchart TD\n    node_0_0[\"`**DISABLED**\nQuery profiling is disabled.\nUse 'PRAGMA enable_profiling;' to enable profiling!`\"]\n",
-                ),
-                _ => ByteString::from(
-                    "Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling!",
-                ),
-            });
+			"#
         }
-        match roastedduck_planner::operator::renderer_kind(format) {
-            RendererKind::Text => Ok(self.query_tree(config)),
-            RendererKind::Json => Ok(self.to_json(config).into()),
-            RendererKind::NoOutput => Ok(ByteString::new()),
-            kind => {
-                let Some(root) = &self.root else {
-                    return Ok(ByteString::new());
-                };
-                if self.query_name.is_empty() {
-                    return Ok(ByteString::new());
-                }
-                let plan =
-                    roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root), &config.text_renderer())?;
-                if kind != RendererKind::Compact {
-                    return Ok(plan);
-                }
-                let mut out = ByteString::from(roastedduck_serde::profile_result::compact_summary(
-                    self.query_metrics.seconds(MetricType::Latency),
-                    self.query_metrics.value(MetricType::TotalBytesRead),
-                    self.query_metrics.value(MetricType::TotalBytesWritten),
-                ));
-                out.push_bytes(&plan);
-                Ok(out)
-            }
+        ProfilerPrintFormat::Mermaid => {
+            "flowchart TD\n    node_0_0[\"`**DISABLED**\nQuery profiling is disabled.\nUse 'PRAGMA enable_profiling;' to enable profiling!`\"]\n"
         }
+        _ => "Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling!",
     }
+}
 
-    /// `QueryProfiler::ToString` in the configured format.
-    fn to_string(&self, config: &ProfilerConfig) -> Result<ByteString> {
-        self.information(config, Self::print_format(config))
+/// `QueryProfiler::ToLog`: the tracked metrics as `Metrics` log entries.
+fn log_metrics(profile: &QueryProfile, config: &ProfilerConfig, logger: &dyn ClientLogger) {
+    if !logger.should_log(LogScope::Connection, "Metrics", LogLevel::Info) {
+        return;
     }
-
-    /// `QueryProfiler::ToJSON`: DuckDB 2.0.1's result tree (`ToResultTree`), or its
-    /// legacy layout under `legacy_metrics_format`.
-    fn to_json(&self, config: &ProfilerConfig) -> String {
-        self.result_tree(config).to_json()
-    }
-
-    fn result_tree(&self, config: &ProfilerConfig) -> crate::ProfileResult {
-        use roastedduck_serde::profile_result::{ProfileResult, ProfileValue};
-        let Some(root) = &self.root else {
-            let mut result = ProfileResult::object();
-            let text = if self.query_name.is_empty() { "empty" } else { "error" };
-            result.add_value("result", ProfileValue::Text(text.into()));
-            return result;
+    let time = |micros: Option<i64>| {
+        micros.map_or_else(
+            || Value::null(LogicalType::SQLNULL),
+            |micros| Value::timestamp(roastedduck_types::Timestamp(micros)),
+        )
+    };
+    for (name, value, bounds) in profile.metrics(&TrackedMetrics::new(&config.tracked_metrics)) {
+        let value = match value {
+            ProfileValue::UInt(value) => Value::ubigint(value),
+            ProfileValue::Double(value) => Value::double(value),
+            ProfileValue::Text(text) => Value::try_varchar(&text).unwrap_or_else(|_| Value::null(LogicalType::VARCHAR)),
+            // Only operators have a map of values.
+            ProfileValue::Map(_) => continue,
         };
-        let tracked = roastedduck_serde::profile_result::TrackedMetrics::new(&config.tracked_metrics);
-        let gathered = gathered_metrics(root, &tracked);
-        // The root node holds the query's metrics; as an operator it is the result
-        // collector, which 2.0.1's operator tree starts with.
-        let collector = collector_node(root);
-        if config.legacy_metrics_format {
-            let operator = operator_result(&collector, &tracked);
-            roastedduck_serde::profile_result::legacy_result_tree(&gathered, Some(&operator))
-        } else {
-            let mut result = ProfileResult::object();
-            for (key, value) in &gathered {
-                result.add_metric(key, value.clone());
-            }
-            if tracked.any_operator_metric_tracked() {
-                result.add_list("operator", vec![operator_result(&collector, &tracked)]);
-            }
-            result
+        let entry = Value::struct_value(vec![
+            ("metric".into(), Value::varchar(name)),
+            ("value".into(), Value::varchar(value.to_varchar().unwrap_or_default())),
+            ("start_time".into(), time(bounds.map(|(start, _)| start))),
+            ("end_time".into(), time(bounds.map(|(_, end)| end))),
+        ]);
+        if let Ok(message) = entry.to_varchar() {
+            let _ = logger.write_log(LogScope::Connection, "Metrics", LogLevel::Info, &message);
         }
-    }
-
-    /// `QueryProfiler::RenderQueryTree`: the registered states' information, a `Summary`
-    /// box and the operator tree.
-    fn query_tree(&self, config: &ProfilerConfig) -> ByteString {
-        let mut out = ByteString::new();
-        if self.query_name.is_empty() && self.root.is_none() {
-            return out;
-        }
-        out.push_bytes(self.http_stats.render());
-        out.push_bytes(roastedduck_serde::profile_result::summary_box(
-            self.query_metrics.seconds(MetricType::Latency),
-            self.query_metrics.value(MetricType::TotalBytesRead),
-            self.query_metrics.value(MetricType::TotalBytesWritten),
-        ));
-        if let Some(operator) = self.root.as_ref().and_then(|root| root.children.first()) {
-            out.push_bytes(
-                roastedduck_common::tree_renderer::render_text(&RenderTree::create(&operator), &config.text_renderer())
-                    .to_bytes(),
-            );
-        }
-        out
     }
 }
 
@@ -1417,7 +639,6 @@ impl QueryProfiler {
 fn write_to_file(path: &str, tree: &[u8]) -> Result<()> {
     use roastedduck_function::logging::FileSystemLogger;
     use roastedduck_function::registered_files::{ExistingFile, Output, callback_error};
-    use std::io::Write as _;
     let mut file = Output::open(path.as_bytes(), ExistingFile::Truncate)?;
     // A registered file system logs its own files.
     let logger = match &file {
@@ -1444,178 +665,6 @@ fn write_to_file(path: &str, tree: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The root of the profile as the operator it is (the result collector, or the operator a
-/// statement the connection ran itself), with its own timing, rows and result size.
-fn collector_node(root: &ProfilingNode) -> ProfilingNode {
-    let mut info = ProfilingInfo::default();
-    let name = match root.info.metrics.get(&MetricType::OperatorType) {
-        Some(MetricValue::Text(name)) if !name.is_empty() && name != "INVALID" => name.clone(),
-        _ => "RESULT_COLLECTOR".to_owned(),
-    };
-    info.metrics
-        .insert(MetricType::OperatorType, MetricValue::Text(name.clone()));
-    info.metrics.insert(MetricType::OperatorName, MetricValue::Text(name));
-    for metric in [
-        MetricType::OperatorTiming,
-        MetricType::OperatorCardinality,
-        MetricType::ResultSetSize,
-    ] {
-        info.metrics.insert(metric, root.info.get(metric));
-    }
-    info.metrics
-        .insert(MetricType::ExtraInfo, MetricValue::Map(Vec::new()));
-    ProfilingNode {
-        info,
-        depth: 0,
-        operator: root.operator,
-        children: root.children.clone(),
-    }
-}
-
-/// The DuckDB 2.0.1 name of a query-wide metric (`metrics.json`, `namespace.metric`).
-fn metric_key(metric: MetricType) -> Option<String> {
-    use MetricType as M;
-    let key = match metric {
-        M::QueryName => "query.sql",
-        M::Latency => "query.total_time",
-        M::CpuTime => "query.cpu_time",
-        M::CumulativeCardinality => "query.total_intermediate_rows",
-        M::CumulativeRowsScanned => "query.total_rows_scanned",
-        M::CumulativeRowGroupsScanned => "query.total_row_groups_scanned",
-        M::CumulativeTotalRowGroupsToScan => "query.total_row_groups_to_scan",
-        M::BlockedThreadTime => "system.blocked_thread_time",
-        M::SystemPeakBufferMemory => "system.peak_buffer_memory",
-        M::SystemPeakTempDirSize => "system.peak_temp_dir_size",
-        M::TotalMemoryAllocated => "system.total_memory_allocated",
-        M::TotalBytesRead => "io.total_bytes_read",
-        M::TotalBytesWritten => "io.total_bytes_written",
-        M::AttachLoadStorageLatency => "storage.attach_load_storage_latency",
-        M::AttachReplayWalLatency => "storage.attach_replay_wal_latency",
-        M::CheckpointLatency => "storage.checkpoint_latency",
-        M::CommitLocalStorageLatency => "storage.commit_local_storage_latency",
-        M::WaitingToAttachLatency => "storage.waiting_to_attach_latency",
-        M::WalReplayEntryCount => "storage.wal_replay_entry_count",
-        M::WriteToWalLatency => "storage.write_to_wal_latency",
-        M::CumulativeVacuumTime => "storage.total_vacuum_time",
-        M::AllOptimizers => "optimizer.total_time",
-        M::Planner => "planner.total_time",
-        M::PlannerBinding => "planner.binding_time",
-        M::PhysicalPlanner => "physical_planner.total_time",
-        M::PhysicalPlannerColumnBinding => "physical_planner.column_binding",
-        M::PhysicalPlannerCreatePlan => "physical_planner.create_plan",
-        M::PhysicalPlannerResolveTypes => "physical_planner.resolve_types",
-        // 2.0.1 renamed the sum rewriter.
-        M::OptimizerSumRewriter => "optimizer.aggregate_function_rewriter",
-        metric if metric.is_optimizer() => {
-            let name = metric.name().strip_prefix("OPTIMIZER_")?;
-            return Some(format!("optimizer.{}", name.to_lowercase()));
-        }
-        _ => return None,
-    };
-    Some(key.to_owned())
-}
-
-/// A metric's value in the result tree; timings are seconds.
-fn profile_value(metric: MetricType, value: MetricValue) -> roastedduck_serde::profile_result::ProfileValue {
-    use roastedduck_serde::profile_result::ProfileValue;
-    match value {
-        MetricValue::Double(value) => ProfileValue::Double(value),
-        #[allow(clippy::cast_precision_loss, reason = "timings are kept as seconds")]
-        MetricValue::UBigint(value) if is_timing(metric) => ProfileValue::Double(value as f64),
-        MetricValue::UBigint(value) => ProfileValue::UInt(value),
-        MetricValue::Text(text) => ProfileValue::Text(text.into()),
-        MetricValue::Map(entries) => ProfileValue::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| {
-                    (
-                        roastedduck_serde::profile_result::sanitize_key(key.as_bytes()),
-                        value.into(),
-                    )
-                })
-                .collect(),
-        ),
-    }
-}
-
-/// The query-wide metrics the patterns track (`FinalizeMetricsInternal` into the
-/// `GatheredMetrics`), by their 2.0.1 names.
-fn gathered_metrics(
-    root: &ProfilingNode,
-    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
-) -> BTreeMap<String, roastedduck_serde::profile_result::ProfileValue> {
-    use roastedduck_serde::profile_result::ProfileValue;
-    let mut gathered = BTreeMap::new();
-    for (&metric, value) in &root.info.metrics {
-        if let Some(key) = metric_key(metric)
-            && tracked.is_tracked(&key)
-        {
-            gathered.insert(key, profile_value(metric, value.clone()));
-        }
-    }
-    // `query.total_intermediate_size_bytes`: the operators' result sizes, summed.
-    let key = "query.total_intermediate_size_bytes";
-    if tracked.is_tracked(key) {
-        let total = root.children.iter().map(result_sizes).sum();
-        gathered.insert(key.to_owned(), ProfileValue::UInt(total));
-    }
-    gathered
-}
-
-/// The result sizes of a node's subtree, summed.
-fn result_sizes(node: &ProfilingNode) -> u64 {
-    node.info.get(MetricType::ResultSetSize).as_u64() + node.children.iter().map(result_sizes).sum::<u64>()
-}
-
-/// The metrics of an operator (`OperatorMetrics::GetMetrics`), by their names without the
-/// `operator.` prefix; the scan metrics only for table scans.
-fn operator_metrics(
-    node: &ProfilingNode,
-    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
-) -> Vec<(&'static str, roastedduck_serde::profile_result::ProfileValue)> {
-    let info = &node.info;
-    let is_scan = info.get(MetricType::OperatorType) == MetricValue::Text("TABLE_SCAN".to_owned());
-    let mut result = Vec::new();
-    for (name, metric, scan_only) in [
-        ("type", MetricType::OperatorType, false),
-        ("name", MetricType::OperatorName, false),
-        ("timing", MetricType::OperatorTiming, false),
-        ("intermediate_rows", MetricType::OperatorCardinality, false),
-        ("intermediate_size_bytes", MetricType::ResultSetSize, false),
-        ("rows_scanned", MetricType::OperatorRowsScanned, true),
-        ("row_groups_scanned", MetricType::OperatorRowGroupsScanned, true),
-        ("total_row_groups_to_scan", MetricType::OperatorTotalRowGroupsToScan, true),
-        ("extra_info", MetricType::ExtraInfo, false),
-    ] {
-        if (scan_only && !is_scan) || !tracked.is_tracked(&format!("operator.{name}")) {
-            continue;
-        }
-        result.push((name, profile_value(metric, info.get(metric))));
-    }
-    result
-}
-
-/// `OperatorToResultTree`.
-fn operator_result(
-    node: &ProfilingNode,
-    tracked: &roastedduck_serde::profile_result::TrackedMetrics,
-) -> roastedduck_serde::profile_result::ProfileResult {
-    use roastedduck_serde::profile_result::ProfileResult;
-    let mut result = ProfileResult::object();
-    for (name, value) in operator_metrics(node, tracked) {
-        result.add_value(name, value);
-    }
-    if !node.children.is_empty() {
-        let children = node
-            .children
-            .iter()
-            .map(|child| operator_result(child, tracked))
-            .collect();
-        result.add_list("children", children);
-    }
-    result
-}
-
 // ------------------------------------------------------------------------------------
 // enable_profiling / disable_profiling
 // ------------------------------------------------------------------------------------
@@ -1625,7 +674,6 @@ impl ProfilerConfig {
     /// `enable_profiling(...)` call.
     pub fn apply_enable_profiling(&mut self, options: &ProfilingOptions<'_>) -> Result<()> {
         self.enable_profiler = true;
-        self.emit_output = true;
         if let (Some(format), Some(save_location)) = (options.format, options.save_location) {
             let file_type = extract_extension(save_location);
             if file_type != "txt" && file_type != format {
@@ -1662,7 +710,6 @@ impl ProfilerConfig {
     /// `DisableProfiling`.
     pub fn apply_disable_profiling(&mut self) {
         self.enable_profiler = false;
-        self.emit_output = false;
     }
 }
 
@@ -1830,5 +877,4 @@ mod tests {
         assert_eq!(extract_extension("dir.x/file.json"), "json");
         assert_eq!(extract_extension("dir.x/file"), "");
     }
-
 }

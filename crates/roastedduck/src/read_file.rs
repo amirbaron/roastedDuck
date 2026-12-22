@@ -5,11 +5,13 @@
 use std::any::Any;
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
-use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{ByteString, Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{
-    MultiFileBindData, MultiFileOptions, bind_options, expand_input, file_argument_types, hive_parse,
+    MultiFileBindData, MultiFileOptions, bind_options, dynamic_to_string, expand_input, file_argument_types,
+    hive_parse,
 };
 use roastedduck_csv::read_csv::transform_string_to_logical_type;
 use roastedduck_function::caching_file_system::CachingFileHandle;
@@ -17,8 +19,8 @@ use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::external_file_cache::CacheValidationMode;
 use roastedduck_function::registered_files::{FileHandle, FileSystem};
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
-    TableScanState,
+    FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, ScanMetrics, TableFunction,
+    TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
 };
 use roastedduck_types::{DataChunk, LogicalType, Timestamp, Value, Vector};
 
@@ -177,7 +179,8 @@ impl OpenedFile {
                 }
             }
             Self::Registered(handle) => {
-                roastedduck_function::registered_files::Cursor::new(Arc::clone(handle))
+                let cursor = roastedduck_function::registered_files::Cursor::new(Arc::clone(handle));
+                roastedduck_common::profiling::TrackedReader(cursor)
                     .take(size)
                     .read_to_end(&mut bytes)
                     .map_err(|error| {
@@ -237,12 +240,14 @@ fn file_column(
     Ok(match column {
         FILE_CONTENT_COLUMN => {
             assert_max_file_size(path, metadata.len())?;
+            let started = std::time::Instant::now();
             let bytes =
                 std::fs::read(roastedduck_function::file_system::native_path(path)?).map_err(|error| {
                     io_error(roastedduck_common::byte_format!(
                         "Could not read file \"{path}\": {error}"
                     ))
                 })?;
+            roastedduck_common::profiling::track_read(bytes.len() as u64, started.elapsed());
             assert_max_file_size(path, bytes.len() as u64)?;
             file_content(data, path, &bytes)?
         }
@@ -297,35 +302,66 @@ fn column_value(
     file_column(data, path, column, opened)
 }
 
+/// The files of a scan, which its threads take in order.
+struct ReadFileGlobal {
+    next_file: AtomicUsize,
+    file_count: usize,
+}
+
+/// The state of one thread.
+#[derive(Default)]
+struct ReadFileLocal {
+    /// The first file of the current chunk.
+    batch_index: u64,
+    rows_scanned: u64,
+}
+
+fn read_file_data(bind_data: Option<&dyn FunctionData>) -> Result<&ReadFileData> {
+    bind_data
+        .and_then(|data| data.as_any().downcast_ref::<ReadFileData>())
+        .ok_or_else(|| Error::internal("read_file scan without bind data"))
+}
+
 /// `DirectFileReader::Scan`: only the requested columns are read (projection pushdown).
+/// Files are read one at a time, so that a thread holds the content of a single file.
 fn read_file_scan(
     bind_data: Option<&dyn FunctionData>,
     column_ids: &[u64],
-    state: &mut TableScanState,
+    global: &ParallelScanGlobal,
+    local: &mut ParallelScanLocal,
     chunk: &mut DataChunk,
 ) -> Result<bool> {
-    let data = bind_data
-        .and_then(|data| data.as_any().downcast_ref::<ReadFileData>())
-        .ok_or_else(|| Error::internal("read_file scan without bind data"))?;
-    let start = usize::try_from(state.position)
-        .unwrap_or(usize::MAX)
-        .min(data.files.len());
-    let end = (start + STANDARD_VECTOR_SIZE).min(data.files.len());
-    // DirectFileReader verifies remote existence even for a filename-only scan.
-    // Content/metadata projections still open normally and propagate open errors.
+    let data = read_file_data(bind_data)?;
+    let (Some(global), Some(local)) = (
+        global.downcast_ref::<ReadFileGlobal>(),
+        local.downcast_mut::<ReadFileLocal>(),
+    ) else {
+        return Err(Error::internal("read_file scan state"));
+    };
     let requires_open = column_ids.iter().any(|column| matches!(*column, 1..=3));
+    let batch_size = if requires_open { 1 } else { STANDARD_VECTOR_SIZE };
     let mut paths = Vec::new();
-    for path in &data.files[start..end] {
-        if !requires_open
-            && let Some(filesystem) = roastedduck_function::registered_files::lookup(path)
-            && filesystem.is_remote()
-        {
-            roastedduck_function::file_system::verify_can_access_file(path)?;
-            if !filesystem.is_file(path).unwrap_or(false) {
-                continue;
-            }
+    while paths.is_empty() {
+        let start = global.next_file.fetch_add(batch_size, Ordering::Relaxed);
+        if start >= data.files.len() {
+            return Ok(false);
         }
-        paths.push(path);
+        let end = (start + batch_size).min(data.files.len());
+        local.batch_index = start as u64;
+        for path in &data.files[start..end] {
+            // DirectFileReader verifies remote existence even for a filename-only scan.
+            // Content/metadata projections still open normally and propagate open errors.
+            if !requires_open
+                && let Some(filesystem) = roastedduck_function::registered_files::lookup(path)
+                && filesystem.is_remote()
+            {
+                roastedduck_function::file_system::verify_can_access_file(path)?;
+                if !filesystem.is_file(path).unwrap_or(false) {
+                    continue;
+                }
+            }
+            paths.push(path);
+        }
     }
     let rows = paths.len();
     let mut columns: Vec<Vector> = data
@@ -342,7 +378,7 @@ fn read_file_scan(
         if column >= columns.len() || filled[column] {
             continue;
         }
-        let mut vector = Vector::flat(data.types[column].clone(), rows.max(1));
+        let mut vector = Vector::flat(data.types[column].clone(), rows);
         for (row, path) in paths.iter().enumerate() {
             let value = column_value(data, path, column, &mut opened[row])?;
             if value.is_null() {
@@ -354,13 +390,58 @@ fn read_file_scan(
         columns[column] = vector;
         filled[column] = true;
     }
+    local.rows_scanned += rows as u64;
     *chunk = DataChunk::new(columns, rows);
-    state.position = end as u64;
-    Ok(end < data.files.len())
+    Ok(true)
+}
+
+/// `MultiFileGetMetrics`: the number of files opened and the first file names.
+fn read_file_dynamic_to_string(
+    bind_data: Option<&dyn FunctionData>,
+    global: &ParallelScanGlobal,
+) -> Vec<(ByteString, ByteString)> {
+    let (Ok(data), Some(global)) = (read_file_data(bind_data), global.downcast_ref::<ReadFileGlobal>())
+    else {
+        return Vec::new();
+    };
+    let files_loaded = global.next_file.load(Ordering::Relaxed).min(global.file_count);
+    dynamic_to_string(files_loaded, &data.files)
+}
+
+/// The scan of `read_text` and `read_blob`, a file per thread.
+fn read_file_parallel_scan() -> ParallelTableScan {
+    ParallelTableScan {
+        init_global: Arc::new(|bind_data, _, _, _| {
+            Ok(Arc::new(ReadFileGlobal {
+                next_file: AtomicUsize::new(0),
+                file_count: read_file_data(bind_data)?.files.len(),
+            }) as ParallelScanGlobal)
+        }),
+        init_local: Arc::new(|_| Ok(Box::new(ReadFileLocal::default()) as ParallelScanLocal)),
+        scan: Arc::new(read_file_scan),
+        max_threads: Arc::new(|global| {
+            global
+                .downcast_ref::<ReadFileGlobal>()
+                .map_or(1, |global| global.file_count.max(1))
+        }),
+        batch_index: Arc::new(|_, local| {
+            local
+                .downcast_ref::<ReadFileLocal>()
+                .map_or(0, |local| local.batch_index)
+        }),
+        partition_data: None,
+        dynamic_to_string: Some(Arc::new(read_file_dynamic_to_string)),
+        metrics: Some(Arc::new(|_, local| ScanMetrics {
+            rows_scanned: local
+                .downcast_ref::<ReadFileLocal>()
+                .map_or(0, |local| local.rows_scanned),
+            ..ScanMetrics::default()
+        })),
+    }
 }
 
 /// One overload of `read_text` / `read_blob` (`MultiFileReader::CreateFunctionSet`). A call
-/// reads one file per row, so of the multi-file options it only takes `allow_empty`.
+/// returns one row per file, so of the multi-file options it only takes `allow_empty`.
 fn read_file_function(
     name: &'static str,
     content_type: &LogicalType,
@@ -368,8 +449,8 @@ fn read_file_function(
 ) -> TableFunction {
     let content_type = content_type.clone();
     let mut function = TableFunction::new(name, vec![argument])
-        .with_bind(move |input| read_file_bind(name, &content_type, input))
-        .with_scan(read_file_scan);
+        .with_bind(move |input| read_file_bind(name, &content_type, input));
+    function.parallel_scan = Some(read_file_parallel_scan());
     function.named_parameters = vec![("allow_empty".to_owned(), LogicalType::BOOLEAN)];
     function.projection_pushdown = true;
     function

@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use roastedduck_common::tree_renderer::{RenderParams, RenderTreeNode};
 use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_function::ScanMetrics;
 use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use crate::ExecutionContext;
-use crate::profiler::ScanMetrics;
 
 /// A shared handle to a physical operator.
 pub type PhysicalRef = Arc<dyn PhysicalOperator>;
@@ -416,16 +416,10 @@ pub trait Source: PhysicalOperator {
         None
     }
 
-    /// What a thread's table scan read, for the profiler (`PhysicalTableScan::GetMetrics`
-    /// with the cardinality fallback of `FinalizeSourceProfiling`); `exhausted` tells
-    /// whether the thread read the source to its end. `None` for other sources.
-    fn scan_metrics(
-        &self,
-        global: &Self::Global,
-        local: &Self::Local,
-        exhausted: bool,
-    ) -> Option<ScanMetrics> {
-        let _ = (global, local, exhausted);
+    /// What a thread's table scan read, for the profiler (`PhysicalTableScan::GetMetrics`);
+    /// `None` for other sources.
+    fn scan_metrics(&self, global: &Self::Global, local: &Self::Local) -> Option<ScanMetrics> {
+        let _ = (global, local);
         None
     }
 
@@ -620,7 +614,6 @@ pub trait ErasedSource {
         &self,
         global: &(dyn Any + Send + Sync),
         local: &(dyn Any + Send),
-        exhausted: bool,
     ) -> Result<Option<ScanMetrics>>;
 }
 
@@ -692,18 +685,12 @@ impl<T: Source> ErasedSource for T {
         &self,
         global: &(dyn Any + Send + Sync),
         local: &(dyn Any + Send),
-        exhausted: bool,
     ) -> Result<Option<ScanMetrics>> {
         let name = self.name();
         let local = local
             .downcast_ref::<T::Local>()
             .ok_or_else(|| state_type_error(name))?;
-        Ok(Source::scan_metrics(
-            self,
-            downcast(global, name)?,
-            local,
-            exhausted,
-        ))
+        Ok(Source::scan_metrics(self, downcast(global, name)?, local))
     }
 }
 

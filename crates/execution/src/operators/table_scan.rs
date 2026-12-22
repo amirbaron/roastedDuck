@@ -2,14 +2,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionData, TableFunction, TablePartitionInfo, TableScanState};
+use roastedduck_function::{FunctionData, ScanMetrics, TableFunction, TablePartitionInfo, TableScanState};
 use roastedduck_storage::table_filter::DynamicTableFilterSet;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::operator::{
     ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
 };
-use crate::{ExecutionContext, ScanMetrics, Source, SourceResult};
+use crate::{ExecutionContext, Source, SourceResult};
 
 /// Scans a table function (DuckDB's `PhysicalTableScan`): the function produces all of
 /// its columns, of which `column_ids` are output.
@@ -316,35 +316,10 @@ impl Source for PhysicalTableScan {
         }
     }
 
-    /// A function without scan metrics reports its estimated cardinality as the rows
-    /// scanned once the thread exhausted it (`AddEstimatedTableScanRowsScanned`).
-    fn scan_metrics(
-        &self,
-        global: &TableScanGlobal,
-        local: &Self::Local,
-        exhausted: bool,
-    ) -> Option<ScanMetrics> {
-        let rows_scanned = if exhausted {
-            self.function
-                .cardinality
-                .as_ref()
-                .and_then(|cardinality| cardinality(self.bind_data.as_deref()))
-        } else {
-            None
-        };
-        // `get_metrics`: functions that report the row groups they read.
-        let row_groups = match (&self.function.parallel_scan, &global.parallel, local) {
-            (Some(parallel), Some(shared), Some(local)) => parallel
-                .row_group_metrics
-                .as_ref()
-                .map(|metrics| metrics(shared, local)),
-            _ => None,
-        };
-        Some(ScanMetrics {
-            rows_scanned,
-            row_groups_scanned: row_groups.map(|(scanned, _)| scanned),
-            total_row_groups: row_groups.map(|(_, total)| total),
-        })
+    /// Functions that do not count what they scan report nothing.
+    fn scan_metrics(&self, global: &TableScanGlobal, local: &Self::Local) -> Option<ScanMetrics> {
+        let metrics = self.function.parallel_scan.as_ref()?.metrics.as_ref()?;
+        Some(metrics(global.parallel.as_ref()?, local.as_ref()?))
     }
 
     fn partition_data(

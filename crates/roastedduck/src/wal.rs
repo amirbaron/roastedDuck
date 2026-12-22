@@ -77,7 +77,7 @@ pub(crate) fn replay(database: &Database, attached: &Arc<AttachedDatabase>) -> R
     };
     // `SingleFileStorageManager::LoadDatabase` times the replay.
     let _timer = roastedduck_common::profiling::start_timer(
-        roastedduck_common::profiling::MetricType::AttachReplayWalLatency,
+        roastedduck_common::profiling::metric::STORAGE_ATTACH_REPLAY_WAL_LATENCY,
     );
     let replayed = match WalReader::open_for(storage.wal_path(), storage.block_manager())? {
         None => None,
@@ -292,7 +292,7 @@ fn scan_log(
                     state.row_group_blocks.append(&mut pending_blocks);
                     if reader.finished() {
                         roastedduck_common::profiling::add_to_counter(
-                            roastedduck_common::profiling::MetricType::WalReplayEntryCount,
+                            roastedduck_common::profiling::metric::STORAGE_WAL_REPLAY_ENTRY_COUNT,
                             replay_entry_count,
                         );
                         return Ok(());
