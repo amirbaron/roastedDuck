@@ -2,11 +2,9 @@
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_postgres::{
     Driver, Session,
-    codec::{Codec, Options},
     config::Parameters,
     pool::{AcquireMode, Config, Pool},
 };
-use roastedduck_types::Value;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -14,24 +12,19 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-fn scalar(session: &Session, sql: &str) -> Result<Value> {
-    let mut rows = session.stream(sql, &[])?;
-    let column = rows
-        .columns
-        .first()
-        .ok_or_else(|| Error::internal("Probe query returned no column"))?;
-    let codec = Codec::for_query(&column.data_type, column.type_modifier, Options::default())?;
-    let batch = rows.next_batch(2)?;
-    let value = batch
-        .first()
-        .and_then(|r| r.first())
-        .ok_or_else(|| Error::internal("Probe query returned no row"))?;
-    codec.decode(value.as_deref())
+/// The first value of a query, as text.
+fn scalar(session: &Session, sql: &str) -> Result<String> {
+    let result = session.query(sql, None)?;
+    let value = result.get(0, 0).map(str::to_owned);
+    value.ok_or_else(|| Error::internal("Probe query returned no value"))
+}
+fn run(session: &Session, sql: &str) -> Result<()> {
+    session.queries(sql, None).map(|_| ())
 }
 fn pid(session: &Session) -> Result<i32> {
     scalar(session, "SELECT pg_backend_pid()")?
-        .as_i32()
-        .ok_or_else(|| Error::internal("Invalid backend PID"))
+        .parse()
+        .map_err(|_| Error::internal("Invalid backend PID"))
 }
 fn make_pool(config: Config) -> Result<Arc<Pool>> {
     let driver = Driver::new()?;
@@ -54,7 +47,10 @@ fn main() -> Result<()> {
     })?;
     let first = pool.acquire(None)?;
     let first_pid = pid(first.session()?)?;
-    first.session()?.batch("CREATE TEMP TABLE pool_temp(i INTEGER); SET application_name='pool-dirty'; CREATE SCHEMA pool_probe; CREATE TYPE pool_probe.mood AS ENUM ('a','b')")?;
+    run(
+        first.session()?,
+        "CREATE TEMP TABLE pool_temp(i INTEGER); SET application_name='pool-dirty'; CREATE SCHEMA pool_probe; CREATE TYPE pool_probe.mood AS ENUM ('a','b')",
+    )?;
     scalar(first.session()?, "SELECT 'a'::pool_probe.mood")?;
     drop(first);
     let second = pool.acquire(None)?;
@@ -63,9 +59,7 @@ fn main() -> Result<()> {
         scalar(
             second.session()?,
             "SELECT current_setting('application_name')='' AND to_regclass('pg_temp.pool_temp') IS NULL",
-        )?
-        .as_bool()
-            == Some(true),
+        )? == "t",
         "discard-clears-session-state",
     )?;
     scalar(second.session()?, "SELECT 'b'::pool_probe.mood")?;
@@ -169,19 +163,15 @@ fn main() -> Result<()> {
     pool.update(|c| c.health_check_query = String::new());
     let failed = pool.acquire(None)?;
     let failed_pid = pid(failed.session()?)?;
-    failed.session()?.batch("BEGIN")?;
+    run(failed.session()?, "BEGIN")?;
     check(
-        failed
-            .session()?
-            .batch("SELECT nonexistent_probe_column")
-            .is_err(),
+        run(failed.session()?, "SELECT nonexistent_probe_column").is_err(),
         "failed-transaction-fixture",
     )?;
     drop(failed);
     let recovered = pool.acquire(None)?;
     check(
-        pid(recovered.session()?)? == failed_pid
-            && scalar(recovered.session()?, "SELECT 42::INTEGER")?.as_i32() == Some(42),
+        pid(recovered.session()?)? == failed_pid && scalar(recovered.session()?, "SELECT 42")? == "42",
         "failed-transaction-reset-with-health-disabled",
     )?;
     drop(recovered);
@@ -297,6 +287,99 @@ fn main() -> Result<()> {
     drop(pool);
     drop(reaper);
     drop(killer);
+    connector_cases()?;
     println!("pool-probe-ok");
     Ok(())
+}
+
+/// The cases of the connector's own `test_pool.cpp` that those above do not have.
+fn connector_cases() -> Result<()> {
+    let without_reaper = |max_connections, thread_local_cache| {
+        make_pool(Config {
+            max_connections,
+            thread_local_cache,
+            reaper: false,
+            idle_timeout_millis: 0,
+            wait_timeout_millis: 500,
+            ..Config::default()
+        })
+    };
+    let total = |pool: &Pool| pool.snapshot().1.total_connections;
+    let available = |pool: &Pool| pool.snapshot().1.available_connections;
+    let counters = |pool: &Pool| {
+        let metrics = pool.snapshot().1;
+        (metrics.cache_hits, metrics.cache_misses, metrics.try_failures)
+    };
+
+    let pool = without_reaper(2, false)?;
+    pool.update(|config| config.acquire_mode = AcquireMode::Wait);
+    drop(pool.acquire(None)?);
+    let held = [pool.try_acquire()?, pool.try_acquire()?];
+    check(
+        held.iter().all(Option::is_some) && total(&pool) == 2,
+        "size-limit",
+    )?;
+    check(
+        pool.acquire(None)
+            .is_err_and(|error| error.to_string().contains("Connection pool timeout")),
+        "timeout-text",
+    )?;
+    check(counters(&pool) == (1, 2, 0), "size-limit-counters")?;
+    drop(held);
+
+    // Disabled while connections are in use: they are closed as they come back.
+    let pool = without_reaper(4, false)?;
+    let kept = pool.acquire(None)?;
+    drop(pool.acquire(None)?);
+    check(total(&pool) == 2 && available(&pool) == 1, "before-disabling")?;
+    pool.set_max_connections(0);
+    check(
+        total(&pool) == 1 && available(&pool) == 0,
+        "disabling-closes-idle",
+    )?;
+    drop(kept);
+    check(
+        total(&pool) == 0 && available(&pool) == 0,
+        "disabled-closes-returned",
+    )?;
+
+    let pool = without_reaper(3, false)?;
+    let leases = [
+        pool.acquire(None)?,
+        pool.acquire(None)?,
+        pool.force_acquire(None)?,
+    ];
+    let ids = leases.each_ref().map(roastedduck_postgres::pool::Lease::id);
+    check(
+        ids.iter().all(|id| *id > 0) && ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2],
+        "connection-ids",
+    )?;
+    drop(leases);
+
+    let pool = without_reaper(1, true)?;
+    let lease = pool.acquire(None)?;
+    let id = lease.id();
+    check(pool.pin(lease)? == id, "pin")?;
+    check(
+        total(&pool) == 1 && available(&pool) == 0,
+        "pinned-is-not-available",
+    )?;
+    check(pool.unpin(id)?.id() == id, "unpin")?;
+    check(pool.unpin(id).is_err(), "unpin-only-once")?;
+
+    // Connections expire only while the reaper runs, or when they are used.
+    let pool = without_reaper(4, false)?;
+    pool.set_reaper(true)?;
+    check(!pool.snapshot().1.reaper_running, "reaper-needs-a-timeout")?;
+    pool.update(|config| config.max_lifetime_millis = 1000);
+    check(pool.snapshot().0.reaper_period_millis() == 1000, "reaper-period")?;
+    drop(pool.acquire(None)?);
+    std::thread::sleep(Duration::from_millis(1500));
+    check(total(&pool) == 1, "no-reaper-no-expiry")?;
+    pool.set_reaper(true)?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while total(&pool) != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    check(total(&pool) == 0, "reaper-lifetime")
 }

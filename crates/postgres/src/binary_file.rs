@@ -1,9 +1,9 @@
-//! PostgreSQL binary COPY file framing. No PostgreSQL server is involved.
-mod writer;
-use crate::codec::Codec;
+//! Files of binary COPY data (`postgres_binary_file_reader.cpp`). No server is involved.
+use crate::decode::Decoder;
+use crate::rows::{RowFields, Split, check_header, out_of_buffer};
+use crate::types::PostgresType;
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_types::Value;
-pub use writer::encode_row;
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType};
 
 pub const DEFAULT_BUFFER_SIZE: usize = 32 * 1024 * 1024;
 const HEADER_SIZE: usize = 19;
@@ -11,7 +11,8 @@ type ReadCallback = Box<dyn FnMut(&mut [u8]) -> Result<usize> + Send>;
 
 pub struct Reader {
     read: ReadCallback,
-    codecs: Vec<Codec>,
+    columns: Vec<(LogicalType, Decoder)>,
+    fields: RowFields,
     buffer: Vec<u8>,
     file_size: u64,
     offset: u64,
@@ -37,7 +38,8 @@ impl Reader {
         path: &[u8],
         file_size: u64,
         buffer_size: usize,
-        codecs: Vec<Codec>,
+        types: &[LogicalType],
+        nan_as_null: bool,
         read: ReadCallback,
     ) -> Result<Self> {
         if file_size == 0 {
@@ -56,7 +58,16 @@ impl Reader {
         buffer.resize(buffer_size, 0);
         let mut result = Self {
             read,
-            codecs,
+            columns: types
+                .iter()
+                .map(|ty| {
+                    (
+                        ty.clone(),
+                        Decoder::new(ty, &PostgresType::created(ty), nan_as_null),
+                    )
+                })
+                .collect(),
+            fields: RowFields::default(),
             buffer,
             file_size,
             offset: 0,
@@ -73,14 +84,7 @@ impl Reader {
                 roastedduck_common::byte_format!("Failed to read postgres binary file '{path}'"),
             ));
         }
-        if result.valid < HEADER_SIZE {
-            return Err(io("Unable to read binary COPY data, invalid header"));
-        }
-        if result.buffer[..11] != crate::copy::BINARY_HEADER[..11] {
-            return Err(io("Expected Postgres binary COPY header, got something else"));
-        }
-        // The pinned parser ignores flags and extension length.
-        result.position = HEADER_SIZE;
+        result.position = check_header(&result.buffer[..result.valid])?;
         Ok(result)
     }
 
@@ -136,67 +140,53 @@ impl Reader {
         Ok(true)
     }
 
-    fn take(&mut self, size: usize, string: bool) -> Result<&[u8]> {
-        if size > self.valid.saturating_sub(self.position) {
-            return Err(io(if string {
-                "Postgres binary reader - out of buffer in ReadString"
-            } else {
-                "Postgres binary reader - out of buffer in ReadInteger"
-            }));
-        }
-        let begin = self.position;
-        self.position += size;
-        Ok(&self.buffer[begin..self.position])
-    }
-
-    pub fn next_batch(&mut self) -> Result<Vec<Vec<Value>>> {
-        let mut rows = Vec::new();
-        while rows.len() < STANDARD_VECTOR_SIZE {
+    /// The next rows of the file, up to a full vector. There are none at its end.
+    pub fn next_batch(&mut self) -> Result<Option<DataChunk>> {
+        let types: Vec<_> = self.columns.iter().map(|(ty, _)| ty.clone()).collect();
+        let mut chunk = DataChunk::with_types(&types, STANDARD_VECTOR_SIZE);
+        let mut count = 0;
+        while count < STANDARD_VECTOR_SIZE {
             if self.position >= self.valid && (self.finished || !self.fill()?) {
                 break;
             }
-            let count = i16::from_be_bytes(
-                self.take(2, false)?
-                    .try_into()
-                    .map_err(|_| Error::internal("Invalid binary integer width"))?,
-            );
-            if count <= 0 {
-                self.position = self.valid;
-                continue;
+            self.fields.reset(self.columns.len());
+            let bytes = &self.buffer[..self.valid];
+            match self
+                .fields
+                .split(bytes, self.position, STANDARD_VECTOR_SIZE - count)?
+            {
+                Split::At(end) if end == self.position => return Err(self.cut_off()),
+                Split::At(end) => self.position = end,
+                Split::End => self.position = self.valid,
             }
-            if count as usize != self.codecs.len() {
-                return Err(io(format!(
-                    "Postgres binary row has {count} columns, expected {}",
-                    self.codecs.len()
-                )));
+            let batch = self.fields.batch(bytes);
+            for (index, (_, decoder)) in self.columns.iter().enumerate() {
+                decoder.read(batch, index, chunk.column_mut(index), count)?;
             }
-            let mut row = Vec::with_capacity(self.codecs.len());
-            for index in 0..self.codecs.len() {
-                let length = i32::from_be_bytes(
-                    self.take(4, false)?
-                        .try_into()
-                        .map_err(|_| Error::internal("Invalid binary integer width"))?,
-                );
-                if length == -1 {
-                    row.push(self.codecs[index].decode(None)?);
-                    continue;
-                }
-                let length =
-                    usize::try_from(length).map_err(|_| io("Invalid Postgres binary field length"))?;
-                let string = matches!(
-                    self.codecs[index].logical_type.id(),
-                    roastedduck_types::LogicalTypeId::Varchar
-                        | roastedduck_types::LogicalTypeId::Blob
-                        | roastedduck_types::LogicalTypeId::Enum
-                        | roastedduck_types::LogicalTypeId::Geometry
-                );
-                let start = self.position;
-                self.take(length, string)?;
-                row.push(self.codecs[index].decode(Some(&self.buffer[start..self.position]))?);
-            }
-            rows.push(row);
+            count += batch.rows();
         }
-        Ok(rows)
+        chunk.set_len(count);
+        Ok((count > 0).then_some(chunk))
+    }
+
+    /// The error of the row at the end of the file, which is not whole. DuckDB names the function
+    /// that reads the value there.
+    fn cut_off(&self) -> Error {
+        // Behind the number of fields.
+        let row = self.buffer.get(self.position + 2..self.valid).unwrap_or_default();
+        let mut position = 0;
+        for (ty, _) in &self.columns {
+            let Some(length) = row.get(position..position + 4) else {
+                break;
+            };
+            let length = i32::from_be_bytes([length[0], length[1], length[2], length[3]]);
+            position += 4 + length.max(0) as usize;
+            if position > row.len() {
+                let is_text = ty.physical_type() == PhysicalType::Varchar || ty.id() == LogicalTypeId::Enum;
+                return out_of_buffer(if is_text { "ReadString" } else { "ReadInteger" });
+            }
+        }
+        out_of_buffer("ReadInteger")
     }
 }
 
@@ -233,8 +223,6 @@ fn last_complete_row(bytes: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::Options;
-    use roastedduck_types::LogicalType;
     use std::io::Read;
     use std::sync::{
         Arc,
@@ -248,7 +236,8 @@ mod tests {
             b"owned fixture",
             length,
             size,
-            vec![Codec::for_file(ty, Options::default())?],
+            std::slice::from_ref(ty),
+            true,
             Box::new(move |buffer| {
                 reads.fetch_add(1, Ordering::Relaxed);
                 let count = buffer.len().min(3);
@@ -258,35 +247,39 @@ mod tests {
     }
     #[test]
     fn fragmented_reads_preserve_rows_and_fuse_eof() -> Result<()> {
-        let mut bytes = crate::copy::BINARY_HEADER.to_vec();
+        let mut bytes = crate::encode::COPY_HEADER.to_vec();
         for i in 0i32..17 {
             bytes.extend_from_slice(&1i16.to_be_bytes());
             bytes.extend_from_slice(&4i32.to_be_bytes());
             bytes.extend_from_slice(&i.to_be_bytes());
         }
-        bytes.extend_from_slice(crate::copy::BINARY_FOOTER);
+        bytes.extend_from_slice(crate::encode::COPY_FOOTER);
         let reads = Arc::new(AtomicUsize::new(0));
         let mut reader = reader(bytes, 19, &LogicalType::INTEGER, reads.clone())?;
-        let rows = reader.next_batch()?;
-        assert_eq!(rows, (0..17).map(|i| vec![Value::integer(i)]).collect::<Vec<_>>());
+        let rows = reader.next_batch()?.unwrap();
+        assert_eq!(rows.len(), 17);
+        assert_eq!(rows.column(0).values::<i32>()[..17], (0..17).collect::<Vec<_>>());
         let count = reads.load(Ordering::Relaxed);
-        assert_eq!(reader.next_batch()?, Vec::<Vec<Value>>::new());
-        assert_eq!(reader.next_batch()?, Vec::<Vec<Value>>::new());
+        assert!(reader.next_batch()?.is_none());
+        assert!(reader.next_batch()?.is_none());
         assert_eq!(reads.load(Ordering::Relaxed), count);
         Ok(())
     }
     #[test]
     fn row_limit_excludes_the_header_but_rejects_a_larger_row() -> Result<()> {
         for length in [50, 51] {
-            let mut bytes = crate::copy::BINARY_HEADER.to_vec();
+            let mut bytes = crate::encode::COPY_HEADER.to_vec();
             bytes.extend_from_slice(&1i16.to_be_bytes());
             bytes.extend_from_slice(&(length as i32).to_be_bytes());
             bytes.extend(std::iter::repeat_n(b'x', length));
-            bytes.extend_from_slice(crate::copy::BINARY_FOOTER);
+            bytes.extend_from_slice(crate::encode::COPY_FOOTER);
             let mut reader = reader(bytes, 56, &LogicalType::VARCHAR, Arc::new(AtomicUsize::new(0)))?;
             let result = reader.next_batch();
             if length == 50 {
-                assert_eq!(result?, vec![vec![Value::varchar("x".repeat(50))]]);
+                assert_eq!(
+                    result?.unwrap().column(0).string_bytes(0),
+                    "x".repeat(50).as_bytes()
+                );
             } else {
                 assert!(
                     result
@@ -301,12 +294,17 @@ mod tests {
     #[test]
     fn malformed_field_and_column_counts_fail_without_reading_past_the_buffer() -> Result<()> {
         for columns in [1i16, 2] {
-            let mut bytes = crate::copy::BINARY_HEADER.to_vec();
+            let mut bytes = crate::encode::COPY_HEADER.to_vec();
             bytes.extend_from_slice(&columns.to_be_bytes());
             bytes.extend_from_slice(&100i32.to_be_bytes());
             bytes.push(1);
             let mut reader = reader(bytes, 64, &LogicalType::INTEGER, Arc::new(AtomicUsize::new(0)))?;
-            assert_eq!(reader.next_batch().unwrap_err().kind(), ErrorKind::Io);
+            let expected = if columns == 1 {
+                ErrorKind::Io
+            } else {
+                ErrorKind::InvalidInput
+            };
+            assert_eq!(reader.next_batch().unwrap_err().kind(), expected);
         }
         Ok(())
     }
