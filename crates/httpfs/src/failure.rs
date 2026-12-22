@@ -66,6 +66,12 @@ fn client_reason(error: &ureq::Error, url: &str, httplib: bool) -> String {
             } else {
                 "Problem with the SSL CA cert (path? access rights?)"
             })
+        } else if error.is::<openssl_tls::HandshakeFailure>() {
+            Some(if httplib {
+                "SSL connection failed"
+            } else {
+                "SSL connect error"
+            })
         } else if error.is::<proxy::HostNameResolutionError>() {
             Some(if httplib {
                 "Could not establish connection"

@@ -10,16 +10,24 @@ use roastedduck_common::Result;
 use roastedduck_function::FunctionClient;
 use ureq::unversioned::transport::{ConnectionDetails, Connector, Transport};
 
+use crate::certificates::Certificates;
 use crate::parameters::Route;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `HTTPFSUtil::IsSecureConnection`
+pub(crate) fn uses_tls(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Transports {
     /// One agent for each way to connect. It keeps the idle connections.
     agents: Mutex<Vec<(Route, ureq::Agent)>>,
+    certificates: Arc<Certificates>,
     slots: Arc<Slots>,
 }
 
@@ -35,12 +43,20 @@ impl Transports {
             .unwrap_or_default()
     }
 
-    pub(crate) fn agent(&self, route: &Route) -> Result<ureq::Agent> {
+    pub(crate) fn certificates(&self) -> &Arc<Certificates> {
+        &self.certificates
+    }
+
+    /// The agent for requests to `url` that connect along `route`.
+    pub(crate) fn agent(&self, route: &Route, url: &str) -> Result<ureq::Agent> {
+        if uses_tls(url) {
+            route.verify_certificates(&self.certificates)?;
+        }
         let mut agents = lock(&self.agents);
         if let Some((_, agent)) = agents.iter().find(|(known, _)| known == route) {
             return Ok(agent.clone());
         }
-        let agent = route.agent()?;
+        let agent = route.agent(&self.certificates)?;
         if agents.len() < Self::MOST_ROUTES {
             agents.push((route.clone(), agent.clone()));
         }

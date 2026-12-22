@@ -358,7 +358,6 @@ impl HttpLogger {
             Reply::Failure(reason) => ("INVALID".to_owned(), reason.to_owned(), Vec::new(), true),
         };
         let elapsed = sent.elapsed;
-        let start = sent.started;
         let micros = elapsed.as_micros().min(i64::MAX as u128) as i64;
         let map = |entries: Vec<(Value, Value)>| {
             // HTTPHeaders::Insert uses a case-insensitive map and keeps the
@@ -378,46 +377,41 @@ impl HttpLogger {
         } else {
             reason
         };
+        let started = Timestamp(
+            sent.started
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_micros()
+                .min(i64::MAX as u128) as i64,
+        );
+        let request_headers = map(sent
+            .headers
+            .iter()
+            .map(|(name, value)| self.header(name, value, REQUEST_HEADERS))
+            .collect());
         let mut request_fields = vec![
             ("type".into(), Value::varchar(method)),
             ("url".into(), Value::varchar(logged_url)),
-            (
-                "start_time".into(),
-                Value::timestamp_tz(Timestamp(
-                    start
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_micros()
-                        .min(i64::MAX as u128) as i64,
-                )),
-            ),
-            (
-                "duration_ms".into(),
-                Value::bigint(micros / 1000),
-            ),
-            (
-                "duration_us".into(),
-                Value::bigint(micros),
-            ),
-            (
-                "request_body_length".into(),
-                if body_length == 0 {
-                    Value::null(LogicalType::UBIGINT)
-                } else {
-                    Value::ubigint(body_length as u64)
-                },
-            ),
-            (
-                "headers".into(),
-                map(sent
-                    .headers
-                    .iter()
-                    .map(|(name, value)| self.header(name, value, REQUEST_HEADERS))
-                    .collect()),
-            ),
         ];
+        // The Azure extension writes its own entries, with fewer fields in another order.
         if self.azure_redaction.is_some() {
-            request_fields.retain(|(key, _)| key != "request_body_length");
+            request_fields.extend([
+                ("start_time".into(), Value::timestamp_tz(started)),
+                ("duration_ms".into(), Value::bigint(micros / 1000)),
+                ("headers".into(), request_headers),
+            ]);
+        } else {
+            let body_length = match body_length {
+                0 => Value::null(LogicalType::UBIGINT),
+                length => Value::ubigint(length as u64),
+            };
+            request_fields.extend([
+                ("headers".into(), request_headers),
+                ("start_time".into(), Value::timestamp(started)),
+                ("duration_ms".into(), Value::bigint(micros / 1000)),
+                ("duration_us".into(), Value::bigint(micros)),
+                ("request_body_length".into(), body_length),
+            ]);
         }
         let request = Value::struct_value(request_fields);
         let response = if failed && self.azure_redaction.is_some() {

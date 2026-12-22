@@ -165,6 +165,7 @@ impl Client {
             verify: true,
             httplib: false,
             ca: std::env::var("CURL_CA_INFO").unwrap_or_default(),
+            opens_certificates: true,
             keep: parameters.route.keep,
             proxy: Proxy::of_url(&url)?,
             proxy_user: proxy("proxy_user_name", "azure_proxy_user_name")?,
