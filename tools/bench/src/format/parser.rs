@@ -899,7 +899,7 @@ result answers/sf100/q${QUERY_NUMBER_PADDED}.csv sf=100
     /// Parses every benchmark of the reference checkout, when it is available.
     #[test]
     fn parses_duckdb_reference_benchmarks() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.context/duckdb-download/duckdb-1.5.6");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.context/artifacts/duckdb-src/duckdb-2.0.1");
         let Ok(names) = crate::discover::discover(&root) else {
             return;
         };

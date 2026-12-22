@@ -13,7 +13,7 @@ set -euo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DIR="${ROASTEDDUCK_PERF_DIR:-${RUSTDB_PERF_DIR:-$ROOT/.context/perf}}"
-REF="${DUCKDB_SRC:-$ROOT/.context/duckdb-download/duckdb-1.5.6}"
+REF="${DUCKDB_SRC:-$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1}"
 DUCK="$REF/build/release/duckdb"
 mkdir -p "$DIR/dl"
 cd "$DIR"

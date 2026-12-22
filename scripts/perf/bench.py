@@ -1,4 +1,4 @@
-"""Runs a benchmark suite on DuckDB 1.5.6 and roastedDuck; per query: best wall time of the
+"""Runs a benchmark suite on DuckDB 2.0.1 and roastedDuck; per query: best wall time of the
 timed runs, its CPU time, the process's peak RSS, and a result check.
 
 usage: python3 -I scripts/perf/bench.py SUITE [--threads N] [--reps 5] [--queries a,b]
@@ -9,7 +9,7 @@ SUITE: tpch1 | tpch3 | tpch10 (`tpchSF.duckdb`) | tpcds1 (`tpcdsSF.duckdb`) | h2
        `.context/perf`); `scripts/perf/data.sh` creates them with DuckDB's CLI.
 
 Needs `cargo build --release --manifest-path crates/capi/Cargo.toml` (roastedDuck's `libduckdb`) and the reference tree
-(`DUCKDB_SRC`, default `.context/duckdb-download/duckdb-1.5.6`) with its release build
+(`DUCKDB_SRC`, default `.context/artifacts/duckdb-src/duckdb-2.0.1`) with its release build
 (`build/release/duckdb`, `build/release/src/libduckdb.dylib`).
 
 Each (engine, query) runs in its own Python process that loads the engine's libduckdb
@@ -28,7 +28,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PERF = os.environ.get("ROASTEDDUCK_PERF_DIR") or os.environ.get("RUSTDB_PERF_DIR") or os.path.join(ROOT, ".context/perf")
-REF = os.environ.get("DUCKDB_SRC", os.path.join(ROOT, ".context/duckdb-download/duckdb-1.5.6"))
+REF = os.environ.get("DUCKDB_SRC", os.path.join(ROOT, ".context/artifacts/duckdb-src/duckdb-2.0.1"))
 LIBS = {"duck": os.path.join(REF, "build/release/src/libduckdb.dylib"),
         "rust": os.environ.get("RUST_LIB", os.path.join(ROOT, "target/release/libduckdb.dylib"))}
 ADHOC = []
