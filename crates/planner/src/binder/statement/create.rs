@@ -740,6 +740,19 @@ fn bind_table_definition(
     Ok(())
 }
 
+/// Binds the types and constraints of a table that `catalog` only describes, because it is
+/// stored somewhere else (`Binder::BindCreateTableInfo` with `AlterBindMode::SKIP_BINDING`).
+/// Its defaults stay unbound until something uses them.
+pub fn bind_remote_table(
+    context: &Arc<crate::ClientContext>,
+    catalog: &[u8],
+    schema: &SchemaKey,
+    table: &mut roastedduck_ast::CreateTableInfo,
+) -> Result<()> {
+    let mut binder = super::super::Binder::new(Arc::clone(context))?;
+    bind_table_definition(&mut BindScope::root(&mut binder), catalog, schema, table, false)
+}
+
 /// The dependencies table `name` (of `schema` in `catalog`, defined as `table`) stores
 /// after an `ALTER` binds it again (`Binder::BindCreateTableInfo` of the table's
 /// `GetInfo()`, whose column types and foreign keys are bound already): its schema, then

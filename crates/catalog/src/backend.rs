@@ -2,6 +2,7 @@
 //! These Rust traits are not an extension loading ABI or a public plugin protocol.
 use std::sync::Arc;
 
+use roastedduck_ast::SchemaKey;
 use roastedduck_common::{ByteString, Result};
 use roastedduck_function::{FunctionClient, FunctionData, TableFunction};
 
@@ -13,22 +14,25 @@ use crate::{CatalogEntry, CatalogType, Transaction};
 pub trait CatalogBackend: std::fmt::Debug + Send + Sync {
     fn catalog_type(&self) -> &str;
     fn default_schema(&self) -> &[u8];
-    /// Enumerate provider metadata without populating native catalog sets.
+    /// Enumerate provider metadata without populating native catalog sets. The schemas in the
+    /// empty schema are the top-level ones; a provider whose schemas do not nest has none in
+    /// any other.
     fn scan(
         &self,
         _client: &Arc<FunctionClient>,
         _transaction: &Transaction,
         _kind: CatalogType,
-        _schema: &[u8],
+        _schema: &SchemaKey,
     ) -> Result<Vec<Arc<CatalogEntry>>> {
         Ok(Vec::new())
     }
+    /// The entry `name` of `schema`, which is empty for a top-level schema.
     fn lookup(
         &self,
         client: &Arc<FunctionClient>,
         transaction: &Transaction,
         kind: CatalogType,
-        schema: &[u8],
+        schema: &SchemaKey,
         name: &[u8],
     ) -> Result<Option<Arc<CatalogEntry>>>;
     fn create(

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{
-    FunctionClient, FunctionData, ParallelScanGlobal, ParallelTableScan, TableFunction, TableFunctionBindInput,
-    TableFunctionBindOutput,
+    FunctionClient, FunctionData, ParallelScanGlobal, ParallelTableScan, TableFunction,
+    TableFunctionBindInput, TableFunctionBindOutput,
 };
 use roastedduck_quack::stream_buffer::{Claim, Pop, StreamBuffer};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId};

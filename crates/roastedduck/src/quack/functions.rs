@@ -9,7 +9,9 @@ use roastedduck_functions::scalar::executor::{Str, StrOut, binary, ternary};
 use roastedduck_quack::{random, uri::QuackUri};
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
-use super::{Action, action_function, client_context, client_streams, instance, serve};
+use super::{
+    Action, action_function, client_context, client_functions, client_streams, instance, scan, serve,
+};
 use crate::default_functions::DefaultMacro;
 
 /// `whoami()`: who the node a query runs on is.
@@ -124,7 +126,7 @@ fn identify_function() -> TableFunction {
     function
 }
 
-fn scalar_functions() -> [ScalarFunction; 3] {
+fn scalar_functions() -> [ScalarFunction; 4] {
     let mut check_token = ScalarFunction::new(
         "quack_check_token",
         vec![LogicalType::VARCHAR; 3],
@@ -145,7 +147,12 @@ fn scalar_functions() -> [ScalarFunction; 3] {
         uri_parts_type(),
         parse_uri,
     );
-    [check_token, allow_all, parse_uri.fallible()]
+    [
+        check_token,
+        allow_all,
+        client_functions::connection_id_function(),
+        parse_uri.fallible(),
+    ]
 }
 
 /// Adds the functions of the extension to the system catalog (`LoadInternal`).
@@ -157,7 +164,11 @@ pub(crate) fn register(system: &Catalog) -> Result<()> {
     }
     system.register_table_functions(serve::serve_functions())?;
     for function in [
+        scan::query_function(),
+        scan::query_by_name_function(),
         client_streams::function(),
+        client_functions::cancel_function(),
+        client_functions::clear_cache_function(),
         serve::stop_function(),
         serve::list_function(),
         serve::generate_keys_function(),

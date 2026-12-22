@@ -29,7 +29,7 @@ pub(super) mod modify;
 mod table;
 pub(crate) use table::bind_constraints;
 
-pub use create::{bind_view, rebind_table_dependencies};
+pub use create::{bind_remote_table, bind_view, rebind_table_dependencies};
 pub use create_index::bind_index_expressions;
 
 use super::query_node::{bind_node, bind_statement_with_ctes};

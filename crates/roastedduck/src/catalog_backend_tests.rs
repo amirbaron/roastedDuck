@@ -1,4 +1,5 @@
 //! Exercise internal provider hooks through binding, optimization and execution.
+use roastedduck_ast::SchemaKey;
 use roastedduck_catalog::backend::{BackendScan, CatalogBackend, TableBackend};
 use roastedduck_catalog::{CatalogEntry, CatalogType, EntryKind, Transaction};
 use roastedduck_common::{Error, ErrorKind, Result};
@@ -24,11 +25,11 @@ impl CatalogBackend for Metadata {
         _: &Arc<FunctionClient>,
         _: &Transaction,
         kind: CatalogType,
-        schema: &[u8],
+        schema: &SchemaKey,
     ) -> Result<Vec<Arc<CatalogEntry>>> {
         Ok(match kind {
-            CatalogType::Schema => vec![self.schema.clone()],
-            CatalogType::Table if schema == b"public" => vec![self.table.clone()],
+            CatalogType::Schema if schema.is_empty() => vec![self.schema.clone()],
+            CatalogType::Table if schema.is_named("public") => vec![self.table.clone()],
             CatalogType::Sequence if self.fail_listing.load(std::sync::atomic::Ordering::Relaxed) => {
                 return Err(Error::new(ErrorKind::Io, "provider enumeration failed"));
             }
@@ -40,7 +41,7 @@ impl CatalogBackend for Metadata {
         _: &Arc<FunctionClient>,
         _: &Transaction,
         kind: CatalogType,
-        schema: &[u8],
+        schema: &SchemaKey,
         name: &[u8],
     ) -> Result<Option<Arc<CatalogEntry>>> {
         if name == b"broken" {
@@ -50,7 +51,7 @@ impl CatalogBackend for Metadata {
             return Ok(Some(self.schema.clone()));
         }
         Ok(
-            (kind == CatalogType::Table && schema == b"public" && name == b"items")
+            (kind == CatalogType::Table && schema.is_named("public") && name == b"items")
                 .then(|| self.table.clone()),
         )
     }
@@ -105,7 +106,7 @@ fn remote_table_keeps_identity_without_native_storage_or_capabilities() -> Resul
         .get_entry(
             &Transaction::system(),
             CatalogType::Table,
-            &roastedduck_ast::SchemaKey::new("public"),
+            &SchemaKey::new("public"),
             "template",
         )
         .unwrap();
@@ -119,7 +120,7 @@ fn remote_table_keeps_identity_without_native_storage_or_capabilities() -> Resul
     let fail_listing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     catalog.set_backend(Arc::new(Metadata {
         schema: catalog
-            .schema(&Transaction::system(), &roastedduck_ast::SchemaKey::new("public"))
+            .schema(&Transaction::system(), &SchemaKey::new("public"))
             .unwrap(),
         table: entry.clone(),
         fail_listing: fail_listing.clone(),
@@ -165,7 +166,7 @@ fn remote_table_keeps_identity_without_native_storage_or_capabilities() -> Resul
                 &Arc::default(),
                 &Transaction::system(),
                 CatalogType::Table,
-                &roastedduck_ast::SchemaKey::new("public"),
+                &SchemaKey::new("public"),
                 b"items"
             )?
             .unwrap()

@@ -3,17 +3,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
 
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_types::{LogicalTypeId, Value};
 
-use super::settings;
+use super::{INTERRUPT_INTERVAL, settings};
 use crate::database::{ClientHandle, DatabaseInstance, QueryResult, Streaming};
 use crate::{Connection, Database};
-
-/// How often closing interrupts a function that does not end.
-const INTERRUPT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Runs the functions, on connections of their own: they do not see what a client does in its
 /// session.

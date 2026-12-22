@@ -2121,7 +2121,9 @@ impl DatabaseInstance {
             .checkpoint_wal_size
             .load(std::sync::atomic::Ordering::Relaxed);
         let storage = match &database.storage {
-            crate::attached::DatabaseStorage::Postgres(_) => return Ok(()),
+            crate::attached::DatabaseStorage::Postgres(_) | crate::attached::DatabaseStorage::Quack(_) => {
+                return Ok(());
+            }
             crate::attached::DatabaseStorage::File(storage) => storage,
             crate::attached::DatabaseStorage::InMemory(storage) => {
                 storage.add_wal_size(estimated_size);
@@ -5759,6 +5761,17 @@ impl Connection {
                     instance,
                     &self.function_client,
                 )?;
+                if let Some(attached) = &attached
+                    && !self.transactions.is_auto_commit()
+                {
+                    self.transaction_attaches.push(Arc::clone(attached));
+                }
+                return Ok(attached);
+            }
+            if db_type.eq_ignore_ascii_case(b"quack") {
+                let transaction = self.transactions.current();
+                let context = self.client_context(transaction);
+                let attached = crate::quack::attach(&context, info, path, &options)?;
                 if let Some(attached) = &attached
                     && !self.transactions.is_auto_commit()
                 {

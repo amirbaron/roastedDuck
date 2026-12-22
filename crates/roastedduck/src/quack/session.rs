@@ -13,13 +13,10 @@ use roastedduck_quack::payload::PayloadWriter;
 use super::client_streams::ClientStreams;
 use super::fetch_collector::StreamCollector;
 use super::result_stream::{Columns, ResultStream, Served};
-use super::settings;
+use super::{INTERRUPT_INTERVAL, settings};
 use crate::database::{ClientHandle, DatabaseInstance};
 use crate::result::MaterializedResult;
 use crate::{Connection, Database};
-
-/// How often an abort interrupts a statement that does not end.
-const INTERRUPT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// What a client's last statement is doing (`QuackQueryState`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

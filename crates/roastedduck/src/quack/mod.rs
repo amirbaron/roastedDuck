@@ -2,18 +2,25 @@
 //! client. The protocol is in the crate `roastedduck_quack`; this is what connects it to the
 //! database.
 
+mod attach;
 mod callbacks;
+pub(crate) mod catalog;
+mod client;
+mod client_functions;
 mod client_streams;
+mod fetch;
 mod fetch_collector;
 mod functions;
 mod log;
 mod rebalancer;
 mod result_stream;
+mod scan;
 pub(crate) mod secret;
 mod serve;
 mod server;
 mod session;
 pub(crate) mod settings;
+mod transaction;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,11 +30,15 @@ use roastedduck_function::{FunctionData, TableFunction, TableFunctionBindInput, 
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value};
 
+pub(crate) use attach::attach;
 pub(crate) use functions::register;
 pub(crate) use log::log_type;
 pub(crate) use serve::Servers;
 
 use crate::database::DatabaseInstance;
+
+/// How often a wait looks whether its query was cancelled.
+const INTERRUPT_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(crate) const EXTENSION_NAME: &str = "quack";
 
