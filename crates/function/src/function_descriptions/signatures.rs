@@ -5133,6 +5133,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("read_text", "table", "VARCHAR", "path/"),
     ("read_text", "table", "ANY[]", "paths/"),
     ("read_text", "table", "VARIANT", "path/"),
+    ("read_xlsx", "table", "VARCHAR", "file_path"),
     ("reduce", "scalar", "ANY[]\u{1}LAMBDA", "list,lambda"),
     (
         "reduce",

@@ -6,7 +6,6 @@ use std::any::Any;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::UNIX_EPOCH;
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{
@@ -252,15 +251,10 @@ fn file_column(
             file_content(data, path, &bytes)?
         }
         FILE_SIZE_COLUMN => Value::bigint(i64::try_from(metadata.len()).unwrap_or(i64::MAX)),
-        FILE_LAST_MODIFIED_COLUMN => match metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
-        {
-            Some(seconds) => Value::timestamp_tz(Timestamp(seconds.saturating_mul(1_000_000))),
-            None => Value::null(LogicalType::TIMESTAMP_TZ),
-        },
+        FILE_LAST_MODIFIED_COLUMN => {
+            let (last_modified, _) = roastedduck_function::caching_file_system::file_version(&metadata);
+            Value::timestamp_tz(Timestamp(last_modified))
+        }
         _ => Value::null(data.types.get(column).cloned().unwrap_or(LogicalType::SQLNULL)),
     })
 }

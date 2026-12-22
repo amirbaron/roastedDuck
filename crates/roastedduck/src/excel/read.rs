@@ -1,468 +1,132 @@
-use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Seek};
+//! `read_xlsx` and `COPY ... FROM` for workbooks.
+
+use std::io::BufReader;
 use std::sync::Arc;
 
-use roastedduck_common::{ByteString, Error, ErrorKind, Result};
-use roastedduck_function::cast::ValueCast;
-use roastedduck_function::file_system;
-use roastedduck_function::registered_files::{self, Cursor};
-use roastedduck_function::{FunctionData, TableFunction, TableFunctionBindOutput, TableFunctionSet};
-use roastedduck_types::{
-    DataChunk, Date, LogicalType, LogicalTypeId, STANDARD_VECTOR_SIZE, Time, Timestamp, Value,
+use roastedduck_ast::keyword::KeywordCategory;
+use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
+use roastedduck_csv::read_csv::client_context;
+use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet, CastParameters, ValueCast};
+use roastedduck_function::copy::CopyFromBindInput;
+use roastedduck_function::{
+    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
+    TableScanState,
 };
-use roxmltree::{Document, Node, ParsingOptions};
-use zip::ZipArchive;
+use roastedduck_planner::ClientContext;
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Timestamp, Value, Vector};
 
-use super::{EXCEL_EPOCH, MAX_COLUMNS, MAX_ROWS, MICROS_PER_DAY, column_name, decode_excel_string, io_error};
+use super::package::{self, Entry, Package, leading_number};
+use super::sheet::{
+    CellPosition, CellRange, CellType, Rows, SharedStrings, SheetParser, SheetScan, for_each_shared_string,
+    shared_string_error,
+};
+use super::xml::Xml;
+use super::{EXCEL_EPOCH, SECONDS_PER_DAY};
 
-pub(super) fn options() -> [(&'static str, LogicalType); 8] {
-    [
-        ("sheet", LogicalType::VARCHAR),
-        ("range", LogicalType::VARCHAR),
-        ("header", LogicalType::BOOLEAN),
-        ("all_varchar", LogicalType::BOOLEAN),
-        ("stop_at_empty", LogicalType::BOOLEAN),
-        ("ignore_errors", LogicalType::BOOLEAN),
-        ("empty_as_varchar", LogicalType::BOOLEAN),
-        ("normalize_names", LogicalType::BOOLEAN),
-    ]
-}
+const PARAMETERS: [(&str, LogicalType); 8] = [
+    ("header", LogicalType::BOOLEAN),
+    ("all_varchar", LogicalType::BOOLEAN),
+    ("ignore_errors", LogicalType::BOOLEAN),
+    ("range", LogicalType::VARCHAR),
+    ("sheet", LogicalType::VARCHAR),
+    ("stop_at_empty", LogicalType::BOOLEAN),
+    ("empty_as_varchar", LogicalType::BOOLEAN),
+    ("normalize_names", LogicalType::BOOLEAN),
+];
 
-struct CellRange {
-    first_row: usize,
-    last_row: Option<usize>,
-    first_col: usize,
-    last_col: usize,
-}
-
-fn address(value: &str) -> Option<(Option<usize>, Option<usize>)> {
-    let delimiter = value
-        .bytes()
-        .position(|byte| !byte.is_ascii_alphabetic())
-        .unwrap_or(value.len());
-    let (letters, digits) = value.split_at(delimiter);
-    let col = if letters.is_empty() {
-        None
-    } else {
-        let number = letters.bytes().try_fold(0_usize, |number, letter| {
-            number
-                .checked_mul(26)?
-                .checked_add(usize::from(letter.to_ascii_uppercase() - b'A' + 1))
-        })?;
-        Some(number.checked_sub(1).filter(|col| *col < MAX_COLUMNS)?)
-    };
-    let row = if digits.is_empty() {
-        None
-    } else {
-        if !digits.bytes().all(|digit| digit.is_ascii_digit()) {
-            return None;
-        }
-        Some(
-            digits
-                .parse::<usize>()
-                .ok()
-                .filter(|row| (1..=MAX_ROWS).contains(row))?,
-        )
-    };
-    Some((col, row))
-}
-
-impl CellRange {
-    fn parse(value: &str) -> Result<Self> {
-        let parse = || {
-            let (first, last) = value.split_once(':')?;
-            let (first_col, first_row) = address(first)?;
-            let (last_col, last_row) = address(last)?;
-            let range = Self {
-                first_col: first_col.unwrap_or(0),
-                first_row: first_row.unwrap_or(1),
-                last_col: last_col?,
-                last_row,
-            };
-            (range.first_col <= range.last_col && range.last_row.is_none_or(|last| last >= range.first_row))
-                .then_some(range)
-        };
-        parse().ok_or_else(|| Error::binder(format!("Invalid range '{value}' specified")))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CellKind {
-    Numeric,
-    Text,
-    FormulaText,
-    Boolean,
-    IsoDate,
-}
-
+/// How a sheet is read (DuckDB's `XLSXReadOptions`).
 #[derive(Debug)]
-struct Cell {
-    value: Arc<str>,
-    kind: CellKind,
-    style: usize,
-    blank: bool,
+struct ReadOptions {
+    sheet: String,
+    /// Whether the first row holds the names; found out by looking at it if not given.
+    header: Option<bool>,
+    all_varchar: bool,
+    ignore_errors: bool,
+    normalize_names: bool,
+    range: Option<CellRange>,
+    stop_at_empty: bool,
+    /// What empty cells count as when types are determined.
+    default_type: CellType,
 }
 
-type Row = BTreeMap<usize, Cell>;
-type Rows = BTreeMap<usize, Row>;
-
-struct Workbook {
-    rows: Rows,
-    formats: Vec<LogicalType>,
-    epoch: f64,
-}
-
-fn is_tag(node: Node<'_, '_>, name: &str) -> bool {
-    node.is_element() && node.tag_name().name() == name
-}
-
-fn part(source: &mut ZipArchive<impl Read + Seek>, path: &str) -> Result<Option<String>> {
-    // Bound XML expansion and tree allocations even if the ZIP directory lies about the size.
-    const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
-    let entry = match source.by_name(path) {
-        Ok(entry) => entry,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(error) => return Err(io_error(error)),
-    };
-    let mut xml = String::new();
-    entry
-        .take(MAX_PART_BYTES + 1)
-        .read_to_string(&mut xml)
-        .map_err(io_error)?;
-    if xml.len() as u64 > MAX_PART_BYTES {
-        return Err(io_error(format!("XML part '{path}' exceeds 128 MiB")));
-    }
-    Ok(Some(xml))
-}
-
-fn required_part(source: &mut ZipArchive<impl Read + Seek>, path: &str) -> Result<String> {
-    part(source, path)?.ok_or_else(|| Error::binder(format!("No {path} found in xlsx file")))
-}
-
-fn parse_xml(xml: &str) -> Result<Document<'_>> {
-    Document::parse_with_options(
-        xml,
-        ParsingOptions {
-            nodes_limit: 5_000_000,
-            ..Default::default()
-        },
-    )
-    .map_err(io_error)
-}
-
-fn rich_text(node: Node<'_, '_>) -> String {
-    let text: String = node
-        .children()
-        .filter(|child| is_tag(*child, "t") || is_tag(*child, "r"))
-        .flat_map(|child| {
-            let text = if is_tag(child, "r") {
-                child.children().find(|text| is_tag(*text, "t"))
+impl ReadOptions {
+    fn new(option: impl Fn(&str) -> Option<Value>) -> Result<Self> {
+        let flag = |name| option(name).map(|value| value.as_bool().unwrap_or_default());
+        let text = |name| option(name).map(|value| value.to_varchar()).transpose();
+        let range = text("range")?.map(|range| CellRange::parse(&range)).transpose()?;
+        Ok(Self {
+            sheet: text("sheet")?.unwrap_or_default(),
+            header: flag("header"),
+            all_varchar: flag("all_varchar").unwrap_or_default(),
+            ignore_errors: flag("ignore_errors").unwrap_or_default(),
+            normalize_names: flag("normalize_names").unwrap_or_default(),
+            // Empty rows within an explicit range are rows.
+            stop_at_empty: flag("stop_at_empty").unwrap_or(range.is_none()),
+            range,
+            default_type: if flag("empty_as_varchar") == Some(true) {
+                CellType::InlineString
             } else {
-                Some(child)
-            };
-            text.and_then(|text| text.text())
+                CellType::Number
+            },
         })
-        .collect();
-    if text.contains("_x") {
-        decode_excel_string(&text)
-    } else {
-        text
     }
 }
 
-fn relationship_path(target: &str) -> String {
-    if let Some(absolute) = target.strip_prefix('/') {
-        absolute.to_owned()
-    } else {
-        format!("xl/{target}")
-    }
+/// How the text of the cells of a column becomes its values.
+#[derive(Clone)]
+enum Conversion {
+    /// A `VARCHAR` column.
+    Text,
+    Cast(BoundCastInfo),
+    /// A date, time or timestamp stored as a number of days, which the text is cast to.
+    Serial(BoundCastInfo),
 }
 
-fn open_workbook(path: &[u8], sheet: Option<&str>) -> Result<Workbook> {
-    file_system::verify_can_access_file(path)?;
-    if let Some(fs) = registered_files::lookup(path) {
-        return read_workbook(Cursor::new(fs.open(path, false)?), path, sheet);
-    }
-    let file = std::fs::File::open(file_system::native_path(path)?)
-        .map_err(|error| roastedduck_csv::buffer::open_error(path, &error))?;
-    read_workbook(file, path, sheet)
-}
-
-fn read_workbook(input: impl Read + Seek, path: &[u8], sheet: Option<&str>) -> Result<Workbook> {
-    let mut archive = ZipArchive::new(input).map_err(io_error)?;
-    required_part(&mut archive, "[Content_Types].xml")?;
-    let workbook_xml = required_part(&mut archive, "xl/workbook.xml")?;
-    let rels_xml = required_part(&mut archive, "xl/_rels/workbook.xml.rels")?;
-    let workbook = parse_xml(&workbook_xml)?;
-    let rels = parse_xml(&rels_xml)?;
-    let relationships: HashMap<_, _> = rels
-        .root_element()
-        .children()
-        .filter(|rel| is_tag(*rel, "Relationship") && rel.attribute("TargetMode") != Some("External"))
-        .filter_map(|rel| {
-            Some((
-                rel.attribute("Id")?,
-                (rel.attribute("Type")?, rel.attribute("Target")?),
-            ))
+impl std::fmt::Debug for Conversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Text => "Text",
+            Self::Cast(_) => "Cast",
+            Self::Serial(_) => "Serial",
         })
-        .collect();
-    let sheets: Vec<_> = workbook
-        .descendants()
-        .filter(|node| is_tag(*node, "sheet"))
-        .filter_map(|node| {
-            let id = node.attributes().find(|attr| attr.name() == "id")?.value();
-            let (kind, target) = relationships.get(id)?;
-            kind.ends_with("/worksheet")
-                .then_some((node.attribute("name")?, *target))
-        })
-        .collect();
-    if sheets.is_empty() {
-        return Err(Error::binder(
-            "No sheets found in xlsx file (is the file corrupt?)",
-        ));
-    }
-    let target = if let Some(sheet) = sheet.filter(|name| !name.is_empty()) {
-        sheets
-            .iter()
-            .find(|(name, _)| *name == sheet)
-            .map(|(_, target)| *target)
-            .ok_or_else(|| {
-                let names: Vec<String> = sheets.iter().map(|(name, _)| (*name).to_owned()).collect();
-                let suggestions = roastedduck_common::string_util::candidates_message_bytes(
-                    &roastedduck_common::string_util::top_n_jaro_winkler(&names, sheet),
-                    b"Did you mean",
-                );
-                Error::binder(roastedduck_common::byte_format!(
-                    "Sheet \"{sheet}\" not found in xlsx file \"{path}\"{suggestions}"
-                ))
-            })?
-    } else {
-        sheets[0].1
-    };
-    let epoch = if workbook
-        .descendants()
-        .any(|node| is_tag(node, "workbookPr") && matches!(node.attribute("date1904"), Some("1" | "true")))
-    {
-        EXCEL_EPOCH - 1462.0
-    } else {
-        EXCEL_EPOCH
-    };
-    let relation = |suffix: &str, fallback: &str| {
-        relationships
-            .values()
-            .find(|(kind, _)| kind.ends_with(suffix))
-            .map_or_else(|| fallback.to_owned(), |(_, target)| relationship_path(target))
-    };
-    let strings: Vec<Arc<str>> =
-        if let Some(xml) = part(&mut archive, &relation("/sharedStrings", "xl/sharedStrings.xml"))? {
-            parse_xml(&xml)?
-                .root_element()
-                .children()
-                .filter(|node| is_tag(*node, "si"))
-                .map(|node| Arc::from(rich_text(node)))
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let formats = part(&mut archive, &relation("/styles", "xl/styles.xml"))?
-        .map_or_else(|| Ok(Vec::new()), |xml| styles(&xml))?;
-    let sheet_path = relationship_path(target);
-    let worksheet = required_part(&mut archive, &sheet_path)?;
-    Ok(Workbook {
-        rows: sheet_rows(&worksheet, &strings)?,
-        formats,
-        epoch,
-    })
-}
-
-fn styles(xml: &str) -> Result<Vec<LogicalType>> {
-    let doc = parse_xml(xml)?;
-    let custom: HashMap<_, _> = doc
-        .descendants()
-        .filter(|node| is_tag(*node, "numFmt"))
-        .filter_map(|node| {
-            Some((
-                node.attribute("numFmtId")?.parse::<u32>().ok()?,
-                node.attribute("formatCode")?,
-            ))
-        })
-        .collect();
-    let result = doc
-        .root_element()
-        .children()
-        .find(|node| is_tag(*node, "cellXfs"))
-        .into_iter()
-        .flat_map(|node| node.children())
-        .filter(|node| is_tag(*node, "xf"))
-        .map(|node| {
-            let id = node
-                .attribute("numFmtId")
-                .and_then(|id| id.parse::<u32>().ok())
-                .unwrap_or(0);
-            custom.get(&id).map_or_else(
-                || match id {
-                    14..=17 | 27..=31 | 34..=36 | 50..=58 => LogicalType::DATE,
-                    18..=21 | 32..=33 | 45..=47 => LogicalType::TIME,
-                    22 => LogicalType::TIMESTAMP,
-                    _ => LogicalType::DOUBLE,
-                },
-                |code| format_type(code),
-            )
-        })
-        .collect();
-    Ok(result)
-}
-
-fn format_type(code: &str) -> LogicalType {
-    if code.eq_ignore_ascii_case("\"TRUE\";\"TRUE\";\"FALSE\"") {
-        return LogicalType::BOOLEAN;
-    }
-    // Date/time fields occur outside literals and decorations.
-    let mut chars = code.chars();
-    let mut date = false;
-    let mut time = false;
-    let mut month = false;
-    while let Some(ch) = chars.next() {
-        match ch.to_ascii_lowercase() {
-            '"' => {
-                chars.by_ref().find(|ch| *ch == '"');
-            }
-            '\\' | '_' | '*' => {
-                chars.next();
-            }
-            '[' => {
-                let token: String = chars.by_ref().take_while(|ch| *ch != ']').collect();
-                time |= matches!(
-                    token.to_ascii_lowercase().as_str(),
-                    "h" | "hh" | "m" | "mm" | "s" | "ss"
-                );
-            }
-            ';' => break,
-            'd' | 'y' => date = true,
-            'h' | 's' => time = true,
-            'm' => month = true,
-            _ => {}
-        }
-    }
-    match (date || month && !time, time) {
-        (true, true) => LogicalType::TIMESTAMP,
-        (true, false) => LogicalType::DATE,
-        (false, true) => LogicalType::TIME,
-        (false, false) => LogicalType::DOUBLE,
     }
 }
 
-fn sheet_rows(xml: &str, strings: &[Arc<str>]) -> Result<Rows> {
-    let doc = parse_xml(xml)?;
-    let data = doc
-        .root_element()
-        .children()
-        .find(|node| is_tag(*node, "sheetData"))
-        .ok_or_else(|| io_error("Worksheet has no sheetData"))?;
-    let mut rows = Rows::new();
-    let mut row_index = 0;
-    for row in data.children().filter(|node| is_tag(*node, "row")) {
-        row_index = row.attribute("r").map_or_else(
-            || Ok(row_index + 1),
-            |index| index.parse::<usize>().map_err(io_error),
-        )?;
-        if row_index == 0 || row_index > MAX_ROWS {
-            return Err(io_error("Invalid worksheet row index"));
-        }
-        let mut cells = Row::new();
-        let mut next_column = 0;
-        for node in row.children().filter(|node| is_tag(*node, "c")) {
-            let col = if let Some(reference) = node.attribute("r") {
-                address(reference)
-                    .filter(|(_, row)| *row == Some(row_index))
-                    .and_then(|(col, _)| col)
-                    .ok_or_else(|| io_error(format!("Invalid cell reference '{reference}'")))?
-            } else {
-                next_column
-            };
-            if col >= MAX_COLUMNS {
-                return Err(io_error("Invalid worksheet column index"));
-            }
-            next_column = col + 1;
-            let cell_type = node.attribute("t").unwrap_or("n");
-            let raw = node
-                .children()
-                .find(|child| is_tag(*child, "v"))
-                .and_then(|value| value.text())
-                .unwrap_or("");
-            let (kind, value, blank) = match cell_type {
-                "s" => {
-                    let value = raw
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|index| strings.get(index))
-                        .ok_or_else(|| io_error(format!("Invalid shared string index '{raw}'")))?;
-                    (CellKind::Text, Arc::clone(value), false)
-                }
-                "inlineStr" => {
-                    let value = node
-                        .children()
-                        .find(|child| is_tag(*child, "is"))
-                        .map_or_else(String::new, rich_text);
-                    (CellKind::Text, value.into(), false)
-                }
-                "str" | "e" => (CellKind::FormulaText, Arc::from(raw), raw.is_empty()),
-                "b" => (CellKind::Boolean, Arc::from(raw), raw.is_empty()),
-                "d" => (CellKind::IsoDate, Arc::from(raw), raw.is_empty()),
-                _ => (CellKind::Numeric, Arc::from(raw), raw.is_empty()),
-            };
-            let style = node
-                .attribute("s")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-            cells.insert(
-                col,
-                Cell {
-                    value,
-                    kind,
-                    style,
-                    blank,
-                },
+impl Conversion {
+    fn new(casts: &CastFunctionSet, source: CellType, target: &LogicalType) -> Result<Self> {
+        let is_serial = source == CellType::Number
+            && matches!(
+                target.id(),
+                LogicalTypeId::Date | LogicalTypeId::Time | LogicalTypeId::Timestamp
             );
+        if is_serial {
+            let cast = casts.get_cast_function(&LogicalType::VARCHAR, &LogicalType::DOUBLE)?;
+            return Ok(Self::Serial(cast));
         }
-        rows.insert(row_index, cells);
+        if target.id() == LogicalTypeId::Varchar {
+            return Ok(Self::Text);
+        }
+        Ok(Self::Cast(
+            casts.get_cast_function(&LogicalType::VARCHAR, target)?,
+        ))
     }
-    Ok(rows)
 }
 
-fn infer_range(rows: &Rows) -> Result<CellRange> {
-    for (&row, cells) in rows {
-        let mut values = cells
-            .iter()
-            .skip_while(|(_, cell)| cell.blank || cell.value.is_empty());
-        if let Some((&first, _)) = values.next() {
-            let mut last = first;
-            for (&col, cell) in values {
-                if cell.blank || cell.value.is_empty() {
-                    break;
-                }
-                last = col;
-            }
-            return Ok(CellRange {
-                first_row: row,
-                last_row: None,
-                first_col: first,
-                last_col: last,
-            });
-        }
-    }
-    Err(Error::binder("No rows found in xlsx file"))
-}
-
+/// A sheet to read (DuckDB's `XLSXReadData`).
 #[derive(Debug)]
 struct ReadData {
-    rows: Rows,
-    first_row: usize,
-    last_row: usize,
-    first_col: usize,
-    epoch: f64,
+    path: ByteString,
+    /// The entry of the sheet in the package.
+    sheet: String,
+    options: ReadOptions,
+    /// The rows and columns with values.
+    range: CellRange,
+    names: Vec<ByteString>,
     types: Vec<LogicalType>,
-    ignore_errors: bool,
+    source_types: Vec<CellType>,
+    conversions: Vec<Conversion>,
+    /// The day that dates count from, before 1970.
+    epoch: i64,
 }
 
 impl FunctionData for ReadData {
@@ -471,249 +135,442 @@ impl FunctionData for ReadData {
     }
 }
 
-fn infer_type(cell: Option<&Cell>, formats: &[LogicalType], empty_as_varchar: bool) -> LogicalType {
-    let Some(cell) = cell else {
-        return if empty_as_varchar {
-            LogicalType::VARCHAR
+/// Replaces the entities that a sheet name still has after XML parsing: workbooks may
+/// escape them twice.
+fn unescape(name: &str) -> String {
+    name.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+impl ReadData {
+    /// Finds the sheet, its columns and their types (`ReadXLSX::ResolveSheet`).
+    fn new(path: &[u8], options: ReadOptions) -> Result<Self> {
+        let mut package = Package::open(path)?;
+        package.required_xml("[Content_Types].xml")?;
+        let workbook = package::workbook(&mut package.required_xml("xl/workbook.xml")?)?;
+        let relations = package::relations(&mut package.required_xml("xl/_rels/workbook.xml.rels")?)?;
+        let sheets: Vec<(String, String)> = workbook
+            .sheets
+            .iter()
+            .filter_map(|sheet| {
+                let relation = relations
+                    .iter()
+                    .find(|relation| relation.is_worksheet() && relation.id == sheet.relation)?;
+                Some((unescape(&sheet.name), relation.path()))
+            })
+            .collect();
+        let first = sheets
+            .first()
+            .ok_or_else(|| Error::binder("No sheets found in xlsx file (is the file corrupt?)"))?;
+        let (_, sheet) = if options.sheet.is_empty() {
+            first
         } else {
-            LogicalType::DOUBLE
+            sheets
+                .iter()
+                .find(|(name, _)| *name == options.sheet)
+                .ok_or_else(|| {
+                    let name = super::write::escape(&options.sheet);
+                    let names: Vec<String> = sheets.iter().map(|(name, _)| name.clone()).collect();
+                    let suggestions = roastedduck_common::string_util::candidates_error_message_bytes(
+                        &names,
+                        name.as_bytes(),
+                        b"Did you mean",
+                    );
+                    Error::binder(byte_format!(
+                        "Sheet \"{name}\" not found in xlsx file \"{path}\"{suggestions}"
+                    ))
+                })?
         };
-    };
-    match cell.kind {
-        CellKind::Text | CellKind::FormulaText
-            if cell.value.eq_ignore_ascii_case("true") || cell.value.eq_ignore_ascii_case("false") =>
-        {
-            LogicalType::BOOLEAN
+        let formats = match package.xml("xl/styles.xml")? {
+            Some(mut xml) => cell_types(&package::styles(&mut xml)?),
+            None => Vec::new(),
+        };
+        if package.index(sheet).is_none() {
+            return Err(Error::binder(format!("Sheet '{sheet}' not found in xlsx file")));
         }
-        CellKind::Text | CellKind::FormulaText => LogicalType::VARCHAR,
-        CellKind::Boolean => LogicalType::BOOLEAN,
-        CellKind::IsoDate => LogicalType::DATE,
-        CellKind::Numeric => formats.get(cell.style).cloned().unwrap_or(LogicalType::DOUBLE),
+        let range = match options.range {
+            Some(range) => range,
+            None => SheetParser::new(package.required_xml(sheet)?).sniff_range()?,
+        };
+        let mut header = SheetParser::new(package.required_xml(sheet)?).sniff_header(
+            range,
+            options.header,
+            options.range.is_some(),
+            options.default_type,
+        )?;
+        resolve_shared_strings(&mut header.names, &mut package)?;
+        Ok(Self {
+            path: path.into(),
+            sheet: sheet.clone(),
+            range: header.range,
+            names: header
+                .names
+                .iter()
+                .map(|cell| cell.data.as_str().into())
+                .collect(),
+            types: header
+                .samples
+                .iter()
+                .map(|cell| cell.logical_type(options.all_varchar, &formats))
+                .collect::<Result<_>>()?,
+            source_types: header.samples.iter().map(|cell| cell.kind).collect(),
+            conversions: Vec::new(),
+            epoch: if workbook.date_1904 {
+                EXCEL_EPOCH - 1462
+            } else {
+                EXCEL_EPOCH
+            },
+            options,
+        })
+    }
+
+    fn bind_conversions(&mut self, casts: &CastFunctionSet) -> Result<()> {
+        self.conversions = self
+            .source_types
+            .iter()
+            .zip(&self.types)
+            .map(|(source, target)| Conversion::new(casts, *source, target))
+            .collect::<Result<_>>()?;
+        Ok(())
     }
 }
 
-pub(super) fn bind(
-    path: &[u8],
-    option: impl Fn(&str) -> Option<Value>,
-    expected: Option<&[LogicalType]>,
-) -> Result<(Vec<ByteString>, Vec<LogicalType>, Arc<dyn FunctionData>)> {
-    let opt_bool = |key| option(key).and_then(|v| v.as_bool());
-    let opt_str = |key| {
-        option(key)
-            .filter(|v| !v.is_null())
-            .map(|v| v.to_varchar())
-            .transpose()
-    };
-    let explicit = opt_str("range")?
-        .map(|value| CellRange::parse(&value))
-        .transpose()?;
-    let stop_at_empty = opt_bool("stop_at_empty").unwrap_or(explicit.is_none());
-    let files = roastedduck_csv::multi_file::local_glob(path)?;
-    let path = files
-        .first()
-        .ok_or_else(|| {
-            Error::new_bytes(
-                ErrorKind::Io,
-                roastedduck_common::byte_format!("Cannot open file \"{path}\": No such file or directory"),
-            )
-        })?
-        .as_bytes();
-    let Workbook { rows, formats, epoch } = open_workbook(path, opt_str("sheet")?.as_deref())?;
-    let is_explicit = explicit.is_some();
-    let range = explicit.map_or_else(|| infer_range(&rows), Ok)?;
-    let columns = range.first_col..=range.last_col;
-    let sniffed = rows
-        .range(range.first_row..=range.last_row.unwrap_or(MAX_ROWS))
-        .next();
-    let first = sniffed.map(|(_, cells)| cells);
-    fn cell_at(row: Option<&Row>, col: usize) -> Option<&Cell> {
-        row.and_then(|row| row.get(&col))
-    }
-    let header = opt_bool("header").unwrap_or_else(|| {
-        columns.clone().all(|col| {
-            cell_at(first, col).is_some_and(|cell| cell.kind == CellKind::Text && !cell.value.is_empty())
-        })
-    });
-    let first_row = if header {
-        sniffed.map_or(range.first_row, |(&row, _)| row) + 1
-    } else {
-        range.first_row
-    };
-    let sample = rows
-        .range(first_row..=range.last_row.unwrap_or(MAX_ROWS).max(first_row))
-        .next()
-        .map(|(_, row)| row);
-    let mut last_row = range
-        .last_row
-        .unwrap_or_else(|| rows.last_key_value().map_or(0, |(&row, _)| row));
-    if stop_at_empty {
-        for row in first_row..=last_row {
-            let has_data = rows.get(&row).is_some_and(|cells| {
-                cells
-                    .range(columns.clone())
-                    .any(|(_, cell)| !cell.blank && !cell.value.is_empty())
-            });
-            if !has_data {
-                last_row = row - 1;
-                break;
-            }
-        }
-    }
-    let mut names: Vec<ByteString> = columns
-        .clone()
-        .map(|col| {
-            let name = cell_at(first, col)
-                .filter(|cell| header && !cell.blank)
-                .map_or("", |cell| cell.value.trim_matches(|ch: char| ch.is_whitespace()));
-            if name.is_empty() {
-                let column = column_name(col);
-                if is_explicit {
-                    column.into()
-                } else {
-                    format!("{column}{}", range.first_row).into()
+/// The type that each cell style gives numbers.
+fn cell_types(styles: &package::Styles) -> Vec<LogicalType> {
+    let is_any_in = |code: &str, parts: &[&str]| parts.iter().any(|part| code.contains(part));
+    styles
+        .cell_formats
+        .iter()
+        .map(|&format| match format {
+            14..=17 => LogicalType::DATE,
+            18..=21 => LogicalType::TIME,
+            22 => LogicalType::TIMESTAMP,
+            // The other formats that every workbook has.
+            0..=163 => LogicalType::DOUBLE,
+            _ => {
+                let code = styles
+                    .number_formats
+                    .iter()
+                    .find(|(id, _)| *id == format)
+                    .map_or("", |(_, code)| code);
+                let has_date = is_any_in(code, &["DD", "dd", "YY", "yy"]);
+                let has_time = is_any_in(code, &["h", "H"]);
+                match (has_date, has_time) {
+                    (true, true) => LogicalType::TIMESTAMP,
+                    (true, false) => LogicalType::DATE,
+                    (false, true) => LogicalType::TIME,
+                    (false, false) => LogicalType::DOUBLE,
                 }
-            } else if opt_bool("normalize_names") == Some(true) {
-                roastedduck_csv::sniffer::normalize_column_name(name).into()
+            }
+        })
+        .collect()
+}
+
+/// Replaces the shared strings among `cells`, reading no more of the strings than needed.
+fn resolve_shared_strings(cells: &mut [super::sheet::Cell], package: &mut Package) -> Result<()> {
+    let mut references: Vec<(u64, usize)> = cells
+        .iter()
+        .enumerate()
+        .filter(|(_, cell)| cell.kind == CellType::SharedString)
+        .map(|(position, cell)| (leading_number(&cell.data), position))
+        .collect();
+    if references.is_empty() {
+        return Ok(());
+    }
+    references.sort_unstable();
+    let mut references = references.into_iter().peekable();
+    let mut xml = package
+        .xml("xl/sharedStrings.xml")?
+        .ok_or_else(|| Error::binder("No shared strings found in xlsx file"))?;
+    let mut index = 0;
+    for_each_shared_string(&mut xml, |string| {
+        while let Some((_, position)) = references.next_if(|(reference, _)| *reference == index) {
+            string.clone_into(&mut cells[position].data);
+        }
+        index += 1;
+        references.peek().is_some()
+    })?;
+    match references.next() {
+        Some((index, _)) => Err(shared_string_error(&index.to_string())),
+        None => Ok(()),
+    }
+}
+
+fn bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionBindOutput> {
+    let path = input.inputs[0].to_varchar_bytes()?;
+    let files = roastedduck_csv::multi_file::local_glob(&path)?;
+    let path = files.first().ok_or_else(|| {
+        Error::new_bytes(
+            ErrorKind::Io,
+            byte_format!("Cannot open file \"{path}\": No such file or directory"),
+        )
+    })?;
+    let options = ReadOptions::new(|name| {
+        input
+            .named_parameters
+            .iter()
+            .find(|(parameter, _)| parameter.eq_ignore_ascii_case(name.as_bytes()))
+            .map(|(_, value)| value.clone())
+    })?;
+    let mut data = ReadData::new(path, options)?;
+    data.bind_conversions(&client_context(input)?.casts)?;
+    let mut names: Vec<ByteString> = data
+        .names
+        .iter()
+        .map(|name| {
+            let name = String::from_utf8_lossy(name);
+            if data.options.normalize_names {
+                let keywords = [KeywordCategory::TypeFunc, KeywordCategory::Reserved];
+                roastedduck_csv::sniffer::normalize_column_name(&name, &keywords).into()
             } else {
-                name.into()
+                roastedduck_csv::sniffer::trim_whitespace(&name).into()
             }
         })
         .collect();
     roastedduck_planner::deduplicate_columns(&mut names);
-    let types: Vec<_> = if let Some(expected) = expected {
-        if expected.len() != names.len() {
-            return Err(Error::new(
-                ErrorKind::Conversion,
-                format!(
-                    "Failed to read file(s) \"{}\" - column count mismatch: expected {} columns but found {}",
-                    String::from_utf8_lossy(path),
-                    expected.len(),
-                    names.len()
-                ),
-            ));
-        }
-        expected.to_vec()
-    } else {
-        columns
-            .map(|col| {
-                if opt_bool("all_varchar") == Some(true) {
-                    LogicalType::VARCHAR
-                } else {
-                    infer_type(
-                        cell_at(sample, col),
-                        &formats,
-                        opt_bool("empty_as_varchar") == Some(true),
-                    )
-                }
-            })
-            .collect()
-    };
-    let data = ReadData {
-        rows,
-        first_row,
-        last_row,
-        first_col: range.first_col,
-        epoch,
-        types: types.clone(),
-        ignore_errors: opt_bool("ignore_errors") == Some(true),
-    };
-    Ok((names, types, Arc::new(data)))
+    Ok(TableFunctionBindOutput {
+        names,
+        return_types: data.types.clone(),
+        bind_data: Some(Arc::new(data)),
+    })
 }
 
-fn convert(cell: &Cell, ty: &LogicalType, epoch: f64) -> Result<Value> {
-    if cell.blank {
-        return Ok(Value::null(ty.clone()));
+/// `SetBooleanValue`: an option that is on without a value.
+fn boolean_option(name: &str, values: &[Value]) -> Result<Value> {
+    let error = || {
+        Error::binder(format!(
+            "'\"{name}\"' option must be standalone or a BOOLEAN value"
+        ))
+    };
+    match values {
+        [] => Ok(Value::boolean(true)),
+        [value] if value.is_null() => Err(error()),
+        [value] => match value.logical_type().id() {
+            LogicalTypeId::Float | LogicalTypeId::Double | LogicalTypeId::Decimal => Err(Error::binder(
+                format!("'\"{name}\"' options expects a boolean value (e.g. TRUE or 1)"),
+            )),
+            _ => value.default_cast_as(&LogicalType::BOOLEAN),
+        },
+        _ => Err(error()),
     }
-    if cell.kind == CellKind::Numeric
-        && matches!(
-            ty.id(),
-            LogicalTypeId::Date | LogicalTypeId::Time | LogicalTypeId::Timestamp
-        )
-    {
-        let number = cell
-            .value
-            .parse::<f64>()
-            .map_err(|error| Error::invalid_input(error.to_string()))?;
-        if !number.is_finite() {
-            return Err(Error::invalid_input("Excel serial date is out of range"));
-        }
-        let days = number - epoch;
-        return Ok(match ty.id() {
-            LogicalTypeId::Date => Value::date(Date(days.floor() as i32)),
-            LogicalTypeId::Time => {
-                let micros = (number.rem_euclid(1.0) * (MICROS_PER_DAY / 1000) as f64).round() as i64 * 1000;
-                Value::time(Time(micros.rem_euclid(MICROS_PER_DAY)))
-            }
-            _ => {
-                let micros = (days * (MICROS_PER_DAY / 1000) as f64).round() * 1000.0;
-                Value::timestamp(Timestamp(micros as i64))
-            }
-        });
-    }
-    Value::varchar(&cell.value).try_cast(ty)
 }
 
-pub(super) fn reader() -> TableFunction {
-    let mut function = TableFunction::new("read_xlsx", vec![LogicalType::VARCHAR])
-        .with_bind(|input| {
-            let path = input.inputs[0].to_varchar_bytes()?;
-            let (names, return_types, data) = bind(
-                &path,
-                |key| {
-                    input
-                        .named_parameters
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(key.as_bytes()))
-                        .map(|(_, value)| value.clone())
-                },
-                None,
-            )?;
-            Ok(TableFunctionBindOutput {
-                names,
-                return_types,
-                bind_data: Some(data),
-            })
+/// `SetVarcharValue`.
+fn varchar_option(name: &str, values: &[Value]) -> Result<Value> {
+    match values {
+        [value] if *value.logical_type() == LogicalType::VARCHAR && !value.is_null() => Ok(value.clone()),
+        _ => Err(Error::binder(format!(
+            "'\"{name}\"' option must be a single VARCHAR value"
+        ))),
+    }
+}
+
+/// The bind data of `COPY ... FROM` for the columns of a table (`CopyFromBind`).
+pub(super) fn bind_copy_from(
+    input: &CopyFromBindInput<'_>,
+    expected_names: &[ByteString],
+    expected_types: &[LogicalType],
+) -> Result<Arc<dyn FunctionData>> {
+    let context = input
+        .binder
+        .and_then(|binder| binder.downcast_ref::<ClientContext>())
+        .ok_or_else(|| Error::internal("XLSX COPY requires a client context"))?;
+    let mut parameters = Vec::new();
+    for (name, ty) in PARAMETERS {
+        // Names are those of the table.
+        if name == "normalize_names" {
+            continue;
+        }
+        if let Some(values) = input.options.get(name) {
+            let value = if ty == LogicalType::BOOLEAN {
+                boolean_option(name, values)?
+            } else {
+                varchar_option(name, values)?
+            };
+            parameters.push((name, value));
+        }
+    }
+    let options = ReadOptions::new(|name| {
+        parameters
+            .iter()
+            .find(|(parameter, _)| *parameter == name)
+            .map(|(_, value)| value.clone())
+    })?;
+    let mut data = ReadData::new(input.file_path, options)?;
+    if expected_types.len() != data.types.len() {
+        let schema = |names: &[ByteString], types: &[LogicalType]| {
+            let mut schema = ByteString::new();
+            for (index, (name, ty)) in names.iter().zip(types).enumerate() {
+                let separator = if index == 0 { "" } else { ", " };
+                schema = byte_format!("{schema}{separator}{name} {ty}");
+            }
+            schema
+        };
+        let table = schema(expected_names, expected_types);
+        let file = schema(&data.names, &data.types);
+        return Err(Error::new_bytes(
+            ErrorKind::Conversion,
+            byte_format!(
+                "Failed to read file(s) \"{}\" - column count mismatch: expected {} columns but found {}\n\
+                 Table schema: {table}\nXLSX schema: {file}\n\nPossible solutions:\
+                 \n* Manually specify which columns to insert using \"INSERT INTO tbl SELECT ... FROM read_xlsx(...)\"\
+                 \n* Provide an explicit range option with the same width as the table schema using e.g.\
+                 \"COPY tbl FROM ... (FORMAT 'xlsx', range 'A1:Z10')\"",
+                data.path,
+                expected_types.len(),
+                data.types.len()
+            ),
+        ));
+    }
+    data.types = expected_types.to_vec();
+    data.names = expected_names.to_vec();
+    data.bind_conversions(&context.casts)?;
+    Ok(Arc::new(data))
+}
+
+type Scan = SheetScan<BufReader<Entry>>;
+
+fn open(data: &ReadData) -> Result<(Scan, u64)> {
+    let mut package = Package::open(&data.path)?;
+    let strings = match package.xml("xl/sharedStrings.xml")? {
+        Some(mut xml) => SharedStrings::read(&mut xml)?,
+        None => SharedStrings::default(),
+    };
+    let (entry, size) = package
+        .into_entry(&data.sheet)?
+        .ok_or_else(|| Error::invalid_input(format!("Sheet '{}' not found in xlsx file", data.sheet)))?;
+    let parser = SheetParser::new(Xml::new(BufReader::with_capacity(package::BUFFER_SIZE, entry)));
+    let scan = SheetScan::new(
+        parser,
+        strings,
+        data.range,
+        data.options.stop_at_empty,
+        data.options.range.is_some(),
+    );
+    Ok((scan, size))
+}
+
+/// Casts column `index` of `rows` to `target`; cells that are not valid become NULL if
+/// errors are ignored.
+fn cast(
+    data: &ReadData,
+    rows: &Rows,
+    index: usize,
+    cast: &BoundCastInfo,
+    target: LogicalType,
+) -> Result<Vector> {
+    let count = rows.numbers.len();
+    let source = &rows.columns[index];
+    let mut result = Vector::flat(target, count);
+    let mut parameters = CastParameters::try_cast();
+    if cast.execute(source, &mut result, count, &mut parameters)? || data.options.ignore_errors {
+        return Ok(result);
+    }
+    // An empty string becomes NULL as well.
+    let failed = (0..count)
+        .find(|&row| !source.is_null(row) && result.is_null(row) && !source.string_bytes(row).is_empty());
+    if let Some(row) = failed {
+        let position = CellPosition {
+            row: rows.numbers[row],
+            column: data.range.begin.column + index,
+        };
+        let cell = Vector::constant(&source.get_value(row))?;
+        let mut parameters = CastParameters::try_cast();
+        cast.execute(
+            &cell,
+            &mut Vector::flat(result.logical_type().clone(), 1),
+            1,
+            &mut parameters,
+        )?;
+        return Err(Error::invalid_input(byte_format!(
+            "read_xlsx: Failed to parse cell '{position}': {}",
+            parameters.error_message().unwrap_or_default()
+        )));
+    }
+    Ok(result)
+}
+
+/// The timestamp that a number of days since `epoch` days before 1970 stands for
+/// (`ExcelToEpochUS`). Numbers have about microseconds of precision, so seconds that are
+/// nearly whole are.
+fn serial_timestamp(days: f64, epoch: i64) -> Timestamp {
+    let mut seconds = days * SECONDS_PER_DAY as f64;
+    if (seconds - seconds.round()).abs() < 1e-3 {
+        seconds = seconds.round();
+    }
+    Timestamp(((seconds - (epoch * SECONDS_PER_DAY) as f64) * 1e6) as i64)
+}
+
+fn convert_serials(days: &Vector, count: usize, epoch: i64, target: &LogicalType) -> Result<Vector> {
+    let mut result = Vector::flat(target.clone(), count);
+    for row in 0..count {
+        if days.is_null(row) {
+            result.set_null(row);
+            continue;
+        }
+        let timestamp = serial_timestamp(days.values::<f64>()[days.sel().slot(row)], epoch);
+        match target.id() {
+            LogicalTypeId::Date => result.values_mut::<i32>()[row] = timestamp.to_date().0,
+            LogicalTypeId::Time => result.values_mut::<i64>()[row] = timestamp.try_to_time()?.0,
+            _ => result.values_mut::<i64>()[row] = timestamp.0,
+        }
+    }
+    Ok(result)
+}
+
+fn scan(
+    data: Option<&dyn FunctionData>,
+    _: &[u64],
+    state: &mut TableScanState,
+    output: &mut DataChunk,
+) -> Result<bool> {
+    let data = data
+        .and_then(|data| data.as_any().downcast_ref::<ReadData>())
+        .ok_or_else(|| Error::internal("Missing XLSX read data"))?;
+    if state.local.is_none() {
+        let (scan, size) = open(data)?;
+        state.progress = Some((0, size));
+        state.local = Some(Box::new(scan));
+    }
+    let scan = state
+        .local
+        .as_mut()
+        .and_then(|scan| scan.downcast_mut::<Scan>())
+        .ok_or_else(|| Error::internal("Invalid XLSX scan state"))?;
+    let mut rows = scan.read()?;
+    if let Some((read, _)) = &mut state.progress {
+        *read = scan.position();
+    }
+    let count = rows.numbers.len();
+    let columns = data
+        .conversions
+        .iter()
+        .zip(&data.types)
+        .enumerate()
+        .map(|(index, (conversion, ty))| match conversion {
+            Conversion::Text => Ok(std::mem::replace(
+                &mut rows.columns[index],
+                Vector::constant_null(LogicalType::VARCHAR),
+            )),
+            Conversion::Cast(info) => cast(data, &rows, index, info, ty.clone()),
+            Conversion::Serial(info) => {
+                let days = cast(data, &rows, index, info, LogicalType::DOUBLE)?;
+                convert_serials(&days, count, data.epoch, ty)
+            }
         })
-        .with_scan(|bind, _, state, output| {
-            let data = bind
-                .and_then(|data| data.as_any().downcast_ref::<ReadData>())
-                .ok_or_else(|| Error::internal("Missing XLSX read data"))?;
-            let start = data.first_row + state.position as usize;
-            let count = (data.last_row + 1)
-                .saturating_sub(start)
-                .min(STANDARD_VECTOR_SIZE);
-            if count == 0 {
-                output.set_len(0);
-                return Ok(false);
-            }
-            *output = DataChunk::with_types(&data.types, count);
-            for (index, row) in (start..start + count).enumerate() {
-                let cells = data.rows.get(&row);
-                for (column, ty) in data.types.iter().enumerate() {
-                    let sheet_column = data.first_col + column;
-                    let converted = cells.and_then(|cells| cells.get(&sheet_column)).map_or_else(
-                        || Ok(Value::null(ty.clone())),
-                        |cell| convert(cell, ty, data.epoch),
-                    );
-                    let value = match converted {
-                        Ok(value) => value,
-                        Err(_) if data.ignore_errors => Value::null(ty.clone()),
-                        Err(error) => {
-                            return Err(Error::invalid_input(format!(
-                                "read_xlsx: Failed to parse cell '{}{row}': {}",
-                                column_name(sheet_column),
-                                error.raw_message()
-                            )));
-                        }
-                    };
-                    output.column_mut(column).set_value(index, &value)?;
-                }
-            }
-            output.set_len(count);
-            state.position += count as u64;
-            Ok(true)
-        });
-    function.named_parameters = options()
+        .collect::<Result<_>>()?;
+    output.set_columns(columns, count);
+    Ok(count > 0)
+}
+
+pub(super) fn function() -> TableFunction {
+    let mut function = TableFunction::new("read_xlsx", vec![LogicalType::VARCHAR])
+        .with_bind(bind)
+        .with_scan(scan);
+    function.named_parameters = PARAMETERS
         .into_iter()
         .map(|(name, ty)| (name.into(), ty))
         .collect();
@@ -722,6 +579,6 @@ pub(super) fn reader() -> TableFunction {
 
 pub(super) fn table_function() -> TableFunctionSet {
     let mut functions = TableFunctionSet::new("read_xlsx");
-    functions.add(reader());
+    functions.add(function());
     functions
 }
