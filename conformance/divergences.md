@@ -332,6 +332,12 @@ from the vss extension of DuckDB 2.0.1:
 Both engines ignore the `OFFSET` of a search that uses the index, and both can return fewer rows than the
 `LIMIT` when parts of the graph cannot be reached.
 
+## `EXPLAIN CREATE INDEX`
+
+`EXPLAIN CREATE INDEX` shows only `Create Index`, for every type of index. DuckDB also shows the scan,
+filter and sort below it. roastedDuck reads the table inside the operator that creates the index. The
+index and the errors are the same.
+
 ## Autoloading a bundled extension needs no install
 
 roastedDuck's compatible implementations of httpfs, json and the other bundled
