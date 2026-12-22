@@ -237,11 +237,15 @@ fn invalid_external_thread_count_fails_before_changing_the_setting() -> Result<(
 fn disabling_persistent_secrets_does_not_read_configured_files() -> Result<()> {
     let directory = std::env::temp_dir().join(format!("roastedduck-secret-settings-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("create isolated secret fixture");
-    std::fs::write(
-        directory.join("bad.duckdb_secret"),
-        b"malformed synthetic fixture",
-    )
-    .expect("write isolated secret fixture");
+    let fixture = directory.join("bad.duckdb_secret");
+    std::fs::write(&fixture, b"malformed synthetic fixture").expect("write isolated secret fixture");
+    // Only a private file is read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o600))
+            .expect("make the secret fixture private");
+    }
     let mut config = Config::default();
     config.set_option_by_name("secret_directory", Value::varchar(directory.to_string_lossy()))?;
     config.set_option_by_name("allow_persistent_secrets", Value::boolean(false))?;

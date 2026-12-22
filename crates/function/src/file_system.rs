@@ -505,9 +505,14 @@ fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result
     let Some(client) = opener() else {
         return Ok(());
     };
-    verify_access_settings(path, directory)?;
+    let access = verify_access_settings(path, directory);
+    // `DBConfig::CanAccessFile` compares the path with the allowed ones through its file
+    // system, so a disabled one is reported first, but not for a remote parent segment.
+    if access.is_ok() || !has_remote_parent(path) {
+        verify_file_system_enabled(path)?;
+    }
+    access?;
     let registered = crate::registered_files::lookup(path);
-    verify_file_system_enabled(path)?;
     if registered.is_some() {
         Ok(())
     } else {

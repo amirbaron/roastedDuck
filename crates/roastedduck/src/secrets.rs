@@ -14,6 +14,9 @@ use crate::extensions::native_path;
 use roastedduck_ast::{OnCreateConflict, OnEntryNotFound, SecretPersistType};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::file_system::{
+    create_directories, verify_can_access_directory, verify_can_access_file, verify_file_system_enabled,
+};
 use roastedduck_function::logging::FileSystemLogger;
 use roastedduck_planner::operator::CreateSecretInput;
 use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
@@ -843,7 +846,8 @@ impl LocalFileStorage {
                 let Some(stem) = file_name.strip_suffix(SECRET_FILE_EXTENSION.as_bytes()) else {
                     continue;
                 };
-                if !file.file_type().is_ok_and(|ty| ty.is_file()) {
+                // `ListFiles` follows links; a broken one is skipped.
+                if !std::fs::metadata(file.path()).is_ok_and(|status| status.is_file() || status.is_dir()) {
                     continue;
                 }
                 let mut name = secret_name_from_stem(stem);
@@ -862,8 +866,16 @@ impl LocalFileStorage {
             }
         }
         Self {
-            path: path.to_owned(),
             files,
+            ..Self::without_files(path)
+        }
+    }
+
+    /// The storage while `LocalFileSystem` is disabled: it finds no secrets.
+    fn without_files(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            files: BTreeMap::new(),
             catalog: Arc::default(),
         }
     }
@@ -900,21 +912,16 @@ impl LocalFileStorage {
             return Ok(Some(secret.clone()));
         }
         let path = file.path.clone();
-        // `BufferedFileReader`: one read of the whole file.
-        let logger = FileSystemLogger::open(&path);
-        let bytes = std::fs::read(native_path(&path)?);
-        if let Some(logger) = &logger {
-            if let Ok(bytes) = &bytes {
-                logger.read(bytes.len() as u64, 0);
+        let bytes = read_secret_file(&path).map_err(|error| {
+            if error.kind() != ErrorKind::Io {
+                return error;
             }
-            logger.close();
-        }
-        let bytes = bytes.map_err(|error| {
             Error::new_bytes(
                 ErrorKind::Io,
                 byte_format!(
                     "Failed to open the persistent secret file: '{path}'. Some other process may have removed it, \
-                     please restart and try again. (error message: '{error}')"
+                     please restart and try again. (error message: '{}')",
+                    error.raw_message_bytes()
                 ),
             )
         })?;
@@ -972,11 +979,15 @@ impl LocalFileStorage {
     /// `LocalFileSecretStorage::WriteSecret`: a private file, written to a temporary
     /// path first.
     fn write(&mut self, secret: &KeyValueSecret) -> Result<()> {
-        std::fs::create_dir_all(&self.path).map_err(|error| {
+        create_directories(self.path.as_bytes()).map_err(|error| {
+            if error.kind() != ErrorKind::Io {
+                return error;
+            }
             Error::new_bytes(
                 ErrorKind::Io,
                 byte_format!(
-                    "Failed to initialize persistent storage directory. (original error: '{error}')"
+                    "Failed to initialize persistent storage directory. (original error: '{}')",
+                    error.raw_message_bytes()
                 ),
             )
         })?;
@@ -986,6 +997,7 @@ impl LocalFileStorage {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         let temp_path = byte_format!("{path}.tmp-{}-{nonce}", std::process::id());
+        verify_can_access_file(&temp_path)?;
         let bytes = BinarySerializer::serialize(secret, SerializationOptions::default())?;
         let io_error = |error: std::io::Error| {
             Error::new_bytes(
@@ -1015,6 +1027,7 @@ impl LocalFileStorage {
     fn remove(&mut self, name: &[u8]) -> Result<()> {
         let key = ByteString::from(name.to_ascii_lowercase());
         let file = self.file_path(name)?;
+        verify_can_access_file(&file)?;
         std::fs::remove_file(native_path(&file)?).map_err(|error| {
             Error::new_bytes(
                 ErrorKind::Io,
@@ -1027,6 +1040,59 @@ impl LocalFileStorage {
         self.files.remove(&key);
         Ok(())
     }
+}
+
+/// Reads a secret file (`DefaultSecretGenerator::CreateDefaultEntryInternal`), which only its
+/// owner may access.
+fn read_secret_file(path: &ByteString) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let failed = |action: &str, error: &std::io::Error| {
+        Error::new_bytes(
+            ErrorKind::Io,
+            byte_format!(
+                "{action} file \"{path}\": {}",
+                roastedduck_common::os_error_text(error)
+            ),
+        )
+    };
+    verify_can_access_file(path)?;
+    let native = native_path(path)?;
+    let mut file = std::fs::File::open(&native).map_err(|error| failed("Cannot open", &error))?;
+    let logger = FileSystemLogger::open(path);
+    let read = if is_private_file(&native) {
+        // `BufferedFileReader`: one read of the whole file.
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|error| failed("Could not read from", &error))
+    } else {
+        Err(Error::new_bytes(
+            ErrorKind::Io,
+            byte_format!(
+                "The secret file '{path}' has incorrect permissions! Please set correct permissions or remove file"
+            ),
+        ))
+    };
+    if let Some(logger) = &logger {
+        if let Ok(bytes) = &read {
+            logger.read(bytes.len() as u64, 0);
+        }
+        logger.close();
+    }
+    read
+}
+
+/// `LocalFileSystem::IsPrivateFile`: the group and others have no permission. A link counts
+/// with its own permissions.
+#[cfg(unix)]
+fn is_private_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::symlink_metadata(path).is_ok_and(|status| status.mode() & 0o077 == 0)
+}
+
+#[cfg(not(unix))]
+fn is_private_file(_path: &std::path::Path) -> bool {
+    true
 }
 
 /// Publish only after the private file is complete and synced. An open
@@ -1420,8 +1486,13 @@ impl SecretManager {
         // A failed attempt must be retryable with the same permissions.
         if state.config.allow_persistent_secrets {
             let path = expand_home(&state.config.secret_path);
-            roastedduck_function::file_system::verify_can_access_directory(&path)?;
-            state.local_file = Some(LocalFileStorage::new(&path));
+            state.local_file = Some(match verify_can_access_directory(&path) {
+                Ok(()) => LocalFileStorage::new(&path),
+                Err(_) if verify_file_system_enabled(path.as_bytes()).is_err() => {
+                    LocalFileStorage::without_files(&path)
+                }
+                Err(error) => return Err(error),
+            });
         }
         state.initialized = true;
         Ok(())
