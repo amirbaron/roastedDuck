@@ -58,7 +58,10 @@ pub(crate) struct JsonScanData {
     pub(crate) date_format_map: Arc<DateFormatMap>,
     pub(crate) transform: TransformFlags,
     pub(crate) casts: Arc<CastFunctionSet>,
+    /// The estimated rows of the first file.
     pub(crate) estimated_cardinality_per_file: Option<u64>,
+    /// The estimated rows of every file, if each was opened for a scan of given columns.
+    pub(crate) file_estimates: Vec<u64>,
     /// The number of threads of the database.
     pub(crate) threads: u64,
 }
@@ -76,6 +79,14 @@ impl FunctionData for JsonScanData {
 impl JsonScanData {
     /// `JSONMultiFileInfo::GetCardinality`.
     pub(crate) fn cardinality(&self) -> u64 {
+        if !self.file_options.schema.is_empty()
+            && let Some(rows) = self.files.estimate_rows()
+        {
+            return rows;
+        }
+        if !self.file_estimates.is_empty() {
+            return self.file_estimates.iter().sum();
+        }
         self.estimated_cardinality_per_file.unwrap_or(42) * self.files.files.len() as u64
     }
 
@@ -114,6 +125,7 @@ impl JsonScanData {
             transform: self.transform,
             casts: Arc::clone(&self.casts),
             estimated_cardinality_per_file: self.estimated_cardinality_per_file,
+            file_estimates: Vec::new(),
             threads: self.threads,
         }
     }

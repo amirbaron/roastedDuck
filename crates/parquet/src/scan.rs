@@ -18,17 +18,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_column_statistics, bind_options,
-    combine_union_types, hive_parse, multi_file_parameters,
+    combine_union_types, estimate_rows, hive_parse, multi_file_parameters,
 };
-use roastedduck_function::cast::{CastFunctionSet, CastParameters};
+use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{
-    BindInput, FunctionClient, FunctionData, FunctionState, ParallelScanGlobal, ParallelScanLocal,
-    ParallelTableScan, ScalarFunction, ScanMetrics, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
+    FunctionClient, FunctionData, ParallelScanGlobal, ParallelScanLocal,
+    ParallelTableScan, ScanMetrics, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
     TableFunctionSet, TablePartitionInfo, TableScanState,
 };
 use roastedduck_function::scan_io::Batch;
 use roastedduck_planner::ClientContext;
-use roastedduck_csv::multi_file::schema::{parse_schema_parameter, mapping_fields, remappable};
+use roastedduck_csv::multi_file::column_mapper::{
+    ColumnCast, ColumnMapper, MappedColumn, ReaderKind, column_not_found,
+};
+use roastedduck_csv::multi_file::schema::parse_schema_parameter;
 use roastedduck_storage::{TableFilter, TableFilterSet};
 use roastedduck_types::{ColumnIndex, DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
@@ -758,268 +761,6 @@ enum ColumnSource {
     Constant(Value),
 }
 
-/// The cast of a file column to the type the scan produces (an expression of the
-/// `MultiFileColumnMapper`); casts that do not exist fail when they would run.
-#[derive(Debug)]
-struct ColumnCast {
-    cast: Result<roastedduck_function::cast::BoundCastInfo>,
-    remap: Option<ColumnRemap>,
-    /// The column's name and type in the file.
-    local_name: roastedduck_common::ByteString,
-    local_type: LogicalType,
-}
-
-/// C++'s non-trivial nested mapping uses `remap_struct`, not a whole-STRUCT cast.
-#[derive(Debug)]
-struct ColumnRemap {
-    function: ScalarFunction,
-    bind_data: Option<Arc<dyn FunctionData>>,
-    constants: [Value; 3],
-}
-
-/// `MapColumnStruct/List/Map`: constants describe only requested fields. Missing
-/// members and unrequested siblings become typed NULL defaults. A nested mapping
-/// is an unnamed `(local_name, child_mapping)` row for `remap_struct`.
-fn nested_mapping(
-    local: &LogicalType,
-    local_columns: &[ColumnDefinition],
-    target: &LogicalType,
-    definitions: &[ParquetColumnDefinition],
-    requested: &[ChildProjection],
-) -> Result<(Value, Value)> {
-    if local.id() != target.id() {
-        return Err(Error::binder(format!(
-            "Failed to map file-column of type '{local}' to result-column of type '{target}'"
-        )));
-    }
-    // Parquet stores a map as a repeated key/value struct, while the
-    // schema option describes the two fields directly.
-    let local_columns = match (local.id(), local_columns) {
-        (LogicalTypeId::Map, [entries]) => entries.children.as_slice(),
-        _ => local_columns,
-    };
-    let local_fields = mapping_fields(local);
-    let mut mapping = Vec::new();
-    let mut defaults = Vec::new();
-    for (index, (name, ty)) in mapping_fields(target).into_iter().enumerate() {
-        let selected = requested.iter().find(|child| child.index == index);
-        if !requested.is_empty() && selected.is_none() {
-            defaults.push((name, Value::null(ty)));
-            continue;
-        }
-        let definition = definitions.get(index);
-        let source_index = if local.id() != LogicalTypeId::Struct {
-            Some(index)
-        } else if let Some(column) = definition {
-            column_index(local_columns, &column.identifier)
-        } else {
-            local_fields
-                .iter()
-                .position(|(field, _)| field.eq_ignore_ascii_case(&name))
-        };
-        let Some((source_index, (local_name, local_type))) =
-            source_index.and_then(|i| local_fields.get(i).map(|field| (i, field)))
-        else {
-            let value = definition.map_or_else(|| Value::null(ty), |column| column.default_value.clone());
-            defaults.push((name, value));
-            continue;
-        };
-        if local_type.id() == LogicalTypeId::SqlNull {
-            // An explicit NULL stands for the entire target value. Recursing
-            // into a struct would manufacture a valid parent with NULL fields.
-            defaults.push((name, Value::null(ty)));
-        } else if remappable(&ty) {
-            // Without child definitions a list or map member must be
-            // castable as a whole. A struct at the root can instead be
-            // reconstructed from defaults and its own validity.
-            if definition.is_none()
-                && matches!(local.id(), LogicalTypeId::Map | LogicalTypeId::List)
-                && let (Some(source), Some(target)) = (local_type.struct_children(), ty.struct_children())
-                && !target
-                    .iter()
-                    .any(|(field, _)| source.iter().any(|(other, _)| other.eq_ignore_ascii_case(field)))
-            {
-                return Err(Error::binder(format!(
-                    "STRUCT to STRUCT cast must have at least one matching member, inputs are ({local_type}) and ({ty})"
-                )));
-            }
-            let (child_mapping, child_defaults) = nested_mapping(
-                local_type,
-                local_columns
-                    .get(source_index)
-                    .map_or(&[], |column| column.children.as_slice()),
-                &ty,
-                definition.map_or(&[], |column| column.children.as_slice()),
-                selected.map_or(&[], |child| child.children.as_slice()),
-            )?;
-            // A struct with no surviving fields still supplies the
-            // parent validity. Keep its empty mapping in the tuple.
-            if !child_mapping.is_null() || local_type.id() == LogicalTypeId::Struct {
-                let child_mapping = if child_mapping.is_null() {
-                    Value::struct_value(Vec::new())
-                } else {
-                    child_mapping
-                };
-                mapping.push((
-                    name.clone(),
-                    Value::struct_value(vec![
-                        ("".into(), Value::try_varchar(local_name)?),
-                        ("".into(), child_mapping),
-                    ]),
-                ));
-            }
-            if !child_defaults.is_null() {
-                defaults.push((name, child_defaults));
-            }
-        } else {
-            mapping.push((name, Value::try_varchar(local_name)?));
-        }
-    }
-    Ok((
-        if mapping.is_empty() {
-            Value::default()
-        } else {
-            Value::struct_value(mapping)
-        },
-        if defaults.is_empty() {
-            Value::default()
-        } else {
-            Value::struct_value(defaults)
-        },
-    ))
-}
-
-impl ColumnRemap {
-    fn bind(
-        data: &ParquetBindData,
-        source: &ColumnDefinition,
-        target: &LogicalType,
-        definitions: &[ParquetColumnDefinition],
-        requested: &[ChildProjection],
-    ) -> Result<Self> {
-        let local = &source.logical_type;
-        let (mapping, defaults) = nested_mapping(local, &source.children, target, definitions, requested)?;
-        let constants = [Value::null(target.clone()), mapping, defaults];
-        let argument_types = [
-            local.clone(),
-            target.clone(),
-            constants[1].logical_type().clone(),
-            constants[2].logical_type().clone(),
-        ];
-        let values = [
-            None,
-            Some(constants[0].clone()),
-            Some(constants[1].clone()),
-            Some(constants[2].clone()),
-        ];
-        let mut function = roastedduck_functions::scalar::structs::remap_struct::remap_struct_functions()
-            .functions
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::internal("missing builtin remap_struct"))?;
-        let bind = function
-            .bind
-            .clone()
-            .ok_or_else(|| Error::internal("remap_struct without bind"))?;
-        let bind_data = bind(
-            &mut function,
-            &BindInput {
-                argument_types: &argument_types,
-                constants: &values,
-                constant_errors: &[],
-                locations: &[],
-                aliases: &[],
-                names: &[],
-                client: &data.client,
-                binder: None,
-                arguments: None,
-                aggregates: None,
-                lambda: None,
-            },
-        )?;
-        Ok(Self {
-            function,
-            bind_data,
-            constants,
-        })
-    }
-
-    fn execute(&self, input: Vector, count: usize) -> Result<Vector> {
-        let mut columns = vec![input];
-        for value in &self.constants {
-            columns.push(Vector::constant(value)?);
-        }
-        let arguments = DataChunk::new(columns, count);
-        let mut state = FunctionState {
-            bind_data: self.bind_data.clone(),
-            ..FunctionState::default()
-        };
-        let mut result = Vector::flat(self.function.return_type.clone(), count);
-        (self.function.kernel)(&arguments, &mut state, &mut result)?;
-        Ok(result)
-    }
-}
-
-impl ColumnCast {
-    /// Casts a chunk of the column (`MultiFileReader::FinalizeChunk`), explaining a
-    /// failure like `GetExtendedMultiFileError`.
-    fn execute(
-        &self,
-        data: &ParquetBindData,
-        file_name: &[u8],
-        position: usize,
-        vector: &Vector,
-        target: &LogicalType,
-        count: usize,
-    ) -> Result<Vector> {
-        // File text is already UTF-8. A VARCHAR-to-BLOB SQL cast would
-        // instead parse backslash escapes and reject non-ASCII text.
-        if self.local_type.id() == LogicalTypeId::Varchar && target.id() == LogicalTypeId::Blob {
-            return vector.reinterpret(target.clone());
-        }
-        // Binding a cast can itself fail (for example, disjoint STRUCT members).
-        // C++ preserves that error; only failures while converting values receive
-        // the extended multi-file Conversion error.
-        let cast = self.cast.as_ref().map_err(Clone::clone)?;
-        let result: Result<Vector> = (|| {
-            let cast_target = self
-                .remap
-                .as_ref()
-                .map_or(target, |remap| &remap.function.arguments[0]);
-            let mut result = Vector::flat(cast_target.clone(), count);
-            cast.execute(vector, &mut result, count, &mut CastParameters::new())?;
-            match &self.remap {
-                Some(remap) => remap.execute(result, count),
-                None => Ok(result),
-            }
-        })();
-        result.map_err(|error| {
-            if error.kind() == roastedduck_common::ErrorKind::Internal {
-                return error;
-            }
-            let (local_name, local_type) = (&self.local_name, &self.local_type);
-            let extended = if data.table_columns.is_empty() {
-                roastedduck_common::byte_format!(
-                    "In file \"{file_name}\" the column \"{local_name}\" has type {local_type}, but we are trying to read it as type {target}.\nThis can happen when reading multiple Parquet files. The schema information is taken from the first Parquet file by default. Possible solutions:\n* Enable the union_by_name=True option to combine the schema of all Parquet files (https://duckdb.org/docs/current/data/multiple_files/combining_schemas)\n* Use a COPY statement to automatically derive types from an existing table."
-                )
-            } else {
-                let target_column = data
-                    .table_columns
-                    .get(position)
-                    .map(|name| roastedduck_common::byte_format!("\"{name}\" "))
-                    .unwrap_or_default();
-                roastedduck_common::byte_format!(
-                    "In file \"{file_name}\" the column \"{local_name}\" has type {local_type}, but we are trying to load it into column {target_column}with type {target}.\nThis means the Parquet schema does not match the schema of the table.\nPossible solutions:\n* Insert by name instead of by position using \"INSERT INTO tbl BY NAME SELECT * FROM read_parquet(...)\"\n* Manually specify which columns to insert using \"INSERT INTO tbl SELECT ... FROM read_parquet(...)\""
-                )
-            };
-            Error::conversion(roastedduck_common::byte_format!(
-                "Error while reading file \"{file_name}\": failed to cast column \"{local_name}\" from type {local_type} to {target}: : {}\n\n{extended}",
-                error.raw_message_bytes()
-            ))
-        })
-    }
-}
-
 /// The scan of one file.
 #[derive(Debug)]
 struct FileScan {
@@ -1041,19 +782,6 @@ struct ScanState {
     file_index: usize,
     current: Option<FileScan>,
     scan_output: Vec<Vector>,
-}
-
-/// `MultiFileColumnMapper::ThrowColumnNotFoundError`.
-fn column_not_found(data: &ParquetBindData, reader: &ParquetReader, name: &[u8]) -> Error {
-    let candidates: Vec<&roastedduck_common::ByteString> =
-        reader.columns.iter().map(|column| &column.name).collect();
-    Error::invalid_input(roastedduck_common::byte_format!(
-        "Failed to read file \"{}\": schema mismatch in glob: column \"{name}\" was read from the original file \"{}\", but could not be found in file \"{}\".\nCandidate names: {}\nIf you are trying to read files with different schemas, try setting union_by_name=True",
-        reader.file_name(),
-        data.files.first_file().unwrap_or_default(),
-        reader.file_name(),
-        roastedduck_common::ByteString::join(&candidates, b", ")
-    ))
 }
 
 /// A file ready for row-group assignments. Filter columns use the file's
@@ -1166,20 +894,6 @@ fn mapped_children(
         .collect()
 }
 
-/// File column `local`, with requested fields mapped through schema evolution.
-fn scan_column(
-    local: usize,
-    local_type: &LogicalType,
-    target_type: &LogicalType,
-    children: Option<&Vec<ChildProjection>>,
-) -> ScanColumn {
-    let mut column = ScanColumn::column(local);
-    if let Some(children) = children {
-        column.children = mapped_children(local_type, target_type, children);
-    }
-    column
-}
-
 /// The struct fields a column index reads, for the Parquet reader
 /// (`CreateReaderRecursive`'s indexes); empty when it reads the whole column or a
 /// VARIANT field.
@@ -1243,19 +957,6 @@ fn open_file(data: &ParquetBindData, file_index: usize, column_ids: &[u64]) -> R
 /// prunes its row groups (`CreateReader` + `CreateMapping` + `PrepareReader`).
 /// `children` has the struct fields to read of each requested column (empty: all of them,
 /// like a missing entry).
-fn column_index(columns: &[ColumnDefinition], identifier: &Value) -> Option<usize> {
-    if identifier.logical_type().id() == LogicalTypeId::Integer {
-        columns
-            .iter()
-            .position(|local| local.identifier.as_ref() == Some(identifier))
-    } else {
-        let name = identifier.as_bytes()?;
-        columns
-            .iter()
-            .position(|local| local.name.eq_ignore_ascii_case(name))
-    }
-}
-
 fn prepare_file(
     data: &ParquetBindData,
     file_index: usize,
@@ -1274,6 +975,11 @@ fn prepare_file(
     let mut scan_columns: Vec<ScanColumn> = Vec::new();
     let mut sources = Vec::with_capacity(column_ids.len());
     let mut row_number_column = None;
+    let mapper = ColumnMapper {
+        casts: &data.casts,
+        client: &data.client,
+        union_by_name: data.file_options.union_by_name,
+    };
     for (position, &global_id) in column_ids.iter().enumerate() {
         let is_row_number = match global_id {
             COLUMN_IDENTIFIER_FILENAME => {
@@ -1340,94 +1046,32 @@ fn prepare_file(
             });
             continue;
         }
-        if let Some(column) = data.options.schema.get(global) {
-            // `MultiFileColumnMapper` with the `schema` parameter: by field id or name.
-            let local = column_index(&reader.columns, &column.identifier);
-            let Some(local) = local else {
-                sources.push(ColumnSource::Constant(column.default_value.clone()));
-                continue;
-            };
-            let local_type = reader.columns[local].logical_type.clone();
-            if local_type.id() == LogicalTypeId::SqlNull {
-                sources.push(ColumnSource::Constant(Value::null(global_type.clone())));
-                continue;
-            }
-            let remap = if !column.children.is_empty() && remappable(&local_type) {
-                Some(ColumnRemap::bind(
-                    data,
-                    &reader.columns[local],
-                    global_type,
-                    &column.children,
-                    children.get(position).map_or(&[], Vec::as_slice),
-                )?)
-            } else {
-                None
-            };
-            // Without child definitions an explicit schema uses one whole-column cast.
-            let cast = (remap.is_some() || &local_type != global_type).then(|| {
-                let target = remap.as_ref().map_or(global_type, |r| &r.function.arguments[0]);
-                Box::new(ColumnCast {
-                    cast: data.casts.get_cast_function(&local_type, target),
-                    remap,
-                    local_name: reader.columns[local].name.clone(),
-                    local_type: local_type.clone(),
-                })
-            });
-            scan_columns.push(ScanColumn::column(local));
-            sources.push(ColumnSource::Reader {
-                index: scan_columns.len() - 1,
-                cast,
-                target: global_type.clone(),
-            });
-            continue;
-        }
+        let definition = data.options.schema.get(global);
         let name = &data.names[global];
-        let Some(local) = reader
-            .columns
-            .iter()
-            .position(|column| column.name.eq_ignore_ascii_case(name))
-        else {
-            if data.file_options.union_by_name {
-                sources.push(ColumnSource::Constant(Value::null(global_type.clone())));
+        let requested = children.get(position).map_or(&[][..], Vec::as_slice);
+        let mapped = mapper
+            .map(&reader.columns, name, global_type, definition, requested)?
+            .ok_or_else(|| {
+                column_not_found(
+                    &reader.columns,
+                    name,
+                    reader.file_name(),
+                    data.files.first_file().unwrap_or_default(),
+                )
+            })?;
+        let (local, cast) = match mapped {
+            MappedColumn::Column { index, cast } => (index, cast),
+            MappedColumn::Constant(value) => {
+                sources.push(ColumnSource::Constant(value));
                 continue;
             }
-            return Err(column_not_found(data, &reader, name));
         };
-        let local_type = reader.columns[local].logical_type.clone();
-        if local_type.id() == LogicalTypeId::SqlNull {
-            sources.push(ColumnSource::Constant(Value::null(global_type.clone())));
-            continue;
+        let mut column = ScanColumn::column(local);
+        if definition.is_none() {
+            column.children =
+                mapped_children(&reader.columns[local].logical_type, global_type, requested);
         }
-        let cast = if &local_type == global_type {
-            None
-        } else {
-            let remap = if remappable(&local_type) && remappable(global_type) {
-                Some(ColumnRemap::bind(
-                    data,
-                    &reader.columns[local],
-                    global_type,
-                    &[],
-                    children.get(position).map_or(&[], Vec::as_slice),
-                )?)
-            } else {
-                None
-            };
-            let cast_target = remap
-                .as_ref()
-                .map_or(global_type, |remap| &remap.function.arguments[0]);
-            Some(Box::new(ColumnCast {
-                cast: data.casts.get_cast_function(&local_type, cast_target),
-                remap,
-                local_name: reader.columns[local].name.clone(),
-                local_type: local_type.clone(),
-            }))
-        };
-        scan_columns.push(scan_column(
-            local,
-            &local_type,
-            global_type,
-            children.get(position),
-        ));
+        scan_columns.push(column);
         sources.push(ColumnSource::Reader {
             index: scan_columns.len() - 1,
             cast,
@@ -1504,6 +1148,10 @@ fn assemble_chunk(
 ) -> Result<Option<DataChunk>> {
     // One output column per scanned column id (`projected_output`).
     let sources = &mapping.sources;
+    let reader_kind = ReaderKind {
+        name: "Parquet",
+        table_columns: &data.table_columns,
+    };
     let mut output = Vec::with_capacity(sources.len());
     for (position, source) in sources.iter().enumerate() {
         output.push(match source {
@@ -1512,7 +1160,7 @@ fn assemble_chunk(
                 match cast {
                     None => vector,
                     Some(cast) => cast.execute(
-                        data,
+                        &reader_kind,
                         &data.files.files[file_index],
                         position,
                         &vector,
@@ -2263,12 +1911,9 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
                     .try_fold(0u64, |n, reader| n.checked_add(reader.num_rows()));
             }
             if !data.options.schema.is_empty()
-                && let Some(bytes) = data
-                    .hints
-                    .iter()
-                    .try_fold(0u64, |sum, hint| sum.checked_add(hint.size?))
+                && let Some(rows) = estimate_rows(data.hints.iter().map(|hint| hint.size))
             {
-                return Some((bytes / 10).max(1));
+                return Some(rows);
             }
             match data.files.expand_result() {
                 FileExpandResult::MultipleFiles => {

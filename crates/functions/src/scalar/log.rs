@@ -177,10 +177,23 @@ fn bind_parse_log_message(
         ));
     }
     let name = log_type.to_varchar()?;
-    let found = input
-        .client
-        .logger()
-        .and_then(|logger| logger.lookup_log_type(&name))
+    let lookup = || {
+        input
+            .client
+            .logger()
+            .and_then(|logger| logger.lookup_log_type(&name))
+    };
+    let mut found = lookup();
+    if found.is_none()
+        && roastedduck_function::file_system::autoload_from_entry(
+            input.client,
+            &name,
+            roastedduck_function::extension_entries::EXTENSION_LOG_TYPES,
+        )?
+    {
+        found = lookup();
+    }
+    let found = found
         .ok_or_else(|| Error::invalid_input(format!("structured_log_schema: '{name}' not found")))?;
     function.return_type = match &found.structured_type {
         Some(ty) => ty.clone(),

@@ -157,29 +157,20 @@ fn remove_duplicate_struct_keys(ty: &LogicalType, ignore_errors: bool) -> Result
     })
 }
 
-/// What schema sampling learned about the files (`AutoDetectState`).
-#[derive(Debug, Default)]
-struct SampleStats {
-    files_scanned: u64,
-    tuples_scanned: u64,
-    bytes_scanned: u64,
-    total_file_size: u64,
-}
-
-/// `JSONSchemaTask::ExecuteInternal`: samples one file into `node`.
+/// `JSONSchemaTask::ExecuteInternal`: samples one file into `node`, and estimates its rows if it
+/// has any.
 fn sample_file(
     path: &[u8],
     options: &JsonReaderOptions,
     refiner: &CandidateRefiner<'_>,
     node: &mut StructureNode,
-    stats: &mut SampleStats,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let mut reader = JsonReader::new(path, options, None);
     reader.initialize()?;
     let file_size = reader.file_size();
     let mut batch = ScanBatch::default();
     let mut remaining = options.sample_size;
-    let mut tuples = 0;
+    let mut tuples: u64 = 0;
     let mut read_size: u64 = 0;
     while remaining != 0 {
         let offset_before = reader.buffer_offset() as u64;
@@ -210,11 +201,8 @@ fn sample_file(
         );
         node.refine_candidate_types(&doc, &batch.values[..next], refiner)?;
     }
-    stats.bytes_scanned = stats.bytes_scanned.wrapping_add(read_size);
-    stats.total_file_size += file_size;
-    stats.tuples_scanned += tuples;
-    stats.files_scanned += 1;
-    Ok(())
+    let average_tuple_size = read_size.checked_div(tuples);
+    Ok(average_tuple_size.map(|size| file_size / size.max(1)))
 }
 
 /// A Feature has a closed set of top-level members. An ordinary record
@@ -273,7 +261,8 @@ fn bind_feature(
     Ok(true)
 }
 
-/// `JSONScan::AutoDetect`: samples the files and derives the columns.
+/// `JSONScan::AutoDetect`: samples the files and derives the columns. Returns the estimated rows
+/// of each file sampled.
 #[allow(
     clippy::too_many_arguments,
     reason = "the parts of the bind data AutoDetect fills"
@@ -287,7 +276,7 @@ fn auto_detect(
     threads: u64,
     return_types: &mut Vec<LogicalType>,
     names: &mut Vec<roastedduck_common::ByteString>,
-) -> Result<Option<u64>> {
+) -> Result<Vec<Option<u64>>> {
     let file_count = if file_options.union_by_name {
         files.files.len()
     } else {
@@ -304,18 +293,13 @@ fn auto_detect(
     let threads = usize::try_from(threads.max(1)).unwrap_or(1);
     let files_per_task = file_count.div_ceil(threads).max(1);
     let mut node = StructureNode::default();
-    let mut stats = SampleStats::default();
+    let mut estimates = Vec::with_capacity(file_count);
     for task in files.files[..file_count].chunks(files_per_task) {
         let mut task_node = StructureNode::default();
         for path in task {
-            sample_file(path, options, &refiner, &mut task_node, &mut stats)?;
+            estimates.push(sample_file(path, options, &refiner, &mut task_node)?);
         }
         merge_nodes(&mut node, &task_node);
-    }
-    let mut estimated_cardinality_per_file = None;
-    if stats.files_scanned > 0 && stats.tuples_scanned > 0 {
-        let average_tuple_size = (stats.bytes_scanned / stats.tuples_scanned).max(1);
-        estimated_cardinality_per_file = Some(stats.total_file_size / average_tuple_size);
     }
     let inference = InferenceOptions {
         max_depth: options.max_depth,
@@ -326,7 +310,7 @@ fn auto_detect(
     if options.record_type == JsonRecordType::AutoDetect {
         if options.geojson == Some(true) && bind_feature(&ty, options, names, return_types)? {
             options.record_type = JsonRecordType::Records;
-            return Ok(estimated_cardinality_per_file);
+            return Ok(estimates);
         }
         options.record_type = if ty.id() == LogicalTypeId::Struct {
             JsonRecordType::Records
@@ -336,7 +320,7 @@ fn auto_detect(
     }
     if !names.is_empty() {
         // COPY: the names and types are the table's.
-        return Ok(estimated_cardinality_per_file);
+        return Ok(estimates);
     }
     if options.record_type == JsonRecordType::Records {
         let Some(children) = ty.struct_children().filter(|_| ty.id() == LogicalTypeId::Struct) else {
@@ -359,7 +343,7 @@ fn auto_detect(
             .into(),
         );
     }
-    Ok(estimated_cardinality_per_file)
+    Ok(estimates)
 }
 
 /// `MultiFileBindInternal` with `JSONMultiFileInfo::BindReader`: binds a read of `files`;
@@ -414,7 +398,8 @@ pub(crate) fn bind_json_files(
     if !pipe_contents.is_empty() {
         options.pipe_contents = crate::json_reader_options::PipeContents(Arc::new(pipe_contents));
     }
-    let mut estimated_cardinality_per_file = None;
+    let mut estimates = Vec::new();
+    let columns_given = !names.is_empty();
     let mut file_keys = Vec::new();
     if !file_options.schema.is_empty() {
         // A default applies to an absent file column. A missing key in an
@@ -423,7 +408,7 @@ pub(crate) fn bind_json_files(
             let mut local_names = names.clone();
             if options.auto_detect || options.record_type == JsonRecordType::AutoDetect {
                 let mut local_options = options.clone();
-                let estimate = auto_detect(
+                auto_detect(
                     &casts,
                     &FileList { files: vec![path.clone()] },
                     &file_options,
@@ -433,7 +418,6 @@ pub(crate) fn bind_json_files(
                     &mut Vec::new(),
                     &mut local_names,
                 )?;
-                estimated_cardinality_per_file = estimated_cardinality_per_file.or(estimate);
                 if options.record_type == JsonRecordType::AutoDetect {
                     options.record_type = local_options.record_type;
                 }
@@ -451,7 +435,7 @@ pub(crate) fn bind_json_files(
             .map(|field| field.logical_type.clone())
             .collect();
     } else if options.auto_detect || options.record_type == JsonRecordType::AutoDetect {
-        estimated_cardinality_per_file = auto_detect(
+        estimates = auto_detect(
             &casts,
             &files,
             &file_options,
@@ -494,6 +478,7 @@ pub(crate) fn bind_json_files(
         let _ = expected_names;
     }
     file_options.verify_column_statistics(&names, &types, &casts)?;
+    let file_count = files.files.len();
     Ok(JsonScanData {
         files,
         file_options,
@@ -506,7 +491,12 @@ pub(crate) fn bind_json_files(
         date_format_map: Arc::new(date_format_map),
         transform,
         casts,
-        estimated_cardinality_per_file,
+        estimated_cardinality_per_file: estimates.first().copied().flatten(),
+        file_estimates: if columns_given && estimates.len() == file_count {
+            estimates.into_iter().map(Option::unwrap_or_default).collect()
+        } else {
+            Vec::new()
+        },
         threads,
     })
 }
@@ -569,6 +559,7 @@ pub(crate) fn json_bind(
             transform: TransformFlags::default(),
             casts: Arc::clone(&context.casts),
             estimated_cardinality_per_file: Some(0),
+            file_estimates: Vec::new(),
             threads: 1,
         };
         return Ok(TableFunctionBindOutput {

@@ -11,8 +11,8 @@ rust-version.workspace = true
 debug-fs = ["roastedduck-function/debug-fs"]
 
 [dependencies]
-apache-avro = { version = "0.23", default-features = false }
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std"] }
+bzip2 = "0.6"
+lzma-rust2 = { version = "0.25", default-features = false, features = ["encoder", "optimization", "std"] }
 serde_json = "1"
 # The pinned keys of extension repositories: RSA public keys and their SHA-256 fingerprints
 # (the same crates and features as roastedduck-capi's extension signature checks).

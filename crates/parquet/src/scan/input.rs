@@ -68,25 +68,15 @@ pub(super) fn expand(name: &str, input: &Value, single: bool, allow_empty: bool)
     for entry in entries {
         let options = FileHints::from_entry(&entry)?;
         let expanded = entry.expand(Some("parquet"), allow_empty)?;
-        let path = entry.path;
         for file in expanded {
             let mut hint = options.clone();
-            if hint.size.is_none()
-                && file != path
-                && !roastedduck_function::file_system::is_remote_file(&file)
-            {
-                use roastedduck_function::file_system::{
-                    native_path, strip_file_url, verify_access_settings,
-                };
-                verify_access_settings(&file, false)?;
-                hint.size = std::fs::metadata(native_path(strip_file_url(&file))?)
-                    .ok()
-                    .map(|metadata| metadata.len());
+            if hint.size.is_none() {
+                hint.size = entry.listed_size(&file)?;
             }
             hints.push(hint);
             files.push(file);
         }
-        paths.push(path);
+        paths.push(entry.path);
     }
     if paths.is_empty() && !allow_empty {
         create_file_list_with(name, &paths, "parquet", false)?;

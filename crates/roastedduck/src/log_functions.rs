@@ -269,9 +269,15 @@ fn success_output(bind_data: LogActionData) -> TableFunctionBindOutput {
     }
 }
 
+fn client_context<'a>(input: &TableFunctionBindInput<'a>) -> Result<&'a ClientContext> {
+    input
+        .binder
+        .and_then(|binder| binder.downcast_ref::<ClientContext>())
+        .ok_or_else(|| Error::internal("logging function without a client context"))
+}
+
 fn check_logging_lock(input: &TableFunctionBindInput<'_>, enable: bool) -> Result<()> {
-    let context = input.binder.and_then(|b| b.downcast_ref::<ClientContext>())
-        .ok_or_else(|| Error::internal("logging function without a client context"))?;
+    let context = client_context(input)?;
     if let Some(settings) = context.function_client.settings() {
         settings.check_lock("enable_logging")?;
         if enable {
@@ -357,6 +363,19 @@ fn bind_enable_logging(input: &TableFunctionBindInput<'_>) -> Result<TableFuncti
                 return Err(Error::binder(
                     "Unexpected type positional parameter to enable_logging",
                 ));
+            }
+        }
+    }
+    // The log types are known before the logging settings change.
+    for name in &log_types {
+        if manager.lookup_log_type(name).is_none() {
+            roastedduck_function::file_system::autoload_from_entry(
+                &client_context(input)?.function_client,
+                name,
+                roastedduck_function::extension_entries::EXTENSION_LOG_TYPES,
+            )?;
+            if manager.lookup_log_type(name).is_none() {
+                return Err(Error::invalid_input(format!("Unknown log type: '{name}'")));
             }
         }
     }

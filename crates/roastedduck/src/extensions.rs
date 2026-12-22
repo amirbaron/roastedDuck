@@ -238,15 +238,6 @@ pub(crate) fn native_path(bytes: &[u8]) -> Result<std::path::PathBuf> {
         Ok(text.into())
     }
 }
-fn is_remote_file(path: &[u8]) -> bool {
-    [
-        "http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://", "azure://", "az://",
-        "abfss://", "hf://",
-    ]
-    .iter()
-    .any(|prefix| path.starts_with(prefix.as_bytes()))
-}
-
 /// The settings that locate extensions and their repository.
 #[derive(Debug, Clone)]
 pub(crate) struct ExtensionConfig {
@@ -781,10 +772,10 @@ fn direct_install(
     let local_path = |path: &[u8]| native_path(strip_file_url(path));
     let exists_at = |path: &[u8]| -> Result<bool> {
         let backend = roastedduck_storage::file_system::DatabaseFileSystem::for_path(path);
-        if is_remote_file(path) && backend.is_registered() {
+        if roastedduck_function::file_system::is_remote_file(path) && backend.is_registered() {
             backend.exists(path)
         } else {
-            Ok(is_remote_file(path) || local_path(path)?.exists())
+            Ok(roastedduck_function::file_system::is_remote_file(path) || local_path(path)?.exists())
         }
     };
     let source_io_error = |error: std::io::Error| {
@@ -799,7 +790,7 @@ fn direct_install(
         verify_can_access_file(&file)?;
         exists = exists_at(&file)?;
     }
-    if !exists && !is_remote_file(&file) {
+    if !exists && !roastedduck_function::file_system::is_remote_file(&file) {
         return Err(Error::new_bytes(
             ErrorKind::Io,
             byte_format!(
@@ -831,7 +822,7 @@ fn direct_install(
     };
     write_installed_extension(destination, name, metadata, database, trust, |output| {
         let backend = roastedduck_storage::file_system::DatabaseFileSystem::for_path(&file);
-        let mut input = if is_remote_file(&file) && backend.is_registered() {
+        let mut input = if roastedduck_function::file_system::is_remote_file(&file) && backend.is_registered() {
             backend
                 .open(
                     &file,

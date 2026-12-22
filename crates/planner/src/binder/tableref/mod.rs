@@ -481,6 +481,14 @@ fn replacement_full_path(base: &BaseTableRef) -> ByteString {
     full_path
 }
 
+/// Whether the system catalog has a table function; one of an extension may be loaded first.
+fn has_table_function(context: &crate::ClientContext, name: &str) -> Result<bool> {
+    let main = roastedduck_ast::SchemaKey::main();
+    Ok(context
+        .get_entry("system", &main, CatalogType::TableFunction, name, true)?
+        .is_some())
+}
+
 /// The CSV replacement scan (DuckDB's `ReadCSVReplacement` through
 /// `Binder::BindWithReplacementScan`): `FROM 'file.csv'` reads the file with
 /// `read_csv_auto`; DuckDB, Parquet and JSON files are read by their readers likewise.
@@ -488,7 +496,11 @@ fn replacement_full_path(base: &BaseTableRef) -> ByteString {
     clippy::case_sensitive_file_extension_comparisons,
     reason = "the name is lowercased"
 )]
-fn csv_replacement_scan(base: &BaseTableRef, alias: &[u8]) -> Result<Option<TableRef>> {
+fn csv_replacement_scan(
+    context: &crate::ClientContext,
+    base: &BaseTableRef,
+    alias: &[u8],
+) -> Result<Option<TableRef>> {
     let full_path = replacement_full_path(base);
     let mut lower_name = full_path.as_bytes().to_ascii_lowercase();
     if lower_name.ends_with(b".gz") {
@@ -526,7 +538,8 @@ fn csv_replacement_scan(base: &BaseTableRef, alias: &[u8]) -> Result<Option<Tabl
     {
         // The JSON extension's `ReadJSONReplacement`.
         "read_json_auto"
-    } else if has_extension(&full_lower_name, "xlsx") {
+    } else if has_extension(&full_lower_name, "xlsx") && has_table_function(context, "read_xlsx")? {
+        // The Excel extension registers its replacement scan when it is loaded.
         "read_xlsx"
     } else {
         return Ok(None);
@@ -715,7 +728,7 @@ fn bind_base_table(
         return bind_extracted_table_name(scope, base, alias, mode);
     }
     let Some(found) = found else {
-        if let Some(mut replacement) = csv_replacement_scan(base, alias)? {
+        if let Some(mut replacement) = csv_replacement_scan(&context, base, alias)? {
             return bind_table_ref(scope, &mut replacement);
         }
         if let Some(mut replacement) = client_replacement_scan(&context, base, alias)? {
@@ -728,6 +741,7 @@ fn bind_base_table(
         }
         // An existing file no replacement scan reads (`ExtensionHelper::IsFullPath`).
         let full_path = replacement_full_path(base);
+        context.autoload_file_extension(&full_path)?;
         if full_path.iter().any(|byte| matches!(byte, b'.' | b'/' | b'\\'))
             && replacement_path_is_file(&full_path)
         {

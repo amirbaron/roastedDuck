@@ -110,6 +110,11 @@ impl Path {
         self.is_absolute
     }
 
+    /// `Path::IsLocal`.
+    pub fn is_local(&self) -> bool {
+        !self.is_absolute || self.scheme.is_empty() || self.scheme.starts_with(b"file:")
+    }
+
     /// `Path::Join`: a relative `rhs` is appended (resolving `..`, never above the root of
     /// an absolute path); an absolute one must extend this path.
     pub fn join(&self, rhs: &Self) -> Result<Self> {

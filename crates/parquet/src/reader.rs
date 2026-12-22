@@ -16,15 +16,7 @@ use crate::file::{ParquetFile, load_metadata_with_size};
 use crate::schema::{ColumnSchema, ParquetOptions, SchemaKind, SchemaParser};
 use crate::thrift::FileMetaData;
 
-/// A column of a file as the multi-file reader sees it (`MultiFileColumnDefinition`).
-#[derive(Clone, Debug)]
-pub struct ColumnDefinition {
-    pub name: roastedduck_common::ByteString,
-    pub logical_type: LogicalType,
-    /// The field id, if the file has one for the column.
-    pub identifier: Option<Value>,
-    pub children: Vec<ColumnDefinition>,
-}
+pub use roastedduck_csv::multi_file::column_mapper::FileColumn as ColumnDefinition;
 
 /// Compute and fetch the complete index at most once per open reader.
 /// An index larger than the coalescing gap is fetched per group instead.

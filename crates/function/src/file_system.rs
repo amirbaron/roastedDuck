@@ -21,17 +21,21 @@ pub const EXTENSION_LOADER_KEY: &str = "roastedduck.filesystem_extension_loader"
 #[derive(Debug)]
 pub struct ExtensionLoader(pub Arc<dyn FileSystemExtensionLoader>);
 
-/// `Catalog::AutoloadExtensionByConfigName` without its error: loads the bundled
-/// extension that owns the setting `name` when known extensions may be autoloaded.
-/// Returns whether an extension was loaded.
-pub fn autoload_extension_by_setting(client: &FunctionClient, name: &str) -> roastedduck_common::Result<bool> {
-    use crate::extension_entries::{EXTENSION_SETTINGS, can_autoload_extension, find_extension};
+/// `ExtensionHelper::TryAutoloadFromEntry`: loads the bundled extension of `name` in the
+/// table `entries` when known extensions may be autoloaded. Returns whether an extension
+/// was loaded.
+pub fn autoload_from_entry(
+    client: &FunctionClient,
+    name: &str,
+    entries: &[(&str, &'static str)],
+) -> roastedduck_common::Result<bool> {
+    use crate::extension_entries::{can_autoload_extension, find_extension};
     let autoload = client
         .settings()
         .and_then(|settings| settings.current_setting("autoload_known_extensions").ok())
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let Some(extension) = find_extension(name, EXTENSION_SETTINGS)
+    let Some(extension) = find_extension(name, entries)
         .filter(|extension| autoload && can_autoload_extension(extension))
     else {
         return Ok(false);
@@ -145,12 +149,11 @@ pub fn local_reader_path(path: &[u8]) -> roastedduck_common::Result<std::path::P
     }
 }
 
+/// `FileSystem::CanonicalizePath`: remote paths stay as they are.
 pub fn canonicalize_path_bytes(path: &[u8]) -> roastedduck_common::ByteString {
     use roastedduck_common::ByteString;
-    if REMOTE_PREFIXES
-        .iter()
-        .any(|prefix| path.starts_with(prefix.as_bytes()))
-    {
+    use roastedduck_common::path::Path;
+    if is_remote_file(path) || Path::from_string(path).is_ok_and(|path| !path.is_local()) {
         return path.into();
     }
     // StringUtil::Split(string,string) falls back to the whole input when every
@@ -348,17 +351,17 @@ fn can_access_bytes(settings: &dyn crate::client::SettingsSource, path: &[u8], d
     })
 }
 
-/// Path prefixes of files other file systems serve (`EXTENSION_FILE_PREFIXES`).
-const REMOTE_PREFIXES: [&str; 13] = [
-    "http://", "https://", "s3://", "s3a://", "s3n://", "gcs://", "gs://", "r2://", "azure://", "az://",
-    "abfss://", "abfs://", "hf://",
-];
-
 /// `FileSystem::IsRemoteFile`.
 pub fn is_remote_file(path: impl AsRef<[u8]>) -> bool {
-    REMOTE_PREFIXES
+    remote_file_extension(path.as_ref()).is_some()
+}
+
+/// The extension whose file system serves `path`.
+fn remote_file_extension(path: &[u8]) -> Option<&'static str> {
+    crate::extension_entries::EXTENSION_FILE_PREFIXES
         .iter()
-        .any(|prefix| path.as_ref().starts_with(prefix.as_bytes()))
+        .find(|(prefix, _)| path.starts_with(prefix.as_bytes()))
+        .map(|&(_, extension)| extension)
 }
 
 /// `FileSystem::GetHomeDirectory`: the `home_directory` setting if set, else `$HOME`.
@@ -537,32 +540,11 @@ pub fn verify_file_system_enabled(path: &[u8]) -> roastedduck_common::Result<()>
     )
 }
 
-/// Path prefixes of the file systems extensions register, with the extension
-/// (`EXTENSION_FILE_PREFIXES`).
-const EXTENSION_FILE_PREFIXES: [(&str, &str); 13] = [
-    ("http://", "httpfs"),
-    ("https://", "httpfs"),
-    ("s3://", "httpfs"),
-    ("s3a://", "httpfs"),
-    ("s3n://", "httpfs"),
-    ("gcs://", "httpfs"),
-    ("gs://", "httpfs"),
-    ("r2://", "httpfs"),
-    ("azure://", "azure"),
-    ("az://", "azure"),
-    ("abfss://", "azure"),
-    ("abfs://", "azure"),
-    ("hf://", "httpfs"),
-];
-
 /// `VirtualFileSystem::FindFileSystem`: a path of a file system an extension registers
 /// needs that extension. Compiled-in providers can be loaded through the engine
 /// bridge when the connection enables autoloading.
 fn verify_file_system_loaded(client: &crate::FunctionClient, path: &[u8]) -> roastedduck_common::Result<()> {
-    let Some((_, extension)) = EXTENSION_FILE_PREFIXES
-        .iter()
-        .find(|(prefix, _)| path.starts_with(prefix.as_bytes()))
-    else {
+    let Some(extension) = remote_file_extension(path) else {
         return Ok(());
     };
     let autoload = client

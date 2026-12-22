@@ -1507,7 +1507,12 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
         .with_bind(move |input| read_csv_bind(name, input))
         .with_cardinality(|data| {
             let data = data?.as_any().downcast_ref::<ReadCsvData>()?;
-            Some(data.rows_per_file.saturating_mul(data.files.files.len() as u64))
+            let estimate = (!data.file_options.schema.is_empty())
+                .then(|| data.files.estimate_rows())
+                .flatten();
+            Some(estimate.unwrap_or_else(|| {
+                data.rows_per_file.saturating_mul(data.files.files.len() as u64)
+            }))
         })
         .with_scan(read_csv_scan);
     function.parallel_scan = Some(csv_parallel_scan());

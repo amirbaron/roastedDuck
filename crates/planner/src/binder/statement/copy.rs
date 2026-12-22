@@ -188,22 +188,12 @@ pub(super) fn bind_copy_options(scope: &mut BindScope<'_>, info: &mut CopyInfo) 
 
 /// `IsFormatExtensionKnown`.
 fn format_extension_error(format: &[u8]) -> Option<Error> {
-    const POSTFIXES: [(&str, &str); 9] = [
-        ("parquet", "parquet"),
-        ("json", "json"),
-        ("jsonl", "json"),
-        ("ndjson", "json"),
-        ("shp", "spatial"),
-        ("gpkg", "spatial"),
-        ("fgb", "spatial"),
-        ("xlsx", "excel"),
-        ("avro", "avro"),
-    ];
-    POSTFIXES.iter().find(|(name, _)| name.as_bytes() == format).map(|(name, extension)| {
-        Error::catalog(roastedduck_common::byte_format!(
-            "Copy Function with name \"{name}\" is not in the catalog, but it exists in the {extension} extension."
-        ))
-    })
+    let (_, extension) = roastedduck_function::extension_entries::EXTENSION_FILE_POSTFIXES
+        .iter()
+        .find(|(postfix, _)| &postfix.as_bytes()[1..] == format)?;
+    Some(Error::catalog(roastedduck_common::byte_format!(
+        "Copy Function with name \"{format}\" is not in the catalog, but it exists in the {extension} extension."
+    )))
 }
 
 /// Looks up a COPY format in the system catalog.
@@ -1000,7 +990,7 @@ fn bind_copy_to(
                 };
                 if function.copy_to_file_size.is_none() {
                     return Err(Error::binder(roastedduck_common::byte_format!(
-                        "FILE_SIZE_BYTES not implemented for {}",
+                        "FILE_SIZE_BYTES not implemented for \"{}\"",
                         &*function.name
                     )));
                 }

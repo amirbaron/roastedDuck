@@ -14,6 +14,9 @@ use crate::extensions::native_path;
 use roastedduck_ast::{OnCreateConflict, OnEntryNotFound, SecretPersistType};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::extension_entries::{
+    EXTENSION_SECRET_PROVIDERS, EXTENSION_SECRET_TYPES, find_extension,
+};
 use roastedduck_function::file_system::{
     create_directories, verify_can_access_directory, verify_can_access_file, verify_file_system_enabled,
 };
@@ -53,60 +56,15 @@ pub(crate) const LOCAL_FILE_STORAGE: &str = "local_file";
 /// The extension of persistent secret files.
 const SECRET_FILE_EXTENSION: &str = ".duckdb_secret";
 
-/// `EXTENSION_SECRET_TYPES`.
-const EXTENSION_SECRET_TYPES: [(&str, &str); 14] = [
-    ("aws", "httpfs"),
-    ("azure", "azure"),
-    ("ducklake", "ducklake"),
-    ("gcs", "httpfs"),
-    ("huggingface", "httpfs"),
-    ("iceberg", "iceberg"),
-    ("mysql", "mysql_scanner"),
-    ("postgres", "postgres_scanner"),
-    ("quack", "quack"),
-    ("r2", "httpfs"),
-    ("rds", "postgres_scanner"),
-    ("s3", "httpfs"),
-    ("uc", "unity_catalog"),
-    ("unity_catalog", "unity_catalog"),
-];
-
-/// `EXTENSION_SECRET_PROVIDERS` (DuckDB spells one extension `httfps`).
-const EXTENSION_SECRET_PROVIDERS: [(&str, &str); 17] = [
-    ("s3/config", "httpfs"),
-    ("gcs/config", "httpfs"),
-    ("r2/config", "httpfs"),
-    ("s3/credential_chain", "aws"),
-    ("gcs/credential_chain", "aws"),
-    ("r2/credential_chain", "aws"),
-    ("aws/credential_chain", "aws"),
-    ("rds/credential_chain", "aws"),
-    ("azure/access_token", "azure"),
-    ("azure/config", "azure"),
-    ("azure/credential_chain", "azure"),
-    ("azure/service_principal", "azure"),
-    ("huggingface/config", "httfps"),
-    ("huggingface/credential_chain", "httpfs"),
-    ("bearer/config", "httpfs"),
-    ("mysql/config", "mysql_scanner"),
-    ("postgres/config", "postgres_scanner"),
-];
-
 /// Compiled-in providers needed for the type and the explicitly named provider.
 /// The connection checks the autoload setting before using these hints.
 pub(crate) fn autoload_extensions(input: &CreateSecretInput) -> [Option<&'static str>; 2] {
-    let secret_type = EXTENSION_SECRET_TYPES
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(&input.secret_type))
-        .map(|(_, extension)| *extension);
+    let secret_type = find_extension(&input.secret_type, EXTENSION_SECRET_TYPES);
     let key = format!("{}/{}", input.secret_type, input.provider);
     let provider = if input.secret_type == "rds" && input.provider.is_empty() {
         Some("aws")
     } else {
-        EXTENSION_SECRET_PROVIDERS
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&key))
-            .map(|(_, extension)| *extension)
+        find_extension(&key, EXTENSION_SECRET_PROVIDERS)
     };
     [secret_type, provider]
 }
@@ -1182,13 +1140,16 @@ impl Default for SecretManager {
     }
 }
 
-/// `ExtensionHelper::AddExtensionInstallHintToErrorMsg` under the default settings (known
-/// extensions are neither autoloaded nor autoinstalled).
+/// `ExtensionHelper::AddExtensionInstallHintToErrorMsg` under the settings of the running
+/// statement.
 fn install_hint(message: &str, extension: &str) -> String {
-    roastedduck_function::extension_entries::add_install_hint(message, extension, false, false)
+    use roastedduck_function::extension_entries::{add_client_install_hint, add_install_hint};
+    match roastedduck_function::file_system::opener() {
+        Some(client) => add_client_install_hint(&client, message, extension),
+        None => add_install_hint(message, extension, false, false),
+    }
 }
 
-/// `SecretManager::ThrowTypeNotFoundError`.
 /// A secret type the secret manager knows (DuckDB's `SecretType`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SecretType {
@@ -1205,10 +1166,10 @@ pub(crate) const SECRET_TYPES: [SecretType; 1] = [SecretType {
     extension: "",
 }];
 
+/// `SecretManager::ThrowTypeNotFoundError`.
 fn type_not_found(secret_type: &str) -> Error {
-    let lower = secret_type.to_lowercase();
-    match EXTENSION_SECRET_TYPES.iter().find(|(name, _)| *name == lower) {
-        Some((_, extension)) => Error::invalid_input(install_hint(
+    match find_extension(secret_type, EXTENSION_SECRET_TYPES) {
+        Some(extension) => Error::invalid_input(install_hint(
             &format!(
                 "Secret type '{secret_type}' does not exist, but it exists in the {extension} extension."
             ),
@@ -1220,11 +1181,11 @@ fn type_not_found(secret_type: &str) -> Error {
 
 /// `SecretManager::ThrowProviderNotFoundError`.
 fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
-    let key = format!("{}/{}", secret_type.to_lowercase(), provider.to_lowercase());
+    let extension = find_extension(format!("{secret_type}/{provider}"), EXTENSION_SECRET_PROVIDERS);
     let provider = roastedduck_ast::keyword::write_quoted(provider, '"');
     let secret_type = roastedduck_ast::keyword::write_quoted(secret_type, '"');
-    match EXTENSION_SECRET_PROVIDERS.iter().find(|(name, _)| *name == key) {
-        Some((_, extension)) => Error::invalid_input(install_hint(
+    match extension {
+        Some(extension) => Error::invalid_input(install_hint(
             &format!(
                 "{} {provider} for type {secret_type} does not exist, but it exists in the {extension} extension.",
                 if was_default {

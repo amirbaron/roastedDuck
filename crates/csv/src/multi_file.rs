@@ -2,6 +2,7 @@
 //! `GlobMultiFileList`, the local file system's glob and `HivePartitioning`). Shared by
 //! the readers of all file formats.
 
+pub mod column_mapper;
 mod column_statistics;
 pub mod schema;
 
@@ -512,6 +513,11 @@ impl FileList {
     pub fn first_file(&self) -> Option<&[u8]> {
         self.files.first().map(ByteString::as_bytes)
     }
+
+    /// [`estimate_rows`] of these files, if they are local.
+    pub fn estimate_rows(&self) -> Option<u64> {
+        estimate_rows(self.files.iter().map(|file| local_file_size(file).ok().flatten()))
+    }
 }
 
 /// A string names a pattern. A file struct names one literal file, even
@@ -600,6 +606,15 @@ impl FileEntry {
         Ok(files)
     }
 
+    /// The size of `file`, one of the files of this entry, if finding it told the size: a local
+    /// file that a path or pattern matched, but not one of a file struct.
+    pub fn listed_size(&self, file: &[u8]) -> Result<Option<u64>> {
+        if self.options.is_some() {
+            return Ok(None);
+        }
+        local_file_size(file)
+    }
+
     /// `TableFunctionFileBindInput::GetFile`: no glob, list or directory expansion.
     pub fn single(name: &str, input: &Value) -> Result<Self> {
         if input.is_null() {
@@ -616,6 +631,31 @@ impl FileEntry {
         }
         Self::parse(name, input)
     }
+}
+
+/// The size of a local file.
+fn local_file_size(file: &[u8]) -> Result<Option<u64>> {
+    use roastedduck_function::file_system::{
+        is_remote_file, native_path, strip_file_url, verify_access_settings,
+    };
+    if is_remote_file(file) {
+        return Ok(None);
+    }
+    verify_access_settings(file, false)?;
+    Ok(std::fs::metadata(native_path(strip_file_url(file))?)
+        .ok()
+        .map(|metadata| metadata.len()))
+}
+
+/// `MultiFileList::EstimateRowsPerFile` for a scan that opened no file to bind: the rows of files
+/// of these sizes at ten bytes each, if every size is known.
+pub fn estimate_rows(sizes: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
+    let (mut files, mut rows) = (0u64, 0u64);
+    for size in sizes {
+        files += 1;
+        rows = rows.saturating_add((size? / 10).max(1));
+    }
+    Some(rows.checked_div(files)? * files)
 }
 
 pub fn file_entries(function_name: &str, input: &Value) -> Result<Vec<FileEntry>> {

@@ -865,13 +865,7 @@ impl ClientContext {
 
     fn autoload_catalog_entry(&self, ty: CatalogType, name: &[u8]) -> Result<bool> {
         use roastedduck_function::extension_entries::{self as entries, ExtensionFunctionType as F};
-        let enabled = self
-            .function_client
-            .settings()
-            .and_then(|settings| settings.current_setting("autoload_known_extensions").ok())
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
-        if !enabled {
+        if !self.autoloads_extensions() {
             return Ok(false);
         }
         let extension = match ty {
@@ -896,12 +890,41 @@ impl ClientContext {
             CatalogType::Collation => entries::find_extension(name, entries::EXTENSION_COLLATIONS),
             _ => None,
         };
-        match (extension, &self.database_state) {
-            (Some(extension), Some(database)) if entries::can_autoload_extension(extension) => {
+        extension.map_or(Ok(false), |extension| self.autoload_extension(extension))
+    }
+
+    /// The setting `autoload_known_extensions`.
+    fn autoloads_extensions(&self) -> bool {
+        self.function_client
+            .settings()
+            .and_then(|settings| settings.current_setting("autoload_known_extensions").ok())
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
+    fn autoload_extension(&self, extension: &str) -> Result<bool> {
+        match &self.database_state {
+            Some(database) if roastedduck_function::extension_entries::can_autoload_extension(extension) => {
                 database.autoload_extension(extension)
             }
             _ => Ok(false),
         }
+    }
+
+    /// `TryLoadExtensionForReplacementScan`: loads the extension that reads files with names
+    /// like `path`, when known extensions may be autoloaded.
+    pub(crate) fn autoload_file_extension(&self, path: &[u8]) -> Result<bool> {
+        use roastedduck_function::extension_entries::{EXTENSION_FILE_CONTAINS, EXTENSION_FILE_POSTFIXES};
+        if !self.autoloads_extensions() {
+            return Ok(false);
+        }
+        let path = path.to_ascii_lowercase();
+        let contains = |part: &str| path.windows(part.len()).any(|window| window == part.as_bytes());
+        EXTENSION_FILE_POSTFIXES
+            .iter()
+            .find(|(postfix, _)| path.ends_with(postfix.as_bytes()))
+            .or_else(|| EXTENSION_FILE_CONTAINS.iter().find(|(part, _)| contains(part)))
+            .map_or(Ok(false), |(_, extension)| self.autoload_extension(extension))
     }
 
     /// The best similar entry name in each schema, with the catalog and schema it is in

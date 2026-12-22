@@ -523,9 +523,4 @@ impl ColumnReader {
     }
 }
 
-/// The struct fields to read below a column (DuckDB's nested `ColumnIndex`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChildProjection {
-    pub index: usize,
-    pub children: Vec<ChildProjection>,
-}
+pub use roastedduck_csv::multi_file::column_mapper::ChildProjection;

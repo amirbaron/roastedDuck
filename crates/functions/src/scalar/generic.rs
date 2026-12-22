@@ -745,7 +745,11 @@ pub fn current_setting_functions() -> ScalarFunctionSet {
         let value = match settings.current_setting(&name) {
             // The setting of an extension that is not loaded yet: autoload it.
             Err(error) => {
-                if !roastedduck_function::file_system::autoload_extension_by_setting(input.client, &name)? {
+                if !roastedduck_function::file_system::autoload_from_entry(
+                    input.client,
+                    &name,
+                    roastedduck_function::extension_entries::EXTENSION_SETTINGS,
+                )? {
                     return Err(error);
                 }
                 settings.current_setting(&name)?

@@ -18,6 +18,9 @@ use roastedduck_ast::{QualifiedName, QualifiedNameToStringMode};
 use roastedduck_catalog::CatalogType;
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::extension_entries::{
+    EXTENSION_EXTERNAL_RESOURCE_TYPES, can_autoload_extension, find_extension,
+};
 use roastedduck_function::logging::{LogLevel, LogScope};
 use roastedduck_function::{
     FunctionClient, FunctionData, KeywordParameter, TableFunction, TableFunctionBindInput,
@@ -154,17 +157,9 @@ impl ExternalResourceTypeRegistry {
     }
 }
 
-/// `EXTENSION_EXTERNAL_RESOURCE_TYPES`: the types extensions are known to provide.
-const EXTENSION_EXTERNAL_RESOURCE_TYPES: &[(&str, &str)] = &[
-    ("aws.cloudformation.stack", "aws"),
-    ("aws.s3.bucket", "aws"),
-    ("aws.s3tables.bucket", "aws"),
-    ("aws.system-table", "aws"),
-];
-
 /// `ProvidingExtension`: the extension known to provide the type, if any.
 fn providing_extension(name: &str) -> Option<&'static str> {
-    roastedduck_function::extension_entries::find_extension(name, EXTENSION_EXTERNAL_RESOURCE_TYPES)
+    find_extension(name, EXTENSION_EXTERNAL_RESOURCE_TYPES)
 }
 
 /// `LookupOrAutoload`: a type not registered yet first loads the extension known to provide it
@@ -178,7 +173,7 @@ fn lookup_or_autoload(database: &Database, name: &str) -> Result<Option<External
         return Ok(None);
     };
     if database.extension_is_loaded(extension)
-        || !roastedduck_function::extension_entries::can_autoload_extension(extension)
+        || !can_autoload_extension(extension)
     {
         return Ok(None);
     }
