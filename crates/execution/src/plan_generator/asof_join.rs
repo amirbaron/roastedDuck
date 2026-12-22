@@ -97,6 +97,7 @@ fn bind_arg_min_max(
                 argument_types: arguments,
                 constants: &constants,
                 constant_errors: &[],
+                locations: &[],
                 aliases: &names,
                 names: &names,
                 client: &client,

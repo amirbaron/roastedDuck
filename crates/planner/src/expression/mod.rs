@@ -404,6 +404,19 @@ pub struct BoundOrderModifier {
 }
 
 impl Expression {
+    /// Where the expression is in the query text (`GetQueryLocation`).
+    pub const fn location(&self) -> roastedduck_common::QueryLocation {
+        roastedduck_common::QueryLocation {
+            offset: self.query_location,
+            length: self.query_location_length,
+        }
+    }
+
+    pub const fn set_location(&mut self, location: roastedduck_common::QueryLocation) {
+        self.query_location = location.offset;
+        self.query_location_length = location.length;
+    }
+
     /// An expression with the given type and kind, without alias or location.
     pub fn new(expression_type: ExpressionType, return_type: LogicalType, kind: ExpressionKind) -> Self {
         Self {
@@ -508,11 +521,7 @@ impl Expression {
             ExpressionType::BoundFunction,
             return_type,
             ExpressionKind::Function(Box::new(BoundFunctionExpression {
-                named_arguments: if function.named_varargs {
-                    children.iter().map(|child| child.alias.clone()).collect()
-                } else {
-                    Vec::new()
-                },
+                named_arguments: Vec::new(),
                 function,
                 children,
                 bind_info,
@@ -816,11 +825,32 @@ impl Expression {
         })
     }
 
-    /// Whether the expression produces the same result within and across queries
+    /// Whether the expression produces the same result for the same input within a query
     /// (DuckDB's `IsConsistent`).
     pub fn is_consistent(&self) -> bool {
         !self.any(&|expression| match &expression.kind {
-            ExpressionKind::Function(function) => function.function.stability != Stability::Consistent,
+            ExpressionKind::Function(function) => {
+                function.function.stability == Stability::Volatile
+                    || function
+                        .lambda
+                        .as_ref()
+                        .is_some_and(|lambda| !lambda.is_consistent())
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether the result can differ between queries, for instance because it depends on
+    /// the `TimeZone` setting (DuckDB's `RequiresRebind`).
+    pub fn requires_rebind(&self) -> bool {
+        self.any(&|expression| match &expression.kind {
+            ExpressionKind::Function(function) => {
+                function.function.stability == Stability::ConsistentWithinQuery
+                    || function
+                        .lambda
+                        .as_ref()
+                        .is_some_and(|lambda| lambda.requires_rebind())
+            }
             _ => false,
         })
     }

@@ -39,6 +39,10 @@ impl FunctionData for SequenceBindData {
         self
     }
 
+    fn reads_database(&self) -> bool {
+        true
+    }
+
     fn modified_database(&self) -> Option<roastedduck_common::ByteString> {
         self.catalog
             .as_ref()
@@ -60,22 +64,17 @@ pub(crate) type ParsedName = (
 /// whatever bytes it holds.
 pub(crate) fn parse_qualified_name(input: &str) -> Result<ParsedName> {
     let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
-    Ok(qualified_parts(components))
+    Ok(qualified_parts(roastedduck_ast::QualifiedName::from_path(components)))
 }
 
 /// `QualifiedName::TryParse`: [`parse_qualified_name`], refusing empty parts.
 pub(crate) fn try_parse_qualified_name(input: &str) -> Result<ParsedName> {
-    let components = roastedduck_ast::QualifiedName::parse_components(input.as_bytes()).map_err(Error::parser)?;
-    if components.is_empty() || components.iter().any(|component| component.is_empty()) {
-        return Err(Error::parser(format!(
-            "Zero-length identifier in qualified name! (input: {input})"
-        )));
-    }
-    Ok(qualified_parts(components))
+    let name = roastedduck_ast::QualifiedName::try_parse(input.as_bytes()).map_err(Error::parser)?;
+    Ok(qualified_parts(name))
 }
 
-fn qualified_parts(components: Vec<roastedduck_common::ByteString>) -> ParsedName {
-    roastedduck_ast::QualifiedName::from_path(components).into_parts_or(
+fn qualified_parts(name: roastedduck_ast::QualifiedName) -> ParsedName {
+    name.into_parts_or(
         roastedduck_common::ByteString::new(),
         roastedduck_ast::SchemaKey::default(),
         roastedduck_common::ByteString::new(),
@@ -88,16 +87,7 @@ fn bind_sequence(
     input: &BindInput<'_>,
     modifies: bool,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    if input.argument_types.first().map(LogicalType::id)
-        == Some(roastedduck_types::LogicalTypeId::Unknown)
-    {
-        return Err(roastedduck_planner::expression_binder::parameter_not_resolved());
-    }
-    let Some(Some(name)) = input.constants.first() else {
-        return Err(Error::binder(format!(
-            "The \"sequence_name\" argument in function \"{function}\" must be a constant expression"
-        )));
-    };
+    let name = input.required_constant(function, 0, "sequence_name")?;
     if name.is_null() {
         return Ok(None);
     }

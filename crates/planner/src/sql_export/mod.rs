@@ -18,7 +18,7 @@
 
 mod composition;
 mod dml;
-mod expression;
+pub(crate) mod expression;
 mod limit;
 mod pivot;
 

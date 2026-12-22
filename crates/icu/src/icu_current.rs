@@ -5,6 +5,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::cast::executor::RowError;
 use roastedduck_function::{
     FunctionClient, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, Stability,
 };
@@ -43,8 +44,16 @@ fn transaction_timestamp(client: &FunctionClient) -> Timestamp {
 fn current_time(state: &FunctionState) -> Result<Value> {
     let client = client(state)?;
     let instant = transaction_timestamp(&client);
-    let mut data = BindData::from_client(&client);
-    let result_time = to_time_tz(&mut data.calendar, instant)?.unwrap_or_else(|| TimeTz::new(Time(0), 0));
+    let mut data = BindData::from_client(&client)?;
+    let result_time = match to_time_tz(&mut data.calendar, instant) {
+        Ok(result_time) => result_time,
+        Err(RowError::Null) => TimeTz::new(Time(0), 0),
+        Err(RowError::Invalid(message)) => return Err(Error::out_of_range(message)),
+        Err(RowError::InvalidBytes(message)) => {
+            return Err(Error::out_of_range(String::from_utf8_lossy(&message)));
+        }
+        Err(RowError::Fatal(error) | RowError::Error(error)) => return Err(error),
+    };
     Ok(Value::time_tz(result_time))
 }
 

@@ -2,13 +2,13 @@
 //! into VARCHAR children (see [`super::split`]), which are then cast to the child types.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{ListEntry, LogicalType, StringT, ValidityMask, Value, Vector, VectorKind};
+use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, StringT, ValidityMask, Vector, VectorKind};
 
 use super::executor::StringColumn;
 use super::nested::{cast_child, missing_child};
 use super::split::{MapPart, StructFields, count_list_parts, split_list, split_map, split_struct};
 use super::structs::StructCastPlan;
-use super::{BoundCastInfo, CastFunctionSet, CastParameters};
+use super::{BoundCastInfo, CastFunctionSet, CastParameters, map_keys};
 
 /// The rows of a VARCHAR source: `(rows, constant)` plus row access.
 struct TextInput<'a> {
@@ -280,7 +280,7 @@ fn string_to_map(
             }
         }
     }
-    all_converted &= verify_map_keys(&keys, &entries, &mut validity, params)?;
+    all_converted &= map_keys::verify(&keys, &entries, &mut validity, params)?;
     let entry_type = target.child_type().ok_or_else(|| missing_child(&target))?.clone();
     let mut entry_vector = Vector::flat(entry_type, total);
     if let Some([key_slot, value_slot]) = entry_vector.struct_children_mut() {
@@ -295,53 +295,30 @@ fn string_to_map(
     Ok(all_converted)
 }
 
-/// DuckDB's `MapVector::MapConversionVerify`: keys must be non-NULL and unique per map.
-fn verify_map_keys(
-    keys: &Vector,
-    entries: &[ListEntry],
-    validity: &mut ValidityMask,
-    params: &mut CastParameters,
-) -> Result<bool> {
-    let mut valid = true;
-    for (row, entry) in entries.iter().enumerate() {
-        if !validity.is_valid(row) {
-            continue;
-        }
-        let mut seen: Vec<Value> = Vec::with_capacity(entry.length as usize);
-        for i in entry.range() {
-            if keys.is_null(i) {
-                return Err(Error::invalid_input("Map keys can not be NULL."));
-            }
-            let key = keys.get_value(i);
-            if seen.contains(&key) {
-                if !params.is_try_cast() {
-                    return Err(Error::invalid_input("Map keys must be unique."));
-                }
-                params.assign_error("Map keys must be unique.".to_owned())?;
-                validity.set_invalid(row, entries.len());
-                valid = false;
-                break;
-            }
-            seen.push(key);
-        }
+/// Binds the cast of the text of a child. A child of type `"NULL"` converts any text to NULL:
+/// DuckDB's `TryVectorNullCast` runs before the VARCHAR child has a size, so it never sees a
+/// value to reject.
+fn text_child_cast(set: &CastFunctionSet, child: &LogicalType) -> Result<BoundCastInfo> {
+    if child.id() == LogicalTypeId::SqlNull {
+        return Ok(BoundCastInfo::null_source());
     }
-    Ok(valid)
+    set.get_cast_function(&LogicalType::VARCHAR, child)
 }
 
 /// Casts from VARCHAR to nested types.
 pub(super) fn cast_switch(set: &CastFunctionSet, target: &LogicalType) -> Result<Option<BoundCastInfo>> {
-    use roastedduck_types::LogicalTypeId as L;
+    use LogicalTypeId as L;
     Ok(Some(match target.id() {
         L::List => {
             let child = target.child_type().ok_or_else(|| missing_child(target))?;
-            let child_cast = set.get_cast_function(&LogicalType::VARCHAR, child)?;
+            let child_cast = text_child_cast(set, child)?;
             BoundCastInfo::new(move |source, result, count, params| {
                 string_to_list(&child_cast, source, result, count, params)
             })
         }
         L::Array => {
             let (child, _) = target.array_child().ok_or_else(|| missing_child(target))?;
-            let child_cast = set.get_cast_function(&LogicalType::VARCHAR, child)?;
+            let child_cast = text_child_cast(set, child)?;
             BoundCastInfo::new(move |source, result, count, params| {
                 string_to_array(&child_cast, source, result, count, params)
             })
@@ -354,15 +331,15 @@ pub(super) fn cast_switch(set: &CastFunctionSet, target: &LogicalType) -> Result
                     .map(|(name, _)| (name.clone(), LogicalType::VARCHAR))
                     .collect(),
             );
-            let plan = StructCastPlan::bind(set, &text_type, target)?;
+            let plan = StructCastPlan::bind_with(&text_type, target, |_, child| text_child_cast(set, child))?;
             BoundCastInfo::new(move |source, result, count, params| {
                 string_to_struct(&plan, &text_type, source, result, count, params)
             })
         }
         L::Map => {
             let (key, value) = target.map_key_value().ok_or_else(|| missing_child(target))?;
-            let key_cast = set.get_cast_function(&LogicalType::VARCHAR, key)?;
-            let value_cast = set.get_cast_function(&LogicalType::VARCHAR, value)?;
+            let key_cast = text_child_cast(set, key)?;
+            let value_cast = text_child_cast(set, value)?;
             BoundCastInfo::new(move |source, result, count, params| {
                 string_to_map(&key_cast, &value_cast, source, result, count, params)
             })

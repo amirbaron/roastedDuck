@@ -33,6 +33,15 @@ impl StructCastPlan {
     /// when either side is unnamed (a TUPLE or empty), by name (case-insensitively) otherwise;
     /// a source name after its first match is skipped.
     pub(super) fn bind(set: &CastFunctionSet, source: &LogicalType, target: &LogicalType) -> Result<Self> {
+        Self::bind_with(source, target, |source, target| set.get_cast_function(source, target))
+    }
+
+    /// [`Self::bind`] with `bind_child` binding the cast of each field pair.
+    pub(super) fn bind_with(
+        source: &LogicalType,
+        target: &LogicalType,
+        bind_child: impl Fn(&LogicalType, &LogicalType) -> Result<BoundCastInfo>,
+    ) -> Result<Self> {
         let source_fields = source.struct_children().ok_or_else(|| missing_child(source))?;
         let target_fields = target.struct_children().ok_or_else(|| missing_child(target))?;
         let unnamed = target_fields.is_empty()
@@ -94,7 +103,7 @@ impl StructCastPlan {
         let children = pairs
             .into_iter()
             .map(|(source_index, target_index)| {
-                let cast = set.get_cast_function(&source_fields[source_index].1, &target_fields[target_index].1)?;
+                let cast = bind_child(&source_fields[source_index].1, &target_fields[target_index].1)?;
                 Ok((source_index, target_index, cast))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -213,6 +222,12 @@ fn struct_to_map(
 ) -> Result<bool> {
     let input = NestedInput::new(source, count);
     let target = result.logical_type().clone();
+    // The keys do not depend on the rows, so a cast without any row to convert must not fail on
+    // a field name.
+    if (0..input.rows).all(|row| input.vector.is_null(row)) {
+        *result = Vector::constant_null(target);
+        return Ok(true);
+    }
     let (key_type, value_type) = target.map_key_value().ok_or_else(|| missing_child(&target))?;
     let source_type = source.logical_type().clone();
     let fields = source_type
@@ -353,7 +368,7 @@ impl UnionCastPlan {
                 .position(|(target_name, _)| target_name.eq_ignore_ascii_case(name))
             else {
                 return Err(Error::new_bytes(ErrorKind::Conversion, format!(
-                    "Type {source} can't be cast as {target}. The member '{name}' is not present in target union"
+                    "Type {source} can't be cast as {target}. The member \"{name}\" is not present in target union"
                 ).into_bytes()));
             };
             tag_map.push(index);

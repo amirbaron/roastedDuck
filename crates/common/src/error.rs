@@ -59,6 +59,15 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    /// Whether evaluating an expression raised the error, so that `TRY` turns it into NULL
+    /// (DuckDB's `Exception::IsExecutionError`).
+    pub const fn is_execution_error(self) -> bool {
+        matches!(
+            self,
+            Self::InvalidInput | Self::OutOfRange | Self::Conversion | Self::ParameterNotAllowed
+        )
+    }
+
     /// The name DuckDB prints in front of `Error:` (`Exception::ExceptionTypeToString`).
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -278,6 +287,15 @@ const INTERNAL_ERROR_SUFFIX: &str = "\nThis error signals an assertion failure w
 unexpected conditions or errors in the program's logic.\nFor more information, see \
 https://duckdb.org/docs/current/dev/internal_errors";
 
+/// Where in the query text an expression or a table reference is (DuckDB's `QueryLocation`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryLocation {
+    /// The first byte, if known.
+    pub offset: Option<u64>,
+    /// The number of bytes.
+    pub length: u32,
+}
+
 impl Error {
     pub fn new(kind: ErrorKind, message: impl Into<Cow<'static, str>>) -> Self {
         let message = match message.into() {
@@ -439,6 +457,25 @@ impl Error {
         }
         self.with_position(position)
             .with_extra_info("location", format!("[{start},{length}]"))
+    }
+
+    /// Attaches the source range `location`, unless the error has one
+    /// (see [`Error::with_source_range`]).
+    #[must_use]
+    pub fn with_location(self, location: QueryLocation) -> Self {
+        self.with_source_range(location.offset, location.length)
+    }
+
+    /// Replaces the source range by `location`, when that is known (DuckDB's
+    /// `ErrorData::AddQueryLocation`).
+    #[must_use]
+    pub fn with_location_override(self, location: QueryLocation) -> Self {
+        match location.offset {
+            Some(start) => self
+                .with_extra_info("position", start.to_string())
+                .with_extra_info("location", format!("[{start},{}]", location.length)),
+            None => self,
+        }
     }
 
     pub fn source_length(&self) -> Option<u32> {

@@ -435,7 +435,6 @@ pub fn approx_top_k_functions() -> AggregateFunctionSet {
             LogicalType::list(LogicalType::ANY),
             Typed(ApproxTopK),
         )
-        .with_named_parameters(&["val", "k"])
         .with_bind(bind_approx_top_k),
     )
 }

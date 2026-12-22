@@ -67,7 +67,7 @@ pub fn is_qualified_count_star(expr: &ParsedExpression) -> bool {
 fn count_star_argument(
     binder: &crate::binder::Binder,
     star: &StarExpression,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<Option<ParsedExpression>> {
     use crate::binder::{BindingAlias, BindingKind};
     use crate::operator::COLUMN_IDENTIFIER_ROW_ID;
@@ -82,7 +82,7 @@ fn count_star_argument(
         Err(error) => {
             // A qualified star can also refer to a struct column.
             let Some(binding) = context.matching_binding(&star.relation_name, location)? else {
-                return Err(error.with_position(location));
+                return Err(error.with_location(location));
             };
             return Ok(binding.null_extended.then(|| {
                 ParsedExpression::column_ref([binding.alias_name().clone(), star.relation_name.clone()])
@@ -141,7 +141,7 @@ pub fn try_rewrite_qualified_count_star(
     let ParsedExpressionKind::Star(star) = &arguments[0].expression.kind else {
         return Ok(None);
     };
-    if let Some(column) = count_star_argument(binder, star, expr.query_location)? {
+    if let Some(column) = count_star_argument(binder, star, expr.location())? {
         arguments[0] = roastedduck_ast::FunctionArgument::new(column);
     } else {
         arguments.clear();
@@ -154,7 +154,7 @@ pub fn try_rewrite_qualified_count_star(
 pub fn find_star_expression(
     scope: &mut BindScope<'_>,
     expr: &mut ParsedExpression,
-    star: &mut Option<(StarExpression, Option<u64>)>,
+    star: &mut Option<(StarExpression, roastedduck_common::QueryLocation)>,
     is_root: bool,
     in_columns: bool,
 ) -> Result<StarExpressionType> {
@@ -178,7 +178,7 @@ pub fn find_star_expression(
     if let ParsedExpressionKind::Star(current) = &expr.kind {
         if !current.columns {
             if is_root {
-                *star = Some(((**current).clone(), expr.query_location));
+                *star = Some(((**current).clone(), expr.location()));
                 return Ok(StarExpressionType::Star);
             }
             if !in_columns {
@@ -215,11 +215,11 @@ pub fn find_star_expression(
                 return Err(Error::binder(
                     "Multiple different STAR/COLUMNS in the same expression are not supported",
                 )
-                .with_position(expr.query_location));
+                .with_location(expr.location()));
             }
             return Ok(StarExpressionType::Star);
         }
-        *star = Some(((**current).clone(), expr.query_location));
+        *star = Some(((**current).clone(), expr.location()));
         has_star = StarExpressionType::Star;
     }
     let found_here = has_star == StarExpressionType::Star;
@@ -238,7 +238,7 @@ pub fn find_star_expression(
     // DuckDB keeps a pointer to the COLUMNS star, so a `*` replaced inside its expression
     // (e.g. `COLUMNS(lambda c: ...)`, i.e. `list_filter(*, ...)`) is seen by the caller.
     if found_here && let ParsedExpressionKind::Star(current) = &expr.kind {
-        *star = Some(((**current).clone(), expr.query_location));
+        *star = Some(((**current).clone(), expr.location()));
     }
     Ok(has_star)
 }
@@ -329,7 +329,7 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
         "like_escape",
     ];
     let inverse = root.expression_type == ExpressionType::OperatorNot;
-    let location = root.query_location;
+    let location = root.location();
     let target: &mut ParsedExpression = if inverse {
         match &mut root.kind {
             ParsedExpressionKind::Operator(operator) => match operator.children.first_mut() {
@@ -361,23 +361,23 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
             "Function \"{}\" cannot be applied to a star expression",
             function.function_name().clone()
         ))
-        .with_position(location));
+        .with_location(location));
     }
     if function.arguments[1].expression.expression_class() != ExpressionClass::Constant {
         return Err(
-            Error::binder("Pattern applied to a star expression must be a constant").with_position(location),
+            Error::binder("Pattern applied to a star expression must be a constant").with_location(location),
         );
     }
     if !star.rename_list.is_empty() {
         return Err(
             Error::binder("Rename list cannot be combined with a filtering operation")
-                .with_position(location),
+                .with_location(location),
         );
     }
     if !star.replace_list.is_empty() {
         return Err(
             Error::binder("Replace list cannot be combined with a filtering operation")
-                .with_position(location),
+                .with_location(location),
         );
     }
     let star = (**star).clone();
@@ -391,7 +391,8 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
         && function_child(root, inverse)?.arguments.len() == 2
         && star.exclude_list.is_empty();
     let child_expr = if regex_shortcut {
-        *function_child(root, inverse)?.arguments.remove(1).expression
+        // `* SIMILAR TO 'regex'` matches the whole name, COLUMNS any part of it.
+        anchored_pattern(*function_child(root, inverse)?.arguments.remove(1).expression)?
     } else {
         let body = std::mem::replace(
             root,
@@ -424,6 +425,22 @@ fn try_transform_star_like(root: &mut ParsedExpression) -> Result<()> {
     )
     .with_alias(original_alias);
     Ok(())
+}
+
+/// The constant regular expression `pattern` as `^(?:pattern)$`.
+fn anchored_pattern(pattern: ParsedExpression) -> Result<ParsedExpression> {
+    let text = |text: &str| ParsedExpression::constant(Value::varchar(text));
+    if let ParsedExpressionKind::Constant(constant) = &pattern.kind {
+        let value = constant.value()?;
+        if value.logical_type().id() == LogicalTypeId::Varchar
+            && let Some(literal) = value.as_bytes()
+        {
+            let anchored = roastedduck_common::byte_format!("^(?:{literal})$");
+            return Ok(ParsedExpression::constant(Value::try_varchar(anchored.as_bytes())?));
+        }
+    }
+    let prefixed = function_call("||", vec![text("^(?:"), pattern]);
+    Ok(function_call("||", vec![prefixed, text(")$")]))
 }
 
 fn function_child(
@@ -534,7 +551,7 @@ pub fn expand_star_expression(
                 let pattern = value.to_varchar()?;
                 let compiled = regex::bytes::Regex::new(&pattern).map_err(|error| {
                     Error::binder(format!("Failed to compile regex \"{pattern}\": {error}"))
-                        .with_position(star_location)
+                        .with_location(star_location)
                 })?;
                 let mut candidates = Vec::new();
                 let mut new_list = Vec::new();
@@ -560,7 +577,7 @@ pub fn expand_star_expression(
                     return Err(Error::binder(roastedduck_common::byte_format!(
                         "No matching columns found that match regex \"{pattern}\"{suggestion}"
                     ))
-                    .with_position(star_location));
+                    .with_location(star_location));
                 }
                 star_list = new_list;
                 regex = Some(compiled);
@@ -573,7 +590,7 @@ pub fn expand_star_expression(
                     return Err(Error::binder(format!(
                         "Star expression \"{star}\" resulted in an empty set of columns"
                     ))
-                    .with_position(star_location));
+                    .with_location(star_location));
                 }
                 let mut selected: Vec<(ByteString, bool)> = Vec::new();
                 for child in children {
@@ -581,7 +598,7 @@ pub fn expand_star_expression(
                         return Err(Error::binder(
                             "Columns expression does not support NULL input parameters",
                         )
-                        .with_position(star_location));
+                        .with_location(star_location));
                     }
                     let name = child.to_varchar_bytes()?;
                     if !selected
@@ -610,7 +627,7 @@ pub fn expand_star_expression(
                 return Err(Error::binder(
                     "COLUMNS expects either a VARCHAR argument (regex) or a LIST of VARCHAR (list of columns)",
                 )
-                .with_position(star_location));
+                .with_location(star_location));
             }
         }
     }
@@ -696,7 +713,7 @@ fn replace_unpacked_star_expression(
             }
             function.arguments = new_children
                 .into_iter()
-                .map(roastedduck_ast::FunctionArgument::from_child)
+                .map(roastedduck_ast::FunctionArgument::new)
                 .collect();
             let orders = &mut function.order_bys.orders;
             if !orders.is_empty() {

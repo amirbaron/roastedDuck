@@ -48,7 +48,7 @@ const PREPARED_NAME: &str = "__duckdb_verification_prepared_statement_";
 
 /// The SQL text of a statement (`SQLStatement::ToString`), for the kinds roastedDuck can
 /// render.
-fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
+pub(crate) fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
     use SqlStatementKind as K;
     use roastedduck_ast::keyword::sql_identifier_bytes as ident;
     use roastedduck_ast::{TransactionModifierType, TransactionType};
@@ -70,7 +70,11 @@ fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         K::Alter(info) => info.to_sql_bytes()?,
         K::Drop(info) => info.to_sql_bytes()?,
         K::Load(info) => info.to_sql_bytes(),
-        K::Copy(info) => info.to_sql_bytes(),
+        K::Copy(info) => {
+            let mut sql = info.to_sql_bytes();
+            sql.push_bytes(b";");
+            sql
+        }
         K::Export(export) => export.to_sql_bytes(),
         K::Connect(statement) => statement.to_sql_bytes(),
         K::Disconnect => "DISCONNECT".into(),

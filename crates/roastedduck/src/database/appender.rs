@@ -19,6 +19,7 @@ use roastedduck_function::cast::ValueCast;
 use roastedduck_parser::build;
 use roastedduck_planner::Binder;
 use roastedduck_planner::expression_binder::{ConstantBinder, ExpressionBinder};
+use roastedduck_types::identifier::sql_identifier_bytes;
 use roastedduck_types::{ColumnDataCollection, DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Value};
 
 use super::Connection;
@@ -209,7 +210,12 @@ impl Appender {
         let Some(description) = connection.table_info(database, schema, table)? else {
             return Err(Error::new_bytes(
                 roastedduck_common::ErrorKind::Catalog,
-                roastedduck_common::byte_format!("Table \"{database}.{schema}.{table}\" could not be found"),
+                roastedduck_common::byte_format!(
+                    "Table '{}.{}.{}' could not be found",
+                    sql_identifier_bytes(database),
+                    sql_identifier_bytes(schema),
+                    sql_identifier_bytes(table)
+                ),
             ));
         };
         if description.readonly {

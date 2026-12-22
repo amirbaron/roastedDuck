@@ -1,10 +1,13 @@
 //! The `strftime`/`strptime` format engine (DuckDB's `strftime_format.cpp`).
 
 use roastedduck_common::{Error, Result};
+use roastedduck_types::timestamp::combine_units;
 use roastedduck_types::{Date, Interval, Time, Timestamp};
 
 use super::calendar::{self, DAY_NAMES, DAY_NAMES_ABBREVIATED, MONTH_NAMES, MONTH_NAMES_ABBREVIATED};
 use crate::temporal::timestamp_from_datetime;
+
+const NANOS_PER_DAY: i64 = Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY;
 
 /// A format specifier (DuckDB's `StrTimeSpecifier`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,10 +337,7 @@ impl StrTimeFormat {
                     }
                     continue;
                 }
-                let matched = at(pos) == literal[l];
-                pos += 1;
-                l += 1;
-                if !matched {
+                if pos >= size || at(pos) != literal[l] {
                     result.error_message = format!(
                         "Literal does not match, expected {}",
                         String::from_utf8_lossy(literal)
@@ -345,6 +345,8 @@ impl StrTimeFormat {
                     result.error_position = Some(pos);
                     return Err(());
                 }
+                pos += 1;
+                l += 1;
             }
             if i == self.specifiers.len() {
                 break;
@@ -767,7 +769,7 @@ impl ParseResult {
             });
         }
         let date = self.date()?;
-        from_datetime(date, self.time())
+        Timestamp::from_datetime(date, self.time())
             .ok_or_else(|| Error::conversion("Date and time not in timestamp range"))
     }
 
@@ -785,7 +787,7 @@ impl ParseResult {
             return self.to_timestamp().ok();
         }
         let date = self.try_to_date()?;
-        from_datetime(date, self.time())
+        Timestamp::from_datetime(date, self.time())
     }
 
     /// DuckDB's `ToTimestampNS`.
@@ -796,20 +798,22 @@ impl ParseResult {
             } else if special == Date::NEG_INFINITY {
                 Timestamp::NEG_INFINITY.0
             } else {
-                i64::from(special.0) * Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY
+                i64::from(special.0) * NANOS_PER_DAY
             });
         }
         let date = self.date()?;
-        let days = i64::from(date.0)
-            .checked_mul(Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY)
-            .ok_or_else(|| {
-                Error::conversion(format!(
-                    "Date out of nanosecond range: {}-{}-{}",
-                    self.data[0], self.data[1], self.data[2]
-                ))
-            })?;
-        days.checked_add(self.time_nanos())
-            .ok_or_else(|| Error::conversion("Overflow exception in date/time -> timestamp_ns conversion"))
+        let value = combine_units(i64::from(date.0), self.time_nanos(), NANOS_PER_DAY).ok_or_else(|| {
+            Error::conversion(format!(
+                "Date out of nanosecond range: {}-{}-{}",
+                self.data[0], self.data[1], self.data[2]
+            ))
+        })?;
+        if !Timestamp(value).is_finite() {
+            return Err(Error::conversion(
+                "Overflow exception in date/time -> timestamp_ns conversion",
+            ));
+        }
+        Ok(value)
     }
 
     /// DuckDB's `TryToTimestampNS`: a special value goes through `ToTimestampNS`.
@@ -818,20 +822,9 @@ impl ParseResult {
             return self.to_timestamp_ns().ok();
         }
         let date = self.try_to_date()?;
-        let value = i64::from(date.0)
-            .checked_mul(Interval::NANOS_PER_SEC * Interval::SECS_PER_DAY)?
-            .checked_add(self.time_nanos())?;
+        let value = combine_units(i64::from(date.0), self.time_nanos(), NANOS_PER_DAY)?;
         Timestamp(value).is_finite().then_some(value)
     }
-}
-
-/// `Timestamp::TryFromDatetime`: the timestamp, unless it overflows or is infinite.
-fn from_datetime(date: Date, time: Time) -> Option<Timestamp> {
-    let value = i64::from(date.0)
-        .checked_mul(Interval::MICROS_PER_DAY)?
-        .checked_add(time.0)?;
-    let timestamp = Timestamp(value);
-    timestamp.is_finite().then_some(timestamp)
 }
 
 /// `StringUtil::CharacterIsSpace`.

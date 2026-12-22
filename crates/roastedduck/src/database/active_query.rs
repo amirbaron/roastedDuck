@@ -12,8 +12,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use roastedduck_ast::{SqlStatement, StatementType};
-use roastedduck_common::{Error, Result};
+use roastedduck_ast::{SqlStatement, SqlStatementKind, StatementType};
+use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_execution::operators::buffered_data::BufferedData;
 use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType};
 use roastedduck_execution::{ExecutionStep, QueryExecution, QueryProfiler};
@@ -94,6 +94,55 @@ impl RunMode {
     }
 }
 
+/// The steps of a statement that expands into several which are still to run (the rest of
+/// `ActiveQueryContext::statements`), each bound only once the one before it finished. They
+/// share the transaction and the deadline of the query.
+#[derive(Debug)]
+pub(crate) struct ExpansionSteps {
+    /// Whether the plan is a step of such a statement at all.
+    expands: bool,
+    statements: std::vec::IntoIter<SqlStatement>,
+    /// How the last step, whose result is the statement's, runs.
+    mode: RunMode,
+}
+
+impl Default for ExpansionSteps {
+    fn default() -> Self {
+        Self {
+            expands: false,
+            statements: std::vec::IntoIter::default(),
+            mode: RunMode::MATERIALIZE,
+        }
+    }
+}
+
+impl ExpansionSteps {
+    fn is_empty(&self) -> bool {
+        self.statements.len() == 0
+    }
+
+    /// `ClientContext::TakeFinishedResultInternal`: only a step that returns rows gives the
+    /// statement a result; without one it reports nothing, as a statement that returns
+    /// nothing does.
+    fn result(&self, last: MaterializedResult) -> MaterializedResult {
+        if !self.expands || last.return_type() == StatementReturnType::QueryResult {
+            return last;
+        }
+        MaterializedResult::new(vec!["Success".into()], vec![LogicalType::BOOLEAN], Vec::new())
+            .with_return_type(StatementReturnType::Nothing)
+    }
+}
+
+/// A statement submitted to run (`ClientContext::SubmitStatement`).
+#[derive(Debug)]
+pub(crate) struct Submitted {
+    /// The text its next error is shown in: the statement's as written until it started,
+    /// then that of the step that runs.
+    pub(super) query: ByteString,
+    pub(super) statement_type: StatementType,
+    pub(super) started: Result<StatementRun>,
+}
+
 /// A started statement.
 #[derive(Debug)]
 pub(crate) enum StatementRun {
@@ -146,9 +195,8 @@ pub(crate) struct PlanExecution {
     /// Whether the statement writes to a database (`!StatementProperties::IsReadOnly`):
     /// abandoning it before its end then aborts the transaction.
     writes: bool,
-    /// The rest of an expanded statement, bound only as each prior step
-    /// finishes. They share the original query's transaction and deadline.
-    following: std::vec::IntoIter<SqlStatement>,
+    /// The rest of the statement this plan is a step of.
+    following: ExpansionSteps,
     /// Records what every operator did (EXPLAIN ANALYZE, profiling).
     profiler: Option<Arc<QueryProfiler>>,
     /// Whether the root is a streaming collector.
@@ -202,7 +250,7 @@ impl PlanExecution {
             types,
             return_type: StatementReturnType::QueryResult,
             writes: false,
-            following: std::vec::IntoIter::default(),
+            following: ExpansionSteps::default(),
             profiler,
             streaming,
             buffered: None,
@@ -628,28 +676,91 @@ impl Connection {
         stream: Streaming,
         memory_type: QueryResultMemoryType,
     ) -> Result<PendingQuery> {
-        let query = query.as_ref();
+        let submitted = self.submit_statement(query.as_ref(), statement, RunMode::Pending { stream, memory_type })?;
+        self.activate(submitted)
+    }
+
+    /// `ClientContext::SubmitStatement`: a pragma or a multi-statement (a `PIVOT` that reads
+    /// its values from the data) is replaced by the statements it stands for, which run as
+    /// one query in one transaction.
+    pub(super) fn submit_statement(
+        &mut self,
+        query: &[u8],
+        statement: SqlStatement,
+        mode: RunMode,
+    ) -> Result<Submitted> {
         self.initial_cleanup()?;
-        let mut statement = statement;
-        self.verify_statement(&mut statement, true)?;
-        let statement_type = statement.statement_type();
-        self.begin_query(query, &statement)?;
+        let written_type = statement.statement_type();
+        let expandable = match &statement.kind {
+            SqlStatementKind::Pragma(_) | SqlStatementKind::Multi(_) => true,
+            // Its deprecation is reported when it is submitted.
+            SqlStatementKind::Set(set) => set.from_pragma,
+            _ => false,
+        };
+        if !expandable {
+            let mut statement = statement;
+            self.verify_statement(&mut statement, true)?;
+            self.begin_query(query, &statement)?;
+            let started = self.in_query_scope(|connection| {
+                connection.begin_query_logging(query);
+                connection.start_statement(statement, mode)
+            });
+            return Ok(Submitted {
+                query: query.into(),
+                statement_type: written_type,
+                started,
+            });
+        }
+        let has_parameters = !statement.named_param_map.is_empty();
+        let mut statements = self
+            .expand_statement(statement)
+            .map_err(|error| self.process_error(error, query))?;
+        if statements.len() > 1 && has_parameters {
+            let error = Error::invalid_input(super::prepared_statement::EXPANDING_PARAMETERS_ERROR);
+            self.apply_invalidation_policy(&error);
+            return Err(self.process_error(error, query));
+        }
+        let single = statements.len() == 1;
+        for statement in &mut statements {
+            self.verify_statement(statement, single)?;
+        }
+        let Some(first) = statements.first() else {
+            return Ok(Submitted {
+                query: query.into(),
+                statement_type: written_type,
+                started: Ok(StatementRun::Done(
+                    MaterializedResult::default().with_return_type(StatementReturnType::Nothing),
+                )),
+            });
+        };
+        let statement_type = if single { first.statement_type() } else { written_type };
+        let first_query = first.query.clone();
+        self.begin_query(&first_query, first)?;
+        let steps = ExpansionSteps {
+            expands: !single,
+            statements: statements.into_iter(),
+            mode,
+        };
+        let mut query = query.into();
         let started = self.in_query_scope(|connection| {
-            connection.begin_query_logging(query);
-            connection.start_statement(statement, RunMode::Pending { stream, memory_type })
+            connection.begin_query_logging(&first_query);
+            connection.start_expansion(steps, true, &mut query)
         });
-        self.activate(query, statement_type, started)
+        Ok(Submitted {
+            query,
+            statement_type,
+            started,
+        })
     }
 
     /// Makes a started statement the active query and returns its pending result; a
     /// statement that failed or completed when it started ends right away.
-    pub(crate) fn activate(
-        &mut self,
-        query: impl AsRef<[u8]>,
-        statement_type: StatementType,
-        started: Result<StatementRun>,
-    ) -> Result<PendingQuery> {
-        let query = query.as_ref();
+    pub(crate) fn activate(&mut self, submitted: Submitted) -> Result<PendingQuery> {
+        let Submitted {
+            query,
+            statement_type,
+            started,
+        } = submitted;
         self.next_query_id += 1;
         let completed = Arc::new(OnceLock::new());
         let (names, types) = match started {
@@ -662,7 +773,7 @@ impl Connection {
                 let transaction = self.transactions.current();
                 self.active_query = Some(ActiveQuery {
                     id: self.next_query_id,
-                    query: query.into(),
+                    query,
                     statement_type,
                     run,
                     progress_bar,
@@ -672,12 +783,12 @@ impl Connection {
                 schema
             }
             Ok(StatementRun::Done(result)) => {
-                let result = self.end_query(query, Ok(result.with_statement_type(statement_type)))?;
+                let result = self.end_query(&query, Ok(result.with_statement_type(statement_type)))?;
                 let schema = (result.names().to_vec(), result.types().to_vec());
                 let _ = completed.set(result);
                 schema
             }
-            Err(error) => return self.end_query(query, Err(error)).map(|_| unreachable!()),
+            Err(error) => return self.end_query(&query, Err(error)).map(|_| unreachable!()),
         };
         Ok(PendingQuery {
             completed,
@@ -708,68 +819,85 @@ impl Connection {
         error
     }
 
-    /// Start the next physical plan, running any intervening catalog statements.
-    /// The schema can depend on objects just created by earlier statements.
-    pub(super) fn start_expansion(
+    /// Starts the next step that has a physical plan, running the catalog statements before
+    /// it. A step can depend on the objects the earlier ones created.
+    fn start_expansion(
         &mut self,
-        mut steps: std::vec::IntoIter<SqlStatement>,
-        mut writes: bool,
+        mut steps: ExpansionSteps,
+        first: bool,
+        query: &mut ByteString,
     ) -> Result<StatementRun> {
+        let mut first = first;
         let mut last = MaterializedResult::default().with_return_type(StatementReturnType::Nothing);
-        let mode = RunMode::Pending {
-            stream: Streaming::Off,
-            memory_type: QueryResultMemoryType::InMemory,
-        };
-        while let Some(statement) = steps.next() {
+        while let Some(statement) = steps.statements.next() {
             if self.client.is_interrupted() {
                 return Err(Error::new(
                     roastedduck_common::ErrorKind::Interrupt,
                     "Interrupted!",
                 ));
             }
-            if !statement.query.is_empty() {
-                self.function_client.set_query(&statement.query);
+            let step_query = statement.query.clone();
+            if !first {
+                self.begin_expansion_step(&statement)?;
+                query.clone_from(&step_query);
             }
-            match self.start_statement(statement, mode)? {
+            first = false;
+            let mode = match steps.mode {
+                // A statement that expands into several is no SELECT, so it does not stream
+                // ([`Streaming::streams`]).
+                RunMode::Pending { memory_type, .. } if steps.expands => RunMode::Pending {
+                    stream: Streaming::Off,
+                    memory_type,
+                },
+                mode => mode,
+            };
+            // The step's own metrics are active while it starts.
+            let started = self.in_query_scope(|connection| connection.start_statement(statement, mode))?;
+            *query = step_query;
+            let return_type = match &started {
+                StatementRun::Done(result) => result.return_type(),
+                StatementRun::Executing(run) => run.return_type,
+            };
+            if return_type == StatementReturnType::QueryResult && !steps.is_empty() {
+                return Err(Error::not_implemented(
+                    "A statement that expands into a row-returning statement followed by others cannot be served \
+                     as one result",
+                ));
+            }
+            match started {
                 StatementRun::Done(result) => {
-                    // An immediately executed catalog operation may have modified state.
-                    writes = true;
+                    // A catalog operation the connection ran itself may have modified state.
+                    self.expansion_wrote |= steps.expands;
                     last = result;
                 }
                 StatementRun::Executing(mut run) => {
+                    self.expansion_wrote |= steps.expands && run.writes;
+                    // Abandoning the statement leaves the steps after this one unapplied.
+                    run.writes |= self.expansion_wrote || !steps.is_empty();
                     run.following = steps;
-                    run.writes |= writes;
                     return Ok(StatementRun::Executing(run));
                 }
             }
         }
-        Ok(StatementRun::Done(last))
+        Ok(StatementRun::Done(steps.result(last)))
     }
 
-    fn finish_expansion_step(&mut self, mut run: PlanExecution) -> Result<StatementRun> {
+    /// Runs the plan to its end, as the last step of its statement if it is one.
+    fn finish_last_step(&mut self, mut run: PlanExecution) -> Result<MaterializedResult> {
         let steps = std::mem::take(&mut run.following);
-        let writes = run.writes;
-        let result = self.finish_execution(run)?;
-        if steps.len() == 0 {
-            return Ok(StatementRun::Done(result));
-        }
-        self.start_expansion(steps, writes)
+        self.finish_execution(run).map(|result| steps.result(result))
     }
 
-    fn collect_pending(&mut self, mut run: PlanExecution) -> Result<MaterializedResult> {
-        loop {
-            match self.finish_expansion_step(run)? {
-                StatementRun::Done(result) => return Ok(result),
-                StatementRun::Executing(next) => run = *next,
-            }
-        }
-    }
-
-    /// Advance within the same result handle. A step never drives a second
-    /// physical plan to completion while the caller is stepping the first one.
+    /// Finishes the running step and starts the next one, within the same result handle. A
+    /// step never drives a second physical plan to completion while the caller is stepping
+    /// the first one.
     fn advance_expansion(&mut self, pending: &PendingQuery) -> Result<PendingExecutionResult> {
         let mut active = self.active_query.take().ok_or_else(closed_pending_error)?;
-        let next = self.in_query_scope(|connection| connection.finish_expansion_step(*active.run));
+        let mut run = *active.run;
+        let steps = std::mem::take(&mut run.following);
+        let next = self
+            .in_query_scope(|connection| connection.finish_execution(run))
+            .and_then(|_| self.start_expansion(steps, false, &mut active.query));
         let outcome = match next {
             Ok(StatementRun::Executing(run)) => {
                 active.run = run;
@@ -801,7 +929,7 @@ impl Connection {
         let scope = self.query_scope();
         let active = self.active(pending.id).ok_or_else(closed_pending_error)?;
         let progress_bar = active.progress_bar;
-        let has_next = active.run.following.len() != 0;
+        let has_next = !active.run.following.is_empty();
         let step = if poll {
             active.run.execution_mut().poll()
         } else {
@@ -854,7 +982,7 @@ impl Connection {
                     .with_return_type(run.return_type);
                 connection.finish_stream(run).map(|_| result)
             } else {
-                connection.finish_execution(run)
+                connection.finish_last_step(run)
             }
         });
         self.client.set_progress(QueryProgress::NONE);
@@ -878,7 +1006,7 @@ impl Connection {
     pub fn execution_is_finished(&self) -> bool {
         self.active_query
             .as_ref()
-            .is_some_and(|active| active.run.following.len() == 0
+            .is_some_and(|active| active.run.following.is_empty()
                 && (active.run.finished || active.run.execution().execution_is_finished()))
     }
 
@@ -902,6 +1030,13 @@ impl Connection {
     }
 
     fn start_pending_result(&mut self, pending: &PendingQuery, prefetch: bool) -> Result<QueryResult> {
+        // The steps before the last one only run.
+        while self
+            .active(pending.id)
+            .is_some_and(|active| !active.run.following.is_empty())
+        {
+            self.advance_expansion(pending)?;
+        }
         if let Some(result) = pending.completed.get() {
             return Ok(QueryResult::Materialized(result.clone()));
         }
@@ -934,7 +1069,7 @@ impl Connection {
             return Err(closed_pending_error());
         };
         let run = active.run;
-        let outcome = self.in_query_scope(|connection| connection.collect_pending(*run));
+        let outcome = self.in_query_scope(|connection| connection.finish_last_step(*run));
         self.client.set_progress(QueryProgress::NONE);
         self.end_query(&active.query, outcome)
             .map(|result| QueryResult::Materialized(result.with_statement_type(active.statement_type)))

@@ -202,9 +202,6 @@ fn first_set<const LAST: bool, const SKIP_NULLS: bool>(name: &str) -> AggregateF
         LogicalType::ANY,
         bind_first::<LAST, SKIP_NULLS>,
     ));
-    for function in &mut set.functions {
-        function.named_parameters = &["arg"];
-    }
     set.renamed(name)
 }
 

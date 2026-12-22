@@ -1,27 +1,13 @@
 //! Subqueries used as expressions (DuckDB's `bind_subquery_expression.cpp`).
 
-use roastedduck_ast::{
-    BoundExpression, ExpressionType, ParsedExpression, ParsedExpressionKind, SubqueryType,
-};
+use roastedduck_ast::{ExpressionType, ParsedExpression, ParsedExpressionKind, SubqueryType};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
-use crate::binder::{BindScope, Binder, BoundStatement};
+use crate::binder::BindScope;
 use crate::expression::{BoundSubqueryExpression, Expression, ExpressionKind};
 use crate::expression_binder::{BindResult, ExpressionBinder, expression_return_type, take_bound};
 use crate::function_binder::add_cast_to_type;
-
-/// A subquery that is bound while the expression to its left (`x IN (...)`) is not yet
-/// (DuckDB's `BoundSubqueryNode`, which replaces the subquery in the parse tree): binding
-/// is retried in an enclosing query without binding the subquery again.
-#[derive(Clone, Debug)]
-pub struct PendingSubquery {
-    pub binder: Binder,
-    pub bound_node: BoundStatement,
-    pub subquery_type: SubqueryType,
-    pub comparison_type: ExpressionType,
-    pub child: Option<Box<ParsedExpression>>,
-}
 
 fn is_unnamed_struct(ty: &LogicalType) -> bool {
     ty.is_unnamed_struct()
@@ -68,58 +54,45 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
     expr: &mut ParsedExpression,
     depth: u64,
 ) -> Result<BindResult> {
-    let location = expr.query_location;
-    let mut pending = match std::mem::replace(&mut expr.kind, ParsedExpressionKind::Default) {
-        ParsedExpressionKind::Bound(bound) => match bound.payload.downcast::<PendingSubquery>() {
-            Ok(pending) => std::sync::Arc::try_unwrap(pending).unwrap_or_else(|shared| (*shared).clone()),
-            Err(_) => return Err(Error::internal("expected a pending subquery")),
-        },
-        ParsedExpressionKind::Subquery(mut subquery) => {
-            let mut child_binder = binder.binder_ref().child()?;
-            child_binder.can_contain_nulls = true;
-            let bound_node = {
-                let mut scope = BindScope {
-                    binder: &mut child_binder,
-                    outer: Some(binder.as_scope()),
-                };
-                crate::binder::query_node::bind_node(&mut scope, &mut subquery.subquery.node)?
-            };
-            for correlated in &child_binder.correlated_columns.clone() {
-                if correlated.depth > 1 {
-                    let mut info = correlated.clone();
-                    info.depth -= 1;
-                    binder.binder().add_correlated_column(info);
-                }
-            }
-            PendingSubquery {
-                binder: child_binder,
-                bound_node,
-                subquery_type: subquery.subquery_type,
-                comparison_type: subquery.comparison_type,
-                child: subquery.child,
-            }
-        }
-        _ => return Err(Error::internal("expected a subquery")),
+    let location = expr.location();
+    let ParsedExpressionKind::Subquery(mut subquery) =
+        std::mem::replace(&mut expr.kind, ParsedExpressionKind::Default)
+    else {
+        return Err(Error::internal("expected a subquery"));
     };
-    if let Some(child) = &mut pending.child
-        && let Some(error) = binder.bind_in_place(child, depth, false)?
-    {
-        let text = "SUBQUERY".to_owned();
-        expr.kind = ParsedExpressionKind::Bound(BoundExpression::new(pending, text));
-        return Ok(BindResult::Unbound(error));
+    let mut child_binder = binder.binder_ref().child()?;
+    child_binder.can_contain_nulls = true;
+    let bound_node = {
+        let mut scope = BindScope {
+            binder: &mut child_binder,
+            outer: Some(binder.as_scope()),
+        };
+        crate::binder::query_node::bind_node(&mut scope, &mut subquery.subquery.node)?
+    };
+    for correlated in &child_binder.correlated_columns.clone() {
+        if correlated.depth > 1 {
+            let mut info = correlated.clone();
+            info.depth -= 1;
+            binder.binder().add_correlated_column(info);
+        }
     }
-    let mut child = match &mut pending.child {
-        Some(child) => Some(take_bound(child)?),
+    let mut child = match &mut subquery.child {
+        Some(child) => {
+            if let Some(error) = binder.bind_in_place(child, depth, false)? {
+                return Ok(BindResult::Unbound(error));
+            }
+            Some(take_bound(child)?)
+        }
         None => None,
     };
-    let types = pending.bound_node.types.clone();
+    let types = bound_node.types.clone();
     let mut child_expressions = Vec::new();
-    if pending.subquery_type != SubqueryType::Exists {
+    if subquery.subquery_type != SubqueryType::Exists {
         let mut expected_columns = 1;
         let mut has_unexpanded_struct = false;
         if child.is_some() {
             has_unexpanded_struct = child.as_ref().is_some_and(|c| is_unnamed_struct(&c.return_type));
-            child_expressions = extract_subquery_children(&mut child, &types, pending.comparison_type);
+            child_expressions = extract_subquery_children(&mut child, &types, subquery.comparison_type);
             if child_expressions.is_empty() {
                 child_expressions.extend(child.take());
             }
@@ -143,10 +116,10 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
                 "Subquery returns {} columns - expected {expected_columns}",
                 types.len()
             ))
-            .with_position(location));
+            .with_location(location));
         }
     }
-    let mut return_type = if pending.subquery_type == SubqueryType::Scalar {
+    let mut return_type = if subquery.subquery_type == SubqueryType::Scalar {
         types.first().cloned().unwrap_or_default()
     } else {
         LogicalType::BOOLEAN
@@ -157,7 +130,7 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
     let mut children = Vec::new();
     let mut child_types = Vec::new();
     let mut child_targets = Vec::new();
-    if pending.subquery_type == SubqueryType::Any {
+    if subquery.subquery_type == SubqueryType::Any {
         let context = binder.binder_ref().context.clone();
         let intact_row = child_expressions.len() == 1
             && types.len() > 1
@@ -171,7 +144,7 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
                     "Cannot compare values of type {child_type} and {subquery_type} in IN/ANY/ALL clause - an \
                      explicit cast is required"
                 ))
-                .with_position(location)
+                .with_location(location)
             })?;
             children.push(add_cast_to_type(&context, child, &compare_type, false)?);
             if intact_row {
@@ -192,11 +165,11 @@ pub fn bind_subquery_expression<B: ExpressionBinder + ?Sized>(
         ExpressionType::Subquery,
         return_type,
         ExpressionKind::Subquery(Box::new(BoundSubqueryExpression {
-            binder: Box::new(pending.binder),
-            subquery: pending.bound_node,
-            subquery_type: pending.subquery_type,
+            binder: Box::new(child_binder),
+            subquery: bound_node,
+            subquery_type: subquery.subquery_type,
             children,
-            comparison_type: pending.comparison_type,
+            comparison_type: subquery.comparison_type,
             child_types,
             child_targets,
         })),

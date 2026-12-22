@@ -924,9 +924,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
             function.name
         ))
     };
-    let Some(Some(list)) = input.constants.first() else {
-        return Err(not_constant());
-    };
+    let list = input.required_constant(&function.name, 0, "part_list")?;
     if list.logical_type().id() != LogicalTypeId::List {
         return Err(not_constant());
     }
@@ -944,7 +942,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
     for child in children {
         if child.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "NULL struct entry name in {}",
+                "NULL struct entry name in \"{}\"",
                 function.name
             )));
         }
@@ -1076,7 +1074,6 @@ pub fn date_part_functions() -> ScalarFunctionSet {
                     LogicalType::DOUBLE,
                     |args, _, result| date_part_rows::<$ty>(args, result),
                 )
-                .with_parameter_names(&["part", "ts"])
                 .with_bind(bind_date_part),
             );
         };
@@ -1105,7 +1102,6 @@ pub fn date_part_functions() -> ScalarFunctionSet {
                 LogicalType::struct_type(Vec::new()),
                 |_, _, _| Err(Error::internal("date_part used without being bound")),
             )
-            .with_parameter_names(&["part_list", "ts"])
             .with_bind(bind_struct_date_part)
             .with_serialize(serialize_struct_date_part),
         );

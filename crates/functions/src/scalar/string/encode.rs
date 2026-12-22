@@ -256,79 +256,66 @@ pub fn unhex_unbin_functions() -> (ScalarFunctionSet, ScalarFunctionSet) {
     )
 }
 
-/// `to_base(number, radix[, min_length])`.
+/// `to_base(number, radix, min_length := 0)`.
 pub fn to_base_functions() -> ScalarFunctionSet {
     const ALPHABET: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let mut set = ScalarFunctionSet::new("to_base");
-    for arguments in [
-        vec![LogicalType::BIGINT, LogicalType::INTEGER],
+    let mut function = ScalarFunction::new(
+        "to_base",
         vec![LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::INTEGER],
-    ] {
-        set.add(ScalarFunction::new(
-            "to_base",
-            arguments,
-            LogicalType::VARCHAR,
-            |args, _, result| {
-                // Columns are BIGINT, INTEGER[, INTEGER]: read them as i64 through the
-                // variadic executor on a widened copy.
-                let count = args.len();
-                let input = crate::scalar::executor::addressable(args.column(0), count);
-                let radix = crate::scalar::executor::addressable(args.column(1), count);
-                let min_length = args
-                    .columns()
-                    .get(2)
-                    .map(|column| crate::scalar::executor::addressable(column, count));
-                let constant = args.columns().iter().all(roastedduck_types::Vector::is_constant);
-                let rows = if constant { 1 } else { count };
-                let inputs = input.unified::<i64>();
-                let radixes = radix.unified::<i32>();
-                let lengths = min_length.as_ref().map(|column| column.unified::<i32>());
-                StrOut::write(result, rows, |row, out| {
-                    let (Some(mut value), Some(radix)) = (inputs.get(row), radixes.get(row)) else {
-                        return Ok(false);
-                    };
-                    let min_length = match &lengths {
-                        Some(lengths) => match lengths.get(row) {
-                            Some(length) => length,
-                            None => return Ok(false),
-                        },
-                        None => 0,
-                    };
-                    if value < 0 {
-                        return Err(Error::invalid_input(
-                            "'to_base' number must be greater than or equal to 0",
-                        ));
-                    }
-                    if !(2..=36).contains(&radix) {
-                        return Err(Error::invalid_input("'to_base' radix must be between 2 and 36"));
-                    }
-                    if !(0..=64).contains(&min_length) {
-                        return Err(Error::invalid_input(
-                            "'to_base' min_length must be between 0 and 64",
-                        ));
-                    }
-                    let radix = i64::from(radix);
-                    let mut digits = Vec::new();
-                    loop {
-                        digits.push(ALPHABET[(value % radix) as usize]);
-                        value /= radix;
-                        if value == 0 {
-                            break;
-                        }
-                    }
-                    while digits.len() < min_length as usize {
-                        digits.push(b'0');
-                    }
-                    out.extend(digits.iter().rev());
-                    Ok(true)
-                })?;
-                if constant {
-                    result.make_constant();
+        LogicalType::VARCHAR,
+        |args, _, result| {
+            let count = args.len();
+            let input = crate::scalar::executor::addressable(args.column(0), count);
+            let radix = crate::scalar::executor::addressable(args.column(1), count);
+            let min_length = crate::scalar::executor::addressable(args.column(2), count);
+            let constant = args.columns().iter().all(roastedduck_types::Vector::is_constant);
+            let rows = if constant { 1 } else { count };
+            let inputs = input.unified::<i64>();
+            let radixes = radix.unified::<i32>();
+            let lengths = min_length.unified::<i32>();
+            StrOut::write(result, rows, |row, out| {
+                let (Some(mut value), Some(radix), Some(min_length)) =
+                    (inputs.get(row), radixes.get(row), lengths.get(row))
+                else {
+                    return Ok(false);
+                };
+                if value < 0 {
+                    return Err(Error::invalid_input(
+                        "'to_base' number must be greater than or equal to 0",
+                    ));
                 }
-                Ok(())
-            },
-        ));
-    }
+                if !(2..=36).contains(&radix) {
+                    return Err(Error::invalid_input("'to_base' radix must be between 2 and 36"));
+                }
+                if !(0..=64).contains(&min_length) {
+                    return Err(Error::invalid_input(
+                        "'to_base' min_length must be between 0 and 64",
+                    ));
+                }
+                let radix = i64::from(radix);
+                let mut digits = Vec::new();
+                loop {
+                    digits.push(ALPHABET[(value % radix) as usize]);
+                    value /= radix;
+                    if value == 0 {
+                        break;
+                    }
+                }
+                while digits.len() < min_length as usize {
+                    digits.push(b'0');
+                }
+                out.extend(digits.iter().rev());
+                Ok(true)
+            })?;
+            if constant {
+                result.make_constant();
+            }
+            Ok(())
+        },
+    );
+    function.trailing_defaults = vec![Value::integer(0)];
+    set.add(function);
     set.fallible()
 }
 

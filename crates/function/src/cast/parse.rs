@@ -110,6 +110,9 @@ impl<S: ScanInt, T: Default> Default for IntegerDecimalState<S, T> {
     }
 }
 
+/// Digits past this position cannot affect the result for any `i16` exponent.
+const MAX_DECIMAL_DIGITS: u16 = i16::MIN.unsigned_abs();
+
 /// The 64-bit store of [`IntegerDecimalState`].
 pub(super) trait DecimalStore: ScanInt {
     const MAX_DIGITS: u16;
@@ -186,11 +189,13 @@ where
         let shift = i32::from(exponent) - i32::from(self.decimal_digits);
         let mut remainder = S::ZERO;
         if shift < 0 {
-            if shift.unsigned_abs() <= u32::from(S::MAX_DIGITS) {
+            if shift.unsigned_abs() < u32::from(S::MAX_DIGITS) {
                 let (quotient, rest) = self.decimal.split_div(S::pow10(shift.unsigned_abs()));
                 self.decimal = quotient;
                 remainder = rest;
             } else {
+                // The power would overflow and exceed the decimals: all of them are fractional.
+                remainder = self.decimal;
                 self.decimal = S::ZERO;
             }
         } else {
@@ -216,8 +221,10 @@ where
     }
 
     fn decimal<const NEG: bool>(&mut self, digit: u8) -> bool {
-        // Digits that no longer fit are ignored.
-        if let Some(next) = self.decimal.mul_add(10, digit) {
+        // Digits that no longer fit, or lie past what any exponent can shift back, are ignored.
+        if self.decimal_digits < MAX_DECIMAL_DIGITS
+            && let Some(next) = self.decimal.mul_add(10, digit)
+        {
             self.decimal_digits += 1;
             self.decimal = next;
         }

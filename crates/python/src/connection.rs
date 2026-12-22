@@ -868,7 +868,7 @@ impl PyConnection {
             .detach(|| {
                 lock(&self.state)
                     .connection()?
-                    .parse_statements_bytes(query.as_bytes())
+                    .extract_statements_bytes(query.as_bytes())
             })
             .map_err(|e| error::native(py, &e))?;
         crate::statement::list(py, statements)

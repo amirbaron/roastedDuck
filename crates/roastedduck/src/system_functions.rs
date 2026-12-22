@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use roastedduck_ast::{
     ColumnDefinition, ColumnList, CreateInfo, CreateInfoKind, CreateTableInfo,
-    CreateViewInfo, LogicalDependencyList, OnCreateConflict, TableColumnType,
+    LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, SchemaEntry, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result, STANDARD_VECTOR_SIZE};
@@ -22,7 +22,7 @@ use roastedduck_function::{
     FunctionData, FunctionState, PragmaFunction, PragmaFunctionSet, ScalarFunction, ScalarFunctionSet,
     Stability, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
 };
-use roastedduck_planner::ClientContext;
+use roastedduck_planner::{ClientContext, bind_view};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
 /// The output columns of a catalog function: names and types.
@@ -176,6 +176,15 @@ fn string_map() -> LogicalType {
 fn text(value: impl Into<ByteString>) -> Result<Value> {
     let bytes = value.into();
     Value::try_varchar(&bytes)
+}
+
+/// NULL for an empty text.
+fn optional_text(value: &[u8]) -> Result<Value> {
+    if value.is_empty() {
+        Ok(null_text())
+    } else {
+        text(value)
+    }
 }
 
 fn null_text() -> Value {
@@ -511,6 +520,7 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             let EntryKind::View(view) = &entry.kind else {
                 continue;
             };
+            let columns = view.columns.get();
             // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
             // the stack that takes.
             let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
@@ -518,16 +528,7 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     "",
                     &schema_key,
                     entry.temporary,
-                    CreateInfoKind::View(Box::new(CreateViewInfo {
-                        view_name: entry.name().to_owned(),
-                        aliases: view.aliases.clone(),
-                        types: view.types.clone(),
-                        query: Box::new(view.query.clone()),
-                        names: view.names.clone(),
-                        column_comments: view.column_comments.clone(),
-                        security_type: view.security_type,
-                        defer_binding: false,
-                    })),
+                    CreateInfoKind::View(Box::new(view.create_info(entry.name().to_owned()))),
                 );
                 Ok(vec![
                     text(&*catalog.name())?,
@@ -540,14 +541,16 @@ fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     empty_map(),
                     Value::boolean(entry.internal),
                     Value::boolean(entry.temporary),
-                    count(view.types.len()),
+                    columns
+                        .as_ref()
+                        .map_or_else(|| Value::null(LogicalType::BIGINT), |columns| count(columns.types.len())),
                     // `ViewCatalogEntry::ToSQL`: empty for a view stored without its statement
                     if view.sql.is_empty() {
                         text("")?
                     } else {
                         info.to_sql().map_or_else(|| Ok(null_text()), text)?
                     },
-                    Value::boolean(true),
+                    Value::boolean(columns.is_some()),
                 ])
             })?;
             rows.push(row);
@@ -800,6 +803,9 @@ const COLUMN_COLUMNS: Columns = &[
     ("numeric_precision", integer),
     ("numeric_precision_radix", integer),
     ("numeric_scale", integer),
+    ("tags", string_map),
+    ("is_generated", boolean),
+    ("generation_expression", varchar),
 ];
 
 /// `numeric_precision`, `numeric_precision_radix` and `numeric_scale` of a type.
@@ -839,10 +845,12 @@ fn column_row(
     name: &[u8],
     ty: &LogicalType,
     default: Option<ByteString>,
+    generated: bool,
     nullable: bool,
     comment: &Value,
 ) -> Result<Vec<Value>> {
     let [precision, radix, scale] = numeric_properties(ty);
+    let default = default.map_or_else(|| Ok(null_text()), text)?;
     Ok(vec![
         text(&*catalog.name())?,
         oid(catalog.oid()),
@@ -854,7 +862,7 @@ fn column_row(
         Value::integer(i32::try_from(index + 1).unwrap_or(i32::MAX)),
         comment_text(comment)?,
         Value::boolean(entry.internal),
-        default.map_or_else(|| Ok(null_text()), text)?,
+        default.clone(),
         Value::boolean(nullable),
         text(ty.to_bytes())?,
         Value::bigint(i64::from(ty.id() as u8)),
@@ -862,7 +870,32 @@ fn column_row(
         precision,
         radix,
         scale,
+        empty_map(),
+        Value::boolean(generated),
+        if generated { default } else { null_text() },
     ])
+}
+
+/// The row of a view that is not bound: only its identity is known.
+fn unbound_view_row(catalog: &Catalog, schema: &CatalogEntry, entry: &CatalogEntry) -> Result<Vec<Value>> {
+    let mut row = column_row(
+        catalog,
+        schema,
+        entry,
+        0,
+        entry.name(),
+        &LogicalType::SQLNULL,
+        None,
+        false,
+        true,
+        &Value::default(),
+    )?;
+    for (value, (name, ty)) in row.iter_mut().zip(COLUMN_COLUMNS) {
+        if matches!(*name, "column_name" | "data_type" | "data_type_id") {
+            *value = Value::null(ty());
+        }
+    }
+    Ok(row)
 }
 
 /// `duckdb_columns()`: the columns of every table and view.
@@ -892,27 +925,34 @@ fn column_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                             &column.name,
                             &column.logical_type,
                             default,
+                            column.generated.is_some(),
                             nullable,
                             &column.comment,
                         )?);
                     }
                 }
                 EntryKind::View(view) => {
-                    // `ViewColumnHelper`: the view's column names, deduplicated.
-                    let mut names: Vec<ByteString> = (0..view.types.len())
-                        .map(|index| {
-                            view.aliases
-                                .get(index)
-                                .or_else(|| view.names.get(index))
-                                .cloned()
-                                .unwrap_or_default()
-                        })
-                        .collect();
+                    // `ViewColumnHelper`: a view that cannot be bound has one placeholder column.
+                    let found = (catalog.name(), &schema_key);
+                    let columns = match view.columns.get() {
+                        Some(columns) => Some(columns),
+                        None => bind_view(context, &entry, view, &found.0, found.1).ok(),
+                    };
+                    let Some(columns) = columns else {
+                        rows.push(unbound_view_row(catalog, &schema, &entry)?);
+                        continue;
+                    };
+                    let mut names = columns.names.clone();
                     roastedduck_planner::deduplicate_columns(&mut names);
-                    for (index, (ty, name)) in view.types.iter().zip(&names).enumerate() {
-                        let comment = view.column_comments.get(name).cloned().unwrap_or_default();
+                    for (index, (ty, name)) in columns.types.iter().zip(&names).enumerate() {
+                        let name = view.aliases.get(index).unwrap_or(name);
+                        let comment = view
+                            .column_comments
+                            .get(&columns.names[index])
+                            .cloned()
+                            .unwrap_or_default();
                         rows.push(column_row(
-                            catalog, &schema, &entry, index, name, ty, None, true, &comment,
+                            catalog, &schema, &entry, index, name, ty, None, false, true, &comment,
                         )?);
                     }
                 }
@@ -940,8 +980,7 @@ pub(crate) fn register_default_views(system: &Catalog) -> Result<()> {
                 roastedduck_catalog::ViewEntry {
                     query: select,
                     aliases: Vec::new(),
-                    types: Vec::new(),
-                    names: Vec::new(),
+                    columns: roastedduck_catalog::ViewColumns::default(),
                     column_comments: roastedduck_common::OrderedMap::default(),
                     sql: roastedduck_common::ByteString::from(*sql),
                     depth: roastedduck_ast::StatementDepth::default(),
@@ -1043,16 +1082,22 @@ pub(crate) fn register_json_macros(system: &Catalog) -> Result<()> {
     let mut entry = system.new_entry(roastedduck_json::JSON_TYPE_NAME, EntryKind::Type(json_type));
     entry.internal = true;
     system.create_entry_committed(&roastedduck_ast::SchemaKey::main(), entry)?;
-    for json_macro in roastedduck_json::JSON_MACROS {
-        let default = crate::default_functions::DefaultMacro {
-            schema: "main",
-            name: json_macro.name,
-            parameters: json_macro.parameters,
-            named_parameters: &[],
-            body: json_macro.body,
-        };
-        let entry = roastedduck_catalog::MacroEntry::new(vec![default_macro_function(&default, false)?]);
-        let mut entry = system.new_entry(json_macro.name, EntryKind::Macro(entry));
+    for overloads in roastedduck_json::JSON_MACROS.chunk_by(|left, right| left.name == right.name) {
+        let mut macros = Vec::with_capacity(overloads.len());
+        for overload in overloads {
+            let default = crate::default_functions::DefaultMacro {
+                schema: "main",
+                name: overload.name,
+                parameters: overload.parameters,
+                named_parameters: &[],
+                body: overload.body,
+            };
+            let mut function = default_macro_function(&default, false)?;
+            function.types[..overload.types.len()].clone_from_slice(overload.types);
+            macros.push(function);
+        }
+        let entry = roastedduck_catalog::MacroEntry::new(macros);
+        let mut entry = system.new_entry(overloads[0].name, EntryKind::Macro(entry));
         entry.internal = true;
         system.create_entry_committed(&roastedduck_ast::SchemaKey::main(), entry)?;
     }
@@ -1405,7 +1450,8 @@ fn make_type_function() -> ScalarFunctionSet {
         let Some((_, name)) = arguments.first() else {
             return Err(Error::binder("make_type function requires at least one argument"));
         };
-        if name.logical_type().id() != LogicalTypeId::Varchar {
+        // An untyped NULL is cast to the VARCHAR `NULL`, which names a type.
+        if !matches!(name.logical_type().id(), LogicalTypeId::Varchar | LogicalTypeId::SqlNull) {
             return Err(Error::binder(
                 "make_type function first argument must be the type name as VARCHAR",
             ));
@@ -1443,6 +1489,7 @@ fn make_type_function() -> ScalarFunctionSet {
             .map(|made| Value::type_value(made.0.clone()))
     });
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = roastedduck_function::Variadic::Both;
     function.null_handling = roastedduck_function::NullHandling::Special;
     let mut set = ScalarFunctionSet::new("make_type");
     set.add(function);
@@ -1461,15 +1508,7 @@ fn getvariable_function() -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        if input.argument_types[0].id() == LogicalTypeId::Unknown {
-            return Err(Error::new(
-                roastedduck_common::ErrorKind::ParameterNotResolved,
-                "Parameter types could not be resolved",
-            ));
-        }
-        let Some(name) = &input.constants[0] else {
-            return Err(Error::not_implemented("getvariable requires a constant input"));
-        };
+        let name = input.required_constant("getvariable", 0, "variable_name")?;
         let context = input
             .binder
             .and_then(|binder| binder.downcast_ref::<ClientContext>())
@@ -1532,11 +1571,7 @@ fn current_schemas_function() -> ScalarFunctionSet {
         if input.argument_types[0] != LogicalType::BOOLEAN {
             return Err(Error::binder("current_schemas requires a boolean input"));
         }
-        let Some(include_implicit) = &input.constants[0] else {
-            return Err(Error::not_implemented(
-                "current_schemas requires a constant input",
-            ));
-        };
+        let include_implicit = input.required_constant("current_schemas", 0, "include_implicit")?;
         let context = input
             .binder
             .and_then(|binder| binder.downcast_ref::<ClientContext>())
@@ -1710,13 +1745,10 @@ fn table_info_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>
             }
         }
         EntryKind::View(view) => {
-            for (index, ty) in view.types.iter().enumerate() {
-                let name = view
-                    .aliases
-                    .get(index)
-                    .or_else(|| view.names.get(index))
-                    .cloned()
-                    .unwrap_or_default();
+            // Bound again, so the names and types are up to date.
+            let columns = bind_view(context, &found.entry, view, &found.catalog, &found.schema)?;
+            for (index, (ty, name)) in columns.types.iter().zip(&columns.names).enumerate() {
+                let name = view.aliases.get(index).unwrap_or(name).clone();
                 rows.push(vec![
                     Value::integer(i32::try_from(index).unwrap_or(i32::MAX)),
                     text(name)?,
@@ -1813,13 +1845,10 @@ fn show_rows(context: &ClientContext, name: &str) -> Result<Vec<Vec<Value>>> {
             }
         }
         EntryKind::View(view) => {
-            for (index, ty) in view.types.iter().enumerate() {
-                let name = view
-                    .aliases
-                    .get(index)
-                    .or_else(|| view.names.get(index))
-                    .cloned()
-                    .unwrap_or_default();
+            // Bound again, so the names and types are up to date.
+            let columns = bind_view(context, &found.entry, view, &found.catalog, &found.schema)?;
+            for (index, (ty, name)) in columns.types.iter().zip(&columns.names).enumerate() {
+                let name = view.aliases.get(index).unwrap_or(name).clone();
                 rows.push(vec![
                     text(name)?,
                     text(ty.to_string())?,
@@ -2354,22 +2383,17 @@ fn prepared_statement_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
         .iter()
         .map(|(name, prepared)| {
             let statement = &prepared.unbound_statement;
-            let sql = match &statement.kind {
-                roastedduck_ast::SqlStatementKind::Select(select) => {
-                    roastedduck_common::byte_format!("{select}")
-                }
-                roastedduck_ast::SqlStatementKind::Insert(insert) => {
-                    roastedduck_common::byte_format!("{insert}")
-                }
-                _ => statement.query.clone(),
-            };
+            let sql = crate::database::verification::statement_to_sql(statement).unwrap_or_else(|| statement.query.clone());
             let parameters = if statement.named_param_map.is_empty() {
                 null_list()
             } else {
                 names(vec!["UNKNOWN".to_owned(); prepared.properties.parameter_count])
             };
             let results = match prepared.properties.return_type {
-                StatementReturnType::QueryResult if prepared.properties.bound_all_parameters => {
+                StatementReturnType::QueryResult
+                    if prepared.properties.bound_all_parameters
+                        && !prepared.properties.always_require_rebind =>
+                {
                     names(prepared.types.iter().map(ToString::to_string).collect())
                 }
                 StatementReturnType::ChangedRows => names(vec!["BIGINT".to_owned()]),
@@ -2516,6 +2540,7 @@ const FUNCTION_COLUMNS: Columns = &[
     ("macro_definition", varchar),
     ("has_side_effects", boolean),
     ("internal", boolean),
+    ("extension_name", varchar),
     ("function_oid", bigint),
     ("examples", varchar_list),
     ("stability", varchar),
@@ -2538,6 +2563,32 @@ struct FunctionRow {
     description: Option<roastedduck_function::function_descriptions::FunctionDescription>,
 }
 
+/// The names and types of the parameters of a table function or pragma overload, in the order
+/// of its signature: the ones that accept a position, the keyword-only ones and the options.
+fn constant_call_parameters(
+    name: &str,
+    kind: &str,
+    arguments: &[LogicalType],
+    keyword_only: &[roastedduck_function::KeywordParameter],
+    options: &[(String, LogicalType)],
+) -> (Vec<ByteString>, Vec<Option<ByteString>>) {
+    let signature =
+        roastedduck_function::function_descriptions::signature_parameters(name.as_bytes(), kind, arguments)
+            .unwrap_or_default();
+    let positional = arguments.iter().enumerate().map(|(index, ty)| {
+        let name = signature.get(index).and_then(|parameter| parameter.name);
+        let name = name.map_or_else(|| format!("col{index}").into(), ByteString::from);
+        (name, Some(ty.to_bytes()))
+    });
+    let keywords = keyword_only
+        .iter()
+        .map(|parameter| (parameter.name.into(), Some(parameter.ty.to_bytes())));
+    let options = options
+        .iter()
+        .map(|(name, ty)| (name.as_str().into(), Some(ty.to_bytes())));
+    positional.chain(keywords).chain(options).unzip()
+}
+
 /// `GetFunctionDescriptionIndex` and `GetParameterNames`: the description of a built-in
 /// overload with `arguments`, and its parameter names (`col<i>` beyond the described ones).
 fn describe_overload(
@@ -2552,15 +2603,19 @@ fn describe_overload(
         roastedduck_function::function_descriptions::description_index(&info.descriptions, arguments)
             .map(|index| info.descriptions[index].clone())
     });
-    // DuckDB 2.0.1: the signature's parameter names, when it names every parameter.
     if let Some((name, kind)) = signature
-        && let Some(names) = roastedduck_function::function_descriptions::signature_parameter_names(
-            name,
-            kind,
-            &arguments.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        )
+        && let Some(parameters) =
+            roastedduck_function::function_descriptions::signature_parameters(name.as_bytes(), kind, arguments)
     {
-        return (names.into_iter().map(Into::into).collect(), description);
+        let names = parameters
+            .iter()
+            .enumerate()
+            .map(|(index, parameter)| match parameter.name {
+                Some(name) => name.into(),
+                None => format!("col{index}").into(),
+            })
+            .collect();
+        return (names, description);
     }
     let parameters = match &description {
         Some(description) if !description.parameter_names.is_empty() => (0..arguments.len())
@@ -2687,15 +2742,13 @@ fn entry_function_rows(
             .functions
             .iter()
             .map(|function| {
-                let mut parameters = positional_names(function.arguments.len());
-                let mut parameter_types: Vec<Option<ByteString>> =
-                    function.arguments.iter().map(|ty| Some(ty.to_bytes())).collect();
-                for (name, ty) in
-                    roastedduck_function::named_parameters_in_map_order(&function.named_parameters)
-                {
-                    parameters.push(name.clone().into());
-                    parameter_types.push(Some(ty.to_bytes()));
-                }
+                let (parameters, parameter_types) = constant_call_parameters(
+                    entry_name.as_str(),
+                    "table",
+                    &function.arguments,
+                    &function.keyword_only,
+                    &function.named_parameters,
+                );
                 Ok(FunctionRow {
                     function_type: "table",
                     return_type: null_text(),
@@ -2714,15 +2767,13 @@ fn entry_function_rows(
             .iter()
             .map(|function| {
                 // `PragmaFunctionExtractor`.
-                let mut parameters = positional_names(function.arguments.len());
-                let mut parameter_types: Vec<Option<ByteString>> =
-                    function.arguments.iter().map(|ty| Some(ty.to_bytes())).collect();
-                for (name, ty) in
-                    roastedduck_function::named_parameters_in_map_order(&function.named_parameters)
-                {
-                    parameters.push(name.clone().into());
-                    parameter_types.push(Some(ty.to_bytes()));
-                }
+                let (parameters, parameter_types) = constant_call_parameters(
+                    entry_name.as_str(),
+                    "pragma",
+                    &function.arguments,
+                    &[],
+                    &function.named_parameters,
+                );
                 Ok(FunctionRow {
                     function_type: "pragma",
                     return_type: null_text(),
@@ -2736,51 +2787,34 @@ fn entry_function_rows(
                 })
             })
             .collect(),
+        EntryKind::WindowFunction(function) => Ok(vec![FunctionRow {
+            function_type: "window",
+            return_type: text(function.return_type.logical_type().to_bytes())?,
+            parameters: function.parameters.iter().map(|(name, _)| (*name).into()).collect(),
+            parameter_types: function
+                .parameters
+                .iter()
+                .map(|(_, ty)| Some(ty.logical_type().to_bytes()))
+                .collect(),
+            varargs: null_text(),
+            macro_definition: null_text(),
+            has_side_effects: Value::boolean(false),
+            stability: stability_value(roastedduck_function::Stability::Consistent)?,
+            description: Some(roastedduck_function::function_descriptions::FunctionDescription {
+                description: function.description.to_owned(),
+                examples: function.examples.iter().map(|&text| text.to_owned()).collect(),
+                categories: function.categories.iter().map(|&text| text.to_owned()).collect(),
+                ..Default::default()
+            }),
+        }]),
         EntryKind::Macro(macro_entry) => macro_rows(macro_entry, false),
         EntryKind::TableMacro(macro_entry) => macro_rows(macro_entry, true),
         _ => Ok(Vec::new()),
     }
 }
 
-/// The window functions (`WindowExpression::WindowFunctions`) with their signatures
-/// (`ExtractWindowFunctionData`).
-fn window_function_rows() -> Vec<(&'static str, Vec<LogicalType>, LogicalType)> {
-    let template = || {
-        LogicalType::with_info(
-            LogicalTypeId::Template,
-            roastedduck_types::TypeInfo::Template(roastedduck_types::TemplateTypeInfo { name: "T".into() }),
-        )
-    };
-    vec![
-        ("rank", Vec::new(), LogicalType::BIGINT),
-        ("rank_dense", Vec::new(), LogicalType::BIGINT),
-        ("dense_rank", Vec::new(), LogicalType::BIGINT),
-        ("percent_rank", Vec::new(), LogicalType::DOUBLE),
-        ("row_number", Vec::new(), LogicalType::BIGINT),
-        ("first_value", vec![template()], template()),
-        ("first", vec![template()], template()),
-        ("last_value", vec![template()], template()),
-        ("last", vec![template()], template()),
-        ("nth_value", vec![template(), LogicalType::BIGINT], template()),
-        ("cume_dist", Vec::new(), LogicalType::DOUBLE),
-        (
-            "lead",
-            vec![template(), LogicalType::BIGINT, template()],
-            template(),
-        ),
-        (
-            "lag",
-            vec![template(), LogicalType::BIGINT, template()],
-            template(),
-        ),
-        ("ntile", vec![LogicalType::BIGINT], LogicalType::BIGINT),
-        ("fill", vec![template()], template()),
-    ]
-}
-
 /// `duckdb_functions()` (`DuckDBFunctionsFunction`): every function overload of every
-/// schema, then the window functions. Descriptions, examples and categories are not
-/// recorded by the function sets, so they are empty.
+/// schema.
 fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
     let list = |values: Vec<ByteString>| -> Result<Value> {
         Ok(Value::list(
@@ -2795,6 +2829,7 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     name: &[u8],
                     alias_of: Option<&[u8]>,
                     internal: bool,
+                    extension_name: &[u8],
                     function_oid: u64,
                     comment: &Value,
                     row: FunctionRow|
@@ -2829,6 +2864,7 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             row.macro_definition,
             row.has_side_effects,
             Value::boolean(internal),
+            optional_text(extension_name)?,
             oid(function_oid),
             list(description.examples.into_iter().map(Into::into).collect())?,
             row.stability,
@@ -2851,6 +2887,7 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             roastedduck_catalog::CatalogType::PragmaFunction => 28,
             roastedduck_catalog::CatalogType::Macro => 30,
             roastedduck_catalog::CatalogType::TableMacro => 31,
+            roastedduck_catalog::CatalogType::WindowFunction => 32,
             _ => 99,
         });
         for entry in entries {
@@ -2868,8 +2905,15 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     catalog.oid(),
                     schema.name(),
                     entry.name(),
-                    info.as_ref().map(|info| info.alias_of.as_bytes()),
+                    match &entry.kind {
+                        EntryKind::WindowFunction(function) => function.alias_of.map(str::as_bytes),
+                        _ => info
+                            .as_ref()
+                            .filter(|_| !overloaded_by_an_extension(entry.name().as_bytes()))
+                            .map(|info| info.alias_of.as_bytes()),
+                    },
                     entry.internal,
+                    &entry.extension_name,
                     entry.oid,
                     &entry.comment,
                     row,
@@ -2877,30 +2921,14 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             }
         }
     }
-    for (name, arguments, return_type) in window_function_rows() {
-        push(
-            b"system",
-            0,
-            b"main",
-            name.as_bytes(),
-            None,
-            true,
-            0,
-            &Value::default(),
-            FunctionRow {
-                function_type: "aggregate",
-                return_type: text(return_type.to_bytes())?,
-                parameters: positional_names(arguments.len()),
-                parameter_types: arguments.iter().map(|ty| Some(ty.to_bytes())).collect(),
-                varargs: null_text(),
-                macro_definition: null_text(),
-                has_side_effects: Value::boolean(false),
-                stability: stability_value(roastedduck_function::Stability::Consistent)?,
-                description: None,
-            },
-        )?;
-    }
     Ok(rows)
+}
+
+/// Aliases to which an extension built into DuckDB adds overloads when it loads (ICU, and
+/// the core functions for `&&`): the altered catalog entry no longer names the function it
+/// is an alias of (`ScalarFunctionCatalogEntry::AlterEntry`).
+fn overloaded_by_an_extension(name: &[u8]) -> bool {
+    matches!(name, b"&&" | b"datediff" | b"datepart" | b"datesub" | b"datetrunc")
 }
 
 const TYPE_COLUMNS: Columns = &[
@@ -2916,7 +2944,11 @@ const TYPE_COLUMNS: Columns = &[
     ("comment", varchar),
     ("tags", string_map),
     ("internal", boolean),
+    ("extension_name", varchar),
     ("labels", varchar_list),
+    ("parameters", varchar_list),
+    ("parameter_types", varchar_list),
+    ("varargs", varchar),
 ];
 
 /// The `type_category` of `duckdb_types()`.
@@ -2963,6 +2995,7 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
         name: ByteString,
         ty: LogicalType,
         internal: bool,
+        extension_name: ByteString,
         oid: u64,
         comment: Value,
     }
@@ -2981,6 +3014,7 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     name: entry.name().to_owned(),
                     ty: ty.user_type.clone(),
                     internal: entry.internal,
+                    extension_name: entry.extension_name.clone(),
                     oid: if entry.internal {
                         u64::from(ty.user_type.id() as u8)
                     } else {
@@ -2993,11 +3027,6 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
         // The catalog orders entries by their upper-cased names.
         types.sort_by_cached_key(|row| row.name.iter().map(u8::to_ascii_uppercase).collect::<Vec<_>>());
         for row in types {
-            let type_oid = if seen_oids.insert(row.oid) {
-                oid(row.oid)
-            } else {
-                Value::null(LogicalType::BIGINT)
-            };
             let physical = row.ty.physical_type();
             let size = if physical == roastedduck_types::PhysicalType::Invalid {
                 Value::null(LogicalType::BIGINT)
@@ -3013,21 +3042,55 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     ))
                 },
             )?;
-            rows.push(vec![
-                text(&*catalog.name())?,
-                oid(catalog.oid()),
-                text(schema.name())?,
-                oid(schema.oid),
-                type_oid,
-                text(row.name)?,
-                size,
-                text(row.ty.id().name())?,
-                type_category(row.ty.id()).map_or_else(|| Ok(null_text()), text)?,
-                comment_text(&row.comment)?,
-                empty_map(),
-                Value::boolean(row.internal),
-                labels,
-            ]);
+            // One row per way to write the type; a type without modifiers has one.
+            let mut signatures = if row.internal {
+                roastedduck_types::builtin_type_signatures(&row.name)
+            } else {
+                Vec::new()
+            };
+            if signatures.is_empty() {
+                signatures.push(roastedduck_types::TypeSignature {
+                    parameters: Vec::new(),
+                    varargs: None,
+                });
+            }
+            for signature in signatures {
+                let type_oid = if seen_oids.insert(row.oid) {
+                    oid(row.oid)
+                } else {
+                    Value::null(LogicalType::BIGINT)
+                };
+                let texts = |values: Result<Vec<Value>>| -> Result<Value> {
+                    Ok(Value::list(LogicalType::VARCHAR, values?))
+                };
+                rows.push(vec![
+                    text(&*catalog.name())?,
+                    oid(catalog.oid()),
+                    text(schema.name())?,
+                    oid(schema.oid),
+                    type_oid,
+                    text(&row.name)?,
+                    size.clone(),
+                    text(row.ty.id().name())?,
+                    type_category(row.ty.id()).map_or_else(|| Ok(null_text()), text)?,
+                    comment_text(&row.comment)?,
+                    empty_map(),
+                    Value::boolean(row.internal),
+                    optional_text(&row.extension_name)?,
+                    labels.clone(),
+                    texts(signature.parameters.iter().map(|(name, _)| text(*name)).collect())?,
+                    texts(
+                        signature
+                            .parameters
+                            .iter()
+                            .map(|(_, ty)| text(ty.to_bytes()))
+                            .collect(),
+                    )?,
+                    signature
+                        .varargs
+                        .map_or_else(|| Ok(null_text()), |ty| text(ty.to_bytes()))?,
+                ]);
+            }
         }
     }
     Ok(rows)

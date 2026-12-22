@@ -7,7 +7,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_function::{
-    FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionReplacement,
+    FunctionData, KeywordParameter, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionReplacement,
     TableFunctionSet,
 };
 use roastedduck_planner::ClientContext;
@@ -33,46 +33,56 @@ fn log_manager(input: &TableFunctionBindInput<'_>) -> Result<(Arc<LogManager>, A
     Ok((manager, logger))
 }
 
-/// Rows computed when bound.
+/// The part of the log a scan reads.
 #[derive(Debug)]
-struct LogRows {
+struct LogScan {
+    manager: Arc<LogManager>,
+    table: LogTable,
     types: Vec<LogicalType>,
-    rows: Vec<Vec<Value>>,
 }
 
-impl FunctionData for LogRows {
+impl FunctionData for LogScan {
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
-fn rows_scan(
+/// `DuckDBLogFunction`: the rows the log has when the scan starts.
+fn scan_log(
     bind_data: Option<&dyn FunctionData>,
     _: &[u64],
     state: &mut roastedduck_function::TableScanState,
     chunk: &mut DataChunk,
 ) -> Result<bool> {
     let data = bind_data
-        .and_then(|data| data.as_any().downcast_ref::<LogRows>())
-        .ok_or_else(|| Error::internal("log function without rows"))?;
+        .and_then(|data| data.as_any().downcast_ref::<LogScan>())
+        .ok_or_else(|| Error::internal("log function without bind data"))?;
+    if state.local.is_none() {
+        state.local = Some(Box::new(data.manager.scan(data.table)?));
+    }
+    let rows = state
+        .local
+        .as_ref()
+        .and_then(|local| local.downcast_ref::<Vec<Vec<Value>>>())
+        .ok_or_else(|| Error::internal("log scan without rows"))?;
     let start = usize::try_from(state.position)
         .unwrap_or(usize::MAX)
-        .min(data.rows.len());
-    let end = (start + STANDARD_VECTOR_SIZE).min(data.rows.len());
+        .min(rows.len());
+    let end = (start + STANDARD_VECTOR_SIZE).min(rows.len());
     let mut columns: Vec<Vector> = data
         .types
         .iter()
         .map(|ty| Vector::flat(ty.clone(), (end - start).max(1)))
         .collect();
-    for (row_index, row) in data.rows[start..end].iter().enumerate() {
+    for (row_index, row) in rows[start..end].iter().enumerate() {
         for (column, value) in columns.iter_mut().zip(row) {
             column.set_value(row_index, value)?;
         }
     }
     *chunk = DataChunk::new(columns, end - start);
     state.position = end as u64;
-    state.progress = Some((state.position, data.rows.len() as u64));
-    Ok(end < data.rows.len())
+    state.progress = Some((state.position, rows.len() as u64));
+    Ok(end < rows.len())
 }
 
 /// `duckdb_logs([denormalized_table := ...])`: the log entries, or joined with their
@@ -88,25 +98,24 @@ fn duckdb_logs() -> TableFunctionSet {
                 LogicalType::VARCHAR,
                 LogicalType::VARCHAR,
             ];
-            let rows = manager
-                .entries()
-                .iter()
-                .map(crate::logging::LogEntry::row)
-                .collect();
             Ok(TableFunctionBindOutput {
                 return_types: types.clone(),
                 names: ["context_id", "timestamp", "type", "log_level", "message"]
                     .map(roastedduck_common::ByteString::from)
                     .to_vec(),
-                bind_data: Some(Arc::new(LogRows { types, rows })),
+                bind_data: Some(Arc::new(LogScan {
+                    manager,
+                    table: LogTable::LogEntries,
+                    types,
+                })),
             })
         })
-        .with_scan(rows_scan);
+        .with_scan(scan_log);
     function.named_parameters = vec![("denormalized_table".to_owned(), LogicalType::BOOLEAN)];
     function.bind_replace = Some(Arc::new(|input: &TableFunctionBindInput<'_>| {
         let (manager, _) = log_manager(input)?;
         let replacement = |query: String| TableFunctionReplacement {
-            query,
+            query: query.into(),
             error: String::new(),
         };
         let denormalized = match input
@@ -131,7 +140,7 @@ fn duckdb_logs() -> TableFunctionSet {
             query: "SELECT l.context_id, scope, connection_id, transaction_id, query_id, thread_id, timestamp, type, \
                     log_level, message FROM (SELECT row_number() OVER () AS rowid, * FROM duckdb_logs()) as l JOIN \
                     duckdb_log_contexts() as c ON l.context_id=c.context_id order by timestamp, l.rowid;"
-                .to_owned(),
+                .into(),
             error: String::new(),
         }))
     }));
@@ -153,11 +162,6 @@ fn duckdb_log_contexts() -> TableFunctionSet {
                 LogicalType::UBIGINT,
                 LogicalType::UBIGINT,
             ];
-            let rows = manager
-                .contexts()
-                .iter()
-                .map(crate::logging::RegisteredContext::row)
-                .collect();
             Ok(TableFunctionBindOutput {
                 return_types: types.clone(),
                 names: [
@@ -170,16 +174,20 @@ fn duckdb_log_contexts() -> TableFunctionSet {
                 ]
                 .map(roastedduck_common::ByteString::from)
                 .to_vec(),
-                bind_data: Some(Arc::new(LogRows { types, rows })),
+                bind_data: Some(Arc::new(LogScan {
+                    manager,
+                    table: LogTable::LogContexts,
+                    types,
+                })),
             })
         })
-        .with_scan(rows_scan);
+        .with_scan(scan_log);
     function.bind_replace = Some(Arc::new(|input: &TableFunctionBindInput<'_>| {
         let (manager, _) = log_manager(input)?;
         Ok(manager
             .bind_replace(LogTable::LogContexts)?
             .map(|query| TableFunctionReplacement {
-                query,
+                query: query.into(),
                 error: String::new(),
             }))
     }));
@@ -294,6 +302,9 @@ fn bind_enable_logging(input: &TableFunctionBindInput<'_>) -> Result<TableFuncti
     let mut storage_set = false;
     for (name, value) in input.named_parameters {
         match name.to_ascii_lowercase().as_bytes() {
+            b"level" if value.is_null() => {
+                return Err(Error::invalid_input("EnableLogging: level cannot be NULL"));
+            }
             b"level" => config.level = LogLevel::parse(&value.to_varchar()?)?,
             b"storage" => {
                 storage_set = true;
@@ -385,8 +396,12 @@ fn logging_actions() -> Vec<TableFunctionSet> {
     let mut enable = TableFunction::new("enable_logging", Vec::new())
         .with_bind(bind_enable_logging)
         .with_scan(run_action);
+    enable.keyword_only.push(KeywordParameter {
+        name: "level",
+        ty: LogicalType::VARCHAR,
+        default: Some(Value::varchar("INFO")),
+    });
     enable.named_parameters = vec![
-        ("level".to_owned(), LogicalType::VARCHAR),
         ("storage".to_owned(), LogicalType::VARCHAR),
         ("storage_config".to_owned(), LogicalType::ANY),
         ("storage_path".to_owned(), LogicalType::VARCHAR),

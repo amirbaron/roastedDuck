@@ -389,21 +389,22 @@ impl Sink for PhysicalHashAggregate {
                 .collect(),
             abandoned: self.grouping_sets.iter().map(|_| None).collect(),
             tables,
-            groups: ExpressionExecutor::new(self.groups.clone()),
+            groups: ExpressionExecutor::try_new(self.groups.clone())?,
             arguments: self
                 .aggregates
                 .iter()
-                .map(|a| ExpressionExecutor::new(a.children.clone()))
-                .collect(),
+                .map(|a| ExpressionExecutor::try_new(a.children.clone()))
+                .collect::<Result<_>>()?,
             filters: self
                 .aggregates
                 .iter()
                 .map(|a| {
                     a.filter
                         .as_ref()
-                        .map(|f| ExpressionExecutor::new(vec![f.clone()]))
+                        .map(|f| ExpressionExecutor::try_new(vec![f.clone()]))
+                        .transpose()
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         })
     }
 

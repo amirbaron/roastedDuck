@@ -1377,6 +1377,9 @@ fn structure_string_to_type_level(
             let mut children = Vec::new();
             for (key, value) in doc.obj_iter(val) {
                 let name = String::from_utf8_lossy(doc.str(key)).into_owned();
+                if name.is_empty() {
+                    return Err(Error::binder("Empty key in object in JSON structure"));
+                }
                 if !names.insert(name.to_ascii_lowercase()) {
                     return Err(Error::invalid_input(roastedduck_common::byte_format!(
                         "Duplicate keys in object in JSON structure: {}",
@@ -1403,16 +1406,7 @@ fn transform_bind(
     function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    if input
-        .argument_types
-        .get(1)
-        .is_some_and(|ty| ty.id() == LogicalTypeId::Unknown)
-    {
-        return Err(roastedduck_planner::expression_binder::parameter_not_resolved());
-    }
-    let Some(Some(structure)) = input.constants.get(1) else {
-        return Err(Error::binder("JSON structure must be a constant!"));
-    };
+    let structure = input.required_constant(&function.name, 1, "structure")?;
     let context = bind_context(input);
     if structure.is_null()
         || input

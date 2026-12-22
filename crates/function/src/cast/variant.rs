@@ -650,9 +650,9 @@ impl<'c> Converter<'c> {
                 {
                     continue;
                 }
-                self.set_error_if_empty("Map keys must be unique.".into());
+                self.set_error_if_empty(super::map_keys::DUPLICATE_KEY.into());
             } else {
-                self.set_error_if_empty("Map keys can not be NULL.".into());
+                self.set_error_if_empty(super::map_keys::NULL_KEY.into());
             }
             *map = Value::null(map.logical_type().clone());
             valid = false;

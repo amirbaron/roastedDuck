@@ -1,12 +1,13 @@
 //! The ICU extension (DuckDB's `extension/icu`): the `TimeZone` and `Calendar` settings,
 //! calendar-aware TIMESTAMP WITH TIME ZONE functions and casts, and ICU collations.
 //!
-//! ICU's calendars and time zones are ported in [`icu4c`] (over the tz database jiff
-//! bundles); the `icu_*` modules port the extension's sources file by file. The database
-//! registers what [`IcuExtension`] lists when the extension is loaded
+//! DuckDB's calendars and time zones are ported in [`datetime`], its collation engine in
+//! [`collation`]; the `icu_*` modules port the extension's sources file by file. The
+//! database registers what [`IcuExtension`] lists when the extension is loaded
 //! (`IcuExtension::Load`).
 
-pub mod icu4c;
+pub mod collation;
+pub mod datetime;
 mod icu_collation;
 mod icu_current;
 mod icu_dateadd;
@@ -42,7 +43,7 @@ impl IcuExtension {
     /// add their overloads to it, replacing overloads with the same signature
     /// (`ExtensionLoader::RegisterFunction` with `ALTER_ON_CONFLICT`).
     pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
-        let mut sets = vec![icu_collation::icu_sort_key_functions()];
+        let mut sets = icu_collation::sort_key_functions();
         sets.extend(icu_current::current_functions());
         sets.extend(icu_dateadd::date_add_functions());
         sets.extend(icu_datepart::date_part_functions());

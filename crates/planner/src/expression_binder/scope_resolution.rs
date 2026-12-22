@@ -1,10 +1,11 @@
-//! Locate the query level that owns an expression before binding its children.
-//! A partially bound child would change the key used to look up a GROUP BY.
+//! The query levels a name, an aggregate or a group can belong to (DuckDB's
+//! `scope_resolution.cpp`): a level is located by resolving names against it, without binding, so
+//! that an expression is only ever bound at the level that owns it.
 
 use roastedduck_ast::{ParsedExpression, ParsedExpressionKind as Kind, lambda_parameters};
-use roastedduck_common::{ByteString, Result};
+use roastedduck_common::{ByteString, Error, Result};
 
-use super::{BindResult, ExpressionBinder, for_each_child, is_potential_alias};
+use super::{BindError, BindResult, ExpressionBinder, for_each_child, is_potential_alias};
 
 pub(crate) fn can_match_group(expr: &ParsedExpression) -> bool {
     matches!(
@@ -26,7 +27,7 @@ pub(crate) fn can_match_group(expr: &ParsedExpression) -> bool {
 fn collect_columns(
     expr: &mut ParsedExpression,
     parameters: &mut Vec<ByteString>,
-    columns: &mut Vec<Vec<ByteString>>,
+    columns: &mut Vec<ParsedExpression>,
 ) -> Result<()> {
     match &mut expr.kind {
         Kind::Subquery(_) | Kind::Bound(_) => return Ok(()),
@@ -34,7 +35,7 @@ fn collect_columns(
             let names = &column.column_names;
             if !matches!(names.as_slice(), [name] if parameters.iter().any(|p| p.eq_ignore_ascii_case(name)))
             {
-                columns.push(names.clone());
+                columns.push(expr.clone());
             }
             return Ok(());
         }
@@ -54,16 +55,96 @@ fn collect_columns(
     })
 }
 
-fn resolves<B: ExpressionBinder + ?Sized>(binder: &B, columns: &[Vec<ByteString>]) -> Result<bool> {
-    for names in columns {
-        if (is_potential_alias(names) && binder.does_column_alias_exist(names))
-            || binder.qualify_column_name(names, None)?.is_ok()
-            || binder.is_group_alias(names)
-        {
+/// The outcome of resolving a column name against one query level, without binding it (DuckDB's
+/// `ColumnResolution`).
+enum Resolution {
+    /// The level reads the name as this qualified expression.
+    Qualified(ParsedExpression),
+    /// The name is a select-list alias or a group alias of the level, which qualification cannot
+    /// express.
+    Claimed,
+    NotFound(BindError),
+}
+
+/// One step of DuckDB's `ExpressionBinder::ResolveColumn`: `reference` against the level of
+/// `binder` alone.
+fn resolve_column<B: ExpressionBinder + ?Sized>(
+    binder: &B,
+    reference: &ParsedExpression,
+) -> Result<Resolution> {
+    let Kind::ColumnRef(column) = &reference.kind else {
+        return Err(Error::internal("expected a column reference"));
+    };
+    let names = &column.column_names;
+    if is_potential_alias(names) && binder.does_column_alias_exist(names) {
+        return Ok(Resolution::Claimed);
+    }
+    let error = match binder.qualify_column_name(names, reference.location())? {
+        Ok(qualified) => return Ok(Resolution::Qualified(qualified)),
+        Err(error) => error,
+    };
+    Ok(if binder.matches_group(reference)? {
+        Resolution::Claimed
+    } else {
+        Resolution::NotFound(error)
+    })
+}
+
+/// Whether any of the column references resolves at the level of `binder`.
+fn resolves<B: ExpressionBinder + ?Sized>(binder: &B, columns: &[ParsedExpression]) -> Result<bool> {
+    for column in columns {
+        if !matches!(resolve_column(binder, column)?, Resolution::NotFound(_)) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Binds the column reference `expr`, which this level does not have, at the nearest enclosing
+/// level that does (DuckDB's `BindInEnclosingScope`). A level that resolves the name but cannot
+/// bind it is passed over. `expr` is left as it was.
+pub(crate) fn bind_in_enclosing_scope<B: ExpressionBinder + ?Sized>(
+    binder: &mut B,
+    expr: &ParsedExpression,
+    depth: u64,
+    local_error: BindError,
+) -> Result<BindResult> {
+    let mut bind_error = local_error;
+    // the errors of the levels without the name since the last one that has it
+    let mut not_found: Option<BindError> = None;
+    let mut level = depth;
+    let mut outer = binder.outer();
+    while let Some(scope) = outer {
+        if let Some(owner) = scope.expression_binder() {
+            level += 1;
+            let attempt = match resolve_column(owner, expr)? {
+                Resolution::Qualified(qualified) => Some(qualified),
+                Resolution::Claimed => Some(expr.clone()),
+                Resolution::NotFound(error) => {
+                    not_found = Some(match not_found {
+                        Some(previous) => previous.combine(error),
+                        None => error,
+                    });
+                    None
+                }
+            };
+            if let Some(mut attempt) = attempt {
+                not_found = None;
+                match owner.bind_expression(&mut attempt, level, false)? {
+                    BindResult::Bound(bound) => {
+                        binder.binder().extract_correlated_expressions(&bound);
+                        return Ok(bound.into());
+                    }
+                    BindResult::Unbound(error) => bind_error = bind_error.combine(error),
+                }
+            }
+        }
+        outer = scope.parts().1;
+    }
+    if let Some(error) = not_found {
+        bind_error = bind_error.combine(error);
+    }
+    Ok(BindResult::Unbound(bind_error.with_location(expr.location())))
 }
 
 fn has_outer_groups<B: ExpressionBinder + ?Sized>(binder: &mut B) -> bool {
@@ -126,15 +207,7 @@ pub(crate) fn bind_aggregate<B: ExpressionBinder + ?Sized>(
     }
     let mut columns = Vec::new();
     collect_columns(expr, &mut Vec::new(), &mut columns)?;
-    if columns.is_empty() {
-        // A rejected aggregate with no outside references cannot become
-        // legal by retrying it at the next query level.
-        return match binder.bind_aggregate(expr, functions, depth)? {
-            BindResult::Unbound(error) => Err(error.error),
-            result @ BindResult::Bound(_) => Ok(result),
-        };
-    }
-    if resolves(binder, &columns)? {
+    if columns.is_empty() || resolves(binder, &columns)? {
         return binder.bind_aggregate(expr, functions, depth);
     }
     let mut first_error = None;
@@ -159,9 +232,61 @@ pub(crate) fn bind_aggregate<B: ExpressionBinder + ?Sized>(
         }
         outer = scope.parts().1;
     }
-    if let Some(error) = first_error {
-        return Err(error.error);
+    // Report the innermost owner's error: that is the level the arguments name.
+    match first_error {
+        Some(error) => Ok(BindResult::Unbound(error)),
+        None => binder.bind_aggregate(expr, functions, depth),
     }
-    // The normal missing-column path combines candidates from all levels.
-    binder.bind_aggregate(expr, functions, depth)
+}
+
+/// `GROUPING(...)` reports on the groups of the nearest level that groups by all of its arguments
+/// (DuckDB's `ResolveOuterGroup` and `BindGroupingInEnclosingScope`).
+pub(crate) fn bind_grouping<B: ExpressionBinder + ?Sized>(
+    binder: &mut B,
+    expr: &mut ParsedExpression,
+    depth: u64,
+) -> Result<BindResult> {
+    let Kind::Operator(operator) = &expr.kind else {
+        return Err(Error::internal("expected GROUPING"));
+    };
+    let children = operator.children.clone();
+    if binder.outer().is_none() || matches_all_groups(binder, &children)? {
+        return binder.bind_grouping_function(expr, depth);
+    }
+    let mut first_error = None;
+    let mut level = depth;
+    let mut outer = binder.outer();
+    while let Some(scope) = outer {
+        if let Some(owner) = scope.expression_binder() {
+            level += 1;
+            if matches_all_groups(owner, &children)? {
+                match owner.bind_grouping_function(&mut expr.clone(), level)? {
+                    BindResult::Bound(bound) => {
+                        binder.binder().extract_correlated_expressions(&bound);
+                        return Ok(bound.into());
+                    }
+                    BindResult::Unbound(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        outer = scope.parts().1;
+    }
+    match first_error {
+        Some(error) => Ok(BindResult::Unbound(error)),
+        None => binder.bind_grouping_function(expr, depth),
+    }
+}
+
+fn matches_all_groups<B: ExpressionBinder + ?Sized>(
+    binder: &B,
+    expressions: &[ParsedExpression],
+) -> Result<bool> {
+    for expression in expressions {
+        if !binder.matches_group(expression)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

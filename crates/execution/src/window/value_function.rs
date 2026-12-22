@@ -7,6 +7,7 @@
 //! selection.
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::cast::numeric::{interpolate_f64, interpolate_i128};
 use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::kernels::scatter;
 use roastedduck_types::{DataChunk, LogicalTypeId, PhysicalType, SelectionVector, Vector};
@@ -923,7 +924,7 @@ macro_rules! fill_integer {
                 // The endpoints fit even when their difference does not.
                 // Clamp before converting the result back because rounding
                 // to DOUBLE can put an endpoint outside the integer range.
-                let value = (hi as f64 - lo as f64).mul_add(d, lo as f64);
+                let value = interpolate_f64(lo as f64, d, hi as f64);
                 let (min, max) = (lo.min(hi), lo.max(hi));
                 Ok(if value <= min as f64 {
                     min
@@ -961,7 +962,7 @@ impl FillValue for i128 {
     }
 
     fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
-        roastedduck_function::cast::numeric::interpolate_i128(lo, d, hi)
+        interpolate_i128(lo, d, hi)
     }
 
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
@@ -1004,8 +1005,7 @@ impl FillValue for f32 {
         f64::from(self)
     }
     fn interpolate(lo: Self, d: f64, hi: Self) -> Result<Self> {
-        let delta = f64::from(hi - lo);
-        Ok(lo + (delta * d) as f32)
+        Ok(interpolate_f64(f64::from(lo), d, f64::from(hi)) as f32)
     }
     fn extrapolate(lo: Self, d: f64, hi: Self) -> Option<Self> {
         Self::interpolate(lo, d, hi).ok()

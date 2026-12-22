@@ -152,67 +152,6 @@ pub fn sql_identifier_bytes(name: &[u8]) -> roastedduck_common::ByteString {
     out
 }
 
-/// Type names use DuckDB's `KEYWORD_COL_NAME` exclusion. Non-keywords are quoted.
-/// Categories copied from the frozen 1.5.6 kwlist snapshot used by roastedduck-ast.
-pub(crate) fn type_identifier_bytes(name: &[u8]) -> roastedduck_common::ByteString {
-    const COLUMN_KEYWORDS: &[&[u8]] = &[
-        b"between",
-        b"bigint",
-        b"bit",
-        b"boolean",
-        b"char",
-        b"character",
-        b"coalesce",
-        b"dec",
-        b"decimal",
-        b"exists",
-        b"extract",
-        b"float",
-        b"grouping",
-        b"grouping_id",
-        b"inout",
-        b"int",
-        b"integer",
-        b"interval",
-        b"national",
-        b"nchar",
-        b"none",
-        b"nullif",
-        b"numeric",
-        b"out",
-        b"overlay",
-        b"position",
-        b"precision",
-        b"real",
-        b"row",
-        b"setof",
-        b"smallint",
-        b"substring",
-        b"time",
-        b"timestamp",
-        b"treat",
-        b"trim",
-        b"values",
-        b"varchar",
-        b"xmlattributes",
-        b"xmlconcat",
-        b"xmlelement",
-        b"xmlexists",
-        b"xmlforest",
-        b"xmlnamespaces",
-        b"xmlparse",
-        b"xmlpi",
-        b"xmlroot",
-        b"xmlserialize",
-        b"xmltable",
-    ];
-    if COLUMN_KEYWORDS.iter().any(|word| word.eq_ignore_ascii_case(name)) {
-        name.into()
-    } else {
-        write_quoted_bytes(name, b'"')
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

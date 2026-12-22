@@ -179,11 +179,7 @@ fn bind_string_agg(
         return Err(crate::parameter_not_resolved());
     }
     // `BindFunctionInput::GetConstant`.
-    let Some(separator) = &input.constants[1] else {
-        return Err(Error::binder(
-            "The \"arg\" argument in function \"string_agg\" must be a constant expression",
-        ));
-    };
+    let separator = input.required_constant("string_agg", 1, "arg")?;
     let separator = if separator.is_null() {
         None
     } else {
@@ -228,6 +224,6 @@ pub fn string_agg_functions() -> AggregateFunctionSet {
     let mut with_separator = function.clone();
     with_separator.arguments.push(LogicalType::VARCHAR);
     set.add(function);
-    set.add(with_separator.with_named_parameters(&["arg"]));
+    set.add(with_separator);
     set
 }

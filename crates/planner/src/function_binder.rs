@@ -8,9 +8,10 @@ use std::sync::{Arc, PoisonError};
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::{CaseInsensitiveMap, Error, Result};
 use roastedduck_function::{
-    AggregateFunction, AggregateFunctionSet, BindInput, FunctionData, NullHandling, ScalarFunction,
-    ScalarFunctionSet, TableFunction, TableFunctionSet, named_parameters_in_map_order,
+    AggregateFunction, AggregateFunctionSet, BindInput, FunctionData, KeywordParameter, NullHandling,
+    ScalarFunction, ScalarFunctionSet, TableFunction, TableFunctionSet, Variadic,
 };
+use roastedduck_function::function_descriptions::{SignatureParameter, signature_parameters};
 use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, Value};
 
 use crate::context::ClientContext;
@@ -18,6 +19,7 @@ use crate::expression::{
     AggregateType, BoundAggregateExpression, BoundCastExpression, BoundOrderModifier, Expression,
     ExpressionKind,
 };
+use crate::function_arguments::{display_constant_signature, display_signature};
 use crate::expression_binder::{BindError, collation, expression_return_type, parameter_not_resolved};
 
 /// Whether a type is usable as a cast target (DuckDB's `LogicalType::IsValid`).
@@ -84,8 +86,7 @@ fn wrap_cast(
     try_cast: bool,
 ) -> Result<Expression> {
     let bound_cast = context.casts.get_cast_function(&expression.return_type, target)?;
-    let location = expression.query_location;
-    let length = expression.query_location_length;
+    let location = expression.location();
     let mut cast = Expression::new(
         ExpressionType::OperatorCast,
         target.clone(),
@@ -97,8 +98,7 @@ fn wrap_cast(
             bound_cast,
         })),
     );
-    cast.query_location = location;
-    cast.query_location_length = length;
+    cast.set_location(location);
     Ok(cast)
 }
 
@@ -267,6 +267,30 @@ pub trait FunctionSignature {
         self.arguments().len()
     }
     fn varargs(&self) -> Option<&LogicalType>;
+    /// How a call passes the arguments `varargs` receives.
+    fn variadic(&self) -> Variadic {
+        Variadic::Positional
+    }
+    /// The declared parameters, for a call that passes arguments by name.
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        None
+    }
+    /// The value of parameter `index` for a call that leaves it out.
+    fn default(&self, _index: usize) -> Option<&Value> {
+        None
+    }
+    /// The parameters that a call can only pass by name.
+    fn keyword_only(&self) -> &[KeywordParameter] {
+        &[]
+    }
+    /// The options a call can pass by name (DuckDB's `TypedKwargs`).
+    fn options(&self) -> &[(String, LogicalType)] {
+        &[]
+    }
+    /// See [`ScalarFunction::capture_argument_aliases`].
+    fn captures_argument_aliases(&self) -> bool {
+        false
+    }
     /// How the overload prints in error messages (DuckDB's `ToString`).
     fn signature(&self) -> roastedduck_common::ByteString;
 }
@@ -308,20 +332,40 @@ impl FunctionSignature for ScalarFunction {
         &self.arguments
     }
 
+    fn required_arguments(&self) -> usize {
+        self.arguments.len().saturating_sub(self.trailing_defaults.len())
+    }
+
     fn varargs(&self) -> Option<&LogicalType> {
         self.varargs.as_ref()
     }
 
-    fn signature(&self) -> roastedduck_common::ByteString {
-        if self.named_varargs && let Some(ty) = &self.varargs {
-            return roastedduck_common::byte_format!(
-                "{}(**kwargs {}) -> {}", self.name.as_bytes(), ty, self.return_type
-            );
+    fn variadic(&self) -> Variadic {
+        self.variadic
+    }
+
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        if self.positional_only {
+            return None;
         }
-        roastedduck_common::byte_format!(
-            "{} -> {}",
-            call_to_bytes(self.name.as_bytes(), &self.arguments, self.varargs.as_ref()),
-            self.return_type
+        signature_parameters(self.name.as_bytes(), "scalar", &self.arguments)
+    }
+
+    fn default(&self, index: usize) -> Option<&Value> {
+        self.argument_default(index)
+    }
+
+    fn captures_argument_aliases(&self) -> bool {
+        self.capture_argument_aliases
+    }
+
+    fn signature(&self) -> roastedduck_common::ByteString {
+        display_signature(
+            self.name.as_bytes(),
+            &self.arguments,
+            self.parameters().as_deref(),
+            self.varargs.as_ref().map(|ty| (ty, self.variadic)),
+            &self.return_type,
         )
     }
 }
@@ -343,11 +387,21 @@ impl FunctionSignature for AggregateFunction {
         self.varargs.as_ref()
     }
 
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        signature_parameters(self.name.as_bytes(), "aggregate", &self.arguments)
+    }
+
+    fn default(&self, index: usize) -> Option<&Value> {
+        self.argument_default(index)
+    }
+
     fn signature(&self) -> roastedduck_common::ByteString {
-        roastedduck_common::byte_format!(
-            "{} -> {}",
-            call_to_bytes(self.name.as_bytes(), &self.arguments, self.varargs.as_ref()),
-            self.return_type
+        display_signature(
+            self.name.as_bytes(),
+            &self.arguments,
+            self.parameters().as_deref(),
+            self.varargs.as_ref().map(|ty| (ty, Variadic::Positional)),
+            &self.return_type,
         )
     }
 }
@@ -365,28 +419,28 @@ impl FunctionSignature for TableFunction {
         self.varargs.as_ref()
     }
 
+    fn required_arguments(&self) -> usize {
+        self.arguments.len().saturating_sub(self.trailing_defaults.len())
+    }
+
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        signature_parameters(self.name.as_bytes(), "table", &self.arguments)
+    }
+
+    fn default(&self, index: usize) -> Option<&Value> {
+        self.trailing_defaults.get(index.checked_sub(self.required_arguments())?)
+    }
+
+    fn keyword_only(&self) -> &[KeywordParameter] {
+        &self.keyword_only
+    }
+
+    fn options(&self) -> &[(String, LogicalType)] {
+        &self.named_parameters
+    }
+
     fn signature(&self) -> roastedduck_common::ByteString {
-        use roastedduck_ast::keyword::write_optionally_quoted;
-        let mut parts = Vec::new();
-        for (i, ty) in self.arguments.iter().enumerate() {
-            if let Some(name) = self.positional_only_names.get(i) {
-                parts.push(format!("{} {ty}", write_optionally_quoted(name)));
-                if i + 1 == self.positional_only_names.len() {
-                    parts.push("/".to_owned());
-                }
-            } else {
-                parts.push(ty.to_string());
-            }
-        }
-        parts.extend(
-            named_parameters_in_map_order(&self.named_parameters).map(|(name, ty)| format!("{name} : {ty}")),
-        );
-        let name = if self.positional_only_names.is_empty() {
-            self.name.to_string()
-        } else {
-            write_optionally_quoted(&self.name)
-        };
-        format!("{name}({})", parts.join(", ")).into()
+        display_constant_signature(self)
     }
 }
 
@@ -403,19 +457,23 @@ impl FunctionSignature for roastedduck_function::PragmaFunction {
         self.varargs.as_ref()
     }
 
+    fn parameters(&self) -> Option<Vec<SignatureParameter>> {
+        signature_parameters(self.name.as_bytes(), "pragma", &self.arguments)
+    }
+
+    fn options(&self) -> &[(String, LogicalType)] {
+        &self.named_parameters
+    }
+
     /// `PragmaFunction::ToString`.
     fn signature(&self) -> roastedduck_common::ByteString {
         match self.pragma_type {
-            roastedduck_function::PragmaType::Statement => {
-                roastedduck_common::byte_format!("PRAGMA {}", self.name.as_bytes())
-            }
+            roastedduck_function::PragmaType::Statement => roastedduck_common::byte_format!(
+                "PRAGMA {}",
+                roastedduck_types::identifier::write_quoted_bytes(self.name.as_bytes(), b'"')
+            ),
             roastedduck_function::PragmaType::Call => {
-                let mut parts: Vec<String> = self.arguments.iter().map(ToString::to_string).collect();
-                parts.extend(
-                    named_parameters_in_map_order(&self.named_parameters)
-                        .map(|(name, ty)| format!("{name} : {ty}")),
-                );
-                roastedduck_common::byte_format!("PRAGMA {}({})", self.name.as_bytes(), parts.join(", "))
+                roastedduck_common::byte_format!("PRAGMA {}", display_constant_signature(self))
             }
         }
     }
@@ -426,7 +484,7 @@ pub use roastedduck_function::client::bind_index_key;
 /// Binds calls against function sets (DuckDB's `FunctionBinder`).
 #[derive(Debug)]
 pub struct FunctionBinder<'a> {
-    context: &'a ClientContext,
+    pub(crate) context: &'a ClientContext,
     /// The lambda argument of the call being bound, for lambda functions.
     lambda: Option<roastedduck_function::LambdaInput>,
 }
@@ -446,7 +504,7 @@ impl<'a> FunctionBinder<'a> {
         self
     }
 
-    fn implicit_cast_cost(&self, from: &LogicalType, to: &LogicalType) -> i64 {
+    pub(crate) fn implicit_cast_cost(&self, from: &LogicalType, to: &LogicalType) -> i64 {
         let cost = self.context.casts.implicit_cast_cost(from, to);
         if cost < 0
             && self.context.config.old_implicit_casting
@@ -512,8 +570,11 @@ impl<'a> FunctionBinder<'a> {
         Some(if has_parameter { 0 } else { cost })
     }
 
-    fn no_matching_function<F: FunctionSignature>(name: &[u8], functions: &[F], arguments: &[LogicalType]) -> Error {
-        let call = call_to_bytes(name, arguments, None);
+    fn no_matching_function<F: FunctionSignature>(
+        name: &[u8],
+        functions: &[F],
+        call: roastedduck_common::ByteString,
+    ) -> Error {
         let signatures: Vec<roastedduck_common::ByteString> =
             functions.iter().map(FunctionSignature::signature).collect();
         Self::no_matching_signature(name, call, &signatures)
@@ -557,15 +618,23 @@ impl<'a> FunctionBinder<'a> {
         functions: &[F],
         arguments: &[LogicalType],
     ) -> Result<std::result::Result<usize, Error>> {
-        Self::select_overload(name.as_ref(), functions, arguments, |function| {
-            self.function_cost(function, arguments)
-        })
+        let name = name.as_ref();
+        Self::select_overload(
+            name,
+            functions,
+            arguments,
+            || call_to_bytes(name, arguments, None),
+            |function| self.function_cost(function, arguments),
+        )
     }
 
-    fn select_overload<F: FunctionSignature>(
+    /// The overload with the lowest `cost`; `call` prints the call for the error if there is
+    /// none, or no single one.
+    pub(crate) fn select_overload<F: FunctionSignature>(
         name: &[u8],
         functions: &[F],
         arguments: &[LogicalType],
+        call: impl Fn() -> roastedduck_common::ByteString,
         cost: impl Fn(&F) -> Option<u64>,
     ) -> Result<std::result::Result<usize, Error>> {
         let mut lowest_cost = u64::MAX;
@@ -587,7 +656,7 @@ impl<'a> FunctionBinder<'a> {
             best = Some(index);
         }
         let Some(best) = best else {
-            return Ok(Err(Self::no_matching_function(name, functions, arguments)));
+            return Ok(Err(Self::no_matching_function(name, functions, call())));
         };
         candidates.push(best);
         if candidates.len() > 1 {
@@ -597,7 +666,7 @@ impl<'a> FunctionBinder<'a> {
             {
                 return Err(parameter_not_resolved());
             }
-            let call = call_to_bytes(name, arguments, None);
+            let call = call();
             let list = candidates
                 .iter()
                 .fold(roastedduck_common::ByteString::new(), |mut list, &index| {
@@ -670,6 +739,11 @@ impl<'a> FunctionBinder<'a> {
                      instead"
                 )));
             }
+            if child.return_type.id() == LogicalTypeId::Unknown && !target.is_complete() {
+                // An unresolved parameter cannot take an incomplete type: the statement is
+                // bound again when it is executed.
+                return Err(parameter_not_resolved());
+            }
             let target = if target.id() == LogicalTypeId::List && child.return_type.id() == LogicalTypeId::Array {
                 resolve_parameter_type(&target, &child.return_type)
             } else {
@@ -687,81 +761,43 @@ impl<'a> FunctionBinder<'a> {
         Ok(result)
     }
 
-    /// Binds a call to the scalar function set (DuckDB's `BindScalarFunction(entry, ...)`):
-    /// `Ok(Err)` is a soft error when no overload matches.
+    /// Binds a call that passes `children` by position to the scalar function set: `Ok(Err)`
+    /// is a soft error when no overload matches.
     pub fn bind_scalar_function(
         &self,
         functions: &ScalarFunctionSet,
         children: Vec<Expression>,
         is_operator: bool,
     ) -> Result<std::result::Result<Expression, BindError>> {
-        let types = Self::argument_types(&children);
-        let index = match self.bind_function(&*functions.name, &functions.functions, &types)? {
-            Ok(index) => index,
-            Err(error) => return Ok(Err(error.into())),
-        };
-        if functions.functions[index].named_varargs && children.iter().any(|child| child.alias.is_empty()) {
-            return Ok(Err(Self::no_matching_function(
-                functions.name.as_bytes(), &functions.functions, &types,
-            ).into()));
-        }
-        self.bind_scalar_candidate(functions.functions[index].clone(), children, is_operator)
+        let names = vec![roastedduck_common::ByteString::new(); children.len()];
+        self.bind_scalar_call(functions, children, names, is_operator)
     }
 
-    /// Resolve keyword positions before calculating overload costs. Names
-    /// belong to the parsed arguments, not aliases assigned during binding.
-    pub(crate) fn bind_named_scalar(
+    /// Binds a call to the scalar function set (DuckDB's `BindScalarFunction(entry, ...)`).
+    /// `names` is parallel to `children`, empty for an argument passed by position.
+    pub(crate) fn bind_scalar_call(
         &self,
         functions: &ScalarFunctionSet,
-        arguments: &[roastedduck_ast::FunctionArgument],
         children: Vec<Expression>,
+        mut names: Vec<roastedduck_common::ByteString>,
         is_operator: bool,
     ) -> Result<std::result::Result<Expression, BindError>> {
-        let types = Self::argument_types(&children);
-        let layout = |function: &ScalarFunction| -> Option<Vec<usize>> {
-            if function.parameter_names.len() != arguments.len() {
-                return None;
-            }
-            let mut order = vec![usize::MAX; arguments.len()];
-            let mut named = false;
-            for (i, arg) in arguments.iter().enumerate() {
-                let slot = if arg.name.is_empty() {
-                    if named {
-                        return None;
-                    }
-                    i
-                } else {
-                    named = true;
-                    function
-                        .parameter_names
-                        .iter()
-                        .position(|name| name.as_bytes().eq_ignore_ascii_case(arg.name.as_bytes()))?
-                };
-                if order[slot] != usize::MAX {
-                    return None;
-                }
-                order[slot] = i;
-            }
-            Some(order)
-        };
-        let choice = Self::select_overload(
-            functions.name.as_bytes(),
-            &functions.functions,
-            &types,
-            |candidate| {
-                let ordered: Vec<_> = layout(candidate)?.into_iter().map(|i| types[i].clone()).collect();
-                self.function_cost(candidate, &ordered)
-            },
-        )?;
-        let index = match choice {
-            Ok(index) => index,
+        let selected = self.resolve_call(functions.name.as_bytes(), &functions.functions, &children, &mut names)?;
+        let (index, placement) = match selected {
+            Ok(selected) => selected,
             Err(error) => return Ok(Err(error.into())),
         };
-        let function = functions.functions[index].clone();
-        let order = layout(&function).ok_or_else(|| Error::internal("Missing keyword layout"))?;
-        let mut children: Vec<_> = children.into_iter().map(Some).collect();
-        let ordered = order.into_iter().map(|i| children[i].take().ok_or_else(|| Error::internal("Duplicate scalar argument"))).collect::<Result<_>>()?;
-        self.bind_scalar_candidate(function, ordered, is_operator)
+        let function = &functions.functions[index];
+        let (children, kwargs) = placement.arrange(function, children, &names)?;
+        let mut bound = self.bind_scalar_candidate(function.clone(), children, is_operator)?;
+        if let Ok(Expression {
+            kind: ExpressionKind::Function(function),
+            ..
+        }) = &mut bound
+        {
+            function.named_arguments = kwargs;
+        }
+        Ok(bound)
     }
 
     fn bind_scalar_candidate(
@@ -924,8 +960,19 @@ impl<'a> FunctionBinder<'a> {
         let mut dropped_arguments: Vec<(usize, Expression)> = Vec::new();
         let original_name = function.name.clone();
         if let Some(bind) = function.bind.clone() {
+            // An unresolved parameter cannot be cast to an incomplete type such as ANY, which
+            // DuckDB notices before the bind callback runs (`CastToFunctionArguments`).
+            let unresolved = children.iter().enumerate().any(|(index, child)| {
+                child.return_type.id() == LogicalTypeId::Unknown
+                    && function
+                        .arguments
+                        .get(index)
+                        .or(function.varargs.as_ref())
+                        .is_some_and(|ty| !ty.is_complete())
+            });
             let mut constant_errors = Vec::new();
             let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
+            let locations = argument_locations(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
             let names: Vec<roastedduck_common::ByteString> = children.iter().map(expression_name).collect();
@@ -935,6 +982,7 @@ impl<'a> FunctionBinder<'a> {
                     argument_types: &argument_types,
                     constants: &constants,
                     constant_errors: &constant_errors,
+                    locations: &locations,
                     aliases: &aliases,
                     names: &names,
                     client: &self.context.function_client,
@@ -943,7 +991,8 @@ impl<'a> FunctionBinder<'a> {
                     aggregates: Some(self.context as &dyn roastedduck_function::AggregateResolver),
                     lambda: self.lambda.as_ref(),
                 },
-            )?;
+            )
+            .map_err(|error| if unresolved { parameter_not_resolved() } else { error })?;
             if let Some(unary) = function
                 .rewrite_expression
                 .as_deref()
@@ -1072,6 +1121,7 @@ impl<'a> FunctionBinder<'a> {
         if let Some(bind) = function.bind.clone() {
             let mut constant_errors = Vec::new();
             let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
+            let locations = argument_locations(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
             let names: Vec<roastedduck_common::ByteString> = children.iter().map(expression_name).collect();
@@ -1081,6 +1131,7 @@ impl<'a> FunctionBinder<'a> {
                     argument_types: &argument_types,
                     constants: &constants,
                     constant_errors: &constant_errors,
+                    locations: &locations,
                     aliases: &aliases,
                     names: &names,
                     client: &self.context.function_client,
@@ -1238,92 +1289,39 @@ impl<'a> FunctionBinder<'a> {
         Ok(())
     }
 
-    /// Resolve named arguments against each candidate's declared parameters. An
-    /// ordered-set aggregate can have a leading ORDER BY child without a parsed argument.
+    /// Selects the overload of an aggregate call and puts `children` in the order of its
+    /// parameters. The parsed `arguments` are the last children: WITHIN GROUP can put an
+    /// ordering expression before them.
     pub(crate) fn bind_aggregate_call(
         &self,
         functions: &AggregateFunctionSet,
-        types: &[LogicalType],
         arguments: &[roastedduck_ast::FunctionArgument],
         legacy: bool,
         children: &mut Vec<Expression>,
     ) -> Result<std::result::Result<AggregateFunction, Error>> {
-        let Some(first) = arguments.iter().position(|arg| !arg.name.is_empty()) else {
-            return self.bind_aggregate_overload(functions, types);
-        };
-        let named = &arguments[first..];
-        // v1 stored expression aliases on positional children. Retain
-        // those labels for alias-capturing binds and old-format round trips,
-        // but only 2.0 calls can select parameters by name. Match from
-        // the end because WITHIN GROUP can prepend an ordering expression.
-        for (child, argument) in children.iter_mut().rev().zip(named.iter().rev()) {
-            if !argument.name.is_empty() {
-                child.alias.clone_from(&argument.name);
-            }
-        }
-        if legacy {
-            return self.bind_aggregate_overload(functions, types);
-        }
-        if named.iter().any(|arg| arg.name.is_empty()) {
-            return Ok(Err(Error::binder(
-                "Positional arguments cannot follow named arguments in a function call.",
-            )));
-        }
-        let positional = types
+        let first = children
             .len()
-            .checked_sub(named.len())
-            .ok_or_else(|| Error::internal("Missing named argument"))?;
-        let layout = |function: &AggregateFunction| -> Option<Vec<Option<usize>>> {
-            let names = function.named_parameters;
-            let count = function.arguments.len();
-            let prefix = count.checked_sub(names.len())?;
-            if types.len() > count || positional < prefix {
-                return None;
+            .checked_sub(arguments.len())
+            .ok_or_else(|| Error::internal("an aggregate argument was not bound"))?;
+        let mut names = vec![roastedduck_common::ByteString::new(); children.len()];
+        for ((child, name), argument) in children[first..].iter_mut().zip(&mut names[first..]).zip(arguments) {
+            if argument.name.is_empty() {
+                continue;
             }
-            let mut slots: Vec<_> = (0..count).map(|i| (i < positional).then_some(i)).collect();
-            for (index, arg) in named.iter().enumerate() {
-                let slot = names
-                    .iter()
-                    .position(|name| name.as_bytes().eq_ignore_ascii_case(arg.name.as_bytes()))?;
-                if slots[prefix + slot].replace(positional + index).is_some() {
-                    return None;
-                }
+            // The old storage format matches arguments by alias, but the calls it stores
+            // pass every argument by position.
+            child.alias.clone_from(&argument.name);
+            if !legacy {
+                name.clone_from(&argument.name);
             }
-            Some(slots)
-        };
-        let index = Self::select_overload(functions.name.as_bytes(), &functions.functions, types, |function| {
-            let mut cost = 0;
-            let mut unknown = false;
-            for (index, slot) in layout(function)?.into_iter().enumerate() {
-                let Some(source) = slot else {
-                    function.argument_default(index)?;
-                    continue;
-                };
-                if source < positional && types[source].id() == LogicalTypeId::Unknown {
-                    unknown = true;
-                    continue;
-                }
-                cost += u64::try_from(self.implicit_cast_cost(&types[source], &function.arguments[index])).ok()?;
-            }
-            Some(if unknown { 0 } else { cost })
-        })?;
-        let index = match index {
-            Ok(index) => index,
+        }
+        let selected = self.resolve_call(functions.name.as_bytes(), &functions.functions, children, &mut names)?;
+        let (index, placement) = match selected {
+            Ok(selected) => selected,
             Err(error) => return Ok(Err(error)),
         };
         let function = &functions.functions[index];
-        let slots = layout(function).ok_or_else(|| Error::internal("Missing aggregate argument layout"))?;
-        let mut original: Vec<_> = children.drain(..).map(Some).collect();
-        for (index, slot) in slots.into_iter().enumerate() {
-            let expression = match slot {
-                Some(source) => original[source].take(),
-                None => function
-                    .argument_default(index)
-                    .cloned()
-                    .map(Expression::constant),
-            };
-            children.push(expression.ok_or_else(|| Error::internal("Missing aggregate argument"))?);
-        }
+        (*children, _) = placement.arrange(function, std::mem::take(children), &names)?;
         Ok(Ok(function.clone()))
     }
 
@@ -1348,6 +1346,14 @@ impl<'a> FunctionBinder<'a> {
             .bind_function(&*functions.name, &functions.functions, arguments)?
             .map(|index| functions.functions[index].clone()))
     }
+}
+
+/// Where each argument is in the query, for errors about one of them.
+fn argument_locations(children: &[Expression]) -> Vec<(Option<u64>, u32)> {
+    children
+        .iter()
+        .map(|child| (child.query_location, child.query_location_length))
+        .collect()
 }
 
 /// `ANY` arguments with a target type become that type (DuckDB's `PrepareTypeForCast`).
@@ -1432,7 +1438,7 @@ type TemplateBindings = CaseInsensitiveMap<Vec<LogicalType>>;
 /// What a failed inference reports: the function and the argument being inferred.
 struct TemplateContext<'a> {
     signature: &'a roastedduck_common::ByteString,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
     /// `old_implicit_casting`: bindings of any two types combine.
     old_implicit_casting: bool,
 }
@@ -1516,7 +1522,7 @@ fn infer_template(
         message.push_bytes(roastedduck_common::byte_format!(
             " - '{actual}', which is incompatible with previously inferred type!"
         ));
-        return Err(Error::binder(message).with_position(context.location));
+        return Err(Error::binder(message).with_location(context.location));
     }
     if matches!(source.id(), LogicalTypeId::List | LogicalTypeId::Array)
         && matches!(actual.id(), LogicalTypeId::List | LogicalTypeId::Array)
@@ -1607,7 +1613,7 @@ fn resolve_template_types(
         if is_templated(argument) {
             let context = TemplateContext {
                 signature: &signature,
-                location: child.query_location,
+                location: child.location(),
                 old_implicit_casting,
             };
             infer_template(argument, &expression_return_type(child), &mut bindings, &context)?;
@@ -1617,7 +1623,7 @@ fn resolve_template_types(
         for child in children.iter().skip(arguments.len()) {
             let context = TemplateContext {
                 signature: &signature,
-                location: child.query_location,
+                location: child.location(),
                 old_implicit_casting,
             };
             infer_template(varargs, &expression_return_type(child), &mut bindings, &context)?;

@@ -220,7 +220,9 @@ fn convert_arg(arg: Arg<'_>, length: Length, ty: u8) -> Arg<'_> {
     } else {
         magnitude
     };
-    let signed = matches!(ty, b'd' | b'i');
+    // A conversion of the float family keeps the argument's signedness.
+    let float = matches!(ty.to_ascii_lowercase(), b'a' | b'e' | b'f' | b'g');
+    let signed = matches!(ty, b'd' | b'i') || (float && !is_unsigned && !matches!(arg, Arg::Bool(_)));
     let native_bytes = match arg {
         Arg::Bool(_) | Arg::Char(_) => 1,
         Arg::Int(_) | Arg::UInt(_) => 4,

@@ -303,6 +303,18 @@ impl QualifiedName {
         }
         Ok(result)
     }
+
+    /// `TryParse`: [`Self::parse_components`], refusing empty components.
+    pub fn try_parse(input: &[u8]) -> std::result::Result<Self, String> {
+        let components = Self::parse_components(input)?;
+        if components.is_empty() || components.iter().any(|component| component.is_empty()) {
+            return Err(format!(
+                "Zero-length identifier in qualified name! (input: {})",
+                String::from_utf8_lossy(input)
+            ));
+        }
+        Ok(Self::from_path(components))
+    }
 }
 
 impl PartialEq for QualifiedName {

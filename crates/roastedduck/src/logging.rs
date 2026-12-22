@@ -951,8 +951,8 @@ pub(crate) fn apply_setting(manager: &LogManager, name: &str, value: Option<&Val
             // `WarningsAsErrorsSetting::OnSet`.
             if enabled && !manager.config().enabled {
                 return Err(Error::new(
-                    roastedduck_common::ErrorKind::Settings,
-                    "Can not set 'warnings_as_errors=true'; no logger is available. To solve, run: 'SET \
+                    roastedduck_common::ErrorKind::InvalidInput,
+                    "Cannot set 'warnings_as_errors=true'; no logger is available. To solve, run: 'SET \
                      enable_logging=true;'",
                 ));
             }
@@ -1128,11 +1128,8 @@ impl LogManager {
     /// The query reading `table` from the storage, if it is not in memory.
     pub(crate) fn bind_replace(&self, table: LogTable) -> Result<Option<String>> {
         let mut state = self.lock();
-        if state.storage.kind == StorageKind::Stdout || state.client_storage.is_some() {
-            return Err(Error::new(
-                ErrorKind::InvalidConfiguration,
-                format!("Log sink '{}' does not support this query.", state.config.storage),
-            ));
+        if state.client_storage.is_some() {
+            return Ok(None);
         }
         state.storage.bind_replace(table)
     }
@@ -1237,14 +1234,25 @@ impl LogManager {
         self.lock().lookup(name).cloned()
     }
 
-    /// The flushed entries (`InMemoryLogStorage::Scan` of `LOG_ENTRIES`).
-    pub(crate) fn entries(&self) -> Vec<LogEntry> {
-        self.lock().storage.entries.clone()
-    }
-
-    /// The flushed contexts (`LOG_CONTEXTS`).
-    pub(crate) fn contexts(&self) -> Vec<RegisteredContext> {
-        self.lock().storage.contexts.clone()
+    /// The flushed rows of `table` (`InMemoryLogSink::Scan`), which only the memory sink has
+    /// (`CanScan`).
+    pub(crate) fn scan(&self, table: LogTable) -> Result<Vec<Vec<Value>>> {
+        let state = self.lock();
+        if state.storage.kind != StorageKind::Memory || state.client_storage.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidConfiguration,
+                format!(
+                    "Log sink '{}' does not support this query. Select a queryable sink, such as 'memory' or \
+                     'file', before generating logs.",
+                    state.config.storage
+                ),
+            ));
+        }
+        Ok(if table == LogTable::LogContexts {
+            state.storage.contexts.iter().map(RegisteredContext::row).collect()
+        } else {
+            state.storage.entries.iter().map(LogEntry::row).collect()
+        })
     }
 
     /// The global logger's `ShouldLog` (it follows the live configuration).

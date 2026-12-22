@@ -6,21 +6,13 @@ use roastedduck_common::string_util::{candidates_message, top_n_jaro_winkler};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::Timestamp;
 
-use crate::icu_datefunc::extract_field;
-use crate::icu4c::calendar::{Calendar, Status, field};
-use crate::icu4c::timezone::TimeZone;
-use crate::icu4c::zone_names::ZONE_NAMES;
-
-/// `GetKnownTimeZone`: the zone `tz_str` names, if ICU knows it.
-fn get_known_time_zone(tz_str: &str) -> Option<TimeZone> {
-    let tz = TimeZone::create(tz_str);
-    (!tz.is_unknown()).then_some(tz)
-}
+use crate::datetime::{Calendar, TimeZone, field};
+use crate::icu_datefunc::{MICROS_PER_MSEC, extract_field, set_time};
 
 /// `GetNormalizedTimeZone`: a known zone, or `UTC±NN00` mapped to `Etc/GMT∓N` (which
 /// replaces `tz_str`).
 fn get_normalized_time_zone(tz_str: &mut String) -> Option<TimeZone> {
-    if let Some(tz) = get_known_time_zone(tz_str) {
+    if let Some(tz) = TimeZone::try_create(tz_str) {
         return Some(tz);
     }
 
@@ -78,14 +70,9 @@ fn get_normalized_time_zone(tz_str: &mut String) -> Option<TimeZone> {
         mapped.push_str(hours_str);
     }
     // Final sanity check
-    let tz = get_known_time_zone(&mapped)?;
+    let tz = TimeZone::try_create(&mapped)?;
     *tz_str = mapped;
     Some(tz)
-}
-
-/// `GetNormalizedTimeZone` for the default time zone.
-pub(crate) fn try_get_normalized_time_zone(tz_str: &mut String) -> Option<TimeZone> {
-    get_normalized_time_zone(tz_str)
 }
 
 /// `GetTimeZoneInternal`: a normalised zone, else a case-insensitive match of a zone id
@@ -97,21 +84,15 @@ fn get_time_zone_internal(tz_str: &mut String, candidates: &mut Vec<String>) -> 
 
     // Try to be friendlier: go through all the zone names and look for a case insensitive
     // match. If we don't find one, make a suggestion.
-    for zone in ZONE_NAMES {
-        if zone.name.eq_ignore_ascii_case(tz_str) {
+    for candidate in TimeZone::available_ids() {
+        if candidate.eq_ignore_ascii_case(tz_str) {
             // case insensitive match - return this timezone instead
-            zone.name.clone_into(tz_str);
-            return Some(TimeZone::create(zone.name));
+            (*candidate).clone_into(tz_str);
+            return TimeZone::try_create(candidate);
         }
-        candidates.push(zone.name.to_owned());
+        candidates.push((*candidate).to_owned());
     }
     None
-}
-
-/// `ICUHelpers::TryGetTimeZone`: the zone, or `None` if it is not found.
-pub(crate) fn try_get_time_zone(tz_str: &mut String) -> Option<TimeZone> {
-    let mut candidates = Vec::new();
-    get_time_zone_internal(tz_str, &mut candidates)
 }
 
 /// `ICUHelpers::GetTimeZone` with an error message: the zone, or DuckDB's message.
@@ -144,11 +125,7 @@ pub(crate) struct TimestampComponents {
 
 /// `ICUHelpers::GetComponents`: the parts of `ts` in the calendar's time zone.
 pub(crate) fn get_components(ts: Timestamp, calendar: &mut Calendar) -> Result<TimestampComponents> {
-    // Time zone offsets are whole seconds. Passing a whole second to the
-    // calendar keeps even the largest timestamp exact in floating-point
-    // milliseconds. Keep the fraction in integer microseconds.
-    let seconds = ts.0.div_euclid(1_000_000);
-    calendar.set_time_in_millis((seconds * 1000) as f64, &mut Status::ok());
+    let micros = set_time(calendar, ts);
     Ok(TimestampComponents {
         year: extract_field(calendar, field::EXTENDED_YEAR)?,
         month: extract_field(calendar, field::MONTH)? + 1,
@@ -156,6 +133,6 @@ pub(crate) fn get_components(ts: Timestamp, calendar: &mut Calendar) -> Result<T
         hour: extract_field(calendar, field::HOUR_OF_DAY)?,
         minute: extract_field(calendar, field::MINUTE)?,
         second: extract_field(calendar, field::SECOND)?,
-        microsecond: ts.0.rem_euclid(1_000_000) as i32,
+        microsecond: extract_field(calendar, field::MILLISECOND)? * MICROS_PER_MSEC as i32 + micros as i32,
     })
 }

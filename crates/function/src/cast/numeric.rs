@@ -205,6 +205,13 @@ pub fn f64_to_i128(value: f64) -> Option<i128> {
     (minimum..-minimum).contains(&value).then_some(value as i128)
 }
 
+/// The generic `InterpolateOperator::Operation`: `lo + (hi - lo) * d` in DOUBLE, with the
+/// reference build's fused multiply-add. The caller narrows the sum, not the displacement.
+#[inline]
+pub fn interpolate_f64(lo: f64, d: f64, hi: f64) -> f64 {
+    (hi - lo).mul_add(d, lo)
+}
+
 /// DuckDB's HUGEINT `InterpolateOperator` for fill, quantiles and MAD.
 pub fn interpolate_i128(lo: i128, d: f64, hi: i128) -> roastedduck_common::Result<i128> {
     use roastedduck_common::Error;

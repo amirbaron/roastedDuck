@@ -10,6 +10,7 @@ use roastedduck_types::LogicalType;
 use super::modifiers::{OrderTargets, bind_modifiers, prepare_modifiers, visit_query_node};
 use super::{BoundSelectNode, plan_subqueries};
 use crate::ColumnBinding;
+use crate::ClientContext;
 use crate::binder::expression::expand_star_expression;
 use crate::binder::{BindScope, BoundStatement};
 use crate::collation_binding::{CollationType, push_collation_with};
@@ -31,6 +32,14 @@ pub fn bind_select(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<Bo
         return Err(Error::internal("expected a SELECT node"));
     };
     bind_select_node(scope, select, modifiers, from_table)
+}
+
+/// The `first(x)` aggregate that returns the uncollated value `x` of a collated group (DuckDB's
+/// `BindUncollatedFirst`).
+fn uncollated_first(context: &ClientContext, original: Expression) -> Result<Expression> {
+    let mut first = super::plan_subquery::builtin_aggregate(context, "first", vec![original])?;
+    first.alias = "__collated_group".into();
+    Ok(first)
 }
 
 /// Expands COLUMNS(...) in WHERE into a conjunction (DuckDB's `BindWhereStarExpression`).
@@ -73,6 +82,22 @@ fn bind_where_star_expression(scope: &mut BindScope<'_>, expr: &mut ParsedExpres
     Ok(())
 }
 
+/// Combines the conditions `COLUMNS(...)` stands for in the FILTER clauses of `expr` with AND
+/// (DuckDB's `NormalizeFilterStarExpression`), before the expression around them is expanded.
+fn normalize_filter_stars(scope: &mut BindScope<'_>, expr: &mut ParsedExpression) -> Result<()> {
+    let filter = match &mut expr.kind {
+        ParsedExpressionKind::Function(function) => function.filter.as_deref_mut(),
+        ParsedExpressionKind::Window(window) => window.filter_expr.as_deref_mut(),
+        _ => None,
+    };
+    if let Some(filter) = filter {
+        bind_where_star_expression(scope, filter)?;
+    }
+    roastedduck_common::stack::grow(|| {
+        crate::expression_binder::for_each_child(expr, &mut |child| normalize_filter_stars(scope, child))
+    })
+}
+
 /// DuckDB's `Binder::BindSelectNode`.
 pub fn bind_select_node(
     scope: &mut BindScope<'_>,
@@ -90,6 +115,32 @@ pub fn bind_select_node(
         sample_options: statement.sample.take(),
         ..BoundSelectNode::default()
     };
+
+    // The stars of FILTER clauses come first: expanding the expressions around them would
+    // duplicate those once per column.
+    for expr in &mut statement.select_list {
+        normalize_filter_stars(scope, expr)?;
+    }
+    for modifier in &mut modifiers {
+        match modifier {
+            roastedduck_ast::ResultModifier::Distinct(distinct) => {
+                for target in &mut distinct.distinct_on_targets {
+                    normalize_filter_stars(scope, target)?;
+                }
+            }
+            roastedduck_ast::ResultModifier::Order(order) => {
+                for order in &mut order.orders {
+                    normalize_filter_stars(scope, &mut order.expression)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for clause in [&mut statement.having, &mut statement.qualify] {
+        if let Some(clause) = clause {
+            normalize_filter_stars(scope, clause)?;
+        }
+    }
 
     // Expand `*` in the select list.
     let select_list = std::mem::take(&mut statement.select_list);
@@ -142,8 +193,8 @@ pub fn bind_select_node(
         let previous_can_contain_nulls = scope.binder.can_contain_nulls;
         scope.binder.can_contain_nulls = true;
         let groups = std::mem::take(&mut statement.group_expressions);
-        let mut bound_groups = Vec::with_capacity(groups.len());
         let mut unbound_groups = Vec::with_capacity(groups.len());
+        let context = scope.binder.context.clone();
         {
             let (inner, outer) = scope.split();
             let mut group_alias_map = CaseInsensitiveMap::default();
@@ -159,8 +210,24 @@ pub fn bind_select_node(
                 group_binder.unbound_expression = Some(group.clone());
                 group_binder.bind_index = i;
                 let bound = group_binder.bind(&mut group, true)?;
-                bound_groups.push(bound);
-                unbound_groups.push(group_binder.unbound_expression.take().unwrap_or(group));
+                let unbound = group_binder.unbound_expression.take().unwrap_or(group);
+                // Push collations: group by the collated expression, and keep a `first(x)`
+                // aggregate in case `x` itself is selected (uncollated).
+                let group_type = bound.return_type.clone();
+                let original = (!bound.has_subquery()).then(|| bound.clone());
+                let (bound, requires_collation) =
+                    push_collation_with(&context, bound, &group_type, CollationType::AllCollations)?;
+                if requires_collation {
+                    let original = match original {
+                        Some(original) => original,
+                        // A subquery owns a plan: bind a fresh copy for `first`.
+                        None => group_binder.bind(&mut unbound.clone(), true)?,
+                    };
+                    info.collated_groups.insert(i, result.aggregates.len());
+                    result.aggregates.push(uncollated_first(&context, original)?);
+                }
+                result.groups.group_expressions.push(bound);
+                unbound_groups.push(unbound);
             }
             drop(group_binder);
             info.alias_map = group_alias_map;
@@ -171,25 +238,6 @@ pub fn bind_select_node(
             info.has_compound_groups |= crate::expression_binder::scope_resolution::can_match_group(&unbound);
             info.map.insert(&unbound, i);
         }
-        // Push collations: group by the collated expression, and keep a `first(x)`
-        // aggregate in case `x` itself is selected (uncollated).
-        let context = scope.binder.context.clone();
-        let mut collated_groups = Vec::with_capacity(bound_groups.len());
-        for (i, bound) in bound_groups.into_iter().enumerate() {
-            let group_type = bound.return_type.clone();
-            let contains_subquery = bound.has_subquery();
-            let original = (!contains_subquery).then(|| bound.clone());
-            let (bound, requires_collation) =
-                push_collation_with(&context, bound, &group_type, CollationType::AllCollations)?;
-            if let (Some(original), true) = (original, requires_collation) {
-                info.collated_groups.insert(i, result.aggregates.len());
-                let mut first = super::plan_subquery::builtin_aggregate(&context, "first", vec![original])?;
-                first.alias = "__collated_group".into();
-                result.aggregates.push(first);
-            }
-            collated_groups.push(bound);
-        }
-        result.groups.group_expressions = collated_groups;
     }
     result.groups.grouping_sets.clone_from(&statement.group_sets);
 
@@ -256,6 +304,9 @@ pub fn bind_select_node(
                     ));
                 }
                 let count = expanded.expanded_expressions.len();
+                if count == 0 {
+                    return Err(Error::binder("UNNEST of an empty struct is not supported"));
+                }
                 for struct_expr in expanded.expanded_expressions {
                     new_names.push(struct_expr.name());
                     select_binder
@@ -341,8 +392,7 @@ pub fn bind_select_node(
                 SelectBinder::new(inner, outer, &mut result, &info, SelectRole::Select)
                     .bind(&mut copy, true)?
             };
-            let mut first = super::plan_subquery::builtin_aggregate(&context, "first", vec![original])?;
-            first.alias = "__collated_group".into();
+            let first = uncollated_first(&context, original)?;
             let aggregate_index = result.aggregates.len();
             info.collated_groups.insert(group_index, aggregate_index);
             result.aggregates.push(first);
@@ -417,11 +467,11 @@ pub fn bind_select_node(
             } else {
                 let _ = roastedduck_common::byte_write!(
                     message,
-                    "\nEither add it to the GROUP BY list, or use \"ANY_VALUE({name})\" if the exact value of \"{name}\" \
+                    "\nEither add it to the GROUP BY list, or use ANY_VALUE(\"{name}\") if the exact value of \"{name}\" \
                      is not important."
                 );
             }
-            return Err(Error::binder(message).with_position(column.query_location));
+            return Err(Error::binder(message).with_location(column.location));
         }
     }
     if result.qualify.is_some() && result.windows.is_empty() {

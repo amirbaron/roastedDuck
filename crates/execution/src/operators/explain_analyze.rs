@@ -121,21 +121,11 @@ impl PhysicalExplainAnalyze {
         let bytes_read = metric(roastedduck_common::profiling::MetricType::TotalBytesRead);
         let bytes_written = metric(roastedduck_common::profiling::MetricType::TotalBytesWritten);
         if self.format == ExplainFormat::Compact {
-            // `CompactTreeRenderer::RenderProfiler`.
-            let mut stats = vec![format!("time={:.4}s", profiler.elapsed().as_secs_f64())];
-            if bytes_read > 0 {
-                stats.push(format!(
-                    "read={}",
-                    roastedduck_serde::profile_result::bytes_to_decimal_string(bytes_read)
-                ));
-            }
-            if bytes_written > 0 {
-                stats.push(format!(
-                    "written={}",
-                    roastedduck_serde::profile_result::bytes_to_decimal_string(bytes_written)
-                ));
-            }
-            let mut out = ByteString::from(format!("QUERY ({})\n", stats.join(", ")));
+            let mut out = ByteString::from(roastedduck_serde::profile_result::compact_summary(
+                profiler.elapsed().as_secs_f64(),
+                bytes_read,
+                bytes_written,
+            ));
             out.push_bytes(&plan);
             return Ok(out);
         }

@@ -20,7 +20,7 @@ mod plan_joinref;
 pub use bind_showref::SHOW_TABLES_EXPANDED;
 pub use plan_joinref::{JoinSide, create_join, extract_join_conditions};
 
-pub(crate) use bind_table_function::{bind_named_parameters, client_parser_options};
+pub(crate) use bind_table_function::client_parser_options;
 pub use plan_joinref::extract_join_conditions_from;
 pub(crate) use plan_joinref::{flip_comparison, table_references};
 
@@ -41,7 +41,19 @@ pub fn bind_table_ref(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> Re
 }
 
 fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> Result<BoundStatement> {
+    let column_aliases = match &table_ref.kind {
+        TableRefKind::BaseTable(base) => base.column_name_alias.as_slice(),
+        TableRefKind::Subquery(subquery) => subquery.column_name_alias.as_slice(),
+        TableRefKind::TableFunction(function) => function.column_name_alias.as_slice(),
+        TableRefKind::Pivot(pivot) => pivot.column_name_alias.as_slice(),
+        _ => &[],
+    };
+    if column_aliases.iter().any(|alias| alias.is_empty()) {
+        return Err(Error::binder("column alias cannot be empty")
+            .with_location(table_ref.location()));
+    }
     let mut external_replacement = None;
+    let location = table_ref.location();
     let mut result = match &mut table_ref.kind {
         TableRefKind::Empty => Ok(BoundStatement::new(
             LogicalOperator::new(LogicalKind::DummyScan {
@@ -51,38 +63,33 @@ fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> R
             Vec::new(),
         )),
         TableRefKind::ExpressionList(list) => bind_expression_list(scope, list, &table_ref.alias),
-        TableRefKind::Subquery(subquery) => bind_subquery_ref(scope, subquery, &table_ref.alias),
+        TableRefKind::Subquery(subquery) => bind_counted_subquery(
+            scope,
+            subquery,
+            &table_ref.alias,
+            table_ref.external_dependency.get(),
+        ),
         TableRefKind::BaseTable(base) => bind_base_table(
             scope,
             base,
             &table_ref.alias,
-            table_ref.query_location,
-            table_ref.query_location_length,
+            location,
             &mut external_replacement,
         ),
-        TableRefKind::Join(join) => bind_joinref::bind_join(scope, join, table_ref.query_location),
+        TableRefKind::Join(join) => bind_joinref::bind_join(scope, join, location),
         TableRefKind::TableFunction(function) => bind_table_function::bind_table_function(
             scope,
             function,
             &table_ref.alias,
-            table_ref.query_location,
-        )
-        .map_err(|error| {
-            // A bind error positioned at this table function also carries its
-            // source span in 2.0. Keep any position from an inner expression.
-            if error.position().is_some() && error.position() == table_ref.query_location {
-                error.with_source_range(table_ref.query_location, table_ref.query_location_length)
-            } else {
-                error
-            }
-        }),
-        TableRefKind::Pivot(pivot) => bind_pivot::bind_pivot(scope, pivot, &table_ref.alias),
+            location,
+        ),
+        TableRefKind::Pivot(pivot) => bind_pivot::bind_pivot(scope, pivot, &table_ref.alias, location),
         TableRefKind::Show(show) => bind_showref::bind_show(scope, show),
         TableRefKind::ColumnData(column_data) => bind_column_data(scope, column_data, &table_ref.alias),
     }?;
     if let Some(mut replacement) = external_replacement {
         replacement.sample = table_ref.sample.take();
-        replacement.query_location = table_ref.query_location;
+        replacement.set_location(location);
         scope.binder.retain_external_replacement(&replacement);
         *table_ref = replacement;
     }
@@ -243,6 +250,23 @@ pub(crate) fn bind_subquery_ref(
     subquery: &mut SubqueryRef,
     alias: &[u8],
 ) -> Result<BoundStatement> {
+    bind_counted_subquery(scope, subquery, alias, None)
+}
+
+/// The number of columns an upsert's query must have. It is attached to the query's table
+/// reference (as `external_dependency`), so the query is bound only once.
+pub(crate) struct InsertColumnCount {
+    pub expected: usize,
+    pub columns_provided: bool,
+    pub table: ByteString,
+}
+
+fn bind_counted_subquery(
+    scope: &mut BindScope<'_>,
+    subquery: &mut SubqueryRef,
+    alias: &[u8],
+    column_count: Option<&InsertColumnCount>,
+) -> Result<BoundStatement> {
     let mut binder = scope.binder.child()?;
     binder.can_contain_nulls = true;
     let bound = {
@@ -252,6 +276,14 @@ pub(crate) fn bind_subquery_ref(
         };
         bind_node(&mut child_scope, &mut subquery.subquery.node)?
     };
+    if let Some(count) = column_count {
+        super::statement::modify::check_column_count(
+            count.expected,
+            bound.types.len(),
+            count.columns_provided,
+            &count.table,
+        )?;
+    }
     finish_subquery(scope, &mut binder, bound, alias, &subquery.column_name_alias)
 }
 
@@ -395,6 +427,9 @@ pub(super) fn bind_cte_query(
         bind_node(&mut scope, &mut definition)?
     };
     for (name, alias) in bound.names.iter_mut().zip(&aliases) {
+        if alias.is_empty() {
+            return Err(Error::binder("column alias cannot be empty"));
+        }
         name.clone_from(alias);
     }
     deduplicate_columns(&mut bound.names);
@@ -610,8 +645,7 @@ fn bind_base_table(
     scope: &mut BindScope<'_>,
     base: &mut BaseTableRef,
     alias: &[u8],
-    location: Option<u64>,
-    location_length: u32,
+    location: roastedduck_common::QueryLocation,
     external_replacement: &mut Option<TableRef>,
 ) -> Result<BoundStatement> {
     let cte_alias = BindingAlias::qualified("", base.schema_name(), base.table_name().clone());
@@ -706,7 +740,7 @@ fn bind_base_table(
                 "Circular reference to CTE \"{}\", use WITH RECURSIVE to use recursive CTEs.",
                 base.table_name().clone()
             ))
-            .with_position(location));
+            .with_location(location));
         }
         let error = context
             .get_entry(
@@ -720,11 +754,14 @@ fn bind_base_table(
             .unwrap_or_else(|| Error::internal("table lookup"));
         // Missing entries point at the table name; a missing catalog has no position.
         return Err(if error.kind() == roastedduck_common::ErrorKind::Catalog {
-            error.with_source_range(location, location_length)
+            error.with_location(location)
         } else {
             error
         });
     };
+    if matches!(found.entry.kind, EntryKind::Table(_) | EntryKind::View(_)) {
+        scope.binder.register_database_read();
+    }
     match &found.entry.kind {
         EntryKind::Table(table) => {
             let table_index = scope.generate_table_index();

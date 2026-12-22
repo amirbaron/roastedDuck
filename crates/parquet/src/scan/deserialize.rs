@@ -4,6 +4,7 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_csv::multi_file::bind_column_statistics;
 use roastedduck_function::TableFunctionBindOutput;
 use roastedduck_planner::ClientContext;
 use roastedduck_serde::{Deserializer, Serializer};
@@ -44,7 +45,7 @@ pub(super) fn write_reader_options(s: &mut dyn Serializer, options: &ParquetOpti
     s.write_optional(110, "int96_as", int96.1 == 0, &int96)
 }
 
-fn files(d: &mut dyn Deserializer) -> Result<(MultiFileOptions, Value)> {
+fn files(d: &mut dyn Deserializer) -> Result<MultiFileOptions> {
     let filename = d.read_property_with_default(100, "filename")?;
     let hive_partitioning = d.read_property_with_default(101, "hive_partitioning")?;
     let auto_detect_hive_partitioning = d.read_property_with_default(102, "auto_detect_hive_partitioning")?;
@@ -58,7 +59,7 @@ fn files(d: &mut dyn Deserializer) -> Result<(MultiFileOptions, Value)> {
             d.on_object_end()
         })?;
     }
-    let options = MultiFileOptions {
+    Ok(MultiFileOptions {
         schema: Vec::new(),
         filename,
         hive_partitioning,
@@ -68,11 +69,12 @@ fn files(d: &mut dyn Deserializer) -> Result<(MultiFileOptions, Value)> {
         hive_types_schema,
         filename_column: d.read_property_with_explicit_default(106, "filename_column", "filename".into())?,
         allow_empty: d.read_property_with_default(107, "allow_empty")?,
-    };
-    Ok((
-        options,
-        d.read_property_with_explicit_default(112, "column_statistics", Value::default())?,
-    ))
+        column_statistics: d.read_property_with_explicit_default(
+            112,
+            "column_statistics",
+            Value::default(),
+        )?,
+    })
 }
 
 fn read_options(d: &mut dyn Deserializer, ctx: &ClientContext) -> Result<(MultiFileOptions, ParquetOptions)> {
@@ -88,8 +90,7 @@ fn read_options(d: &mut dyn Deserializer, ctx: &ClientContext) -> Result<(MultiF
         ..ParquetOptions::default()
     };
     set_file_cache_options(ctx, &mut options)?;
-    let (file_options, given) = d.read_object_property(102, "file_options", files)?;
-    options.column_statistics = given;
+    let file_options = d.read_object_property(102, "file_options", files)?;
     if d.can_deserialize_property(103, "schema")? {
         d.read_list_property(103, "schema", |d, _| {
             d.on_object_begin()?;
@@ -158,10 +159,10 @@ pub(super) fn scan(d: &mut dyn Deserializer, binder: &dyn Any) -> Result<TableFu
             files,
             hints: Vec::new(),
             byte_lengths: Vec::new(),
-            supplied_stats: Arc::new(super::given_statistics::bind(
+            supplied_stats: Arc::new(bind_column_statistics(
                 &names,
                 &types,
-                &options.column_statistics,
+                &file_options.column_statistics,
                 &context.casts,
             )?),
             file_options,

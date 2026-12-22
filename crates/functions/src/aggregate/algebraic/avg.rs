@@ -772,8 +772,7 @@ pub fn avg_functions() -> Result<AggregateFunctionSet> {
             vec![LogicalType::simple(LogicalTypeId::Decimal)],
             LogicalType::simple(LogicalTypeId::Decimal),
             bind_decimal_avg,
-        )
-        .with_named_parameters(&["x"]),
+        ),
     );
     set.add(average_aggregate(PhysicalType::Int16, LogicalType::SMALLINT)?);
     set.add(average_aggregate(PhysicalType::Int32, LogicalType::INTEGER)?);

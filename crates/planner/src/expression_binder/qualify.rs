@@ -36,7 +36,7 @@ pub trait ColumnQualifier {
     fn qualify_column_name(
         &self,
         names: &[roastedduck_common::ByteString],
-        location: Option<u64>,
+        location: roastedduck_common::QueryLocation,
     ) -> Result<std::result::Result<ParsedExpression, BindError>> {
         default_qualify_column_name(self, names, location)
     }
@@ -109,14 +109,14 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
                 return Ok(());
             }
             let names = column.column_names.clone();
-            if let Ok(mut qualified) = qualifier.qualify_column_name(&names, expr.query_location)? {
+            if let Ok(mut qualified) = qualifier.qualify_column_name(&names, expr.location())? {
                 if !expr.alias.is_empty() {
                     qualified.alias.clone_from(&expr.alias);
                 } else if within_function {
                     // Within a function, an alias would turn the argument into a named one.
                     qualified.alias.clear();
                 }
-                qualified.query_location = expr.query_location;
+                qualified.set_location(expr.location());
                 *expr = qualified;
             }
             return Ok(());
@@ -131,7 +131,7 @@ fn qualify_recursive<Q: ColumnQualifier + ?Sized>(
             }
         }
         ExpressionType::Function => {
-            let location = expr.query_location;
+            let location = expr.location();
             if let ParsedExpressionKind::Function(function) = &mut expr.kind {
                 // A single-arrow expression may still be JSON. Defer a
                 // possible lambda receiver until the binder knows whether
@@ -344,7 +344,7 @@ fn matching_binding(
 fn qualify_single<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     column_name: &[u8],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     let context = &binder.bind_context;
@@ -379,7 +379,7 @@ fn qualify_single<Q: ColumnQualifier + ?Sized>(
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Conflicting column names for column {column_name}!"
             ))
-            .with_position(location));
+            .with_location(location));
         }
         return Ok(Ok(
             context.create_column_reference(&macro_binding.alias, column_name)
@@ -456,7 +456,7 @@ fn create_struct_pack(
 pub fn default_qualify_column_name<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     names: &[roastedduck_common::ByteString],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     if let [name] = names
@@ -494,7 +494,7 @@ pub fn default_qualify_column_name<Q: ColumnQualifier + ?Sized>(
 fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     names: &[roastedduck_common::ByteString],
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<std::result::Result<ParsedExpression, BindError>> {
     let binder = qualifier.binder_ref();
     let context = &binder.bind_context;
@@ -549,7 +549,7 @@ fn qualify_many_dots<Q: ColumnQualifier + ?Sized>(
 pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
     qualifier: &Q,
     function: &mut FunctionExpression,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
     allow_throw: bool,
 ) -> Result<Option<EntryLookup>> {
     let binder = qualifier.binder_ref();
@@ -620,7 +620,7 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
         // as a column reference when local qualification fails so normal
         // correlated binding can resolve it at the appropriate depth.
         let mut column = qualifier
-            .qualify_column_name(&names, None)?
+            .qualify_column_name(&names, roastedduck_common::QueryLocation::default())?
             .unwrap_or_else(|_| ParsedExpression::column_ref(names));
         column.alias = ByteString::new();
         function

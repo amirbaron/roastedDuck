@@ -493,6 +493,7 @@ pub(crate) fn bind_json_files(
         types = expected_types.to_vec();
         let _ = expected_names;
     }
+    file_options.verify_column_statistics(&names, &types, &casts)?;
     Ok(JsonScanData {
         files,
         file_options,
@@ -538,7 +539,7 @@ pub(crate) fn json_bind(
         roastedduck_function::file_system::verify_can_access_file(&entry.path)?;
         FileList{files:vec![entry.path]}
     } else {
-        roastedduck_csv::multi_file::expand_input(function_name, first, "json", file_options.allow_empty)?
+        roastedduck_csv::multi_file::expand_input(function_name, first, Some("json"), file_options.allow_empty)?
     };
     let mut options = initialize_options(Some(info));
     for (key, value) in input.named_parameters {
@@ -610,7 +611,8 @@ pub(crate) fn json_copy_from_bind(
             continue;
         }
         return Err(Error::not_implemented(roastedduck_common::byte_format!(
-            "Unsupported option for COPY FROM: {key}"
+            "Unsupported option for COPY FROM: {}",
+            roastedduck_types::identifier::write_quoted_bytes(key, b'"')
         )));
     }
     // `FinalizeCopyBind`.

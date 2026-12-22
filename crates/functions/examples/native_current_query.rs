@@ -42,6 +42,7 @@ fn execute(query: &[u8]) -> Result<Value> {
             argument_types: &[],
             constants: &[],
             constant_errors: &[],
+            locations: &[],
             aliases: &[],
             names: &[],
             client: &client,

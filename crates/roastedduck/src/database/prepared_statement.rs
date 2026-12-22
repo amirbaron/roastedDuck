@@ -12,9 +12,13 @@ use roastedduck_planner::expression::BoundParameterData;
 use roastedduck_planner::{Planner, PreparedStatementData, StatementReturnType};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
-use super::active_query::{PendingQuery, QueryResult, RunMode, StatementRun, Streaming};
+use super::active_query::{PendingQuery, QueryResult, RunMode, StatementRun, Streaming, Submitted};
 use crate::Connection;
 use crate::transaction::TransactionContext;
+
+/// `ClientContext::EXPANDING_PARAMETERS_ERROR`.
+pub(super) const EXPANDING_PARAMETERS_ERROR: &str =
+    "parameters are not supported for a statement that expands into several";
 
 /// A prepared statement (DuckDB's `PreparedStatement`): its parameters, result columns
 /// and the statement to bind again with the values of each execution.
@@ -225,6 +229,18 @@ impl Connection {
         outcome.and_then(|value| ended.map(|()| value))
     }
 
+    /// `statement`, or the statement it expands into if that is a single one: a pragma that
+    /// stands for a query becomes the query.
+    pub fn expand_to_single(&mut self, statement: SqlStatement) -> Result<SqlStatement> {
+        if !matches!(statement.kind, SqlStatementKind::Pragma(_)) {
+            return Ok(statement);
+        }
+        let mut expanded = self
+            .expand_statement(statement.clone())
+            .map_err(|error| self.process_error(error, &statement.query))?;
+        Ok(if expanded.len() == 1 { expanded.remove(0) } else { statement })
+    }
+
     /// Prepares the single statement in `query` (DuckDB's `ClientContext::Prepare`).
     pub fn prepare(&mut self, query: impl AsRef<[u8]>) -> Result<PreparedStatement> {
         let query = query.as_ref();
@@ -253,11 +269,13 @@ impl Connection {
         query: impl AsRef<[u8]>,
         qualified: bool,
     ) -> Result<BTreeSet<roastedduck_common::ByteString>> {
-        let mut statements = self.parse_statements_bytes(query.as_ref())?;
-        if statements.len() != 1 {
-            return Err(Error::invalid_input("Expected a single statement"));
-        }
-        let statement = statements.remove(0);
+        let single = |mut statements: Vec<SqlStatement>| match (statements.pop(), statements.is_empty()) {
+            (Some(statement), true) => Ok(statement),
+            _ => Err(Error::invalid_input("Expected a single statement")),
+        };
+        let written = single(self.extract_statements_bytes(query.as_ref())?)?;
+        // The tables of the query a pragma stands for, not of the pragma.
+        let statement = single(self.expand_statement(written)?)?;
         if self.transactions.is_invalidated() {
             return Err(TransactionContext::aborted_error());
         }
@@ -288,9 +306,7 @@ impl Connection {
             let mut expanded = self.expand_statement(statement.clone())?;
             if expanded.len() != 1 {
                 if !statement.named_param_map.is_empty() {
-                    return Err(Error::invalid_input(
-                        "parameters are not supported for a statement that expands into several",
-                    ));
+                    return Err(Error::invalid_input(EXPANDING_PARAMETERS_ERROR));
                 }
                 return Ok(PreparedStatement {
                     query: statement.query.clone(),
@@ -353,6 +369,22 @@ impl Connection {
         }
     }
 
+    /// Plans the statement of a `PREPARE`, as optimizing and planning it does in DuckDB.
+    pub(super) fn prepare_nested_statement(&mut self, prepared: &mut PreparedStatementData) -> Result<()> {
+        fn contains_data_source(plan: &roastedduck_planner::LogicalOperator) -> bool {
+            matches!(plan.kind, roastedduck_planner::LogicalKind::Get(_))
+                || plan.children.iter().any(contains_data_source)
+        }
+        // Optimizing can put the current state of the data into the plan.
+        if self.settings.optimizer_config().enabled
+            && prepared.properties.reads_database
+            && prepared.preparation_plan.as_ref().is_some_and(contains_data_source)
+        {
+            prepared.properties.always_require_rebind = true;
+        }
+        self.prepare_aggregate_layouts(prepared)
+    }
+
     /// State-size callbacks are physical-planning metadata, not aggregate execution.
     /// Resolve them after optimization, without initializing states or running a plan.
     pub(super) fn prepare_aggregate_layouts(&mut self, prepared: &mut PreparedStatementData) -> Result<()> {
@@ -366,7 +398,7 @@ impl Connection {
                 nested(connection, child)?;
             }
             if let roastedduck_planner::LogicalKind::Prepare { prepared, .. } = &mut plan.kind {
-                connection.prepare_aggregate_layouts(Arc::make_mut(prepared))?;
+                connection.prepare_nested_statement(Arc::make_mut(prepared))?;
             }
             Ok(())
         }
@@ -411,27 +443,25 @@ impl Connection {
         }
         self.initial_cleanup()?;
         let query = prepared.query.clone();
-        let steps = if prepared.expands {
-            Some(self.expand_statement(prepared.data.unbound_statement.clone())?)
-        } else {
-            None
+        if prepared.expands {
+            // As written it is no SELECT, whatever it expands into ([`Streaming::streams`]).
+            let statement = prepared.data.unbound_statement.clone();
+            return self.pending_query(&query, statement, Streaming::Off);
+        }
+        let mode = RunMode::Pending {
+            stream,
+            memory_type: QueryResultMemoryType::InMemory,
         };
         self.begin_query(&query, &prepared.data.unbound_statement)?;
         let started = self.in_query_scope(|connection| {
             connection.begin_query_logging(&query);
-            if let Some(steps) = steps {
-                return connection.start_expansion(steps.into_iter(), false);
-            }
-            connection.start_prepared(
-                &prepared.data,
-                values,
-                RunMode::Pending {
-                    stream,
-                    memory_type: QueryResultMemoryType::InMemory,
-                },
-            )
+            connection.start_prepared(&prepared.data, values, mode)
         });
-        self.activate(&query, prepared.statement_type(), started)
+        self.activate(Submitted {
+            query,
+            statement_type: prepared.statement_type(),
+            started,
+        })
     }
 
     /// Runs the prepared statement with `values` (DuckDB's `PreparedStatement::Execute`).
@@ -482,7 +512,7 @@ impl Connection {
             .start_phase(&self.settings.profiler, MetricType::Planner);
         self.profiler
             .start_phase(&self.settings.profiler, MetricType::PlannerBinding);
-        let rebound = planner.prepare_with_values(prepared.unbound_statement.clone(), parameters);
+        let rebound = planner.prepare_with_values(prepared, parameters);
         self.profiler.end_phase(&self.settings.profiler);
         self.profiler.end_phase(&self.settings.profiler);
         let (rebound, plan) = rebound?;

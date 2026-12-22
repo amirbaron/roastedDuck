@@ -264,7 +264,7 @@ pub fn count_function() -> AggregateFunction {
 /// function of a set (`CreateAggregateFunctionInfo`).
 pub fn count_functions() -> AggregateFunctionSet {
     let mut set = AggregateFunctionSet::new("count");
-    set.add(count_function().with_named_parameters(&["arg"]));
+    set.add(count_function());
     let mut count_star = count_star_function();
     count_star.name = "count".into();
     set.add(count_star);

@@ -95,7 +95,7 @@ impl SelectBindState {
                 "Alias \"{name}\" referenced in a SELECT clause - but the expression has a subquery. This is not yet \
                  supported."
             ))
-            .with_position(expr.query_location));
+            .with_location(expr.location()));
         }
         self.bind_alias(index).map(Some)
     }
@@ -346,10 +346,12 @@ impl<'a> SelectBinder<'a> {
             return Ok(result);
         }
         if aggregate_handling != AggregateHandling::ForceAggregates {
-            return Ok(BindResult::error(roastedduck_common::byte_format!(
+            // The name is not a group of this query, but it may belong to an enclosing one.
+            let local_error = BindError::binder(roastedduck_common::byte_format!(
                 "column {} must appear in the GROUP BY clause or be used in an aggregate function",
                 roastedduck_types::identifier::write_quoted_bytes(column_name.as_ref(), b'"')
-            )));
+            ));
+            return super::scope_resolution::bind_in_enclosing_scope(self, expr, depth, local_error);
         }
         if depth > 0 {
             return Err(Error::binder(roastedduck_common::byte_format!(
@@ -377,7 +379,7 @@ impl<'a> SelectBinder<'a> {
         root_expression: bool,
     ) -> Result<BindResult> {
         let text = expr.to_string();
-        let location = expr.query_location;
+        let location = expr.location();
         // `BaseSelectBinder::BindColumnRef` first.
         if let BindResult::Bound(bound) = bind_expression_base(self, expr, depth, false)? {
             return Ok(bound.into());
@@ -389,7 +391,7 @@ impl<'a> SelectBinder<'a> {
             Error::binder(roastedduck_common::byte_format!(
                 "Referenced column {text} not found in FROM clause and can't find in alias map."
             ))
-            .with_position(location)
+            .with_location(location)
             .into(),
         ))
     }
@@ -426,7 +428,7 @@ impl<'a> SelectBinder<'a> {
         depth: u64,
     ) -> Result<BindResult> {
         self.bound_aggregate = true;
-        let location = expr.query_location;
+        let location = expr.location();
         let alias = expr.alias.clone();
         let ParsedExpressionKind::Function(function) = &mut expr.kind else {
             return Err(Error::internal("expected an aggregate call"));
@@ -441,7 +443,7 @@ impl<'a> SelectBinder<'a> {
         }
         let mut error: Option<BindError> = None;
         if let Some(filter) = &mut function.filter {
-            aggregate_binder.bind_child(filter, 0, &mut error)?;
+            aggregate_binder.bind_filter(filter, &mut error)?;
         }
         // Ordered-set aggregates (`quantile_cont(0.5) WITHIN GROUP (ORDER BY x)`): the
         // ordering expression becomes the first argument when it is missing.
@@ -476,39 +478,12 @@ impl<'a> SelectBinder<'a> {
                      this behavior.\n\nPerhaps you misplaced ORDER BY; ORDER BY must appear after all regular \
                      arguments of the aggregate.",
                 )
-                .with_position(order.expression.query_location));
+                .with_location(order.expression.location()));
             }
             aggregate_binder.bind_child(&mut order.expression, 0, &mut error)?;
         }
         if let Some(error) = error {
-            if !aggregate_binder.has_bound_columns() {
-                // Try again in an enclosing query.
-                return Ok(BindResult::Unbound(error));
-            }
-            // The aggregate belongs here: its unbound parts are correlated columns.
-            let mut targets: Vec<&mut ParsedExpression> = function
-                .arguments
-                .iter_mut()
-                .map(|argument| &mut *argument.expression)
-                .collect();
-            if let Some(filter) = &mut function.filter {
-                targets.push(filter);
-            }
-            for order in &mut function.order_bys.orders {
-                targets.push(&mut order.expression);
-            }
-            for target in targets {
-                if let Some(error) = aggregate_binder.bind_correlated_columns(target, error.clone())? {
-                    return Err(error.error);
-                }
-                if let Some(bound) = peek_bound(target).cloned() {
-                    aggregate_binder.binder().extract_correlated_expressions(&bound);
-                }
-            }
-        } else if depth > 0 && !aggregate_binder.has_bound_columns() {
-            return Ok(BindResult::error(
-                "Aggregate with only constant parameters has to be bound in the root subquery",
-            ));
+            return Ok(BindResult::Unbound(error));
         }
         drop(aggregate_binder);
         let filter = match &mut function.filter {
@@ -539,17 +514,15 @@ impl<'a> SelectBinder<'a> {
         }
         // DuckDB 2.0 resolves aggregate overloads with the literal types
         // of bound constants, as it does for scalar calls.
-        let types = FunctionBinder::argument_types(&children);
         let binder = FunctionBinder::new(&context);
         let overload = binder
             .bind_aggregate_call(
                 functions,
-                &types,
                 &function.arguments,
                 function.is_legacy_function_call,
                 &mut children,
             )?
-            .map_err(|error| error.with_position(location))?;
+            .map_err(|error| error.with_location(location))?;
         let mut order_bys = None;
         if !function.order_bys.orders.is_empty() {
             let mut orders = Vec::with_capacity(function.order_bys.orders.len());
@@ -581,7 +554,7 @@ impl<'a> SelectBinder<'a> {
                 "EXPORT_STATE is not supported for DISTINCT aggregates: the exported state does not retain the \
                  set of distinct values, so combining states would produce incorrect results",
             )
-            .with_position(location));
+            .with_location(location));
         }
         let aggr_type = if function.distinct {
             AggregateType::Distinct
@@ -723,7 +696,7 @@ expression_binder_base!(SelectBinder {
     fn qualify_column_name(
         &self,
         names: &[roastedduck_common::ByteString],
-        location: Option<u64>,
+        location: roastedduck_common::QueryLocation,
     ) -> Result<std::result::Result<ParsedExpression, BindError>> {
         let qualified = default_qualify_column_name(self, names, location)?;
         if !matches!(self.role, SelectRole::Having { .. }) {
@@ -750,8 +723,14 @@ impl ExpressionBinder for SelectBinder<'_> {
         self.info.has_compound_groups
     }
 
-    fn is_group_alias(&self, names: &[roastedduck_common::ByteString]) -> bool {
-        matches!(names, [name] if self.info.alias_map.contains_key(name))
+    fn matches_group(&self, expr: &ParsedExpression) -> Result<bool> {
+        if self.info.alias_map.is_empty() && self.info.map.is_empty() {
+            return Ok(false);
+        }
+        // the groups are keyed by the qualified form, so qualify against this level first
+        let mut qualified = expr.clone();
+        super::qualify_column_names(self.base.binder, &mut qualified)?;
+        Ok(self.try_bind_group(&qualified).is_some())
     }
 
     fn bind_group_reference(&self, expr: &ParsedExpression, depth: u64) -> Result<Option<BindResult>> {
@@ -788,26 +767,11 @@ impl ExpressionBinder for SelectBinder<'_> {
         }
         match &expr.kind {
             ParsedExpressionKind::ColumnRef(_) => {
-                let result = match self.role {
+                match self.role {
                     SelectRole::Select => bind_expression_base(self, expr, depth, false),
                     SelectRole::Having { .. } => self.bind_having_column_ref(expr, depth, root_expression),
                     SelectRole::Qualify { .. } => self.bind_qualify_column_ref(expr, depth, root_expression),
-                }?;
-                // A window belongs to the query containing OVER. Resolve a
-                // missing column in the enclosing scopes here, before the
-                // retry path can move the entire window to an outer query.
-                if self.inside_window
-                    && depth == 0
-                    && let BindResult::Unbound(error) = result
-                {
-                    if let Some(error) = self.bind_correlated_columns(expr, error)? {
-                        return Ok(BindResult::Unbound(error));
-                    }
-                    let bound = take_bound(expr)?;
-                    self.binder().extract_correlated_expressions(&bound);
-                    return Ok(bound.into());
                 }
-                Ok(result)
             }
             ParsedExpressionKind::Default => Ok(BindResult::Unbound(unsupported(
                 expr,
@@ -845,7 +809,7 @@ impl ExpressionBinder for SelectBinder<'_> {
     }
 
     fn bind_grouping_function(&mut self, expr: &mut ParsedExpression, depth: u64) -> Result<BindResult> {
-        let location = expr.query_location;
+        let location = expr.location();
         let name = expr.name();
         let ParsedExpressionKind::Operator(operator) = &mut expr.kind else {
             return Err(Error::internal("expected GROUPING"));
@@ -853,7 +817,7 @@ impl ExpressionBinder for SelectBinder<'_> {
         if self.node.groups.group_expressions.is_empty() {
             return Ok(BindResult::Unbound(
                 Error::binder("GROUPING statement cannot be used without groups")
-                    .with_position(location)
+                    .with_location(location)
                     .into(),
             ));
         }
@@ -867,10 +831,10 @@ impl ExpressionBinder for SelectBinder<'_> {
             let Some(index) = self.try_bind_group(child) else {
                 return Ok(BindResult::Unbound(
                     Error::binder(roastedduck_common::byte_format!(
-                        "GROUPING child {} must be a grouping column",
+                        "GROUPING child \"{}\" must be a grouping column",
                         child.name()
                     ))
-                    .with_position(location)
+                    .with_location(location)
                     .into(),
                 ));
             };
@@ -879,7 +843,7 @@ impl ExpressionBinder for SelectBinder<'_> {
         if indexes.len() >= 64 {
             return Ok(BindResult::Unbound(
                 Error::binder("GROUPING statement cannot have more than 64 groups")
-                    .with_position(location)
+                    .with_location(location)
                     .into(),
             ));
         }
@@ -938,6 +902,9 @@ impl ExpressionBinder for SelectBinder<'_> {
             crate::binder::expression::bind_star::try_rewrite_qualified_count_star(self.base.binder, expr)?
         {
             *expr = count_star;
+        }
+        if self.base.state.inside_try {
+            return Err(Error::binder("window functions are not allowed in try"));
         }
         self.bind_select_window(expr, depth)
     }
@@ -1036,9 +1003,9 @@ fn bind_range_expression(
     bound: Expression,
     order: &Expression,
 ) -> Result<Expression> {
-    let location = bound.query_location;
+    let location = bound.location();
     if bound.return_type.id() == LogicalTypeId::SqlNull {
-        return Err(Error::binder("Window RANGE expressions cannot be NULL").with_position(location));
+        return Err(Error::binder("Window RANGE expressions cannot be NULL").with_location(location));
     }
     let entry = context
         .get_entry(
@@ -1058,7 +1025,7 @@ fn bind_range_expression(
         .bind_scalar_function(functions, vec![order.clone(), bound], true)?
         .map_err(|error| error.error)?;
     if !is_range_type(&function.return_type) {
-        return Err(Error::binder("Invalid type for Window RANGE expression").with_position(location));
+        return Err(Error::binder("Invalid type for Window RANGE expression").with_location(location));
     }
     Ok(function)
 }
@@ -1069,26 +1036,22 @@ impl SelectBinder<'_> {
     fn bind_select_window(&mut self, expr: &mut ParsedExpression, depth: u64) -> Result<BindResult> {
         use roastedduck_ast::WindowBoundary as B;
 
-        let location = expr.query_location;
+        let location = expr.location();
         let window_type = expr.expression_type;
         let name = expr.alias.clone();
         let ParsedExpressionKind::Window(window) = &mut expr.kind else {
             return Err(Error::internal("expected a window function"));
         };
         let context = self.base.binder.context.clone();
-        let entry = if window_type == ExpressionType::WindowAggregate {
-            context
-                .get_entry(
-                    window.qualified_name.catalog(),
-                    &window.qualified_name.schema_key(),
-                    roastedduck_catalog::CatalogType::ScalarFunction,
-                    window.function_name().clone(),
-                    true,
-                )
-                .map_err(|error| error.with_position(location))?
-        } else {
-            None
-        };
+        let entry = context
+            .get_entry(
+                window.qualified_name.catalog(),
+                &window.qualified_name.schema_key(),
+                roastedduck_catalog::CatalogType::ScalarFunction,
+                window.function_name().clone(),
+                true,
+            )
+            .map_err(|error| error.with_location(location))?;
         if let Some(found) = &entry
             && let roastedduck_catalog::EntryKind::Macro(macro_entry) = &found.entry.kind
         {
@@ -1120,18 +1083,32 @@ impl SelectBinder<'_> {
             });
         }
         if self.inside_window {
-            return Err(Error::binder("window function calls cannot be nested").with_position(location));
+            return Err(Error::binder("window function calls cannot be nested").with_location(location));
         }
         if depth > 0 {
             return Err(
-                Error::binder("correlated columns in window functions not supported").with_position(location),
+                Error::binder("correlated columns in window functions not supported").with_location(location),
             );
         }
+        // Look up a function that does not exist again, for the error.
+        let entry = match entry {
+            Some(entry) => entry,
+            None => context
+                .get_entry(
+                    window.qualified_name.catalog(),
+                    &window.qualified_name.schema_key(),
+                    roastedduck_catalog::CatalogType::AggregateFunction,
+                    window.function_name().clone(),
+                    false,
+                )
+                .map_err(|error| crate::context::position_missing_entry(error, location))?
+                .ok_or_else(|| Error::internal("aggregate lookup"))?,
+        };
         let is_range = matches!(window.start, B::ExprPrecedingRange | B::ExprFollowingRange)
             || matches!(window.end, B::ExprPrecedingRange | B::ExprFollowingRange);
         if is_range && window.orders.len() != 1 {
             return Err(
-                Error::binder("RANGE frames must have only one ORDER BY expression").with_position(location),
+                Error::binder("RANGE frames must have only one ORDER BY expression").with_location(location),
             );
         }
         if window_type == ExpressionType::WindowFill
@@ -1139,7 +1116,7 @@ impl SelectBinder<'_> {
         {
             return Err(
                 Error::binder("FILL functions must have only one ORDER BY expression")
-                    .with_position(location),
+                    .with_location(location),
             );
         }
         // Bind the children; nested window functions are rejected meanwhile.
@@ -1153,14 +1130,14 @@ impl SelectBinder<'_> {
                 self.bind_child(child, depth, &mut error)?;
                 if error.is_none() && peek_bound(child).is_some_and(Expression::is_volatile) {
                     return Err(Error::binder("PARTITION BY window expressions cannot be volatile")
-                        .with_source_range(location, expr.query_location_length));
+                        .with_location(location));
                 }
             }
             for order in &mut window.orders {
                 self.bind_child(&mut order.expression, depth, &mut error)?;
                 if error.is_none() && peek_bound(&order.expression).is_some_and(Expression::is_volatile) {
                     return Err(Error::binder("ORDER BY window expressions cannot be volatile")
-                        .with_source_range(location, expr.query_location_length));
+                        .with_location(location));
                 }
                 // A TIME ordering of a RANGE frame becomes epoch + time, a timestamp, so
                 // that the frame boundaries do not wrap around midnight.
@@ -1219,7 +1196,7 @@ impl SelectBinder<'_> {
         }
         let children = window.children_mut().map(take_bound).collect::<Result<Vec<_>>>()?;
         let mut children = super::window_arguments::bind_arguments(&context, window_type, window, children)
-            .map_err(|error| error.with_source_range(location, expr.query_location_length))?;
+            .map_err(|error| error.with_location(location))?;
         // 2.0: the offset and default of lead/lag are its second and third arguments
         let (offset_bound, default_bound) = if matches!(
             window_type,
@@ -1235,39 +1212,23 @@ impl SelectBinder<'_> {
         let types: Vec<LogicalType> = children.iter().map(|child| child.return_type.clone()).collect();
         let mut dropped_arguments = Vec::new();
         let (aggregate, bind_info, return_type) = if window_type == ExpressionType::WindowAggregate {
-            let functions = match entry.as_ref().map(|entry| &entry.entry.kind) {
-                Some(roastedduck_catalog::EntryKind::AggregateFunction(functions)) => functions.clone(),
-                Some(_) => {
-                    return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "{} is not an aggregate function",
-                        window.function_name().clone()
-                    ))
-                    .with_position(location));
-                }
-                None => {
-                    let error = context
-                        .get_entry(
-                            window.qualified_name.catalog(),
-                            &window.qualified_name.schema_key(),
-                            roastedduck_catalog::CatalogType::AggregateFunction,
-                            window.function_name().clone(),
-                            false,
-                        )
-                        .err()
-                        .unwrap_or_else(|| Error::internal("aggregate lookup"));
-                    return Err(crate::context::position_missing_entry(error, location));
-                }
+            let roastedduck_catalog::EntryKind::AggregateFunction(functions) = &entry.entry.kind else {
+                return Err(Error::catalog(roastedduck_common::byte_format!(
+                    "{} is not an aggregate function",
+                    window.function_name()
+                ))
+                .with_location(location));
             };
+            let functions = functions.clone();
             let function_binder = FunctionBinder::new(&context);
             let overload = function_binder
                 .bind_aggregate_call(
                     &functions,
-                    &types,
                     &window.arguments,
                     window.is_legacy_function_call,
                     &mut children,
                 )?
-                .map_err(|error| error.with_position(location))?;
+                .map_err(|error| error.with_location(location))?;
             // 2.0.1 binds a windowed aggregate with its DISTINCT flag, so `count(DISTINCT x)
             // OVER (...)` takes the comparison keys of `x` like the plain aggregate.
             let bound = function_binder.bind_aggregate_function(
@@ -1382,7 +1343,7 @@ impl SelectBinder<'_> {
                 .first()
                 .is_some_and(|child| is_fill_type(&child.return_type))
             {
-                return Err(Error::binder("FILL argument must support subtraction").with_position(location));
+                return Err(Error::binder("FILL argument must support subtraction").with_location(location));
             }
             let order_type = bound_arg_orders
                 .first()
@@ -1390,7 +1351,7 @@ impl SelectBinder<'_> {
                 .map(|order| order.expression.return_type.clone())
                 .unwrap_or_default();
             if !is_fill_type(&order_type) {
-                return Err(Error::binder("FILL ordering must support subtraction").with_position(location));
+                return Err(Error::binder("FILL ordering must support subtraction").with_location(location));
             }
         }
         let cast = |expr: Option<Expression>, ty: &LogicalType| -> Result<Option<Expression>> {
@@ -1454,7 +1415,7 @@ impl SelectBinder<'_> {
         if self.inside_window {
             let message = self.unsupported_unnest_message();
             return Ok(BindResult::Unbound(
-                BindError::binder(message).with_position(expr.query_location),
+                BindError::binder(message).with_location(expr.location()),
             ));
         }
         bind_unnest(
@@ -1490,6 +1451,26 @@ impl UnnestTarget for SelectBinder<'_> {
     }
 }
 
+/// The type a list or array unnests to.
+fn unnested_element(ty: &LogicalType) -> Option<LogicalType> {
+    match ty.id() {
+        LogicalTypeId::List => Some(ty.child_type().cloned().unwrap_or_default()),
+        LogicalTypeId::Array => ty.array_child().map(|(element, _)| element.clone()),
+        _ => None,
+    }
+}
+
+/// Arrays unnest like lists (DuckDB's `BoundCastExpression::AddArrayCastToList`).
+fn add_array_cast_to_list(context: &crate::context::ClientContext, expr: Expression) -> Result<Expression> {
+    match expr.return_type.array_child() {
+        Some((element, _)) if expr.return_type.id() == LogicalTypeId::Array => {
+            let list = LogicalType::list(element.clone());
+            add_cast_to_type(context, expr, &list, false)
+        }
+        _ => Ok(expr),
+    }
+}
+
 /// DuckDB's `UnnestBinder::Bind`: list unnests become references to UNNEST operators, one
 /// per nesting level; struct unnests expand into their fields.
 #[allow(clippy::too_many_lines)]
@@ -1500,10 +1481,10 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
     root_expression: bool,
     struct_handling: StructUnnestHandling,
 ) -> Result<BindResult> {
-    let location = expr.query_location;
+    let location = expr.location();
     let alias = expr.alias.clone();
     let positioned = |message: roastedduck_common::ByteString| {
-        BindResult::Unbound(BindError::binder(message).with_position(location))
+        BindResult::Unbound(BindError::binder(message).with_location(location))
     };
     let ParsedExpressionKind::Function(function) = &mut expr.kind else {
         return Err(Error::internal("expected an UNNEST call"));
@@ -1548,14 +1529,14 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "UNNEST parameter \"{name}\" must be a constant"
                 ))
-                .with_source_range(location, expr.query_location_length));
+                .with_location(location));
             }
             let value = context.evaluator.evaluate_scalar(bound)?;
             if value.is_null() {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "UNNEST parameter \"{name}\" cannot be NULL"
                 ))
-                .with_source_range(location, expr.query_location_length));
+                .with_location(location));
             }
             match name.as_bytes() {
                 b"recursive" => {
@@ -1597,33 +1578,23 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
     *binder.unnest_target().0 -= 1;
     bound?;
     if let Some(bind_error) = error.take() {
-        if let Some(correlated_error) = binder.bind_correlated_columns(first, bind_error)? {
-            return Ok(BindResult::Unbound(correlated_error));
-        }
-        if let Some(bound) = peek_bound(first).cloned() {
-            binder.binder().extract_correlated_expressions(&bound);
-        }
+        return Ok(BindResult::Unbound(bind_error));
     }
     let context = binder.binder().context.clone();
     let mut child = take_bound(first)?;
-    // Arrays unnest like lists (DuckDB's `AddArrayCastToList`).
-    if child.return_type.id() == LogicalTypeId::Array
-        && let Some((element, _)) = child.return_type.array_child()
-    {
-        let list = LogicalType::list(element.clone());
-        child = add_cast_to_type(&context, child, &list, false)?;
-    }
+    child = add_array_cast_to_list(&context, child)?;
     if outer_unnest_level > 0 {
         return Err(Error::binder(
             "Nested UNNEST calls are not supported - use UNNEST(x, recursive := true) to unnest multiple levels",
         )
-        .with_position(location));
+        .with_location(location));
     }
     let child_type = child.return_type.clone();
     match child_type.id() {
         LogicalTypeId::Unknown => return Err(super::parameter_not_resolved()),
         LogicalTypeId::List | LogicalTypeId::Struct | LogicalTypeId::Tuple | LogicalTypeId::SqlNull => {}
         _ => {
+            super::set_bound(first, child);
             return Ok(positioned(roastedduck_common::byte_format!(
                 "UNNEST() can only be applied to lists, structs and NULL, not {child_type}"
             )));
@@ -1635,8 +1606,8 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
         list_unnests = 1;
     } else {
         let mut ty = child_type.clone();
-        while ty.id() == LogicalTypeId::List {
-            ty = ty.child_type().cloned().unwrap_or_default();
+        while let Some(element) = unnested_element(&ty) {
+            ty = element;
             list_unnests += 1;
             if list_unnests >= max_depth {
                 break;
@@ -1647,11 +1618,13 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
         }
     }
     if struct_unnests > 0 && struct_handling == StructUnnestHandling::Reject {
+        super::set_bound(first, child);
         return Ok(positioned(
             "UNNEST of struct cannot be used in GROUP BY clause".into(),
         ));
     }
     if struct_unnests > 0 && !root_expression {
+        super::set_bound(first, child);
         return Ok(positioned(
             "UNNEST() on a struct column can only be applied as the root element of a SELECT expression"
                 .into(),
@@ -1660,9 +1633,11 @@ pub(crate) fn bind_unnest<B: UnnestTarget + ?Sized>(
     let mut unnest_expr = child;
     let mut return_type = child_type;
     for current_depth in 0..list_unnests {
-        if return_type.id() == LogicalTypeId::List {
-            return_type = return_type.child_type().cloned().unwrap_or_default();
+        if let Some(element) = unnested_element(&return_type) {
+            return_type = element;
         }
+        // The elements of a list of arrays are arrays themselves.
+        unnest_expr = add_array_cast_to_list(&context, unnest_expr)?;
         let result = Expression::new(
             ExpressionType::BoundUnnest,
             return_type.clone(),

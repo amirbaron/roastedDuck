@@ -374,6 +374,18 @@ pub fn bytes_to_decimal_string(bytes: u64) -> String {
     format!("{}{}", parts[0], if bytes == 1 { " byte" } else { " bytes" })
 }
 
+/// The line above a compact profile (`CompactTreeRenderer::RenderProfiler`).
+pub fn compact_summary(total_time: f64, bytes_read: u64, bytes_written: u64) -> String {
+    let mut stats = vec![format!("time={total_time:.4}s")];
+    if bytes_read > 0 {
+        stats.push(format!("read={}", bytes_to_decimal_string(bytes_read)));
+    }
+    if bytes_written > 0 {
+        stats.push(format!("written={}", bytes_to_decimal_string(bytes_written)));
+    }
+    format!("QUERY ({})\n", stats.join(", "))
+}
+
 /// The `Summary` box above a text profile (`QueryProfiler::RenderQueryTree`): the total
 /// time, and the data read and written when there was any.
 pub fn summary_box(total_time: f64, bytes_read: u64, bytes_written: u64) -> ByteString {

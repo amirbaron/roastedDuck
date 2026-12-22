@@ -119,7 +119,8 @@ impl JsonReaderOptions {
         let key = key.as_ref();
         if value.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Cannot use NULL as argument to key {key}"
+                "Cannot use NULL as argument to key {}",
+                roastedduck_types::identifier::write_quoted_bytes(key, b'"')
             )));
         }
         match key.to_ascii_lowercase().as_slice() {
@@ -286,7 +287,7 @@ impl JsonReaderOptions {
                     self.maximum_sample_files = arg as u64;
                 } else {
                     return Err(Error::binder(
-                        "read_json \"maximum_sample_files\" parameter must be positive, or -1 to remove the limit on the number of files used to sample \"sample_size\" rows.",
+                        "\"maximum_sample_files\" parameter must be positive, or -1 to remove the limit on the number of files used to determine the schema.",
                     ));
                 }
             }

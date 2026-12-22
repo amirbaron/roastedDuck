@@ -181,21 +181,31 @@ impl PegTransformer {
     /// `TransformType`: an UNBOUND type, with its array bounds (`INT[]`, `INT[3]`).
     pub(super) fn transform_type(&mut self, parse_result: &ParseResult) -> Result<LogicalType> {
         let list = parse_result.list()?;
-        let mut ty: ParsedExpression = self.transform(list.list(0)?.choice(0)?)?;
-        if let Some(array_bounds) = list.optional(1)? {
-            let array_bounds = array_bounds.repeat()?;
-            // `TransformNestedType`'s `StackCheck(array_bounds->size())`
-            self.stack_check(array_bounds.len())?;
-            for array_bound in array_bounds {
-                let array_size: i64 = self.transform(array_bound)?;
-                ty = if array_size < 0 {
-                    simple_type_expression("list", vec![ty])
-                } else {
-                    simple_type_expression("array", vec![ty, ParsedExpression::integer_constant(array_size)])
-                };
-            }
-        }
+        let ty: ParsedExpression = self.transform(list.list(0)?.choice(0)?)?;
+        let ty = self.nested_type(ty, list.optional(1)?)?;
         unbound_type(ty)
+    }
+
+    /// `TransformNestedType`: `ty` in the lists and arrays its `ArrayBounds*` ask for.
+    pub(super) fn nested_type(
+        &mut self,
+        mut ty: ParsedExpression,
+        array_bounds: Option<&ParseResult>,
+    ) -> Result<ParsedExpression> {
+        let Some(array_bounds) = array_bounds else {
+            return Ok(ty);
+        };
+        let array_bounds = array_bounds.repeat()?;
+        self.stack_check(array_bounds.len())?;
+        for array_bound in array_bounds {
+            let array_size: i64 = self.transform(array_bound)?;
+            ty = if array_size < 0 {
+                simple_type_expression("list", vec![ty])
+            } else {
+                simple_type_expression("array", vec![ty, ParsedExpression::integer_constant(array_size)])
+            };
+        }
+        Ok(ty)
     }
 
     /// `TransformArrayBounds`: the size of `[n]`, or -1 for a list (`[]` / `ARRAY`).

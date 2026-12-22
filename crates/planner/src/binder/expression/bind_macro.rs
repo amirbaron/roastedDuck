@@ -172,9 +172,7 @@ impl ArgumentScope {
         if !inner.is_empty() {
             return Self::infer(inner, Some(&mut probe), arg, depth);
         }
-        if let Some(error) = probe.bind_in_place(arg, depth, false)?
-            && probe.bind_correlated_columns(arg, error)?.is_some()
-        {
+        if probe.bind_in_place(arg, depth, false)?.is_some() {
             return Ok(LogicalType::UNKNOWN);
         }
         Ok(crate::expression_binder::take_bound(arg)?.return_type)
@@ -213,7 +211,7 @@ pub fn bind_macro_function(
         if !arg.name.is_empty() {
             if named.contains_key(&arg.name) {
                 return Ok(Err(roastedduck_common::byte_format!(
-                    "Macro {name}() has named argument repeated '{}'",
+                    "Macro \"{name}\"() has named argument repeated \"{}\"",
                     arg.name
                 )));
             }
@@ -440,10 +438,10 @@ pub fn unfold_macro_expression(
     depth: u64,
 ) -> Result<()> {
     let name = name.as_ref();
-    let location = expr.query_location;
+    let location = expr.location();
     let arguments = match bind_macro_function(scope, macros, name, function, depth)? {
         Ok(arguments) => arguments,
-        Err(message) => return Err(Error::binder(message).with_position(location)),
+        Err(message) => return Err(Error::binder(message).with_location(location)),
     };
     let binder = scope.scope_binder();
     let definition = &macros[arguments.index];

@@ -19,6 +19,7 @@ use crate::expression_binder::{
     BindError, BindResult, BoundColumnReferenceInfo, ExpressionBinder, for_each_child, is_potential_alias,
     is_unnest_function, parameter_not_resolved, peek_bound, take_bound, unsupported,
 };
+use crate::expression_binder::scope_resolution::bind_in_enclosing_scope;
 use crate::function_binder::{add_cast_to_type, try_bind_comparison};
 
 pub use bind_function::bind_function_expression;
@@ -35,10 +36,10 @@ pub fn bind_unsupported_expression<B: ExpressionBinder + ?Sized>(
     message: impl Into<roastedduck_common::ByteString>,
 ) -> Result<BindResult> {
     let mut error = None;
-    let location = expr.query_location;
+    let location = expr.location();
     for_each_child(expr, &mut |child| binder.bind_child(child, depth, &mut error))?;
     Ok(BindResult::Unbound(error.unwrap_or_else(|| {
-        Error::binder(message).with_position(location).into()
+        Error::binder(message).with_location(location).into()
     })))
 }
 
@@ -120,7 +121,7 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
             }
             // The 2.0 PEG parser already associates arrow chains. A
             // double arrow still on the right was explicitly grouped.
-            let location = expr.query_location;
+            let location = expr.location();
             let ParsedExpressionKind::Lambda(lambda) = &mut expr.kind else {
                 return Err(Error::internal("expected a lambda expression"));
             };
@@ -137,22 +138,8 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
                     children: vec![*lhs, *body],
                 }),
             );
-            arrow.query_location = location;
+            arrow.set_location(location);
             let result = bind_operator(binder, &mut arrow, depth)?;
-            // The arrow's operands may now be bound: keep them for a retry (e.g. with
-            // correlated columns), like DuckDB restores the original expression.
-            if let BindResult::Unbound(_) = &result
-                && let ParsedExpressionKind::Operator(operator) = &mut arrow.kind
-                && operator.children.len() == 2
-                && let ParsedExpressionKind::Lambda(lambda) = &mut expr.kind
-            {
-                let body = operator.children.pop();
-                let lhs = operator.children.pop();
-                if let (Some(lhs), Some(body)) = (lhs, body) {
-                    *lambda.lhs = lhs;
-                    *lambda.expr = body;
-                }
-            }
             Ok(result)
         }
         ParsedExpressionKind::Operator(_) => bind_operator(binder, expr, depth),
@@ -166,9 +153,6 @@ fn bind_expression_kind<B: ExpressionBinder + ?Sized>(
             "STAR expression is not supported here",
         ))),
         ParsedExpressionKind::Window(_) => binder.bind_window(expr, depth),
-        ParsedExpressionKind::Bound(bound) if bound.payload.is::<bind_subquery::PendingSubquery>() => {
-            bind_subquery_expression(binder, expr, depth)
-        }
         ParsedExpressionKind::Default | ParsedExpressionKind::Bound(_) => {
             Err(Error::not_implemented(format!(
                 "Unimplemented expression class in ExpressionBinder::BindExpression: {}",
@@ -205,7 +189,7 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
         return Err(Error::internal("expected a column reference"));
     };
     let names = column.column_names.clone();
-    let location = expr.query_location;
+    let location = expr.location();
     let qualified = binder.qualify_column_name(&names, location)?;
     let mut qualified = match qualified {
         Ok(qualified) => qualified,
@@ -218,21 +202,20 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
                     return binder.bind_expression(&mut function, depth, false);
                 }
             }
-            let mut error = error;
-            error.error = error.error.with_source_range(location, expr.query_location_length);
-            return Ok(BindResult::Unbound(error));
+            // The name does not resolve at this level: look for it in the enclosing ones.
+            return bind_in_enclosing_scope(binder, expr, depth, error);
         }
     };
-    qualified.query_location = location;
-    qualified.query_location_length = expr.query_location_length;
+    qualified.set_location(location);
     let ParsedExpressionKind::ColumnRef(qualified_column) = &qualified.kind else {
         // A struct extract, struct pack, lambda reference or generated column.
         let alias = qualified.alias.clone();
-        let result = binder.bind_expression(&mut qualified, depth, false)?;
-        return Ok(match result {
-            BindResult::Bound(bound) => BindResult::Bound(bound.with_alias(alias)),
-            unbound @ BindResult::Unbound(_) => unbound,
-        });
+        return match binder.bind_expression(&mut qualified, depth, false)? {
+            BindResult::Bound(bound) => Ok(BindResult::Bound(bound.with_alias(alias))),
+            // An enclosing level may still read the name as a column, as in `z.z` where this
+            // level has a column `z` and `z` is also a table further out.
+            BindResult::Unbound(error) => bind_in_enclosing_scope(binder, expr, depth, error),
+        };
     };
     let qualified_names = qualified_column.column_names.clone();
     let column_name = qualified_names.last().cloned().unwrap_or_default();
@@ -255,11 +238,11 @@ pub fn bind_column_ref<B: ExpressionBinder + ?Sized>(
         Ok(bound) => {
             binder.state().bound_columns.push(BoundColumnReferenceInfo {
                 name: column_name,
-                query_location: location,
+                location,
             });
             Ok(bound.into())
         }
-        Err(error) => Ok(BindResult::Unbound(error.with_position(location))),
+        Err(error) => Ok(BindResult::Unbound(error.with_location(location))),
     }
 }
 
@@ -312,7 +295,7 @@ fn bind_comparison<B: ExpressionBinder + ?Sized>(
     depth: u64,
 ) -> Result<BindResult> {
     let comparison_type = expr.expression_type;
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Comparison(comparison) = &mut expr.kind else {
         return Err(Error::internal("expected a comparison"));
     };
@@ -334,7 +317,7 @@ fn bind_comparison<B: ExpressionBinder + ?Sized>(
             Error::binder(format!(
                 "Cannot compare values of type {left_type} and type {right_type} - an explicit cast is required"
             ))
-            .with_position(location)
+            .with_location(location)
             .into(),
         ));
     };
@@ -408,7 +391,7 @@ fn bind_case<B: ExpressionBinder + ?Sized>(
     expr: &mut ParsedExpression,
     depth: u64,
 ) -> Result<BindResult> {
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Case(case) = &mut expr.kind else {
         return Err(Error::internal("expected a CASE"));
     };
@@ -438,7 +421,7 @@ fn bind_case<B: ExpressionBinder + ?Sized>(
                 "Cannot mix values of type {return_type} and {then_type} in CASE expression - an explicit cast is \
                  required"
             ))
-            .with_position(location)
+            .with_location(location)
         })?;
     }
     let context = binder.binder_ref().context.clone();
@@ -468,7 +451,7 @@ fn bind_between<B: ExpressionBinder + ?Sized>(
     depth: u64,
 ) -> Result<BindResult> {
     let between_type = expr.expression_type;
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Between(between) = &mut expr.kind else {
         return Err(Error::internal("expected BETWEEN"));
     };
@@ -486,7 +469,7 @@ fn bind_between<B: ExpressionBinder + ?Sized>(
         Error::binder(format!(
             "Cannot mix values of type {left} and {right} in BETWEEN clause - an explicit cast is required"
         ))
-        .with_position(location)
+        .with_location(location)
     };
     let context = binder.binder_ref().context.clone();
     let common = try_bind_comparison(&context, &input_type, &lower_type, between_type)?
@@ -547,7 +530,7 @@ fn bind_collate<B: ExpressionBinder + ?Sized>(
     }
     if child.return_type.id() != LogicalTypeId::Varchar || child.return_type.is_json_type() {
         return Err(Error::binder("collations are only supported for type varchar")
-            .with_position(child.query_location));
+            .with_location(child.location()));
     }
     let collation_type = LogicalType::with_info(
         LogicalTypeId::Varchar,
@@ -639,9 +622,9 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
 ) -> Result<BindResult> {
     let operator_type = expr.expression_type;
     if operator_type == ExpressionType::GroupingFunction {
-        return binder.bind_grouping_function(expr, depth);
+        return crate::expression_binder::scope_resolution::bind_grouping(binder, expr, depth);
     }
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Operator(operator) = &mut expr.kind else {
         return Err(Error::internal("expected an operator"));
     };
@@ -748,7 +731,7 @@ fn bind_operator<B: ExpressionBinder + ?Sized>(
     if let Some(name) = function_name {
         let children = std::mem::take(&mut operator.children);
         let mut function = crate::expression_binder::function_call(name, children);
-        function.query_location = location;
+        function.set_location(location);
         return bind_function::bind_operator_as_function(binder, &mut function, depth);
     }
     let mut children = Vec::with_capacity(operator.children.len());
@@ -801,7 +784,7 @@ fn resolve_coalesce_type(
     context: &crate::context::ClientContext,
     operator_type: ExpressionType,
     children: &mut Vec<Expression>,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<LogicalType> {
     let Some(first) = children.first() else {
         return Err(Error::internal("IN requires at least a single child node"));
@@ -831,7 +814,7 @@ fn resolve_coalesce_type(
                      required"
                 )
             };
-            Error::binder(message).with_position(location)
+            Error::binder(message).with_location(location)
         })?;
     }
     let mut cast_children = Vec::with_capacity(children.len());
@@ -915,8 +898,7 @@ fn bind_positional_reference<B: ExpressionBinder + ?Sized>(
     // Resolve it here, in the scope that owns the position.
     let mut column = binder.binder_ref().bind_context.position_to_column(reference)?;
     column.alias = std::mem::take(&mut expr.alias);
-    column.query_location = expr.query_location;
-    column.query_location_length = expr.query_location_length;
+    column.set_location(expr.location());
     *expr = column;
     binder.bind_expression(expr, depth, root_expression)
 }

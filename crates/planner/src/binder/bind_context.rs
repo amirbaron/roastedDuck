@@ -91,6 +91,18 @@ fn candidate_alias(main: &BindingAlias, new: &BindingAlias) -> ByteString {
     candidate
 }
 
+/// The columns a star expands to that resemble a missing EXCLUDE or REPLACE name
+/// (DuckDB's `CandidateColumnMessage`).
+fn candidate_column_message(columns: &[ByteString], missing: &ByteString) -> ByteString {
+    let mut seen = CaseInsensitiveSet::<ByteString>::default();
+    let candidates: Vec<ByteString> = columns
+        .iter()
+        .filter(|name| seen.insert((*name).clone()))
+        .cloned()
+        .collect();
+    candidates_message_bytes(&top_n_jaro_winkler(&candidates, missing), b"Candidate bindings")
+}
+
 /// The alias part of a qualified column reference (DuckDB's `GetBindingAlias(ColumnRefExpression)`):
 /// the last name is the column, the one before it the table, and of four or more the first
 /// is the catalog and the ones between it and the table the (possibly nested) schema path.
@@ -204,7 +216,10 @@ impl BindContext {
                 binding.alias_name()
             ))
         })?;
-        Ok(binding.names.get(index as usize).cloned().unwrap_or_default())
+        Ok(binding
+            .registered_column_name(column_name, index)
+            .cloned()
+            .unwrap_or_default())
     }
 
     /// The bindings that have a column called `column_name`.
@@ -221,7 +236,7 @@ impl BindContext {
     pub fn matching_binding(
         &self,
         column_name: impl AsRef<[u8]>,
-        location: Option<u64>,
+        location: roastedduck_common::QueryLocation,
     ) -> Result<Option<&Binding>> {
         let column_name = column_name.as_ref();
         let mut result: Option<&Binding> = None;
@@ -231,13 +246,13 @@ impl BindContext {
             }
             if binding.has_matching_binding(column_name) {
                 if let Some(previous) = result {
+                    let column = roastedduck_types::identifier::sql_identifier_bytes(column_name);
                     return Err(binder_error(byte_format!(
-                        "Ambiguous reference to column name \"{column_name}\" (use: \"{}.{column_name}\" or \
-                         \"{}.{column_name}\")",
+                        "Ambiguous reference to column name \"{column_name}\" (use: '{}.{column}' or '{}.{column}')",
                         minimum_unique_alias(&previous.alias, &binding.alias),
                         minimum_unique_alias(&binding.alias, &previous.alias)
                     ))
-                    .with_position(location));
+                    .with_location(location));
                 }
                 result = Some(binding);
             }
@@ -491,7 +506,7 @@ impl BindContext {
         if let Ok(Ok(index)) = self.binding_with_column(alias, column_name) {
             let binding = &self.bindings[index];
             if let Some(column_index) = binding.binding_index(column_name)
-                && let Some(actual) = binding.names.get(column_index as usize)
+                && let Some(actual) = binding.registered_column_name(column_name, column_index)
                 && actual.as_bytes() != column_name
             {
                 result.alias.clone_from(actual);
@@ -507,7 +522,9 @@ impl BindContext {
         if self.binding_index_for(&BindingAlias::new(name))?.is_ok() {
             return Ok(true);
         }
-        Ok(self.matching_binding(name, None)?.is_some())
+        Ok(self
+            .matching_binding(name, roastedduck_common::QueryLocation::default())?
+            .is_some())
     }
 
     /// Expands `*` / `t.*` / `struct.*` into column references (DuckDB's
@@ -522,6 +539,7 @@ impl BindContext {
             return Err(binder_error("* expression without FROM clause!"));
         }
         let mut list = Vec::new();
+        let mut candidate_columns: Vec<ByteString> = Vec::new();
         let mut excluded_qualified: Vec<QualifiedColumnName> = Vec::new();
         let mut replaced = CaseInsensitiveSet::<ByteString>::default();
         let mut excluded = CaseInsensitiveSet::<ByteString>::default();
@@ -565,6 +583,7 @@ impl BindContext {
             let mut handled_sets: Vec<UsingSetRef> = Vec::new();
             for binding in &self.bindings {
                 for column_name in &binding.names {
+                    candidate_columns.push(column_name.clone());
                     let qualified = qualified_column(&binding.alias, column_name);
                     if check_exclusion(&qualified) {
                         continue;
@@ -604,7 +623,9 @@ impl BindContext {
             let relation = BindingAlias::new(&star.relation_name);
             let (binding, struct_reference) = match self.binding_index_for(&relation)? {
                 Ok(index) => (&self.bindings[index], false),
-                Err(error) => match self.matching_binding(&star.relation_name, None)? {
+                Err(error) => match self
+                    .matching_binding(&star.relation_name, roastedduck_common::QueryLocation::default())?
+                {
                     Some(binding) => (binding, true),
                     None if self.bindings.is_empty() => {
                         return Err(binder_error("* expression without FROM clause!"));
@@ -621,6 +642,7 @@ impl BindContext {
                     )));
                 }
                 for (field, _) in column_type.struct_children().unwrap_or_default() {
+                    candidate_columns.push(field.clone());
                     let qualified = QualifiedColumnName::column(field.clone());
                     if check_exclusion(&qualified) {
                         continue;
@@ -636,6 +658,7 @@ impl BindContext {
                 }
             } else {
                 for column_name in &binding.names {
+                    candidate_columns.push(column_name.clone());
                     let qualified = qualified_column(&binding.alias, column_name);
                     if check_exclusion(&qualified) {
                         continue;
@@ -661,14 +684,17 @@ impl BindContext {
                 .any(|seen| qualified_matches(entry, seen))
             {
                 return Err(binder_error(byte_format!(
-                    "Column \"{entry}\" in EXCLUDE list not found in {location}"
+                    "Column {} in EXCLUDE list not found in {location}{}",
+                    entry.to_display_string(),
+                    candidate_column_message(&candidate_columns, &entry.column)
                 )));
             }
         }
         for (name, _) in star.replace_list.iter() {
             if !excluded.contains(name) {
                 return Err(binder_error(byte_format!(
-                    "Column \"{name}\" in REPLACE list not found in {location}"
+                    "Column \"{name}\" in REPLACE list not found in {location}{}",
+                    candidate_column_message(&candidate_columns, name)
                 )));
             }
         }

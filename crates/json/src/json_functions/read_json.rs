@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use roastedduck_common::Error;
-use roastedduck_csv::multi_file::{known_column_value, multi_file_parameters};
+use roastedduck_csv::multi_file::{file_argument_types, known_column_value, multi_file_parameters};
 use roastedduck_function::{FileFilterPushdown, FunctionData, TableFunction, TableFunctionSet};
 use roastedduck_types::LogicalType;
 
@@ -12,51 +12,42 @@ use crate::json_enums::{JsonFormat, JsonRecordType, JsonScanType};
 use crate::json_multi_file_info::{JsonScanInfo, json_bind};
 use crate::json_scan::{JsonScanData, json_parallel_scan, json_scan, json_virtual_columns};
 
-/// `JSONScan::TableFunctionDefaults`: the parameters of every JSON reader.
-fn default_parameters() -> Vec<(String, LogicalType)> {
-    // The multi-file parameters come first (`MultiFileFunction`).
-    let mut parameters = multi_file_parameters();
-    parameters.extend(
-        [
-            ("file_row_number", LogicalType::BOOLEAN),
-            ("maximum_object_size", LogicalType::UINTEGER),
-            ("ignore_errors", LogicalType::BOOLEAN),
-            ("format", LogicalType::VARCHAR),
-            ("compression", LogicalType::VARCHAR),
-        ]
-        .into_iter()
-        .map(|(name, ty)| (name.to_owned(), ty)),
-    );
-    parameters
+fn parameters<const N: usize>(parameters: [(&str, LogicalType); N]) -> Vec<(String, LogicalType)> {
+    parameters.map(|(name, ty)| (name.to_owned(), ty)).to_vec()
 }
 
-/// The parameters of `read_json` (`GetReadJSONTableFunction` + `CreateJSONFunctionInfo`).
+/// `JSONScan::TableFunctionDefaults`: the options of every JSON reader.
+fn default_parameters() -> Vec<(String, LogicalType)> {
+    parameters([
+        ("maximum_object_size", LogicalType::UINTEGER),
+        ("ignore_errors", LogicalType::BOOLEAN),
+        ("format", LogicalType::VARCHAR),
+        ("compression", LogicalType::VARCHAR),
+    ])
+}
+
+/// The options of `read_json` (`GetReadJSONTableFunction`) besides the multi-file ones.
 pub(crate) fn read_json_parameters() -> Vec<(String, LogicalType)> {
-    let mut parameters = default_parameters();
-    parameters.extend(
-        [
-            ("schema", LogicalType::ANY),
-            ("geojson", LogicalType::BOOLEAN),
-            ("case_insensitive_keys", LogicalType::BOOLEAN),
-            ("columns", LogicalType::ANY),
-            ("auto_detect", LogicalType::BOOLEAN),
-            ("sample_size", LogicalType::BIGINT),
-            ("dateformat", LogicalType::VARCHAR),
-            ("date_format", LogicalType::VARCHAR),
-            ("timestampformat", LogicalType::VARCHAR),
-            ("timestamp_format", LogicalType::VARCHAR),
-            ("records", LogicalType::ANY),
-            ("array", LogicalType::BOOLEAN),
-            ("maximum_sample_files", LogicalType::BIGINT),
-            ("maximum_depth", LogicalType::BIGINT),
-            ("field_appearance_threshold", LogicalType::DOUBLE),
-            ("convert_strings_to_integers", LogicalType::BOOLEAN),
-            ("map_inference_threshold", LogicalType::BIGINT),
-        ]
-        .into_iter()
-        .map(|(name, ty)| (name.to_owned(), ty)),
-    );
-    parameters
+    let mut options = default_parameters();
+    options.extend(parameters([
+        ("columns", LogicalType::ANY),
+        ("auto_detect", LogicalType::BOOLEAN),
+        ("geojson", LogicalType::BOOLEAN),
+        ("sample_size", LogicalType::BIGINT),
+        ("dateformat", LogicalType::VARCHAR),
+        ("date_format", LogicalType::VARCHAR),
+        ("timestampformat", LogicalType::VARCHAR),
+        ("timestamp_format", LogicalType::VARCHAR),
+        ("records", LogicalType::ANY),
+        ("array", LogicalType::BOOLEAN),
+        ("maximum_sample_files", LogicalType::BIGINT),
+        ("case_insensitive_keys", LogicalType::BOOLEAN),
+        ("maximum_depth", LogicalType::BIGINT),
+        ("field_appearance_threshold", LogicalType::DOUBLE),
+        ("convert_strings_to_integers", LogicalType::BOOLEAN),
+        ("map_inference_threshold", LogicalType::BIGINT),
+    ]));
+    options
 }
 
 /// The file filter pushdown of the JSON readers (`MultiFileComplexFilterPushdown`).
@@ -96,7 +87,7 @@ pub(crate) fn json_reader_function(
             let data = bind_data?.as_any().downcast_ref::<JsonScanData>()?;
             Some(data.cardinality())
         });
-    function.named_parameters = if info.scan_type == JsonScanType::ReadJsonObjects {
+    let options = if info.scan_type == JsonScanType::ReadJsonObjects {
         default_parameters()
     } else {
         read_json_parameters()
@@ -106,17 +97,10 @@ pub(crate) fn json_reader_function(
     function.empty_column = true;
     function.parallel_scan = Some(json_parallel_scan());
     if name == "read_single_json_file" {
-        function.positional_only_names = &["file"];
-        let multi = multi_file_parameters();
-        function.named_parameters.retain(|(key,_)| !matches!(key.as_str(),"maximum_sample_files"|"schema"|"file_row_number")
-            && !multi.iter().any(|(name,_)| name==key));
+        function.named_parameters = options;
     } else {
-        function.positional_only_names =
-            if function.arguments[0].id() == roastedduck_types::LogicalTypeId::List {
-                &["paths"]
-            } else {
-                &["path"]
-            };
+        function.named_parameters = multi_file_parameters();
+        function.named_parameters.extend(options);
         function.get_virtual_columns = Some(Arc::new(json_virtual_columns));
         function.file_filter_pushdown = Some(json_file_filter_pushdown());
     }
@@ -132,13 +116,9 @@ pub(crate) fn json_reader_function(
 /// `MultiFileReader::CreateFunctionSet`: the string, list and variant overloads.
 fn function_set(name: &'static str, info: JsonScanInfo) -> TableFunctionSet {
     let mut set = TableFunctionSet::new(name);
-    set.add(json_reader_function(name, info, LogicalType::VARCHAR));
-    set.add(json_reader_function(
-        name,
-        info,
-        LogicalType::list(LogicalType::ANY),
-    ));
-    set.add(json_reader_function(name, info, LogicalType::variant()));
+    for argument in file_argument_types() {
+        set.add(json_reader_function(name, info, argument));
+    }
     set
 }
 

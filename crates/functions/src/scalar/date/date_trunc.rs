@@ -67,29 +67,37 @@ fn date(year: i32, month: i32, day: i32) -> Date {
 }
 
 /// The Monday of the week of `date` (DuckDB's `Date::GetMondayOfCurrentWeek`).
-fn monday(date: Date) -> Date {
-    let days = i64::from(date.0);
-    Date((days - (calendar::iso_day_of_week(days) - 1)) as i32)
+fn monday(date: Date) -> Result<Date> {
+    subtract_days(date, calendar::iso_day_of_week(i64::from(date.0)) - 1)
+}
+
+/// DuckDB's `Date::SubtractDays`: the result must be a finite date.
+fn subtract_days(date: Date, days: i64) -> Result<Date> {
+    i32::try_from(i64::from(date.0) - days)
+        .ok()
+        .map(Date)
+        .filter(|result| *result >= Date::MIN && *result < Date::INFINITY)
+        .ok_or_else(|| Error::out_of_range(format!("Date out of range: subtracting {days} days from {date}")))
 }
 
 /// Truncates a date to a date-level unit.
-fn truncate_date(input: Date, unit: Unit) -> Date {
+fn truncate_date(input: Date, unit: Unit) -> Result<Date> {
     let (year, month, _) = input.to_ymd();
-    match unit {
+    Ok(match unit {
         Unit::Millennium => date((year / 1000) * 1000, 1, 1),
         Unit::Century => date((year / 100) * 100, 1, 1),
         Unit::Decade => date((year / 10) * 10, 1, 1),
         Unit::Year => date(year, 1, 1),
         Unit::Quarter => date(year, 1 + ((month - 1) / 3) * 3, 1),
         Unit::Month => date(year, month, 1),
-        Unit::Week => monday(input),
+        Unit::Week => monday(input)?,
         Unit::IsoYear => {
-            let monday = monday(input);
+            let monday = monday(input)?;
             let week = calendar::iso_year_week(monday).1;
-            Date(monday.0 - (week - 1) * 7)
+            subtract_days(monday, (i64::from(week) - 1) * 7)?
         }
         _ => input,
-    }
+    })
 }
 
 /// `date_trunc(unit, date)`: a TIMESTAMP (infinite dates stay infinite).
@@ -101,7 +109,7 @@ fn truncate_date_to_timestamp(input: Date, unit: Unit) -> Result<Timestamp> {
             Timestamp::NEG_INFINITY
         });
     }
-    timestamp_from_datetime(truncate_date(input, unit), Time(0))
+    timestamp_from_datetime(truncate_date(input, unit)?, Time(0))
 }
 
 /// `date_trunc(unit, timestamp)`.
@@ -109,17 +117,27 @@ fn truncate_timestamp(input: Timestamp, unit: Unit) -> Result<Timestamp> {
     if !input.is_finite() {
         return Ok(input);
     }
-    let date = input.to_date();
-    let time = input.to_time().0;
-    let truncated = |unit_micros: i64| Time(time - time % unit_micros);
     match unit {
-        Unit::Hour => timestamp_from_datetime(date, truncated(Interval::MICROS_PER_HOUR)),
-        Unit::Minute => timestamp_from_datetime(date, truncated(Interval::MICROS_PER_MINUTE)),
-        Unit::Second => timestamp_from_datetime(date, truncated(Interval::MICROS_PER_SEC)),
-        Unit::Millisecond => timestamp_from_datetime(date, truncated(Interval::MICROS_PER_MSEC)),
+        Unit::Day => truncate_fixed(input, Interval::MICROS_PER_DAY),
+        Unit::Hour => truncate_fixed(input, Interval::MICROS_PER_HOUR),
+        Unit::Minute => truncate_fixed(input, Interval::MICROS_PER_MINUTE),
+        Unit::Second => truncate_fixed(input, Interval::MICROS_PER_SEC),
+        Unit::Millisecond => truncate_fixed(input, Interval::MICROS_PER_MSEC),
         Unit::Microsecond => Ok(input),
-        _ => timestamp_from_datetime(truncate_date(date, unit), Time(0)),
+        _ => timestamp_from_datetime(truncate_date(input.to_date(), unit)?, Time(0)),
     }
+}
+
+/// The last multiple of `micros` at or before `input`, for units of a fixed length (DuckDB's
+/// `DateTrunc::TruncFixed`).
+fn truncate_fixed(input: Timestamp, micros: i64) -> Result<Timestamp> {
+    input
+        .0
+        .div_euclid(micros)
+        .checked_mul(micros)
+        .filter(|result| *result != i64::MIN)
+        .map(Timestamp)
+        .ok_or_else(|| Error::conversion("Date out of range in timestamp conversion"))
 }
 
 /// `date_trunc(unit, interval)`.

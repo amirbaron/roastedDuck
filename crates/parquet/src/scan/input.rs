@@ -67,7 +67,7 @@ pub(super) fn expand(name: &str, input: &Value, single: bool, allow_empty: bool)
     let mut hints = Vec::new();
     for entry in entries {
         let options = FileHints::from_entry(&entry)?;
-        let expanded = entry.expand("parquet", allow_empty)?;
+        let expanded = entry.expand(Some("parquet"), allow_empty)?;
         let path = entry.path;
         for file in expanded {
             let mut hint = options.clone();

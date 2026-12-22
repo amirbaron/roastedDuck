@@ -851,15 +851,12 @@ fn value_as_bool(value: &Value) -> Result<bool> {
     if let Some(number) = value.as_i64() {
         return Ok(number != 0);
     }
-    let text = value.to_varchar()?.to_lowercase();
-    match text.as_str() {
-        "true" | "t" | "1" => Ok(true),
-        "false" | "f" | "0" => Ok(false),
-        _ => Err(Error::new_bytes(
-            ErrorKind::Conversion,
-            byte_format!("Could not convert string '{text}' to BOOL"),
-        )),
-    }
+    let flag = roastedduck_function::cast::ValueCast::default_cast_as(
+        value,
+        &roastedduck_types::LogicalType::BOOLEAN,
+    )?;
+    flag.as_bool()
+        .ok_or_else(|| Error::internal("Calling BooleanValue::Get on a NULL value"))
 }
 
 /// The attached databases of an instance, in attach order.
@@ -1402,6 +1399,10 @@ impl DatabaseManager {
             ));
         }
         if let Some(existing) = name_taken {
+            // `StorageOptions::Initialize` checks the options before the name is entered.
+            if !path.is_empty() {
+                crate::storage::storage_options(options)?;
+            }
             return Err(Error::binder(byte_format!(
                 "Failed to attach database: database with name \"{existing}\" already exists"
             )));

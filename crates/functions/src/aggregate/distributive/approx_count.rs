@@ -258,7 +258,6 @@ pub fn approx_count_distinct_functions() -> AggregateFunctionSet {
             LogicalType::BIGINT,
             Typed(ApproxCountDistinct),
         )
-        .with_named_parameters(&["any"])
         .with_null_handling(NullHandling::Special),
     )
 }

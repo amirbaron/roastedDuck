@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use roastedduck_ast::{
     CatalogType as AstCatalogType, ColumnDefinition, ColumnList, Constraint, CreateInfo, CreateInfoKind,
-    CreateMacroInfo, CreateSequenceInfo, CreateTableInfo, CreateTypeInfo, CreateViewInfo, ForeignKeyType,
+    CreateMacroInfo, CreateSequenceInfo, CreateTableInfo, CreateTypeInfo, ForeignKeyType,
     IndexConstraintType as AstIndexConstraintType, LogicalDependency, LogicalDependencyList,
     OnCreateConflict, ParsedExpressionKind, SchemaKey, TableColumnType,
 };
@@ -185,16 +185,7 @@ pub(crate) fn view_create_info(
         schema,
         entry,
         entry.temporary,
-        CreateInfoKind::View(Box::new(CreateViewInfo {
-            view_name: entry.name().to_owned(),
-            aliases: view.aliases.clone(),
-            types: view.types.clone(),
-            query: Box::new(view.query.clone()),
-            names: view.names.clone(),
-            column_comments: view.column_comments.clone(),
-            security_type: view.security_type,
-            defer_binding: false,
-        })),
+        CreateInfoKind::View(Box::new(view.create_info(entry.name().to_owned()))),
     );
     info.sql.clone_from(&view.sql);
     info
@@ -1490,8 +1481,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                             ViewEntry {
                                 query: (*view.query).clone(),
                                 aliases: view.aliases.clone(),
-                                types: view.types.clone(),
-                                names: view.names.clone(),
+                                columns: crate::ViewColumns::from_info(view)?,
                                 column_comments: view.column_comments.clone(),
                                 sql: info.sql.clone(),
                                 depth: roastedduck_ast::StatementDepth::default(),

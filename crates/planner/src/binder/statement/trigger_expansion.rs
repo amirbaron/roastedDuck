@@ -324,6 +324,7 @@ fn build_trigger_chain(
     suffix: &str,
     base_name: &ByteString,
     has_returning: bool,
+    returned_rowid: Option<&ByteString>,
     old_names: &[ByteString],
 ) -> QueryNode {
     let mut outer = build::select_node();
@@ -350,14 +351,19 @@ fn build_trigger_chain(
             );
         }
     }
-    // The statement, returning all of its rows (for the transition tables).
+    // The statement, returning all of its rows (for the transition tables), and their
+    // `rowid` when the user's RETURNING list reads it.
     let mut base = statement.node.clone();
+    let mut returned = vec![build::star()];
+    returned.extend(returned_rowid.map(|name| ParsedExpression::column_ref([name.clone()])));
     match &mut base.kind {
-        QueryNodeKind::Insert(insert) => insert.returning_list = vec![build::star()],
-        QueryNodeKind::Update(update) => update.returning_list = vec![build::star()],
-        QueryNodeKind::Delete(delete) => delete.returning_list = vec![build::star()],
+        QueryNodeKind::Insert(insert) => insert.returning_list = returned,
+        QueryNodeKind::Update(update) => update.returning_list = returned,
+        QueryNodeKind::Delete(delete) => delete.returning_list = returned,
         _ => {}
     }
+    // The bodies see the table's columns only.
+    let hidden: Vec<ByteString> = returned_rowid.into_iter().chain(old_names).cloned().collect();
     node.cte_map
         .map
         .insert(base_name.clone(), cte(base, CteMaterialize::CteMaterializeAlways, true));
@@ -371,12 +377,12 @@ fn build_trigger_chain(
         if !info.referencing_new_table.is_empty() && body.cte_map.map.get(&info.referencing_new_table).is_none() {
             body.cte_map.map.insert(
                 info.referencing_new_table.clone(),
-                cte(select_star_from(base_name, old_names), CteMaterialize::CteMaterializeDefault, false),
+                cte(select_star_from(base_name, &hidden), CteMaterialize::CteMaterializeDefault, false),
             );
         }
         if !info.referencing_old_table.is_empty() && body.cte_map.map.get(&info.referencing_old_table).is_none() {
             let old = if old_names.is_empty() {
-                select_star_from(base_name, &[])
+                select_star_from(base_name, &hidden)
             } else {
                 update_old_alias(definition, base_name, old_names)
             };
@@ -393,6 +399,19 @@ fn build_trigger_chain(
     node
 }
 
+/// Whether `expression` reads a column called `name`, however it is qualified.
+fn references_column(expression: &mut ParsedExpression, name: &ByteString) -> bool {
+    if let ParsedExpressionKind::ColumnRef(column) = &expression.kind {
+        return column.column_names.last().is_some_and(|last| last.eq_ignore_ascii_case(name));
+    }
+    let mut found = false;
+    let _ = crate::expression_binder::for_each_child(expression, &mut |child| {
+        found |= references_column(child, name);
+        Ok(())
+    });
+    found
+}
+
 /// `Binder::ExpandTriggers`.
 fn expand_triggers(
     scope: &mut BindScope<'_>,
@@ -406,8 +425,17 @@ fn expand_triggers(
         return Err(Error::internal("triggers of an entry that is not a table"));
     };
     // The statement's own RETURNING is bound over the chain's rows.
-    let returning = std::mem::take(statement.returning_list());
+    let mut returning = std::mem::take(statement.returning_list());
     let has_returning = !returning.is_empty();
+    // `ReferencedVirtualColumns`: only a DELETE can return its rows' `rowid`, unless a column
+    // of the table has that name.
+    let rowid = ByteString::from("rowid");
+    let returned_rowid = (matches!(statement.node.kind, QueryNodeKind::Delete(_))
+        && !definition.columns.iter().any(|column| column.name.eq_ignore_ascii_case(&rowid))
+        && returning
+            .iter_mut()
+            .any(|expression| references_column(expression, &rowid)))
+    .then_some(&rowid);
     let suffix = crate::operator::random_uuid(4);
     let base_name = ByteString::from(format!("{TRIGGER_BASE_CTE_PREFIX}{suffix}"));
     // The old values of an UPDATE whose AFTER triggers read the OLD TABLE.
@@ -429,6 +457,7 @@ fn expand_triggers(
         &suffix,
         &base_name,
         has_returning,
+        returned_rowid,
         &old_names,
     );
     // The base UPDATE captures the old values while the chain is bound.
@@ -470,10 +499,18 @@ fn bind_chain_returning(
         .ok_or_else(|| Error::internal("trigger chain without columns"))?;
     let mut binder = Binder::new(Arc::clone(&scope.context))?;
     let shared = SharedColumnIds::default();
+    let virtual_columns: Vec<_> = matches!(statement.node.kind, QueryNodeKind::Delete(_))
+        .then(|| (super::table::VIRTUAL_COLUMN_START, ByteString::from("rowid"), LogicalType::BIGINT))
+        .into_iter()
+        .collect();
     {
         let mut ids = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for logical in 0..definition.columns.len() {
             ids.push(ColumnIndex::new(logical as u64));
+        }
+        // The chain returns `rowid`, if at all, after the table's columns.
+        if !virtual_columns.is_empty() {
+            ids.push(ColumnIndex::new(super::table::VIRTUAL_COLUMN_START));
         }
     }
     let names: Vec<ByteString> = definition.columns.iter().map(|column| column.name.clone()).collect();
@@ -495,7 +532,7 @@ fn bind_chain_returning(
         BindingKind::Table {
             bound_column_ids: shared,
             entry: Some(Arc::clone(table)),
-            virtual_columns: Vec::new(),
+            virtual_columns,
         },
         alias,
         types,

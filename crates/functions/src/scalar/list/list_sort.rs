@@ -69,10 +69,8 @@ fn enum_error(value: &str, name: &str, candidates: &[&str]) -> Error {
 }
 
 /// The constant text of a sorting argument (DuckDB's `GetOrder`), uppercased.
-fn order_text(input: &BindInput<'_>, index: usize) -> Result<String> {
-    let Some(Some(value)) = input.constants.get(index) else {
-        return Err(Error::invalid_input("Sorting order must be a constant"));
-    };
+fn order_text(function: &ScalarFunction, input: &BindInput<'_>, index: usize, parameter: &str) -> Result<String> {
+    let value = input.required_constant(&function.name, index, parameter)?;
     let text = if value.is_null() {
         "NULL".to_owned()
     } else {
@@ -177,10 +175,10 @@ fn bind_sort(reverse: bool, grade_up: bool) -> impl Fn(&mut ScalarFunction, &Bin
         let mut order = None;
         let mut nulls = None;
         if let Some(index) = order_index.filter(|&index| index < input.argument_types.len()) {
-            order = parse_order(&order_text(input, index)?)?;
+            order = parse_order(&order_text(function, input, index, "sort_order")?)?;
         }
         if let Some(index) = null_index.filter(|&index| index < input.argument_types.len()) {
-            nulls = parse_null_order(&order_text(input, index)?)?;
+            nulls = parse_null_order(&order_text(function, input, index, "null_order")?)?;
         }
         let mut order = resolve_order(input, order)?;
         if reverse {
@@ -332,12 +330,17 @@ fn list_sort(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -
 fn sort_set(name: &str, reverse: bool, grade_up: bool) -> ScalarFunctionSet {
     let list = LogicalType::list(LogicalType::ANY);
     let mut set = ScalarFunctionSet::new(name);
+    let result = if grade_up {
+        LogicalType::list(LogicalType::BIGINT)
+    } else {
+        list.clone()
+    };
     let arities = if reverse { 1..=2 } else { 1..=3 };
     for arity in arities {
         let mut arguments = vec![list.clone()];
         arguments.extend(std::iter::repeat_n(LogicalType::VARCHAR, arity - 1));
         set.add(
-            ScalarFunction::new(name, arguments, list.clone(), list_sort)
+            ScalarFunction::new(name, arguments, result.clone(), list_sort)
                 .with_bind(bind_sort(reverse, grade_up)),
         );
     }

@@ -25,6 +25,7 @@ impl PegTransformer {
             name: "schema".to_owned().into(),
             scope: SetScope::Automatic,
             value: Some(Box::new(ParsedExpression::constant(Value::try_varchar(target.as_bytes())?))),
+            from_pragma: false,
         })))
     }
 

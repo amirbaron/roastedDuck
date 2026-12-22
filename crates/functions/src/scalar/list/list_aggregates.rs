@@ -349,10 +349,9 @@ fn bind_list_aggregate_function(function: &mut ScalarFunction, input: &BindInput
             ));
         }
     };
-    let Some(name) = &input.constants[1] else {
-        return Err(Error::invalid_input("Aggregate function name must be a constant"));
-    };
-    let name = name.to_varchar()?;
+    let name = input
+        .required_constant(&function.name, 1, "function_name")?
+        .to_varchar()?;
     let Some(child_type) = child_type else {
         function.arguments[0] = LogicalType::simple(LogicalTypeId::Unknown);
         function.return_type = LogicalType::SQLNULL;

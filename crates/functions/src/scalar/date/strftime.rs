@@ -206,7 +206,10 @@ fn bind_strptime(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRe
         Vec::new()
     } else if value.logical_type().id() == LogicalTypeId::Varchar {
         vec![parse_strptime_format(&crate::values::as_text(value)?)?]
-    } else if *value.logical_type() == LogicalType::list(LogicalType::VARCHAR) {
+    } else if value.logical_type().child_type().is_some_and(|child| {
+        // the list isn't cast to the parameter's type yet: `[]` and `[NULL]` have no text
+        matches!(child.id(), LogicalTypeId::Varchar | LogicalTypeId::SqlNull)
+    }) {
         let children = value.children().unwrap_or_default();
         if children.is_empty() {
             return Err(Error::invalid_input("strptime format list must not be empty"));

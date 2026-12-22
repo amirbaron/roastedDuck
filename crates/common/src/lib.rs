@@ -30,7 +30,7 @@ pub mod utf8;
 
 pub use byte_string::ByteString;
 pub use collections::{CaseInsensitiveMap, CaseInsensitiveSet, OrderedMap};
-pub use error::{Error, ErrorKind, Result, os_error_text};
+pub use error::{Error, ErrorKind, QueryLocation, Result, os_error_text};
 pub use index::{LogicalIndex, PhysicalIndex};
 pub use roastedduck_byte_format::{byte_format, byte_write};
 

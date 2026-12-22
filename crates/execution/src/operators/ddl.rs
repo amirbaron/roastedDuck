@@ -203,8 +203,7 @@ impl DdlAction for CreateViewAction {
                 ViewEntry {
                     query: (*view.query).clone(),
                     aliases: view.aliases.clone(),
-                    types: view.types.clone(),
-                    names: view.names.clone(),
+                    columns: roastedduck_catalog::ViewColumns::from_info(view)?,
                     column_comments: view.column_comments.clone(),
                     sql: self.info.sql.clone(),
                     depth: roastedduck_ast::StatementDepth::default(),
@@ -277,7 +276,7 @@ const VARIANT_VERSION_ADDED: StorageVersion = StorageVersion::V1_5_0;
 
 /// `CheckTypeIsSupported` (`DuckTableEntry`): a table cannot hold TYPE values, nor, in a
 /// database file written with a storage version before v1.5.0, VARIANT values or, before
-/// v2.0.0, empty STRUCTs or TUPLEs (in-memory databases use the latest version). TUPLEs are
+/// v2.0.0, aggregate states, empty STRUCTs or TUPLEs (in-memory databases use the latest version). TUPLEs are
 /// stored as unnamed STRUCTs, which older engines reject; tables loaded from an older file
 /// keep theirs (this check only runs for new columns).
 pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Result<()> {
@@ -291,6 +290,14 @@ pub(crate) fn check_type_is_supported(ty: &LogicalType, catalog: &Catalog) -> Re
         ))
     };
     visit_types(ty, &mut |ty| {
+        if ty.is_aggregate_state() {
+            return match catalog.storage_version() {
+                Some(version) if version < StorageVersion::V2_0_0 => {
+                    Err(unsupported("Aggregate state", StorageVersion::V2_0_0, version))
+                }
+                _ => Ok(()),
+            };
+        }
         match ty.id() {
             LogicalTypeId::Type => {
                 return Err(Error::invalid_input(
@@ -860,7 +867,7 @@ pub fn bind_table_indexes_with_intent(
             return Err(Error::new_bytes(
                 roastedduck_common::ErrorKind::MissingExtension,
                 roastedduck_common::byte_format!(
-                    "Cannot bind index '{}', unknown index type '{}'. You need to load the extension that provides this index type before table '{}' can be modified.",
+                    "Cannot bind index \"{}\", unknown index type '{}'. You need to load the extension that provides this index type before table \"{}\" can be modified.",
                     index.table,
                     unbound.index_type(),
                     index.table
@@ -920,7 +927,7 @@ impl DdlAction for CreateIndexAction {
         if self
             .expressions
             .iter()
-            .any(|expression| !expression.is_consistent())
+            .any(|expression| !expression.is_consistent() || expression.requires_rebind())
         {
             return Err(Error::binder(
                 "Index keys cannot contain expressions with side effects.",

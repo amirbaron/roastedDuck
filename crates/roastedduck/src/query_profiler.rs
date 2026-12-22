@@ -26,45 +26,8 @@ use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 // Configuration
 // ------------------------------------------------------------------------------------
 
-/// How profiles are printed (DuckDB's `ProfilerPrintFormat`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProfilerPrintFormat {
-    QueryTree,
-    Json,
-    QueryTreeOptimizer,
-    NoOutput,
-    Html,
-    Graphviz,
-    Mermaid,
-}
-
-impl ProfilerPrintFormat {
-    /// Every format with its name (`EnumUtil::ToString`).
-    const ALL: [(Self, &'static str); 7] = [
-        (Self::QueryTree, "QUERY_TREE"),
-        (Self::Json, "JSON"),
-        (Self::QueryTreeOptimizer, "QUERY_TREE_OPTIMIZER"),
-        (Self::NoOutput, "NO_OUTPUT"),
-        (Self::Html, "HTML"),
-        (Self::Graphviz, "GRAPHVIZ"),
-        (Self::Mermaid, "MERMAID"),
-    ];
-
-    fn name(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(format, _)| *format == self)
-            .map_or("QUERY_TREE", |(_, name)| name)
-    }
-
-    /// `EnumUtil::FromString<ProfilerPrintFormat>` (case-insensitive).
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(_, candidate)| candidate.eq_ignore_ascii_case(name))
-            .map(|(format, _)| *format)
-    }
-}
+/// How profiles are printed: a format of the renderer registry (`profiler_print_format`).
+pub(crate) use roastedduck_ast::ExplainFormat as ProfilerPrintFormat;
 
 /// Which statements are profiled (DuckDB's `ProfilingCoverage`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,29 +120,6 @@ pub(crate) fn check_text_renderer_settings(settings: &BTreeMap<String, Value>) -
     Ok(())
 }
 
-/// The names of the profiler print formats (`PRINT_FORMATS`), in registry order.
-const PRINT_FORMAT_NAMES: [&str; 11] = [
-    "default",
-    "text",
-    "query_tree",
-    "query_tree_optimizer",
-    "no_output",
-    "json",
-    "html",
-    "graphviz",
-    "yaml",
-    "mermaid",
-    "compact",
-];
-
-/// `LookupProfilerPrintFormat`'s error for an unknown format name.
-pub(crate) fn invalid_format_error(name: &str) -> Error {
-    Error::invalid_input(format!(
-        "\"{name}\" is not a valid FORMAT argument, valid options are: {}",
-        PRINT_FORMAT_NAMES.join(", ")
-    ))
-}
-
 /// `FileSystem::ExtractExtension`: the text after the last `.` of the file name.
 fn extract_extension(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -206,16 +146,7 @@ impl ProfilerConfig {
         let parameter = value.to_varchar()?.to_lowercase();
         // `CreateProfiler` validates the format before anything changes: an unknown
         // format leaves profiling as it was.
-        let print_format = match parameter.as_str() {
-            "json" => ProfilerPrintFormat::Json,
-            "default" | "text" | "query_tree" => ProfilerPrintFormat::QueryTree,
-            "query_tree_optimizer" => ProfilerPrintFormat::QueryTreeOptimizer,
-            "no_output" => ProfilerPrintFormat::NoOutput,
-            "html" => ProfilerPrintFormat::Html,
-            "graphviz" => ProfilerPrintFormat::Graphviz,
-            "mermaid" => ProfilerPrintFormat::Mermaid,
-            _ => return Err(invalid_format_error(&parameter)),
-        };
+        let print_format = ProfilerPrintFormat::from_print_format(&parameter)?;
         self.enable_profiler = true;
         self.emit_output = true;
         if parameter != "no_output" && !self.save_location.is_empty() {
@@ -258,7 +189,7 @@ impl ProfilerConfig {
         let parameter = value.to_varchar()?;
         if !parameter.is_empty() && self.print_format != ProfilerPrintFormat::NoOutput {
             let file_type = extract_extension(&parameter);
-            if file_type != "txt" && ProfilerPrintFormat::from_name(file_type).is_none() {
+            if file_type != "txt" && ProfilerPrintFormat::from_print_format(file_type).is_err() {
                 return Err(Error::parser(format!("Invalid output file type: {file_type}")));
             }
             let printer_format = self.print_format.name().to_lowercase();
@@ -349,10 +280,7 @@ impl ProfilerConfig {
 
     /// Whether the current format is rendered by the text renderer.
     fn renders_text(&self) -> bool {
-        matches!(
-            self.print_format,
-            ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer
-        )
+        roastedduck_planner::operator::renderer_kind(self.print_format) == RendererKind::Text
     }
 
     /// `ProfilingRendererSettingsSetting::ResetLocal`.
@@ -1374,9 +1302,6 @@ impl QueryProfiler {
     "result": "disabled"
 }"#,
                 ),
-                ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer => ByteString::from(
-                    "Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling!",
-                ),
                 ProfilerPrintFormat::NoOutput => ByteString::new(),
                 ProfilerPrintFormat::Html => ByteString::from(
                     r#"
@@ -1397,27 +1322,34 @@ impl QueryProfiler {
                 ProfilerPrintFormat::Mermaid => ByteString::from(
                     "flowchart TD\n    node_0_0[\"`**DISABLED**\nQuery profiling is disabled.\nUse 'PRAGMA enable_profiling;' to enable profiling!`\"]\n",
                 ),
+                _ => ByteString::from(
+                    "Query profiling is disabled. Use 'PRAGMA enable_profiling;' to enable profiling!",
+                ),
             });
         }
-        match format {
-            ProfilerPrintFormat::QueryTree | ProfilerPrintFormat::QueryTreeOptimizer => {
-                Ok(self.query_tree(config))
-            }
-            ProfilerPrintFormat::Json => Ok(self.to_json(config).into()),
-            ProfilerPrintFormat::NoOutput => Ok(ByteString::new()),
-            format => {
+        match roastedduck_planner::operator::renderer_kind(format) {
+            RendererKind::Text => Ok(self.query_tree(config)),
+            RendererKind::Json => Ok(self.to_json(config).into()),
+            RendererKind::NoOutput => Ok(ByteString::new()),
+            kind => {
                 let Some(root) = &self.root else {
                     return Ok(ByteString::new());
                 };
                 if self.query_name.is_empty() {
                     return Ok(ByteString::new());
                 }
-                let kind = match format {
-                    ProfilerPrintFormat::Html => RendererKind::Html,
-                    ProfilerPrintFormat::Graphviz => RendererKind::Graphviz,
-                    _ => RendererKind::Mermaid,
-                };
-                roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root), &config.text_renderer())
+                let plan =
+                    roastedduck_common::tree_renderer::render(kind, RenderTree::create(&root), &config.text_renderer())?;
+                if kind != RendererKind::Compact {
+                    return Ok(plan);
+                }
+                let mut out = ByteString::from(roastedduck_serde::profile_result::compact_summary(
+                    self.query_metrics.seconds(MetricType::Latency),
+                    self.query_metrics.value(MetricType::TotalBytesRead),
+                    self.query_metrics.value(MetricType::TotalBytesWritten),
+                ));
+                out.push_bytes(&plan);
+                Ok(out)
             }
         }
     }
@@ -1741,55 +1673,20 @@ fn function_client(
         .ok_or_else(|| Error::internal("profiling function without a client context"))
 }
 
-/// The candidates of the `enable_profiling` overloads, as a failed overload resolution
-/// lists them.
-const ENABLE_PROFILING_CANDIDATES: &str = "\tenable_profiling(metrics VARCHAR := NULL, **\"options\" ANY)\n\
-                                           \tenable_profiling(metrics VARCHAR[], **\"options\" ANY)\n";
-
-/// `BindEnableProfiling`, with the overload resolution between DuckDB 2.0.1's
-/// `enable_profiling(metrics VARCHAR := NULL, **options)` and
-/// `enable_profiling(metrics VARCHAR[], **options)`: the metrics come by position or by
-/// name, as one pattern or a list of names.
+/// `BindEnableProfiling`.
 fn bind_enable_profiling(
     input: &roastedduck_function::TableFunctionBindInput<'_>,
 ) -> Result<roastedduck_function::TableFunctionBindOutput> {
-    let (mut format, mut coverage, mut save_location, mut mode, mut named_metrics) =
-        (None, None, None, None, None);
+    let (mut format, mut coverage, mut save_location, mut mode) = (None, None, None, None);
     for (name, value) in input.named_parameters {
         match name.to_ascii_lowercase().as_bytes() {
             b"format" => format = Some(value.to_varchar()?.to_lowercase()),
             b"coverage" => coverage = Some(value.to_varchar()?.to_lowercase()),
             b"save_location" => save_location = Some(value.to_varchar()?),
             b"mode" => mode = Some(value.to_varchar()?.to_lowercase()),
-            _ => named_metrics = Some(value.clone()),
+            _ => {}
         }
     }
-    let matches = |value: &Value| {
-        let ty = value.logical_type();
-        value.is_null()
-            || ty.id() == LogicalTypeId::Varchar
-            || *ty == LogicalType::list(LogicalType::VARCHAR)
-            || *ty == LogicalType::list(LogicalType::SQLNULL)
-    };
-    let metrics = match (input.inputs, &named_metrics) {
-        ([], None) => None,
-        ([value], None) | ([], Some(value)) if matches(value) => Some(value.clone()),
-        _ => {
-            let mut arguments: Vec<String> = input
-                .inputs
-                .iter()
-                .map(|value| value.logical_type().to_string())
-                .collect();
-            if let Some(value) = &named_metrics {
-                arguments.push(format!("\"metrics\" := {}", value.logical_type()));
-            }
-            return Err(Error::binder(format!(
-                "No function matches the given name and argument types 'enable_profiling({})'. You might need to \
-                 add explicit type casts.\n\tCandidate functions:\n{ENABLE_PROFILING_CANDIDATES}",
-                arguments.join(", ")
-            )));
-        }
-    };
     Ok(roastedduck_function::TableFunctionBindOutput {
         return_types: vec![LogicalType::BOOLEAN],
         names: vec!["Success".to_owned().into()],
@@ -1800,7 +1697,7 @@ fn bind_enable_profiling(
                 coverage,
                 save_location,
                 mode,
-                metrics,
+                metrics: input.inputs.first().cloned(),
             },
         })),
     })
@@ -1827,19 +1724,22 @@ fn run_profiling_call(
 /// `enable_profiling` and `disable_profiling` (`EnableProfilingFun::RegisterFunction`).
 pub(crate) fn profiling_functions() -> Vec<roastedduck_function::TableFunctionSet> {
     use roastedduck_function::{TableFunction, TableFunctionSet};
-    let mut enable = TableFunction::new("enable_profiling", Vec::new())
-        .with_bind(bind_enable_profiling)
-        .with_scan(run_profiling_call);
-    enable.named_parameters = vec![
-        ("format".to_owned(), LogicalType::VARCHAR),
-        ("coverage".to_owned(), LogicalType::VARCHAR),
-        ("save_location".to_owned(), LogicalType::VARCHAR),
-        ("mode".to_owned(), LogicalType::VARCHAR),
-        ("metrics".to_owned(), LogicalType::ANY),
-    ];
-    enable.varargs = Some(LogicalType::ANY);
     let mut enable_set = TableFunctionSet::new("enable_profiling");
-    enable_set.add(enable);
+    // The metrics are one pattern or a list of names.
+    let overloads = [
+        (LogicalType::VARCHAR, vec![Value::null(LogicalType::VARCHAR)]),
+        (LogicalType::list(LogicalType::VARCHAR), Vec::new()),
+    ];
+    for (metrics, trailing_defaults) in overloads {
+        let mut enable = TableFunction::new("enable_profiling", vec![metrics])
+            .with_bind(bind_enable_profiling)
+            .with_scan(run_profiling_call);
+        enable.trailing_defaults = trailing_defaults;
+        enable.named_parameters = ["format", "coverage", "save_location", "mode"]
+            .map(|name| (name.to_owned(), LogicalType::VARCHAR))
+            .to_vec();
+        enable_set.add(enable);
+    }
     let disable = TableFunction::new("disable_profiling", Vec::new())
         .with_bind(|input| {
             Ok(roastedduck_function::TableFunctionBindOutput {

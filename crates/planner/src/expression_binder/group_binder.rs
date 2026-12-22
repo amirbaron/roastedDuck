@@ -176,7 +176,7 @@ impl ExpressionBinder for GroupBinder<'_> {
                     "Alias with name \"{alias_name}\" exists, but aliases cannot be used as part of an expression in \
                      the GROUP BY"
                 ))
-                .with_position(expr.query_location)
+                .with_location(expr.location())
                 .into(),
             )));
         }

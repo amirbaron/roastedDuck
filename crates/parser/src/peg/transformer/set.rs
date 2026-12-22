@@ -15,6 +15,7 @@ fn reset_variable(name: impl Into<ByteString>, scope: SetScope) -> SetStatement 
         name: name.into(),
         scope,
         value: None,
+        from_pragma: false,
     }
 }
 
@@ -24,6 +25,7 @@ fn set_variable(name: impl Into<ByteString>, value: ParsedExpression, scope: Set
         name: name.into(),
         scope,
         value: Some(Box::new(value)),
+        from_pragma: false,
     }
 }
 

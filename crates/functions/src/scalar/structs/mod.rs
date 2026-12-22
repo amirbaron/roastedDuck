@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_function::{BindInput, FunctionData, FunctionState, NullHandling, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{BindInput, FunctionData, FunctionState, NullHandling, ScalarFunction, ScalarFunctionSet, Variadic};
 use roastedduck_row::sort::{NullOrder, OrderModifiers, OrderType, create_sort_keys};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
@@ -99,8 +99,11 @@ fn struct_pack_set(name: &str, named: bool) -> ScalarFunctionSet {
         |args, _, result| struct_pack(args, result),
     )
     .with_bind(bind_struct_pack(named));
-    function.named_varargs = named;
     function.varargs = Some(LogicalType::ANY);
+    if named {
+        function.variadic = Variadic::Named;
+        function.capture_argument_aliases = true;
+    }
     function.null_handling = NullHandling::Special;
     function.serialize = Some(Arc::new(serialize_variable_return));
     let mut set = ScalarFunctionSet::new(name);
@@ -287,6 +290,7 @@ pub fn struct_insert_functions() -> ScalarFunctionSet {
         Ok(None)
     });
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = Variadic::Named;
     function.null_handling = NullHandling::Special;
     function.serialize = Some(Arc::new(serialize_variable_return));
     let mut set = ScalarFunctionSet::new("struct_insert");
@@ -367,6 +371,7 @@ pub fn struct_update_functions() -> ScalarFunctionSet {
         Ok(Some(Arc::new(StructUpdateLayout(layout))))
     });
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = Variadic::Named;
     function.null_handling = NullHandling::Special;
     function.serialize = Some(Arc::new(serialize_variable_return));
     let mut set = ScalarFunctionSet::new("struct_update");

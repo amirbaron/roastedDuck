@@ -7,9 +7,9 @@
 use roastedduck_common::{ByteString, byte_format as format, byte_write as write};
 use std::fmt;
 
-use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, TypeParameterValue, UnboundTypeInfo, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo, Value};
 
-use crate::keyword::{KeywordCategory, sql_identifier_bytes, write_optionally_quoted_with_bytes};
+use crate::keyword::sql_identifier_bytes;
 use crate::{
     AggregateHandling, BaseTableRef, CaseExpression, CommonTableExpressionMap, CteMaterialize,
     ExpressionClass, ExpressionListRef, ExpressionType, FunctionArgument, FunctionExpression, JoinRef,
@@ -584,62 +584,9 @@ fn window_to_string(window: &WindowExpression) -> ByteString {
 /// the type expression they were parsed from.
 pub fn logical_type_to_string(ty: &LogicalType) -> ByteString {
     match ty.info() {
-        Some(TypeInfo::Unbound(info)) if ty.id() == LogicalTypeId::Unbound => unbound_type_to_string(info),
+        Some(TypeInfo::Unbound(info)) if ty.id() == LogicalTypeId::Unbound => info.to_sql_bytes(),
         _ => ty.to_bytes(),
     }
-}
-
-/// [`type_expression_to_string`] for the unbound type form of a type expression.
-fn unbound_type_to_string(info: &UnboundTypeInfo) -> ByteString {
-    let mut result = ByteString::new();
-    if !info.catalog.is_empty() {
-        let _ = write!(result, "{}.", write_optionally_quoted(&info.catalog));
-    }
-    for component in info.schema.path() {
-        let _ = write!(result, "{}.", write_optionally_quoted(&component));
-    }
-    let param = |value: &TypeParameterValue| match value {
-        TypeParameterValue::Type(ty) => unbound_type_to_string(ty),
-        TypeParameterValue::Constant(value) => value_to_sql_string(value),
-    };
-    let params = &info.parameters;
-    let named = |kind: &str| {
-        let fields: Vec<ByteString> = params
-            .iter()
-            .map(|p| format!("{} {}", write_optionally_quoted(&p.name), param(&p.value)))
-            .collect();
-        format!("{kind}({})", ByteString::join(&fields, ", "))
-    };
-    if result.is_empty() {
-        match (info.name.to_ascii_uppercase().as_slice(), params.as_slice()) {
-            (b"LIST", [child]) => return format!("{}[]", param(&child.value)),
-            (b"ARRAY", [child, size]) => return format!("{}[{}]", param(&child.value), param(&size.value)),
-            (b"STRUCT", []) => return "STRUCT".into(),
-            (b"STRUCT", _) => return named("STRUCT"),
-            (b"UNION", []) => return "UNION".into(),
-            (b"UNION", _) => return named("UNION"),
-            (b"MAP", [key, value]) => return format!("MAP({}, {})", param(&key.value), param(&value.value)),
-            (b"VARCHAR", [.., last]) if last.name.eq_ignore_ascii_case("collation") => {
-                if let TypeParameterValue::Constant(value) = &last.value {
-                    let collation = value.to_varchar().unwrap_or_default();
-                    return format!("VARCHAR COLLATE {}", sql_identifier(&collation));
-                }
-            }
-            (b"INTERVAL", [_, ..]) => return "INTERVAL".into(),
-            _ => {}
-        }
-    }
-    result.push_bytes(write_optionally_quoted_with_bytes(
-        &info.name,
-        b'"',
-        true,
-        KeywordCategory::ColName,
-    ));
-    if !params.is_empty() {
-        let rendered: Vec<ByteString> = params.iter().map(|p| param(&p.value)).collect();
-        let _ = write!(result, "({})", ByteString::join(&rendered, ", "));
-    }
-    result
 }
 
 /// DuckDB's `TypeExpression::ToString`.
@@ -672,7 +619,7 @@ pub(crate) fn type_expression_to_string(ty: &TypeExpression) -> ByteString {
             (b"UNION", []) => return "UNION".into(),
             (b"UNION", _) => return named("UNION"),
             (b"MAP", [key, value]) => return format!("MAP({}, {})", child(key), child(value)),
-            (b"VARCHAR", [.., last]) if last.alias.as_bytes() == b"collation" => {
+            (b"VARCHAR", [.., last]) if last.alias.eq_ignore_ascii_case("collation") => {
                 if let ParsedExpressionKind::Constant(constant) = &last.kind {
                     let collation = constant
                         .literal
@@ -688,11 +635,7 @@ pub(crate) fn type_expression_to_string(ty: &TypeExpression) -> ByteString {
         }
     }
     let mut result = qualification;
-    // TUPLE is a 2.0 type roastedDuck's 1.5 type ids do not have yet
-    let builtin = name.eq_ignore_ascii_case(b"TUPLE")
-        || roastedduck_types::builtin_type_id(name)
-            .is_some_and(|id| !matches!(id, LogicalTypeId::Unbound | LogicalTypeId::SqlNull));
-    if builtin {
+    if roastedduck_types::is_builtin_type_name(name) {
         result.push_bytes(name);
     } else {
         result.push_bytes(sql_identifier_bytes(name));
@@ -756,6 +699,23 @@ impl QualifiedColumnName {
             }
         }
         f.write_bytes(write_optionally_quoted(&self.column))
+    }
+
+    /// The name with every part quoted, for messages (DuckDB's
+    /// `QualifiedColumnName::ToDisplayString`).
+    pub fn to_display_string(&self) -> ByteString {
+        let mut out = ByteString::new();
+        for part in [&self.catalog, &self.schema, &self.table] {
+            if !part.is_empty() {
+                out.push_bytes(roastedduck_types::identifier::write_quoted_bytes(part, b'"'));
+                out.push(b'.');
+            }
+        }
+        out.push_bytes(roastedduck_types::identifier::write_quoted_bytes(
+            &self.column,
+            b'"',
+        ));
+        out
     }
 }
 
@@ -1032,6 +992,19 @@ fn recursive_cte_to_sql(node: &QueryNode, cte: &RecursiveCteNode) -> ByteString 
 }
 
 impl TableRef {
+    /// Where the table reference is in the query text.
+    pub const fn location(&self) -> roastedduck_common::QueryLocation {
+        roastedduck_common::QueryLocation {
+            offset: self.query_location,
+            length: self.query_location_length,
+        }
+    }
+
+    pub const fn set_location(&mut self, location: roastedduck_common::QueryLocation) {
+        self.query_location = location.offset;
+        self.query_location_length = location.length;
+    }
+
     /// ` AS alias(col, ...)` (DuckDB's `TableRef::AliasToString`).
     fn alias_to_sql(&self, column_name_alias: &[ByteString]) -> ByteString {
         let mut result = ByteString::new();

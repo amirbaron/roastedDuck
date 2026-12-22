@@ -3,56 +3,22 @@
 //! every ICU date function uses. Also `TZCalendar` (`tz_calendar.hpp`).
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{BindInput, FunctionClient, FunctionData, ScalarFunction};
-use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Vector};
+use roastedduck_types::timestamp::combine_units;
+use roastedduck_types::{DataChunk, Interval, LogicalType, TimeTz, Timestamp, Vector};
 
+use crate::datetime::{Calendar, System, TimeZone, field};
 use crate::icu_helpers;
-use crate::icu4c::calendar::{Calendar, Status, field};
-use crate::icu4c::calsys::{CalendarSystem, GregorianState};
-use crate::icu4c::timezone::TimeZone;
 
 /// `Interval::MICROS_PER_MSEC`.
 pub(crate) const MICROS_PER_MSEC: i64 = 1000;
 
-/// `CalendarPtr`: calendars are cloned per chunk like DuckDB's `calendar->clone()`.
+/// `CalendarPtr`: calendars are copied per chunk, as DuckDB does.
 pub(crate) type CalendarPtr = Box<Calendar>;
-
-/// The current time in milliseconds (`Calendar::getNow`).
-fn now_millis() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
-}
-
-/// The calendar systems by `@calendar=` keyword (`Calendar::createInstance` with
-/// `createStandardCalendar`); unknown keywords give the Gregorian calendar. With
-/// `proleptic`, Gregorian calendars get `ucal_setGregorianChange(U_DATE_MIN)` (which
-/// only succeeds for plain `GregorianCalendar`s: `gregorian` and `iso8601`).
-pub(crate) fn create_calendar_with_cutover(zone: TimeZone, cal_setting: &str, proleptic: bool) -> Calendar {
-    // `Calendar::createInstance(tz, Locale("@calendar=" + cal_setting))`: unknown
-    // calendars are Gregorian.
-    let system = CalendarSystem::for_keyword(cal_setting, proleptic).unwrap_or_else(|| {
-        CalendarSystem::Gregorian(if proleptic {
-            GregorianState::proleptic()
-        } else {
-            GregorianState::papal()
-        })
-    });
-    let mut calendar = Calendar::new(zone, system, now_millis());
-    if cal_setting.eq_ignore_ascii_case("iso8601") {
-        calendar.set_first_day_of_week(crate::icu4c::grego::MONDAY);
-        calendar.set_minimal_days_in_first_week(4);
-    }
-    calendar
-}
-
-/// `BindData::InitCalendar`'s calendar: proleptic Gregorian where ICU allows it.
-pub(crate) fn create_calendar(zone: TimeZone, cal_setting: &str) -> Calendar {
-    create_calendar_with_cutover(zone, cal_setting, true)
-}
 
 /// `ICUDateFunc::BindData`: the session's time zone and calendar settings and a calendar
 /// set up for them.
@@ -65,26 +31,29 @@ pub(crate) struct BindData {
 
 impl BindData {
     /// `BindData(const string &tz_setting, const string &cal_setting)`.
-    pub fn new(tz_setting: &str, cal_setting: &str) -> Self {
-        let calendar = Self::init_calendar(tz_setting, cal_setting);
-        Self {
+    pub fn new(tz_setting: &str, cal_setting: &str) -> Result<Self> {
+        Ok(Self {
             tz_setting: tz_setting.to_owned(),
             cal_setting: cal_setting.to_owned(),
-            calendar,
-        }
+            calendar: Self::init_calendar(tz_setting, cal_setting)?,
+        })
     }
 
     /// `BindData(ClientContext &context)`: reads the `TimeZone` and `Calendar` settings.
-    pub fn from_client(client: &FunctionClient) -> Self {
+    pub fn from_client(client: &FunctionClient) -> Result<Self> {
         roastedduck_function::client::note_session_dependency();
         let (tz_setting, cal_setting) = session_settings(client);
         Self::new(&tz_setting, &cal_setting)
     }
 
-    /// `BindData::InitCalendar`.
-    fn init_calendar(tz_setting: &str, cal_setting: &str) -> CalendarPtr {
-        let zone = TimeZone::create(tz_setting);
-        Box::new(create_calendar(zone, cal_setting))
+    /// `BindData::InitCalendar`: a time zone that is not known gives UTC. Postgres always
+    /// assumes times are given in the proleptic Gregorian calendar, which is what the
+    /// Gregorian calendar here implements.
+    fn init_calendar(tz_setting: &str, cal_setting: &str) -> Result<CalendarPtr> {
+        let zone = TimeZone::try_create(tz_setting).unwrap_or_else(TimeZone::utc);
+        let system =
+            System::from_name(cal_setting).ok_or_else(|| Error::internal("Unable to create calendar."))?;
+        Ok(Box::new(Calendar::new(system, zone)))
     }
 
     /// `BindData::Equals`.
@@ -123,12 +92,11 @@ pub(crate) fn session_settings(client: &FunctionClient) -> (String, String) {
 }
 
 /// `ICUDateFunc::Bind`: binds a default calendar object for use by the function.
-#[allow(clippy::unnecessary_wraps)] // a bind callback
 pub(crate) fn bind(
     _function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    Ok(Some(Arc::new(BindData::from_client(input.client))))
+    Ok(Some(Arc::new(BindData::from_client(input.client)?)))
 }
 
 /// The bind data of a call bound by [`bind`] (or a bind data embedding it).
@@ -137,67 +105,128 @@ pub(crate) fn bind_data<T: 'static>(data: Option<&Arc<dyn FunctionData>>) -> Res
         .ok_or_else(|| Error::internal("ICU function called without its bind data"))
 }
 
-/// `ICUDateFunc::TrySetTimeZone`: false if `tz_id` is not a time zone.
-pub(crate) fn try_set_time_zone(calendar: &mut Calendar, tz_id: &str) -> bool {
-    let mut tz_str = tz_id.to_owned();
-    match icu_helpers::try_get_time_zone(&mut tz_str) {
-        Some(tz) => {
-            calendar.set_time_zone(tz);
-            true
+/// A time zone name resolved by a [`CalendarCache`].
+#[derive(Debug)]
+struct CacheEntry {
+    tz_id: Box<[u8]>,
+    /// A copy of the base calendar in the time zone, or the error of an unknown name.
+    calendar: std::result::Result<Calendar, String>,
+}
+
+/// `ICUDateFunc::CalendarCacheState`: the calendars of the time zones a call named so far.
+/// Resolving a name looks it up and builds a zone and a calendar for it, so functions with
+/// a time zone per row resolve each distinct one only once per thread.
+#[derive(Debug)]
+pub(crate) struct CalendarCache {
+    base_calendar: Calendar,
+    entries: Vec<CacheEntry>,
+    index: HashMap<Box<[u8]>, usize>,
+    /// The entry of the previous row, which the next row usually shares.
+    last: usize,
+}
+
+impl CalendarCache {
+    pub fn new(base: &Calendar) -> Self {
+        Self {
+            base_calendar: base.clone(),
+            entries: Vec::new(),
+            index: HashMap::new(),
+            last: 0,
         }
-        None => false,
+    }
+
+    /// `ICUDateFunc::InitCalendarCache`: the cache of a function call, created over the
+    /// calendar of its [`BindData`] on first use.
+    pub fn of_call<'a>(local: &'a mut Option<Box<dyn Any + Send>>, base: &Calendar) -> Result<&'a mut Self> {
+        local
+            .get_or_insert_with(|| Box::new(Self::new(base)))
+            .downcast_mut()
+            .ok_or_else(|| Error::internal("ICU function called with the state of another function"))
+    }
+
+    /// The calendar in the session's time zone.
+    pub fn base_calendar(&mut self) -> &mut Calendar {
+        &mut self.base_calendar
+    }
+
+    /// `CalendarCacheState::GetEntry`.
+    fn entry(&mut self, tz_id: &[u8]) -> &mut CacheEntry {
+        if self
+            .entries
+            .get(self.last)
+            .is_none_or(|entry| *entry.tz_id != *tz_id)
+        {
+            self.last = match self.index.get(tz_id) {
+                Some(&position) => position,
+                None => self.resolve(tz_id),
+            };
+        }
+        &mut self.entries[self.last]
+    }
+
+    fn resolve(&mut self, tz_id: &[u8]) -> usize {
+        // The lookup may normalise the name; the key is the original.
+        let mut tz_str = String::from_utf8_lossy(tz_id).into_owned();
+        let calendar = icu_helpers::get_time_zone_or_message(&mut tz_str).map(|zone| {
+            let mut calendar = self.base_calendar.clone();
+            calendar.set_time_zone(zone);
+            calendar
+        });
+        let position = self.entries.len();
+        self.entries.push(CacheEntry {
+            tz_id: tz_id.into(),
+            calendar,
+        });
+        self.index.insert(tz_id.into(), position);
+        position
+    }
+
+    /// `CalendarCacheState::TryGetCalendar`: the calendar in time zone `tz_id`, or DuckDB's
+    /// message if the zone is not known.
+    pub fn try_calendar(&mut self, tz_id: &[u8]) -> std::result::Result<&mut Calendar, &str> {
+        match &mut self.entry(tz_id).calendar {
+            Ok(calendar) => Ok(calendar),
+            Err(message) => Err(message),
+        }
+    }
+
+    /// `CalendarCacheState::GetCalendar`: the calendar in time zone `tz_id`.
+    pub fn calendar(&mut self, tz_id: &[u8]) -> Result<&mut Calendar> {
+        self.try_calendar(tz_id).map_err(Error::not_implemented)
+    }
+
+    /// `CalendarCacheState::SetTimeZone`: moves `calendar` to time zone `tz_id`.
+    pub fn set_time_zone(&mut self, calendar: &mut Calendar, tz_id: &[u8]) -> Result<()> {
+        calendar.set_time_zone(self.calendar(tz_id)?.time_zone().clone());
+        Ok(())
     }
 }
 
-/// `ICUDateFunc::SetTimeZone`: throws if `tz_id` is not a time zone.
-pub(crate) fn set_time_zone(calendar: &mut Calendar, tz_id: &str) -> Result<()> {
-    let mut tz_str = tz_id.to_owned();
-    let tz = icu_helpers::get_time_zone(&mut tz_str)?;
-    calendar.set_time_zone(tz);
-    Ok(())
+/// `Timestamp::TryCombineUnits(millis, micros, MICROS_PER_MSEC)`.
+fn combine_micros(millis: i64, micros: u64) -> Option<Timestamp> {
+    // Adding an interval can leave a negative part, which DuckDB passes on in the unsigned type.
+    combine_units(millis, micros as i64, MICROS_PER_MSEC).map(Timestamp)
 }
 
-/// `ICUDateFunc::SetTimeZone` with an error message: returns DuckDB's message instead of
-/// throwing.
-pub(crate) fn set_time_zone_message(calendar: &mut Calendar, tz_id: &str) -> Option<String> {
-    let mut tz_str = tz_id.to_owned();
-    match icu_helpers::get_time_zone_or_message(&mut tz_str) {
-        Ok(tz) => {
-            calendar.set_time_zone(tz);
-            None
-        }
-        Err(message) => Some(message),
-    }
-}
-
-/// `ICUDateFunc::GetTimeUnsafe`: the calendar's time plus `micros`, assumed in range.
+/// `ICUDateFunc::GetTimeUnsafe`: the calendar's time plus `micros`, expected in range.
 pub(crate) fn get_time_unsafe(calendar: &mut Calendar, micros: u64) -> Result<Timestamp> {
-    let mut status = Status::ok();
-    let millis = calendar.get_time_in_millis(&mut status) as i64;
-    if status.is_failure() {
-        return Err(Error::internal("Unable to get ICU calendar time."));
+    let millis = calendar.time();
+    if calendar.has_failed() {
+        return Err(Error::internal("Unable to get calendar time."));
     }
-    Ok(Timestamp(
-        millis.wrapping_mul(MICROS_PER_MSEC).wrapping_add(micros as i64),
-    ))
+    // Converting whole milliseconds back to microseconds can overflow.
+    combine_micros(millis, micros)
+        .ok_or_else(|| Error::out_of_range("Unable to get calendar time: timestamp out of range"))
 }
 
 /// `ICUDateFunc::TryGetTime`: the calendar's time plus `micros`, or `None` if it is out
 /// of range.
 pub(crate) fn try_get_time(calendar: &mut Calendar, micros: u64) -> Option<Timestamp> {
-    let mut status = Status::ok();
-    let millis = calendar.get_time_in_millis(&mut status) as i64;
-    if status.is_failure() {
+    let millis = calendar.time();
+    if calendar.has_failed() {
         return None;
     }
-    // UDate is a double, so it can't overflow (it just loses accuracy), but converting
-    // back to µs can.
-    let micros = millis.checked_mul(MICROS_PER_MSEC)?.checked_add(micros as i64)?;
-    // Now make sure the value is in range
-    let result = Timestamp(micros);
-    let date = result.to_date();
-    i64::from(date.0).checked_mul(Interval::MICROS_PER_DAY)?;
-    Some(result)
+    combine_micros(millis, micros).filter(|result| result.is_finite())
 }
 
 /// `ICUDateFunc::GetTime`: the calendar's time plus `micros`, or DuckDB's overflow error.
@@ -226,8 +255,7 @@ pub(crate) fn set_time_ns(calendar: &mut Calendar, date: i64) -> u64 {
         millis -= 1;
         nanos += Interval::NANOS_PER_MSEC;
     }
-    let mut status = Status::ok();
-    calendar.set_time_in_millis(millis as f64, &mut status);
+    calendar.set_time(millis);
     nanos as u64
 }
 
@@ -239,29 +267,25 @@ pub(crate) fn set_time(calendar: &mut Calendar, date: Timestamp) -> u64 {
         millis -= 1;
         micros += MICROS_PER_MSEC;
     }
-    let mut status = Status::ok();
-    calendar.set_time_in_millis(millis as f64, &mut status);
+    calendar.set_time(millis);
     micros as u64
 }
 
 /// `ICUDateFunc::ExtractField`.
 pub(crate) fn extract_field(calendar: &mut Calendar, field: usize) -> Result<i32> {
-    let mut status = Status::ok();
-    let result = calendar.get(field, &mut status);
-    if status.is_failure() {
-        return Err(Error::internal("Unable to extract ICU calendar part."));
+    let result = calendar.get(field);
+    // A date the calendar cannot represent is something the query asked for, not a defect.
+    if calendar.has_failed() {
+        return Err(Error::conversion("Unable to extract calendar part"));
     }
     Ok(result)
 }
 
 /// `ICUDateFunc::SubtractField`.
 pub(crate) fn subtract_field(calendar: &mut Calendar, field: usize, end_date: Timestamp) -> Result<i32> {
-    let millis = end_date.0 / MICROS_PER_MSEC;
-    let when = millis as f64;
-    let mut status = Status::ok();
-    let sub = calendar.field_difference(when, field, &mut status);
-    if status.is_failure() {
-        return Err(Error::internal("Unable to subtract ICU calendar part."));
+    let sub = calendar.field_difference(end_date.0 / MICROS_PER_MSEC, field);
+    if calendar.has_failed() {
+        return Err(Error::conversion("Unable to subtract calendar part"));
     }
     Ok(sub)
 }
@@ -270,6 +294,24 @@ pub(crate) fn subtract_field(calendar: &mut Calendar, field: usize, end_date: Ti
 pub(crate) fn extract_offset_seconds(calendar: &mut Calendar) -> Result<i32> {
     let offset = extract_field(calendar, field::ZONE_OFFSET)? + extract_field(calendar, field::DST_OFFSET)?;
     Ok(offset / 1000)
+}
+
+/// `ICUDateFunc::TryGetTimeTZOffset`: the UTC offset of the calendar's time in seconds, or
+/// `TimeTZOffsetError` if a TIMETZ cannot represent it.
+pub(crate) fn try_time_tz_offset(calendar: &mut Calendar) -> Result<std::result::Result<i32, String>> {
+    let offset = extract_offset_seconds(calendar)?;
+    if (TimeTz::MIN_OFFSET..=TimeTz::MAX_OFFSET).contains(&offset) {
+        return Ok(Ok(offset));
+    }
+    let interval = Interval::new(0, 0, i64::from(offset) * Interval::MICROS_PER_SEC);
+    Ok(Err(format!(
+        "Time zone offset {interval} is out of range, expected a value between -15:59:59 and +15:59:59"
+    )))
+}
+
+/// `ICUDateFunc::GetTimeTZOffset`.
+pub(crate) fn time_tz_offset(calendar: &mut Calendar) -> Result<i32> {
+    try_time_tz_offset(calendar)?.map_err(Error::out_of_range)
 }
 
 /// `TZCalendar`: a calendar with its Gregorian-ness and whether intervals apply to it.
@@ -281,12 +323,12 @@ pub(crate) struct TzCalendar {
 }
 
 impl TzCalendar {
-    /// `TZCalendar(icu::Calendar &calendar_p, const string &cal_setting)`.
+    /// `TZCalendar(Calendar &calendar_p, const string &cal_setting)`.
     pub fn new(calendar: &Calendar, cal_setting: &str) -> Self {
         let calendar = Box::new(calendar.clone());
         Self {
             is_gregorian: cal_setting.is_empty() || cal_setting.eq_ignore_ascii_case("gregorian"),
-            supports_intervals: calendar.get_maximum(field::MONTH) < 12, // 0-based
+            supports_intervals: calendar.maximum(field::MONTH) < 12, // 0-based
             calendar,
         }
     }

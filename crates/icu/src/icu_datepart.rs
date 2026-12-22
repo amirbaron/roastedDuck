@@ -6,16 +6,17 @@ use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{
+    BindInput, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, Stability,
+};
 use roastedduck_functions::scalar::date::calendar::{DAY_NAMES, MONTH_NAMES};
 use roastedduck_functions::scalar::date::date_part::Part;
 use roastedduck_functions::scalar::executor::{Str, StrOut, addressable, binary, unary};
 use roastedduck_functions::scalar::structs::build_struct;
 use roastedduck_types::{DataChunk, Date, LogicalType, LogicalTypeId, NativeType, Timestamp, Vector};
 
+use crate::datetime::{Calendar, MONDAY, SUNDAY, field};
 use crate::icu_datefunc::{self, BindData, CalendarPtr, MICROS_PER_MSEC, extract_field, set_time};
-use crate::icu4c::calendar::{Calendar, Status, field};
-use crate::icu4c::grego::{MONDAY, SUNDAY};
 
 /// `ICUDatePart::part_bigint_t`.
 type PartBigint = fn(&mut Calendar, u64) -> Result<i64>;
@@ -118,8 +119,8 @@ fn extract_microsecond(calendar: &mut Calendar, micros: u64) -> Result<i64> {
 
 #[allow(clippy::unnecessary_wraps)] // the signature of the function pointer it is used as
 fn extract_epoch(calendar: &mut Calendar, micros: u64) -> Result<f64> {
-    let mut status = Status::ok();
-    let mut result = calendar.get_time_in_millis(&mut status) / 1000.0;
+    // The milliseconds carry the fraction of a second, so the division has to keep it.
+    let mut result = calendar.time() as f64 / 1000.0;
     result += micros as f64 / 1_000_000.0;
     Ok(result)
 }
@@ -204,22 +205,20 @@ fn make_last_day(calendar: &mut Calendar, _micros: u64) -> Result<Date> {
     calendar.set(field::MINUTE, 0);
     calendar.set(field::HOUR_OF_DAY, 0);
 
-    let mut status = Status::ok();
-    let dd = calendar.get_actual_maximum(field::DATE, &mut status);
-    if status.is_failure() {
-        return Err(Error::internal("Unable to extract ICU last day."));
+    let dd = calendar.actual_maximum(field::DATE);
+    if calendar.has_failed() {
+        return Err(Error::internal("Unable to extract last day."));
     }
 
     calendar.set(field::DATE, dd);
 
     // Offset to UTC
-    let mut millis = calendar.get_time_in_millis(&mut status);
-    millis += f64::from(extract_field(calendar, field::ZONE_OFFSET)?);
-    millis += f64::from(extract_field(calendar, field::DST_OFFSET)?);
+    let mut millis = calendar.time();
+    millis += i64::from(extract_field(calendar, field::ZONE_OFFSET)?);
+    millis += i64::from(extract_field(calendar, field::DST_OFFSET)?);
 
     // `Date::EpochToDate`
-    let seconds = (millis / 1000.0) as i64;
-    Ok(Date(seconds.div_euclid(86_400) as i32))
+    Ok(Date((millis / 1000).div_euclid(86_400) as i32))
 }
 
 fn month_name(calendar: &mut Calendar, micros: u64, out: &mut Vec<u8>) -> Result<()> {
@@ -363,7 +362,7 @@ fn unary_text(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) 
 
 /// EPOCH is a duration from a fixed instant, independent of the
 /// session calendar. This also holds for a struct of epoch fields.
-fn part_calendar(input: &BindInput<'_>, parts: &[Part]) -> BindData {
+fn part_calendar(input: &BindInput<'_>, parts: &[Part]) -> Result<BindData> {
     if parts.iter().all(|part| matches!(part, Part::Epoch)) {
         BindData::new("UTC", "gregorian")
     } else {
@@ -383,7 +382,7 @@ fn bind_unary_date_part(
         Adapter::Double(part_code_double_factory(part)?)
     };
     Ok(Some(Arc::new(BindAdapterData {
-        data: part_calendar(input, &[part]),
+        data: part_calendar(input, &[part])?,
         adapter: Some(adapter),
     })))
 }
@@ -423,9 +422,24 @@ fn bind_binary_date_part(
         return Ok(None);
     }
     Ok(Some(Arc::new(BindAdapterData {
-        data: BindData::from_client(input.client),
+        data: BindData::from_client(input.client)?,
         adapter: None,
     })))
+}
+
+/// The epoch is read from the instant itself, every other part from the calendar of the
+/// settings (`ICUDatePart::PartCodeStability`).
+fn part_stability(is_epoch: bool) -> Stability {
+    if is_epoch {
+        Stability::Consistent
+    } else {
+        Stability::ConsistentWithinQuery
+    }
+}
+
+/// `ICUDatePart::SetPartCodesStability`.
+fn set_part_codes_stability(function: &mut ScalarFunction, part_codes: &[Part]) {
+    function.stability = part_stability(part_codes.iter().all(|part| *part == Part::Epoch));
 }
 
 /// `ICUDatePart::BindStructData`.
@@ -471,7 +485,11 @@ fn deserialize_struct(
     let calendar: String = d.read_property(101, "cal_setting")?;
     let part_codes: Vec<Part> = d.read_property(102, "part_codes")?;
     roastedduck_functions::scalar::date::date_part::restore_struct_parts(function, &part_codes)?;
-    Ok(Some(Arc::new(BindStructData { data: BindData::new(&tz, &calendar), part_codes })))
+    set_part_codes_stability(function, &part_codes);
+    Ok(Some(Arc::new(BindStructData {
+        data: BindData::new(&tz, &calendar)?,
+        part_codes,
+    })))
 }
 
 /// `ICUDatePart::StructFunction`.
@@ -567,9 +585,7 @@ fn bind_struct(
             function.name
         ))
     };
-    let Some(Some(parts_list)) = input.constants.first() else {
-        return Err(not_constant());
-    };
+    let parts_list = input.required_constant(&function.name, 0, "part_list")?;
     if parts_list.logical_type().id() != LogicalTypeId::List {
         return Err(not_constant());
     }
@@ -586,7 +602,7 @@ fn bind_struct(
     for part_value in list_children {
         if part_value.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "NULL struct entry name in {}",
+                "NULL struct entry name in \"{}\"",
                 function.name
             )));
         }
@@ -610,8 +626,9 @@ fn bind_struct(
     // The part names are consumed (`EraseArgument`).
     function.erase_argument(0);
     function.return_type = LogicalType::struct_type(struct_children);
+    set_part_codes_stability(function, &part_codes);
     Ok(Some(Arc::new(BindStructData {
-        data: part_calendar(input, &part_codes),
+        data: part_calendar(input, &part_codes)?,
         part_codes,
     })))
 }
@@ -623,7 +640,7 @@ fn bind_adapter(
 ) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
     move |_, input| {
         Ok(Some(Arc::new(BindAdapterData {
-            data: BindData::from_client(input.client),
+            data: BindData::from_client(input.client)?,
             adapter: Some(adapter),
         })))
     }
@@ -660,7 +677,8 @@ fn unary_part_set(name: &str, result_type: LogicalType) -> ScalarFunctionSet {
             function.unary_monotonicity = Some(roastedduck_function::Monotonicity::NonDecreasing);
         }
     }
-    set.fallible()
+    let is_epoch = name == "epoch";
+    set.fallible().with_stability(part_stability(is_epoch))
 }
 
 /// A scalar kernel.
@@ -676,7 +694,6 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::DOUBLE,
             binary_timestamp_function,
         )
-        .with_parameter_names(&["part", "ts"])
         .with_bind(bind_binary_date_part),
     );
     set.add(
@@ -686,7 +703,6 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::struct_type(Vec::new()),
             struct_function,
         )
-        .with_parameter_names(&["part_list", "ts"])
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );
@@ -697,7 +713,6 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::DOUBLE,
             binary_timestamp_function_ns,
         )
-        .with_parameter_names(&["part", "ts"])
         .with_bind(bind_binary_date_part),
     );
     set.add(
@@ -710,7 +725,6 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             LogicalType::struct_type(Vec::new()),
             struct_function_ns,
         )
-        .with_parameter_names(&["part_list", "ts"])
         .with_bind(bind_struct)
         .with_serialize(serialize_struct),
     );
@@ -719,7 +733,7 @@ fn date_part_set(name: &str) -> ScalarFunctionSet {
             function.deserialize = Some(deserialize_struct);
         }
     }
-    set.fallible()
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 /// A unary function with a fixed adapter.
@@ -739,7 +753,7 @@ fn adapter_set(
         ScalarFunction::new(name, vec![LogicalType::TIMESTAMP_TZ_NS], result_type, kernel_ns)
             .with_bind(bind_adapter(adapter)),
     );
-    set.fallible()
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 /// `RegisterICUDatePartFunctions`.

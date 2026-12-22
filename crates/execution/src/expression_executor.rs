@@ -8,7 +8,7 @@
 //!   positions, and evaluates later conjuncts of an AND only on rows that still pass.
 //! - `CASE` and `COALESCE` evaluate each branch only on the rows routed to it.
 
-use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_function::FunctionState;
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
 
@@ -101,6 +101,16 @@ impl ExpressionExecutor {
         Self { expressions, states }
     }
 
+    /// An executor for `expressions`, or the error of preparing one of their function calls
+    /// ([`roastedduck_function::FunctionData::init_error`]): DuckDB raises it when the
+    /// executor is made, also if there are no rows. [`Self::new`] leaves it to the evaluation.
+    pub fn try_new(expressions: Vec<Expression>) -> Result<Self> {
+        match expressions.iter().find_map(initialization_error) {
+            Some(error) => Err(error.clone()),
+            None => Ok(Self::new(expressions)),
+        }
+    }
+
     /// Evaluates every expression into the corresponding column of `output`.
     pub fn execute(&mut self, input: &DataChunk, output: &mut DataChunk) -> Result<()> {
         let count = input.len();
@@ -133,6 +143,20 @@ impl ExpressionExecutor {
         executor.execute(&input, &mut output)?;
         Ok(output.column(0).get_value(0))
     }
+}
+
+/// The first error of preparing a function call in `expression`. Inside TRY it only counts
+/// when the call is evaluated.
+fn initialization_error(expression: &Expression) -> Option<&Error> {
+    if expression.expression_type == ExpressionType::OperatorTry {
+        return None;
+    }
+    if let ExpressionKind::Function(bound) = &expression.kind
+        && let Some(error) = bound.bind_info.as_ref().and_then(|data| data.init_error())
+    {
+        return Some(error);
+    }
+    expression.children().into_iter().find_map(initialization_error)
 }
 
 /// The planner's constant folding hook, evaluating with [`ExpressionExecutor`].
@@ -348,6 +372,15 @@ fn execute_function(
     state.function.bind_data.clone_from(&function.bind_info);
     let mut result = Vector::flat(function.function.return_type.clone(), 0);
     (function.function.kernel)(&state.arguments, &mut state.function, &mut result)?;
+    if roastedduck_function::verification::verify_functions() {
+        roastedduck_function::verification::verify_scalar_nulls(
+            function.function.name.as_bytes(),
+            function.function.null_handling,
+            state.arguments.columns(),
+            &result,
+            count,
+        )?;
+    }
     Ok(result)
 }
 
@@ -609,7 +642,7 @@ fn execute_try(
     };
     match execute(child, child_state, input, sel, count) {
         Ok(result) => return Ok(result),
-        Err(error) if error.kind() == ErrorKind::Internal => return Err(error),
+        Err(error) if !error.kind().is_execution_error() => return Err(error),
         Err(_) => {}
     }
     let mut result = Vector::flat(child.return_type.clone(), position_capacity(sel, count));
@@ -617,7 +650,7 @@ fn execute_try(
         let position = [row(sel, i)];
         match execute(child, child_state, input, Some(&position), 1) {
             Ok(value) => scatter(&value, &mut result, &position)?,
-            Err(error) if error.kind() == ErrorKind::Internal => return Err(error),
+            Err(error) if !error.kind().is_execution_error() => return Err(error),
             Err(_) => result.set_null(position[0] as usize),
         }
     }

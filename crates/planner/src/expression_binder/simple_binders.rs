@@ -9,7 +9,7 @@ use super::base::{BinderBase, expression_binder_accessors, expression_binder_bas
 use super::base_select_binder::SelectBindState;
 use super::column_alias_binder::ColumnAliasBinder;
 use super::{
-    BindError, BindResult, ExpressionBinder, is_potential_alias, parameter_not_resolved, unsupported,
+    BindError, BindResult, ExpressionBinder, parameter_not_resolved, unsupported,
 };
 use crate::binder::expression::{bind_expression_base, bind_unsupported_expression};
 use crate::binder::{Binder, DUMMY_NAME, Scope};
@@ -303,7 +303,7 @@ impl ExpressionBinder for PartitionPathBinder<'_> {
                     "Column \"{}\" referenced in PARTITION_PATH is not a PARTITION_BY column",
                     roastedduck_common::ByteString::join(&column.column_names, ".")
                 ))
-                .with_position(expr.query_location))
+                .with_location(expr.location()))
             }
             _ => bind_expression_base(self, expr, depth, root_expression),
         }
@@ -324,6 +324,8 @@ impl ExpressionBinder for PartitionPathBinder<'_> {
 pub struct AggregateBinder<'a> {
     base: BinderBase<'a>,
     inaccessible_lambdas: usize,
+    /// Whether the aggregate's `FILTER` is being bound (`inside_aggregate_filter`).
+    in_filter: bool,
     aliases: Option<(&'a mut SelectBindState, usize)>,
 }
 
@@ -332,6 +334,7 @@ impl<'a> AggregateBinder<'a> {
         Self {
             base: BinderBase::new(binder, outer),
             inaccessible_lambdas: 0,
+            in_filter: false,
             aliases: None,
         }
     }
@@ -339,6 +342,18 @@ impl<'a> AggregateBinder<'a> {
     pub(super) fn with_aliases(mut self, state: &'a mut SelectBindState, bound_count: usize) -> Self {
         self.aliases = Some((state, bound_count));
         self
+    }
+
+    /// Binds the `FILTER` of the aggregate.
+    pub(super) fn bind_filter(
+        &mut self,
+        filter: &mut ParsedExpression,
+        error: &mut Option<BindError>,
+    ) -> Result<()> {
+        self.in_filter = true;
+        let result = self.bind_child(filter, 0, error);
+        self.in_filter = false;
+        result
     }
 
     /// Aggregates are evaluated before the enclosing lambda. Keep its
@@ -366,7 +381,7 @@ impl ExpressionBinder for AggregateBinder<'_> {
         {
             return Err(
                 Error::binder("aggregate functions cannot reference lambda parameters")
-                    .with_position(expr.query_location),
+                    .with_location(expr.location()),
             );
         }
         if let ParsedExpressionKind::Window(_) = expr.kind {
@@ -395,7 +410,11 @@ impl ExpressionBinder for AggregateBinder<'_> {
     }
 
     fn unsupported_aggregate_message(&self) -> roastedduck_common::ByteString {
-        "aggregate function calls cannot be nested".into()
+        if self.in_filter {
+            "aggregate functions are not allowed in FILTER".into()
+        } else {
+            "aggregate function calls cannot be nested".into()
+        }
     }
 }
 
@@ -489,7 +508,8 @@ impl<'a> TableFunctionBinder<'a> {
             .binder
             .macro_binding
             .as_ref()
-            .is_some_and(|binding| binding.has_matching_binding(expr.name()));
+            .zip(names.last())
+            .is_some_and(|(binding, name)| binding.has_matching_binding(name));
         if names.len() == 1 {
             if let Some(index) = self
                 .base
@@ -516,36 +536,43 @@ impl<'a> TableFunctionBinder<'a> {
         {
             return Err(parameter_not_resolved());
         }
-        let location = expr.query_location;
+        let location = expr.location();
         let result_name = roastedduck_common::ByteString::join(&names, ".");
-        let placeholder = || BindError::binder("error");
+        // The name is never a column of this level, only of an enclosing one: a lateral parameter.
+        // A level can have the name and still fail to bind it, which leaves it a string.
+        let not_a_parameter = || {
+            BindError::binder(roastedduck_common::byte_format!(
+                "Referenced column \"{result_name}\" not found in FROM clause!"
+            ))
+        };
         if !self.table_function_name.is_empty()
-            && self.bind_correlated_columns(expr, placeholder())?.is_none()
+            && let BindResult::Bound(_) =
+                super::scope_resolution::bind_in_enclosing_scope(self, expr, depth, not_a_parameter())?
         {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Table function \"{}\" does not support lateral join column parameters - cannot use column \"{}\" \
                  in this context.\nThe function only supports literals as parameters.",
                 self.table_function_name, result_name
             ))
-            .with_position(location));
+            .with_location(location));
         }
         if self.accept_sql_value_functions
             && let Some(mut function) = names.last().and_then(|name| self.sql_value_function(name))
         {
             return self.bind_expression(&mut function, depth, root_expression);
         }
-        if super::is_bound(expr) || self.bind_correlated_columns(expr, placeholder())?.is_none() {
-            let bound = super::take_bound(expr)?;
-            self.base.binder.extract_correlated_expressions(&bound);
-            return Ok(bound.into());
-        }
         if self.table_function_name.is_empty() {
+            // a COLUMNS expression: an enclosing level may still own the name
+            let result =
+                super::scope_resolution::bind_in_enclosing_scope(self, expr, depth, not_a_parameter())?;
+            if let BindResult::Bound(_) = &result {
+                return Ok(result);
+            }
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Failed to bind \"{result_name}\" - COLUMNS expression can only contain lambda parameters"
             ))
-            .with_position(location));
+            .with_location(location));
         }
-        let _ = is_potential_alias(&names);
         // `IdentifierConversionPolicy`: column lists (`accept_sql_value_functions` off) always
         // read names as strings; other arguments follow `table_function_identifier_conversion`.
         if self.accept_sql_value_functions {
@@ -565,7 +592,7 @@ impl<'a> TableFunctionBinder<'a> {
                 roastedduck_types::identifier::write_quoted_bytes(result_name.as_bytes(), b'\'')
             );
             if setting == "DISABLE_IMPLICIT_STRING" {
-                return Err(Error::binder(message).with_position(location));
+                return Err(Error::binder(message).with_location(location));
             }
             if (setting.is_empty() || setting == "DEFAULT")
                 && let Some(logger) = context.function_client.logger()

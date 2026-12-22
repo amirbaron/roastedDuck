@@ -59,10 +59,14 @@ fn owned_pragma_statement_uses_native_preprocessor() -> Result<()> {
     let mut connection = Database::open_in_memory()?.connect()?;
     let parsed = connection.extract_statements("PRAGMA version")?;
     assert_eq!(parsed[0].statement_type(), StatementType::PragmaStatement);
-    let processed = connection.preprocess_statements("PRAGMA version", parsed)?;
-    assert_eq!(processed.len(), 1);
-    assert_eq!(processed[0].statement_type(), StatementType::SelectStatement);
-    let result = connection.execute_statements(processed)?;
+    let written = parsed
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::internal("no statement"))?;
+    let expanded = connection.expand_to_single(written.clone())?;
+    assert_eq!(expanded.statement_type(), StatementType::SelectStatement);
+    let result = connection.execute_statement("PRAGMA version", written)?;
+    assert_eq!(result.statement_type(), StatementType::SelectStatement);
     assert_eq!(result.value(0, 0).as_str(), Some("v2.0.1"));
     Ok(())
 }

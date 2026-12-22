@@ -16,6 +16,7 @@ roastedduck-catalog = { path = "../catalog" }
 roastedduck-function = { path = "../function" }
 roastedduck-functions = { path = "../functions" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+roastedduck-storage = { path = "../storage" }
 roastedduck-zstd = { path = "../zstd" }
 unicode-normalization = "0.1"
 

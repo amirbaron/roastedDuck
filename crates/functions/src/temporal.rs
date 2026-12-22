@@ -86,7 +86,7 @@ pub fn date_add_interval(date: Date, interval: Interval) -> Result<Date> {
             month += 12;
         }
         let day = day.min(Date::month_days(year, month).unwrap_or(31));
-        date_from_ymd(year, month, day)?
+        Date::from_ymd(year, month, day).ok_or_else(date_out_of_range)?
     };
     if interval.days != 0 {
         result = Date(
@@ -194,11 +194,28 @@ pub fn timestamp_difference(left: Timestamp, right: Timestamp) -> Result<Interva
     if !left.is_finite() || !right.is_finite() {
         return Err(Error::invalid_input("Cannot subtract infinite timestamps"));
     }
-    let delta = left
-        .0
-        .checked_sub(right.0)
-        .ok_or_else(|| Error::conversion("Timestamp difference is out of bounds"))?;
-    Ok(interval_from_micros(delta))
+    if let Some(delta) = left.0.checked_sub(right.0) {
+        return Ok(interval_from_micros(delta));
+    }
+    // The days between two finite timestamps always fit, even when their microseconds do not.
+    let delta = i128::from(left.0) - i128::from(right.0);
+    let day = i128::from(MICROS_PER_DAY);
+    let out_of_bounds = |_| Error::conversion("Timestamp difference is out of bounds");
+    Ok(Interval {
+        months: 0,
+        days: i32::try_from(delta / day).map_err(out_of_bounds)?,
+        micros: i64::try_from(delta % day).map_err(out_of_bounds)?,
+    })
+}
+
+/// The number of whole units of `micros_per_unit` from `start` to `end` (DuckDB's
+/// `Interval::GetDifferenceInUnits`).
+pub fn difference_in_units(start: i64, end: i64, micros_per_unit: i64) -> Result<i64> {
+    if let Some(delta) = end.checked_sub(start) {
+        return Ok(delta / micros_per_unit);
+    }
+    let units = (i128::from(end) - i128::from(start)) / i128::from(micros_per_unit);
+    i64::try_from(units).map_err(|_| Error::out_of_range("Overflow in the difference of two timestamps"))
 }
 
 /// DuckDB's `Interval::FromMicro`.

@@ -1033,7 +1033,7 @@ pub(crate) fn load_extension(
             "",
             roastedduck_function::logging::LogLevel::Info,
             byte_format!(
-                "Failed to load extension {}: {}",
+                "Failed to load extension \"{}\": {}",
                 extension_name(extension),
                 error
             ),

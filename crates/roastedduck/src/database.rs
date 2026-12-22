@@ -406,6 +406,27 @@ impl StaticExtension {
         }
     }
 
+    /// The name the catalog lists the extension's entries under.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres_scanner",
+            Self::Azure => "azure",
+            Self::Aws => "aws",
+            Self::Httpfs => "httpfs",
+            Self::Fts => "fts",
+            Self::Avro => "avro",
+            Self::Excel => "excel",
+            Self::Vss => crate::vss::EXTENSION_NAME,
+            Self::Parquet => "parquet",
+            Self::Json => "json",
+            Self::Tpch => roastedduck_tpch::EXTENSION_NAME,
+            Self::Tpcds => roastedduck_tpcds::EXTENSION_NAME,
+            Self::Autocomplete => roastedduck_autocomplete::EXTENSION_NAME,
+            Self::Icu => roastedduck_icu::EXTENSION_NAME,
+            Self::LegacyParser => LEGACY_PARSER_EXTENSION,
+        }
+    }
+
     /// The pragmas the extension registers (`ExtensionLoader::RegisterFunction` of a
     /// `PragmaFunction`).
     fn pragma_functions(self) -> Vec<roastedduck_function::PragmaFunctionSet> {
@@ -682,6 +703,7 @@ fn parse_force_variant_shredding(value: &Value) -> Result<LogicalType> {
     }
     let text = value.to_varchar()?;
     // `UnboundType::TryParseAndDefaultBind`.
+    let not_a_type = |_: Error| Error::invalid_input(format!("Could not parse type string '{text}'"));
     let parsed = if text.is_empty() {
         None
     } else {
@@ -689,7 +711,7 @@ fn parse_force_variant_shredding(value: &Value) -> Result<LogicalType> {
             &format!("dummy {text}"),
             &roastedduck_parser::ParserOptions::default(),
         )
-        .map_err(|_| Error::invalid_input(format!("Could not parse type string '{text}'")))?;
+        .map_err(not_a_type)?;
         columns
             .columns
             .into_iter()
@@ -698,7 +720,7 @@ fn parse_force_variant_shredding(value: &Value) -> Result<LogicalType> {
     };
     let bound = match parsed {
         Some(ty) => match ty.info() {
-            Some(roastedduck_types::TypeInfo::Unbound(unbound)) => unbound.default_bind()?,
+            Some(roastedduck_types::TypeInfo::Unbound(unbound)) => unbound.default_bind().map_err(not_a_type)?,
             _ => ty,
         },
         None => LogicalType::INVALID,
@@ -977,7 +999,9 @@ impl DatabaseInstance {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !loaded.contains(&extension) {
-            extension.register(&self.system_catalog, &self.loaded_extensions)?;
+            self.system_catalog.register_extension(extension.name(), || {
+                extension.register(&self.system_catalog, &self.loaded_extensions)
+            })?;
             if extension == StaticExtension::Azure {
                 roastedduck_function::registered_files::Registry::initialize(&self.object_cache)
                     .register(Arc::new(roastedduck_httpfs::azure::AzureBlobFileSystem))?;
@@ -1468,6 +1492,7 @@ impl DatabaseInstance {
             }
             "max_temp_directory_size" => {
                 let limit = value
+                    .filter(|value| value.as_str() != Some(crate::settings::DEFAULT_MAX_TEMP_DIRECTORY_SIZE))
                     .map(|value| roastedduck_buffer::parse_memory_limit(&value.to_varchar()?))
                     .transpose()?;
                 buffer_manager.set_swap_limit(limit)
@@ -1612,7 +1637,13 @@ impl DatabaseInstance {
         value: Option<&roastedduck_types::Value>,
     ) -> Result<()> {
         use roastedduck_storage::compression::{CompressionConfig, CompressionType};
-        if name.eq_ignore_ascii_case("debug_force_bitpacking_mode")
+        if name.eq_ignore_ascii_case("debug_verification_mode") {
+            let verify = match value {
+                Some(value) => value.to_varchar()?.eq_ignore_ascii_case("VERIFY_FUNCTIONS"),
+                None => false,
+            };
+            roastedduck_function::verification::set_verify_functions(verify);
+        } else if name.eq_ignore_ascii_case("debug_force_bitpacking_mode")
             || name.eq_ignore_ascii_case("force_bitpacking_mode")
         {
             let mode = match value {
@@ -2266,6 +2297,9 @@ impl Database {
         system_catalog.register_table_functions(crate::read_duckdb::read_duckdb_functions())?;
         crate::function_registration::register_builtin_collations(&system_catalog)?;
         crate::function_registration::register_extension_overloads(&system_catalog)?;
+        for function in roastedduck_catalog::WINDOW_FUNCTIONS {
+            system_catalog.register_window_function(function)?;
+        }
         let core_functions = functions.register_builtin(&system_catalog)?;
         crate::system_functions::register_default_views(&system_catalog)?;
         crate::system_functions::register_default_macros(&system_catalog)?;
@@ -2678,8 +2712,7 @@ impl Database {
             let view = roastedduck_catalog::ViewEntry {
                 query,
                 aliases: Vec::new(),
-                types: Vec::new(),
-                names: Vec::new(),
+                columns: roastedduck_catalog::ViewColumns::default(),
                 column_comments: roastedduck_common::OrderedMap::default(),
                 sql: roastedduck_common::ByteString::new(),
                 depth: roastedduck_ast::StatementDepth::default(),
@@ -2871,6 +2904,7 @@ impl Database {
             bound_casts: Mutex::default(),
             explicit_commit: None,
             verification_running: false,
+            expansion_wrote: false,
             active_query: None,
             next_query_id: 0,
             statement_stack: 0,
@@ -3076,6 +3110,12 @@ impl Database {
         }
     }
 
+    /// Runs `register`, which registers the functions of the extension `name` the client
+    /// linked: the catalog lists them as that extension's.
+    pub fn register_extension<T>(&self, name: &str, register: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.instance.system_catalog.register_extension(name, register)
+    }
+
     /// The extensions the client loaded, as [`Database::set_extension_loaded`] records them.
     fn client_extensions(&self) -> Arc<ClientExtensions> {
         self.instance
@@ -3198,27 +3238,15 @@ impl ParseSource<'_> {
 #[derive(Debug)]
 pub struct StatementIterator<'a> {
     source: ParseSource<'a>,
-    expanded: std::vec::IntoIter<SqlStatement>,
 }
 
 impl StatementIterator<'_> {
-    /// Pass the same connection that created the iterator.
+    /// The next statement as written; submitting it expands it. Pass the same connection
+    /// that created the iterator.
     pub fn next_statement(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
-        use roastedduck_ast::SqlStatementKind;
-        loop {
-            if let Some(statement) = self.expanded.next() {
-                return Ok(Some(statement));
-            }
-            let Some(statement) = self.source.next(connection)
-                .inspect_err(|error| connection.apply_invalidation_policy(error))?
-            else {
-                return Ok(None);
-            };
-            if !matches!(statement.kind, SqlStatementKind::Pragma(_) | SqlStatementKind::Multi(_)) {
-                return Ok(Some(statement));
-            }
-            self.expanded = connection.preprocess_parsed_statements(vec![statement])?.into_iter();
-        }
+        self.source
+            .next(connection)
+            .inspect_err(|error| connection.apply_invalidation_policy(error))
     }
 }
 
@@ -3228,6 +3256,9 @@ impl StatementIterator<'_> {
 #[derive(Debug)]
 pub struct Connection {
     verification_running: bool,
+    /// Whether a step of the running query, a statement that expands into several, may have
+    /// written (`ActiveQueryContext::ExpandsIntoSeveral` and `Wrote`).
+    expansion_wrote: bool,
     /// When the running query runs out of time (`max_execution_time`, DuckDB's
     /// `ClientContext::query_deadline`).
     query_deadline: Option<std::time::Instant>,
@@ -3662,10 +3693,7 @@ impl Connection {
         self.verify_no_open_result()?;
         let source = self.parse_source(sql)
             .inspect_err(|error| self.apply_invalidation_policy(error))?;
-        Ok(StatementIterator {
-            source,
-            expanded: Vec::new().into_iter(),
-        })
+        Ok(StatementIterator { source })
     }
 
     fn parse_source<'a>(&self, sql: &'a [u8]) -> Result<ParseSource<'a>> {
@@ -3705,14 +3733,6 @@ impl Connection {
             .map_err(|error| self.process_error(error, sql).rethrown())
     }
 
-    /// Native equivalent of `ParseStatements`, preserving query bytes through pragmas.
-    /// A parse error leaves the transaction alone (`ParseStatementsInternal`); the callers
-    /// that run the statements apply the invalidation policy.
-    pub fn parse_statements_bytes(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        let statements = self.extract_statements_bytes(sql)?;
-        self.preprocess_statements(sql, statements)
-    }
-
     /// Parse statements for preparation or C API extraction, retaining each
     /// statement as written. A parse error applies the invalidation policy.
     pub fn extract_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
@@ -3722,12 +3742,6 @@ impl Connection {
             self.apply_invalidation_policy(&error);
             self.process_error(error, sql).rethrown()
         })
-    }
-
-    /// Parse and expand statements for a client that executes the individual steps.
-    pub fn parse_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        let statements = self.extract_statements_to_run(sql)?;
-        self.preprocess_statements(sql, statements)
     }
 
     /// `ClientContext::ApplyInvalidationPolicy`: an error the connection reports before a
@@ -3754,22 +3768,6 @@ impl Connection {
             .and_then(|(_, value)| value.to_varchar().ok())
             .and_then(|text| roastedduck_ast::TransactionInvalidationPolicy::from_name(&text))
             .unwrap_or(roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction)
-    }
-
-    /// Preprocess owned statements through DuckDB's transaction-aware expansion.
-    pub fn preprocess_statements(
-        &mut self,
-        sql: impl AsRef<[u8]>,
-        statements: Vec<SqlStatement>,
-    ) -> Result<Vec<SqlStatement>> {
-        self.preprocess_parsed_statements(statements)
-            .map_err(|error| self.process_error(error, sql.as_ref()).rethrown())
-    }
-
-    /// Parsed and preprocessed statements, including expanded PRAGMA bodies.
-    pub fn parse_statements(&mut self, sql: &str) -> Result<Vec<SqlStatement>> {
-        let statements = self.extract_statements(sql)?;
-        self.preprocess_statements(sql, statements)
     }
 
     /// Runs every statement in `sql` and returns the result of the last one (DuckDB's
@@ -3835,19 +3833,10 @@ impl Connection {
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
-        self.initial_cleanup()?;
-        let mut statement = statement;
-        self.verify_statement(&mut statement, true)?;
-        let statement_type = statement.statement_type();
-        self.begin_query(query, &statement)?;
-        let outcome = self.in_query_scope(|connection| {
-            connection.begin_query_logging(query);
-            connection
-                .start_statement(statement, RunMode::Materialize(memory_type))
-                .and_then(StatementRun::into_materialized)
-        });
-        self.end_query(query, outcome)
-            .map(|result| result.with_statement_type(statement_type))
+        let submitted = self.submit_statement(query, statement, RunMode::Materialize(memory_type))?;
+        let outcome = submitted.started.and_then(StatementRun::into_materialized);
+        self.end_query(&submitted.query, outcome)
+            .map(|result| result.with_statement_type(submitted.statement_type))
     }
 
     /// `ClientContext::BeginQueryInternal` up to the logging: nothing runs on an invalidated
@@ -3861,6 +3850,7 @@ impl Connection {
         self.function_client.set_query(query);
         self.function_client
             .set_settings(self.settings_snapshot());
+        self.expansion_wrote = false;
         // `BeginQueryInternal`: `max_execution_time` milliseconds from now, if set.
         let max_execution_time = self.settings.max_execution_time();
         self.query_deadline = u64::try_from(max_execution_time)
@@ -3876,6 +3866,11 @@ impl Connection {
         };
         self.function_client.set_query_deadline(self.query_deadline);
         // `PendingStatementOrPreparedStatement` starts the profiler first.
+        self.start_profiler(query, statement);
+        Ok(())
+    }
+
+    fn start_profiler(&mut self, query: &[u8], statement: &SqlStatement) {
         let is_explain_analyze = matches!(
             &statement.kind,
             roastedduck_ast::SqlStatementKind::Explain(explain)
@@ -3883,6 +3878,21 @@ impl Connection {
         );
         self.profiler
             .start_query(&self.settings.profiler, query, is_explain_analyze);
+    }
+
+    /// `ClientContext::AdvanceStatementInternal`: ends the profile of the step that ran and
+    /// starts the next one's: a step has its own profile, query number and log entries.
+    pub(crate) fn begin_expansion_step(&mut self, statement: &SqlStatement) -> Result<()> {
+        self.profiler.end_query(
+            &self.settings.profiler,
+            self.logger.as_ref(),
+            self.function_client.http_stats(),
+        )?;
+        self.function_client.set_query(&statement.query);
+        self.function_client
+            .set_settings(self.settings_snapshot());
+        self.start_profiler(&statement.query, statement);
+        self.begin_query_logging(&statement.query);
         Ok(())
     }
 
@@ -3960,7 +3970,10 @@ impl Connection {
         let invalidates = invalidate_transaction
             && outcome
                 .as_ref()
-                .is_err_and(|error| invalidates_transaction(error.kind()));
+                // `ErrorInvalidatesQueryTransaction`: a statement that expands into several and
+                // fails after one of them wrote has applied part of its effect, which only
+                // ending the transaction undoes.
+                .is_err_and(|error| self.expansion_wrote || invalidates_transaction(error.kind()));
         // The database the transaction wrote to, which its commit may checkpoint. Only a
         // commit takes the undo properties (`DuckTransactionManager::CommitTransaction`): the
         // auto-commit transaction this statement ends, or the explicit one its `COMMIT`
@@ -4546,8 +4559,8 @@ impl Connection {
         let transaction_id = if manager.config().enabled || self.transactions.has_current() {
             let transaction = self.transactions.current();
             self.function_client
-                .observe_transaction(transaction.transaction_id);
-            Some(transaction.transaction_id)
+                .observe_transaction(transaction.number());
+            Some(transaction.number())
         } else {
             None
         };
@@ -4695,7 +4708,7 @@ impl Connection {
     /// The planner's view of this connection, in `transaction`.
     pub(crate) fn client_context(&self, transaction: Arc<Transaction>) -> Arc<ClientContext> {
         self.function_client
-            .observe_transaction(transaction.transaction_id);
+            .observe_transaction(transaction.number());
         self.function_client
             .set_temp_catalog(Arc::new(crate::temp_catalog::StatementTempCatalog {
                 catalog: Arc::clone(&self.temp_catalog),
@@ -4780,17 +4793,6 @@ impl Connection {
         self.function_client
             .set_transaction_context(Some(Arc::downgrade(&any)));
         context
-    }
-
-    /// `IMPORT DATABASE 'dir'` (DuckDB's `PragmaImportDatabase`): runs the directory's
-    /// `schema.sql`, then its `load.sql` with the files taken from the directory.
-    fn import_database(&mut self, parameters: &[roastedduck_types::Value]) -> Result<MaterializedResult> {
-        let statements = self.import_database_statements(parameters)?;
-        let mut result = MaterializedResult::default();
-        for statement in statements {
-            result = self.run_statement(statement)?;
-        }
-        Ok(result)
     }
 
     /// `COPY FROM DATABASE source TO target (SCHEMA | DATA)` (DuckDB's
@@ -4921,7 +4923,10 @@ impl Connection {
                 roastedduck_common::stack::grow_to(depth.stack_size(), || self.copy_definition(info))?;
             }
         }
-        Ok(MaterializedResult::default())
+        Ok(
+            MaterializedResult::new(vec!["Success".into()], vec![LogicalType::BOOLEAN], Vec::new())
+                .with_return_type(roastedduck_planner::StatementReturnType::Nothing),
+        )
     }
 
     /// Install a copied macro or view from its catalog definition. Binding
@@ -5118,9 +5123,6 @@ impl Connection {
                 |name| variables.get(name).is_some(),
             )?;
         }
-        if let roastedduck_ast::SqlStatementKind::Multi(statements) = statement.kind {
-            return self.run_multi_statement(statements).map(StatementRun::Done);
-        }
         if let roastedduck_ast::SqlStatementKind::CopyDatabase(copy) = &statement.kind {
             return self.copy_database(copy).map(StatementRun::Done);
         }
@@ -5160,59 +5162,6 @@ impl Connection {
                     .with_return_type(roastedduck_planner::StatementReturnType::Nothing),
             ));
         }
-        // Bind first so catalog lookup can autoload FTS and validate named options.
-        if let roastedduck_ast::SqlStatementKind::Pragma(pragma) = &statement.kind
-            && crate::fts::is_pragma(&pragma.name)
-        {
-            let name = pragma.name.clone();
-            let parameters = self.bind_pragma_parameters(statement)?;
-            let transaction = self.transactions.current();
-            let context = self.client_context(transaction);
-            let query = crate::fts::pragma_query(&context, &name, &parameters)?;
-            return self.run_pragma_query(&query).map(StatementRun::Done);
-        }
-        // Pragmas that stand for a query run that query (DuckDB's `PragmaHandler`).
-        if let roastedduck_ast::SqlStatementKind::Pragma(pragma) = &statement.kind
-            && self.database.instance.has_extension_pragma(&pragma.name)
-        {
-            // An extension's pragma binds its parameters like any pragma.
-            let name = pragma.name.clone();
-            let parameters = self.bind_pragma_parameters(statement)?;
-            let query = self
-                .database
-                .instance
-                .extension_pragma_query(&name, &parameters.parameters)?;
-            return self.run_pragma_query(&query).map(StatementRun::Done);
-        }
-        if let roastedduck_ast::SqlStatementKind::Pragma(pragma) = &statement.kind {
-            let constants: Option<Vec<roastedduck_types::Value>> = pragma
-                .parameters
-                .iter()
-                .map(|parameter| match &parameter.kind {
-                    roastedduck_ast::ParsedExpressionKind::Constant(constant) => {
-                        Ok(Some(constant.value()?.clone()))
-                    }
-                    roastedduck_ast::ParsedExpressionKind::ColumnRef(column) => {
-                        Ok(Some(roastedduck_types::Value::try_varchar(
-                            &roastedduck_common::ByteString::join(&column.column_names, b"."),
-                        )?))
-                    }
-                    _ => Ok(None),
-                })
-                .collect::<Result<Option<Vec<_>>>>()?;
-            if let Some(constants) = &constants
-                && pragma.name.eq_ignore_ascii_case("import_database")
-            {
-                return self.import_database(constants).map(StatementRun::Done);
-            }
-            let query = match &constants {
-                Some(constants) => crate::system_functions::pragma_query(&pragma.name, constants)?,
-                None => None,
-            };
-            if let Some(query) = query {
-                return self.run_pragma_query(&query).map(StatementRun::Done);
-            }
-        }
         // `VACUUM tbl` compacts the table's indexes (`PhysicalVacuum::Finalize`).
         let vacuum_table = match &statement.kind {
             roastedduck_ast::SqlStatementKind::Vacuum(info) if info.has_table => info
@@ -5247,16 +5196,6 @@ impl Connection {
             }
         }
         Ok(StatementRun::Done(result))
-    }
-
-    /// Runs the statements of the query a pragma stands for; the result is the last
-    /// statement's.
-    fn run_pragma_query(&mut self, query: impl AsRef<[u8]>) -> Result<MaterializedResult> {
-        let mut result = MaterializedResult::default();
-        for statement in roastedduck_parser::parse_bytes(query.as_ref())? {
-            result = self.run_statement(statement)?;
-        }
-        Ok(result)
     }
 
     /// The values of a `PRAGMA`'s parameters, bound and evaluated as constants
@@ -5413,6 +5352,15 @@ impl Connection {
         };
         info.options.insert("hidden".into(), Value::boolean(true));
         self.run_attach(&info)?;
+        let path = self
+            .database
+            .instance
+            .databases
+            .get(&name)
+            .map(|attached| attached.path.clone())
+            // An in-memory database has no path, only the name it was attached by.
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| target.name.clone());
         self.detach(&DetachInfo {
             name,
             if_not_found: OnEntryNotFound::ReturnNull,
@@ -5423,8 +5371,7 @@ impl Connection {
             ));
         }
         Err(Error::invalid_input(roastedduck_common::byte_format!(
-            "CONNECT '{}': the attached database does not support CONNECT",
-            target.name
+            "CONNECT '{path}': the attached database does not support CONNECT"
         )))
     }
 
@@ -6184,50 +6131,6 @@ impl Connection {
         Ok(())
     }
 
-    fn run_multi_statement(&mut self, statements: Vec<SqlStatement>) -> Result<MaterializedResult> {
-        let has_select = statements
-            .iter()
-            .any(|statement| matches!(statement.kind, roastedduck_ast::SqlStatementKind::Select(_)));
-        let transactional = statements.len() > 1 && !has_select;
-        let wrap = transactional && self.transactions.is_auto_commit();
-        // In an explicit transaction the body runs under `ALL_ERRORS_INVALIDATE_TRANSACTION`
-        // (`StatementPreprocessor`'s `SET_INVALIDATION_POLICY`): any error aborts it.
-        let all_errors_invalidate = transactional && !wrap;
-        let run_sql = |connection: &mut Self, sql: &str| -> Result<MaterializedResult> {
-            let mut result = MaterializedResult::default();
-            for statement in roastedduck_parser::parse(sql)? {
-                result = connection.run_statement(statement)?;
-            }
-            Ok(result)
-        };
-        if wrap {
-            run_sql(self, "BEGIN TRANSACTION")?;
-        }
-        let mut result = MaterializedResult::default();
-        for statement in statements {
-            // Each statement runs as its own query (`PendingQuery` with its text).
-            if !statement.query.is_empty() {
-                self.function_client.set_query(&statement.query);
-            }
-            match self.run_statement(statement) {
-                Ok(statement_result) => result = statement_result,
-                Err(error) => {
-                    if wrap && !self.transactions.is_auto_commit() {
-                        let _ = run_sql(self, "ROLLBACK");
-                    }
-                    if all_errors_invalidate {
-                        self.transactions.invalidate();
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        if wrap {
-            run_sql(self, "COMMIT")?;
-        }
-        Ok(result)
-    }
-
     /// Records which database the statement writes to in the transaction and rejects
     /// writes to read-only databases (`MetaTransaction::ModifyDatabase` and the check in
     /// `ClientContext::CreatePreparedStatementInternal`). Returns whether the statement
@@ -6595,7 +6498,7 @@ impl Connection {
                     let list = value.to_varchar()?;
                     self.database
                         .instance()
-                        .set_disabled_file_systems(&list.split(',').collect::<Vec<_>>())?;
+                        .set_disabled_file_systems(&list.split(',').map(str::trim).collect::<Vec<_>>())?;
                 }
                 if name.eq_ignore_ascii_case("current_transaction_invalidation_policy") {
                     let text = value.to_varchar()?;
@@ -6632,18 +6535,21 @@ impl Connection {
                     // reads the session first): it is checked, and published below.
                     let mut checked = (*self.settings).clone();
                     checked.set(name, value)?;
-                    self.settings
-                        .pending_warnings
-                        .append(&mut checked.pending_warnings);
+                    for warning in checked.pending_warnings {
+                        self.log_warning(&warning)?;
+                    }
                 } else {
-                    self.settings.set(name, value)?;
+                    let mut changed = (*self.settings).clone();
+                    changed.set(name, value)?;
+                    // With `warnings_as_errors` the option keeps its value.
+                    for warning in std::mem::take(&mut changed.pending_warnings) {
+                        self.log_warning(&warning)?;
+                    }
+                    *self.settings = changed;
                 }
                 let (option, set_value, set_scope) = (name, value.clone(), *scope);
                 self.record_setting(option, Some(&set_value), set_scope);
                 if let Some(warning) = crate::settings::deprecation_warning(name) {
-                    self.log_warning(&warning)?;
-                }
-                for warning in std::mem::take(&mut self.settings.pending_warnings) {
                     self.log_warning(&warning)?;
                 }
                 if name == "logging_storage" {
@@ -6733,7 +6639,7 @@ impl Connection {
             }
             LogicalKind::Prepare { name, prepared } => {
                 let mut prepared = Arc::clone(prepared);
-                self.prepare_aggregate_layouts(Arc::make_mut(&mut prepared))?;
+                self.prepare_nested_statement(Arc::make_mut(&mut prepared))?;
                 self.prepared_statements.insert(name.clone(), prepared);
                 return Ok(StatementRun::Done(nothing()));
             }

@@ -10,22 +10,21 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::executor::{RowError, addressable, cast_rows, cast_rows_to_string};
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet};
 use roastedduck_function::{
-    BindInput, FunctionData, FunctionState, ScalarBind, ScalarFunction, ScalarFunctionSet,
+    BindInput, FunctionData, FunctionState, ScalarBind, ScalarFunction, ScalarFunctionSet, Stability,
 };
 use roastedduck_functions::scalar::date::strftime_format::{ParseResult, Spec, StrTimeFormat};
 use roastedduck_functions::scalar::executor::{Str, StrOut, binary, str_at, unary};
 use roastedduck_types::{
-    DataChunk, Date, Interval, LogicalType, LogicalTypeId, StringT, Time, TimeTz, Timestamp, Value, Vector,
+    DataChunk, Date, Interval, LogicalType, LogicalTypeId, StringT, Time, TimeTz, Timestamp, Vector,
 };
 
+use crate::datetime::{Calendar, field};
 use crate::icu_datefunc::{
-    self, BindData, CalendarPtr, MICROS_PER_MSEC, extract_field, extract_offset_seconds, get_time,
-    get_time_ns, set_time, set_time_ns, set_time_zone, set_time_zone_message, try_get_time, try_get_time_ns,
-    try_set_time_zone,
+    self, BindData, CalendarCache, CalendarPtr, MICROS_PER_MSEC, extract_field, extract_offset_seconds,
+    get_time, get_time_ns, set_time, set_time_ns, try_get_time, try_get_time_ns, try_time_tz_offset,
 };
 use crate::icu_helpers::get_components;
 use crate::icu_timezone::try_from_naive;
-use crate::icu4c::calendar::{Calendar, field};
 
 // ---------------------------------------------------------------------- strptime
 
@@ -67,10 +66,8 @@ fn to_micros(calendar: &mut Calendar, parsed: &ParseResult, format: &StrTimeForm
     calendar.set(field::MILLISECOND, (micros / MICROS_PER_MSEC as u64) as i32);
     micros %= MICROS_PER_MSEC as u64;
 
-    // The offset fields override the TZ setting, so they have to be cleared for every row,
-    // or a row without an offset would inherit the one installed by an earlier row.
-    calendar.clear_field(field::ZONE_OFFSET);
-    calendar.clear_field(field::DST_OFFSET);
+    // This overrides the TZ setting, so only use it if an offset was parsed. The DST setting
+    // does not matter because the two just combine.
     if format.has_specifier(Spec::UtcOffset) {
         calendar.set(field::ZONE_OFFSET, parsed.data[7] * 1000);
     }
@@ -93,9 +90,7 @@ fn to_nanos(calendar: &mut Calendar, parsed: &ParseResult, format: &StrTimeForma
     );
     nanos %= Interval::NANOS_PER_MSEC as u64;
 
-    // See `to_micros`: the offset fields are cleared for every row.
-    calendar.clear_field(field::ZONE_OFFSET);
-    calendar.clear_field(field::DST_OFFSET);
+    // See `to_micros`.
     if format.has_specifier(Spec::UtcOffset) {
         calendar.set(field::ZONE_OFFSET, parsed.data[7] * 1000);
     }
@@ -150,6 +145,7 @@ fn parse_rows<const NS: bool>(
     result: &mut Vector,
 ) -> Result<()> {
     let info: &IcuStrptimeBindData = icu_datefunc::bind_data(state.bind_data.as_ref())?;
+    let cache = CalendarCache::of_call(&mut state.local, &info.data.calendar)?;
     let mut calendar: CalendarPtr = info.data.calendar.clone();
     let fmt_arg = args.column(1);
     if fmt_arg.is_null(0) {
@@ -170,14 +166,14 @@ fn parse_rows<const NS: bool>(
                     *out = parsed.to_timestamp()?.0;
                     return Ok(true);
                 }
-                // Set TZ first. The calendar is shared by all the rows, so a row without a
-                // zone has to restore the bound one.
-                if parsed.tz.is_empty() {
-                    calendar.set_time_zone(info.data.calendar.time_zone().clone());
+                // Use the calendar of the parsed time zone, if any: the shared one keeps the
+                // session's zone.
+                let row_calendar = if parsed.tz.is_empty() {
+                    &mut *calendar
                 } else {
-                    set_time_zone(&mut calendar, &parsed.tz)?;
-                }
-                *out = parsed_instant::<NS>(&mut calendar, &parsed, format)?;
+                    cache.calendar(parsed.tz.as_bytes())?
+                };
+                *out = parsed_instant::<NS>(row_calendar, &parsed, format)?;
                 return Ok(true);
             }
             last = Some(parsed);
@@ -196,6 +192,7 @@ fn try_parse_rows<const NS: bool>(
     result: &mut Vector,
 ) -> Result<()> {
     let info: &IcuStrptimeBindData = icu_datefunc::bind_data(state.bind_data.as_ref())?;
+    let cache = CalendarCache::of_call(&mut state.local, &info.data.calendar)?;
     let mut calendar: CalendarPtr = info.data.calendar.clone();
     let fmt_arg = args.column(1);
     if fmt_arg.is_constant() && fmt_arg.is_null(0) {
@@ -216,13 +213,13 @@ fn try_parse_rows<const NS: bool>(
                 *out = parsed.to_timestamp()?.0;
                 return Ok(true);
             }
-            let tz = if parsed.tz.is_empty() {
-                info.data.tz_setting.as_str()
+            let row_calendar = if parsed.tz.is_empty() {
+                Some(&mut *calendar)
             } else {
-                parsed.tz.as_str()
+                cache.try_calendar(parsed.tz.as_bytes()).ok()
             };
-            if try_set_time_zone(&mut calendar, tz)
-                && let Some(value) = try_parsed_instant::<NS>(&mut calendar, &parsed, format)
+            if let Some(row_calendar) = row_calendar
+                && let Some(value) = try_parsed_instant::<NS>(row_calendar, &parsed, format)
             {
                 *out = value;
                 return Ok(true);
@@ -305,8 +302,9 @@ fn strptime_bind(
                 (false, false) => Arc::new(parse_rows::<false>),
             };
             function.return_type = strptime_type(has_ns);
+            function.stability = Stability::ConsistentWithinQuery;
             return Ok(Some(Arc::new(IcuStrptimeBindData {
-                data: BindData::from_client(input.client),
+                data: BindData::from_client(input.client)?,
                 formats,
             })));
         }
@@ -338,7 +336,11 @@ pub fn tail_patch_strptime(set: &mut ScalarFunctionSet) -> Result<()> {
 
 /// `ICUStrptime::VarcharToTimestampTZUS`: the instant of a timestamp text, in microseconds,
 /// and its nanoseconds beyond the microsecond; a row error carries 2.0.1's message.
-fn varchar_to_timestamp_tz_us(calendar: &mut Calendar, input: &[u8]) -> Result<(Timestamp, i32), RowError> {
+fn varchar_to_timestamp_tz_us(
+    calendar: &mut Calendar,
+    cache: &mut CalendarCache,
+    input: &[u8],
+) -> Result<(Timestamp, i32), RowError> {
     let parsed = match Timestamp::parse_parts(input, true) {
         Ok(parsed) => parsed,
         Err(roastedduck_types::TimestampParseError::Range) => {
@@ -351,16 +353,12 @@ fn varchar_to_timestamp_tz_us(calendar: &mut Calendar, input: &[u8]) -> Result<(
     }
     // Convert parts to a TZ (default or parsed) if no offset was provided; use the calendar of
     // the time zone if one was provided (the shared calendar keeps the session zone).
-    let mut zone_calendar;
     let calendar = if parsed.time_zone.is_empty() {
         calendar
     } else {
-        zone_calendar = calendar.clone();
-        let tz = String::from_utf8_lossy(parsed.time_zone);
-        if let Some(message) = set_time_zone_message(&mut zone_calendar, &tz) {
-            return Err(RowError::Invalid(message));
-        }
-        &mut zone_calendar
+        cache
+            .try_calendar(parsed.time_zone)
+            .map_err(|message| RowError::Invalid(message.to_owned()))?
     };
     // Now get the parts in the given time zone
     let value = try_from_naive(calendar, parsed.timestamp)
@@ -374,11 +372,12 @@ fn varchar_to_timestamp_tz(info: &BindData) -> BoundCastInfo {
     let info = info.clone();
     BoundCastInfo::new(move |source, result, count, params| {
         let mut calendar: CalendarPtr = info.calendar.clone();
+        let mut cache = CalendarCache::new(&info.calendar);
         let source = addressable(source, count);
         let strings = source.values::<StringT>();
         cast_rows::<Timestamp>(&source, result, count, params, |slot| {
             let input = source.string_value(&strings[slot]);
-            varchar_to_timestamp_tz_us(&mut calendar, input).map(|(value, _)| value)
+            varchar_to_timestamp_tz_us(&mut calendar, &mut cache, input).map(|(value, _)| value)
         })
     })
 }
@@ -388,11 +387,12 @@ fn varchar_to_timestamp_tz_ns(info: &BindData) -> BoundCastInfo {
     let info = info.clone();
     BoundCastInfo::new(move |source, result, count, params| {
         let mut calendar: CalendarPtr = info.calendar.clone();
+        let mut cache = CalendarCache::new(&info.calendar);
         let source = addressable(source, count);
         let strings = source.values::<StringT>();
         cast_rows::<i64>(&source, result, count, params, |slot| {
             let input = source.string_value(&strings[slot]);
-            let (micros, nanos) = varchar_to_timestamp_tz_us(&mut calendar, input)?;
+            let (micros, nanos) = varchar_to_timestamp_tz_us(&mut calendar, &mut cache, input)?;
             micros
                 .to_timestamp_ns(nanos)
                 .ok_or_else(|| RowError::Invalid(Timestamp::range_error(input)))
@@ -417,7 +417,9 @@ fn varchar_to_time_tz(info: &BindData) -> BoundCastInfo {
             }
             // Extract the offset from the calendar and apply it to the offset +00 time we
             // parsed.
-            let offset = extract_offset_seconds(&mut calendar).map_err(RowError::Fatal)?;
+            let offset = try_time_tz_offset(&mut calendar)
+                .map_err(RowError::Fatal)?
+                .map_err(RowError::Invalid)?;
             Ok(TimeTz::new(value.time(), offset))
         })
     })
@@ -432,7 +434,7 @@ fn bind_cast_from_varchar(
     let Some(client) = casts.client() else {
         return Ok(None);
     };
-    let info = BindData::from_client(client);
+    let info = BindData::from_client(client)?;
     match target.id() {
         LogicalTypeId::TimestampTz => Ok(Some(varchar_to_timestamp_tz(&info))),
         LogicalTypeId::TimestampTzNs => Ok(Some(varchar_to_timestamp_tz_ns(&info))),
@@ -542,7 +544,6 @@ pub(crate) fn cast_operation_ns(calendar: &mut Calendar, input: i64, out: &mut V
 }
 
 /// `ICUStrftime::BindCastToVarchar`.
-#[allow(clippy::unnecessary_wraps)] // a cast bind callback
 fn bind_cast_to_varchar(
     casts: &CastFunctionSet,
     source: &LogicalType,
@@ -551,7 +552,7 @@ fn bind_cast_to_varchar(
     let Some(client) = casts.client() else {
         return Ok(None);
     };
-    let info = BindData::from_client(client);
+    let info = BindData::from_client(client)?;
     if source.id() == LogicalTypeId::TimestampTzNs {
         return Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
             let mut calendar: CalendarPtr = info.calendar.clone();
@@ -746,11 +747,5 @@ pub(crate) fn strftime_functions() -> ScalarFunctionSet {
         )
         .with_bind(icu_datefunc::bind),
     );
-    set.fallible()
-}
-
-/// A placeholder to keep `Value` imported for the constant folding helpers.
-#[allow(dead_code)]
-fn null_timestamp_tz() -> Value {
-    Value::null(LogicalType::TIMESTAMP_TZ)
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }

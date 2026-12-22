@@ -128,6 +128,7 @@ pub fn unnest_functions() -> TableFunctionSet {
         .with_scan(unnest_scan)
         .with_in_out(unnest_in_out);
     function.in_out = true;
+    function.set_returning = true;
     let mut set = TableFunctionSet::new("unnest");
     set.add(function);
     set

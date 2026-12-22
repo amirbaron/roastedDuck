@@ -2,6 +2,7 @@
 //! binding, where optional arguments can leave a gap before the default.
 
 use roastedduck_ast::{ExpressionType as E, WindowExcludeMode, WindowExpression};
+use roastedduck_catalog::{WindowFunction, WindowType};
 use roastedduck_common::{ByteString, Error, Result, byte_format};
 use roastedduck_types::{LogicalType, Value};
 
@@ -10,62 +11,25 @@ use crate::context::ClientContext;
 use crate::expression::Expression;
 use crate::function_binder::{FunctionBinder, add_cast_to_type};
 
-struct Signature {
-    parameters: &'static [&'static [u8]],
-    required: usize,
-    bigint: Option<usize>,
-    display: &'static str,
-}
-
-impl Signature {
-    fn for_window(kind: E) -> Result<Self> {
-        let (parameters, bigint, display): (&[&[u8]], _, _) = match kind {
-            E::WindowRank | E::WindowRankDense | E::WindowRowNumber => (&[], None, "() -> BIGINT"),
-            E::WindowPercentRank | E::WindowCumeDist => (&[], None, "() -> DOUBLE"),
-            E::WindowNtile => (&[b"num_buckets"], Some(0), "(num_buckets BIGINT) -> BIGINT"),
-            E::WindowFirstValue | E::WindowLastValue | E::WindowFill => {
-                (&[b"expr"], None, "(expr ANY) -> ANY")
+/// The error of a call that does not fit the function's signature.
+fn mismatch(function: &WindowFunction, window: &WindowExpression, children: &[Expression]) -> Error {
+    let name = window.function_name();
+    let parts = window
+        .arguments
+        .iter()
+        .zip(children)
+        .map(|(arg, child)| {
+            let ty = expression_return_type(child).to_bytes();
+            if !window.is_legacy_function_call && arg.has_name() {
+                byte_format!("\"{}\" := {ty}", arg.name)
+            } else {
+                ty
             }
-            E::WindowNthValue => (&[b"expr", b"n"], Some(1), "(expr ANY, n BIGINT) -> ANY"),
-            E::WindowLead | E::WindowLag => (
-                &[b"col", b"offset", b"default"],
-                Some(1),
-                r#"(col T, "offset" BIGINT := 1, "default" ANY := NULL) -> T"#,
-            ),
-            _ => return Err(Error::internal("missing window function signature")),
-        };
-        let required = if matches!(kind, E::WindowLead | E::WindowLag) {
-            1
-        } else {
-            parameters.len()
-        };
-        Ok(Self {
-            parameters,
-            required,
-            bigint,
-            display,
         })
-    }
-
-    fn mismatch(&self, window: &WindowExpression, children: &[Expression]) -> Error {
-        let name = window.function_name();
-        let parts = window
-            .arguments
-            .iter()
-            .zip(children)
-            .map(|(arg, child)| {
-                let ty = expression_return_type(child).to_bytes();
-                if !window.is_legacy_function_call && arg.has_name() {
-                    byte_format!("\"{}\" := {ty}", arg.name)
-                } else {
-                    ty
-                }
-            })
-            .collect::<Vec<_>>();
-        let call = byte_format!("{name}({})", ByteString::join(&parts, b", "));
-        let candidate = byte_format!("{name}{}", self.display);
-        FunctionBinder::no_matching_signature(name, call, &[candidate])
-    }
+        .collect::<Vec<_>>();
+    let call = byte_format!("{name}({})", ByteString::join(&parts, b", "));
+    let candidate = byte_format!("{name}{}", function.signature);
+    FunctionBinder::no_matching_signature(name, call, &[candidate])
 }
 
 pub(super) fn bind_arguments(
@@ -82,17 +46,19 @@ pub(super) fn bind_arguments(
         }
         return Ok(children);
     }
-    let signature = Signature::for_window(kind)?;
+    let function =
+        WindowFunction::of(kind).ok_or_else(|| Error::internal("missing window function signature"))?;
+    let takes_bigint = |slot: usize| function.parameters[slot].1 == WindowType::BigInt;
     let name = window.function_name();
-    let mismatch = || signature.mismatch(window, &children);
-    let mut indices = vec![None; signature.parameters.len()];
+    let mismatch = || mismatch(function, window, &children);
+    let mut indices = vec![None; function.parameters.len()];
     let mut positional = 0;
     for (index, arg) in window.arguments.iter().enumerate() {
         let slot = if !window.is_legacy_function_call && arg.has_name() {
-            let Some(slot) = signature
+            let Some(slot) = function
                 .parameters
                 .iter()
-                .position(|p| p.eq_ignore_ascii_case(&arg.name))
+                .position(|(name, _)| name.as_bytes().eq_ignore_ascii_case(&arg.name))
             else {
                 return Err(mismatch());
             };
@@ -123,7 +89,7 @@ pub(super) fn bind_arguments(
             positional += 1;
             index
         };
-        if Some(slot) == signature.bigint
+        if takes_bigint(slot)
             && context
                 .casts
                 .implicit_cast_cost(&expression_return_type(&children[index]), &LogicalType::BIGINT)
@@ -133,7 +99,7 @@ pub(super) fn bind_arguments(
         }
         indices[slot] = Some(index);
     }
-    if indices[..signature.required].iter().any(Option::is_none) {
+    if indices[..function.required].iter().any(Option::is_none) {
         return Err(mismatch());
     }
     let error = if window.distinct {
@@ -171,7 +137,7 @@ pub(super) fn bind_arguments(
             // skip the offset, whose default is one.
             None => Expression::constant(Value::bigint(1)),
         };
-        if Some(slot) == signature.bigint {
+        if takes_bigint(slot) {
             child = add_cast_to_type(context, child, &LogicalType::BIGINT, false)?;
         }
         ordered.push(child);

@@ -708,7 +708,7 @@ pub(crate) fn plan_lateral_join_with(
     {
         return Err(
             Error::binder("Subqueries are not supported in LATERAL join conditions")
-                .with_position(condition.query_location),
+                .with_location(condition.location()),
         );
     }
     let perform_delim = perform_duplicate_elimination(binder, correlated, Some(&right));

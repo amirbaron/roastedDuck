@@ -1,5 +1,6 @@
 //! The function list entries of DuckDB 1.5.6 (generated from the `function_list.cpp` files
-//! and the function headers), with the 2.0.1 regexp_extract overloads.
+//! and the function headers), with the regexp_extract overloads and the functions of 2.0.1
+//! that its headers describe.
 
 use super::StaticFunctionDefinition;
 
@@ -4359,5 +4360,53 @@ pub(crate) const FUNCTION_DEFINITIONS: &[StaticFunctionDefinition] = &[
         description: "Extracts the specified coordinate (X, Y, Z, M) from a point geometry",
         example: "vertex_extract('POINT(1 2 3)', 'Z')",
         categories: "geometry",
+    },
+    StaticFunctionDefinition {
+        name: "__cast",
+        alias_of: "__cast",
+        parameters: "value",
+        description: "Casts value to the target type of the expression.",
+        example: "__cast(3)",
+        categories: "",
+    },
+    StaticFunctionDefinition {
+        name: "bitstring_byte_comparable",
+        alias_of: "bitstring_byte_comparable",
+        parameters: "bitstring",
+        description: "Converts a BIT to a binary comparable sort key",
+        example: "bitstring_byte_comparable('1010'::BIT)",
+        categories: "",
+    },
+    StaticFunctionDefinition {
+        name: "index_key",
+        alias_of: "index_key",
+        parameters: "path,name,...",
+        description: "Generate index keys for a named index on a table (specified by a path struct with required 'table' and optional 'catalog'/'schema' fields) from key column arguments. Currently only supports ART indexes.",
+        example: "index_key({'schema': 'main', 'table': 'tbl3'}, 'tbl3_idx', key1, key2, key3)",
+        categories: "",
+    },
+    StaticFunctionDefinition {
+        name: "invoke",
+        alias_of: "invoke",
+        parameters: "lambda,arg1,...",
+        description: "Invokes a lambda function with the given arguments",
+        example: "invoke(x -> x + 1, 5)",
+        categories: "",
+    },
+    StaticFunctionDefinition {
+        name: "variant_comparator",
+        alias_of: "variant_comparator",
+        parameters: "input_variant",
+        description: "Returns a binary sort key that orders `input_variant` according to the logical ordering of VARIANT values (used internally for comparison and ordering).",
+        example: "variant_comparator({'a': 1, 'b': 2}::VARIANT)",
+        categories: "variant",
+    },
+    StaticFunctionDefinition {
+        name: "variant_group_object",
+        alias_of: "variant_group_object",
+        parameters: "key,value",
+        description: "Returns a VARIANT object containing all key, value pairs in the aggregation.",
+        example: "variant_group_object(key, value)",
+        categories: "variant",
     },
 ];

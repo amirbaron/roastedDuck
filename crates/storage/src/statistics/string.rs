@@ -177,6 +177,14 @@ impl StringStats {
         self.min_type.is_set() && self.max_type.is_set()
     }
 
+    /// The only value there is, when both bounds are exact and equal.
+    pub fn constant(&self) -> Option<&[u8]> {
+        (self.min_type == StringStatsType::ExactStats
+            && self.max_type == StringStatsType::ExactStats
+            && self.min == self.max)
+            .then(|| self.min.as_bytes())
+    }
+
     /// The lower bound, if there is one (`StringStats::Min`).
     pub fn min(&self) -> Option<&[u8]> {
         self.min_type.is_set().then(|| self.min.as_bytes())

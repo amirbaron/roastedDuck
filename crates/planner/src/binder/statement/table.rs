@@ -357,7 +357,7 @@ pub(crate) fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<(
             4 => Some(&names[2]),
             _ => None,
         };
-        if table_name.is_some_and(|name| name == "excluded") {
+        if table_name.is_some_and(|name| name.eq_ignore_ascii_case("excluded")) {
             return Err(Error::not_implemented(
                 "'excluded' qualified columns are not supported in the RETURNING clause yet",
             ));

@@ -47,6 +47,15 @@ pub struct ColumnBindingReplacer {
 }
 
 impl ColumnBindingReplacer {
+    /// The same replacements, leaving the types of the expressions as they are.
+    #[must_use]
+    pub fn without_types(mut self) -> Self {
+        for replacement in &mut self.replacement_bindings {
+            replacement.new_type = None;
+        }
+        self
+    }
+
     /// Rewrites `op` and everything below it, children first.
     pub fn visit_operator(&self, op: &mut LogicalOperator) {
         for child in &mut op.children {

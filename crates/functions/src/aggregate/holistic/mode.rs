@@ -227,8 +227,7 @@ fn bind_entropy(
 pub fn mode_functions() -> AggregateFunctionSet {
     AggregateFunctionSet::single(
         "mode",
-        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_mode)
-            .with_named_parameters(&["x"]),
+        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::ANY, bind_mode),
     )
     .renamed("mode")
 }

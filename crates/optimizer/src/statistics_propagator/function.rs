@@ -8,7 +8,7 @@ use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
 use roastedduck_storage::statistics::{BaseStatistics, NumericValue, find_child_stats, is_fully_shredded};
 use roastedduck_types::variant::VariantPathComponent;
-use roastedduck_types::{LogicalType, LogicalTypeId, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
 use super::{
     StatisticsPropagator, greater, has_min_max, numeric_max, numeric_min, numeric_value, set_max, set_min,
@@ -16,6 +16,7 @@ use super::{
 use crate::expression_util::try_evaluate_scalar;
 use crate::optimizer::bind_aggregate_function;
 use roastedduck_function::cast::ValueCast;
+use roastedduck_function::{Monotonicity, NullHandling, Stability};
 
 /// The statistics of a scalar function call, possibly simplifying it.
 #[allow(clippy::unnecessary_wraps)] // callbacks may bind replacement functions
@@ -24,6 +25,9 @@ pub(super) fn propagate_scalar_function(
     expression: &mut Expression,
     child_stats: &[BaseStatistics],
 ) -> Result<Option<BaseStatistics>> {
+    if let Some(stats) = propagate_constant_inputs(propagator, expression, child_stats) {
+        return Ok(Some(stats));
+    }
     let ExpressionKind::Function(function) = &expression.kind else {
         return Ok(None);
     };
@@ -279,7 +283,90 @@ pub(super) fn propagate_scalar_function(
             }
             Ok(None)
         }
+        // `PropagateMonotoneBounds` of the functions without a statistics callback.
+        _ if child_stats.len() == 1
+            && function.function.unary_monotonicity.is_some()
+            && function.function.stability != Stability::Volatile
+            && child_stats[0].numeric_min().is_some() =>
+        {
+            let decreasing = function.function.unary_monotonicity == Some(Monotonicity::NonIncreasing);
+            Ok(monotone_bounds(
+                propagator,
+                expression,
+                child_stats,
+                decreasing.then_some(0),
+                false,
+            ))
+        }
         _ => Ok(None),
+    }
+}
+
+/// `PropagateConstantInputs`: a function whose arguments each hold a single value, as their
+/// statistics tell, returns a single value too.
+fn propagate_constant_inputs(
+    propagator: &StatisticsPropagator<'_>,
+    expression: &Expression,
+    child_stats: &[BaseStatistics],
+) -> Option<BaseStatistics> {
+    let ExpressionKind::Function(function) = &expression.kind else {
+        return None;
+    };
+    // The arguments of a lambda are placeholders, not values.
+    if function.children.is_empty()
+        || function.lambda.is_some()
+        || function.function.stability == Stability::Volatile
+    {
+        return None;
+    }
+    let context = propagator.optimizer.context();
+    let mut values = Vec::with_capacity(child_stats.len());
+    for (child, stats) in function.children.iter().zip(child_stats) {
+        values.push(if child.is_foldable() {
+            try_evaluate_scalar(context, child)?
+        } else {
+            constant_bounds(stats)?
+        });
+    }
+    let mut call = expression.clone();
+    if let ExpressionKind::Function(function) = &mut call.kind {
+        function.children = values.into_iter().map(Expression::constant).collect();
+    }
+    Some(BaseStatistics::from_constant(&try_evaluate_scalar(context, &call)?))
+}
+
+/// `TryInferConstantBounds`: the only value `stats` allow. Bounds that compare equal need not
+/// be the same value (`0.0` and `-0.0`, INTERVALs).
+fn constant_bounds(stats: &BaseStatistics) -> Option<Value> {
+    if !stats.can_have_no_null() {
+        return stats
+            .can_have_null()
+            .then(|| Value::null(stats.logical_type().clone()));
+    }
+    if stats.can_have_null() {
+        return None;
+    }
+    if let (Some(min), Some(max)) = (numeric_min(stats), numeric_max(stats)) {
+        let inexact = match min {
+            NumericValue::F32(value) => value == 0.0,
+            NumericValue::F64(value) => value == 0.0,
+            _ => stats.logical_type().physical_type() == PhysicalType::Interval,
+        };
+        return if inexact || greater(min, max) || greater(max, min) {
+            None
+        } else {
+            stats.numeric_min()
+        };
+    }
+    let bytes = stats.string()?.constant()?;
+    match stats.logical_type().id() {
+        LogicalTypeId::Blob => Some(Value::blob(bytes)),
+        LogicalTypeId::Varchar => Some(
+            Value::try_varchar(bytes)
+                .ok()?
+                .reinterpret(stats.logical_type().clone()),
+        ),
+        _ => None,
     }
 }
 
@@ -350,7 +437,9 @@ fn monotone_bounds(
     decreasing: Option<usize>,
     finite_only: bool,
 ) -> Option<BaseStatistics> {
-    let mut nullable = false;
+    // A function that handles NULL itself may return it for other values too.
+    let mut nullable = matches!(&expression.kind, ExpressionKind::Function(call)
+        if call.function.null_handling == NullHandling::Special);
     let mut small = expression.clone();
     let mut large = expression.clone();
     let (ExpressionKind::Function(lo), ExpressionKind::Function(hi)) = (&mut small.kind, &mut large.kind)

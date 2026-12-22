@@ -138,6 +138,12 @@ impl Transaction {
         }
     }
 
+    /// The number of the transaction, counted from the first one of the database instance
+    /// (`MetaTransaction::global_transaction_id`).
+    pub const fn number(&self) -> u64 {
+        self.transaction_id.saturating_sub(TRANSACTION_ID_START)
+    }
+
     /// Include our own changes and all commits through the start of this
     /// rewrite. A new physical column cannot inherit the old update chains.
     pub(crate) fn rewrite_snapshot(&self) -> TransactionData {

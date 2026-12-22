@@ -607,7 +607,7 @@ impl DataTable {
                             Error::new_bytes(
                                 ErrorKind::Internal,
                                 roastedduck_common::byte_format!(
-                                    "Failed to rebuild index '{}' after vacuum: {}",
+                                    "Failed to rebuild index \"{}\" after vacuum: {}",
                                     index.name(),
                                     error.raw_message_bytes()
                                 )

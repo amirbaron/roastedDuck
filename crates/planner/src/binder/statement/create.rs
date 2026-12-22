@@ -424,28 +424,53 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
             _ => {}
         }
     }
-    let mut query = view.query.clone();
-    let mut view_binder = super::super::Binder::new(Arc::new(
-        scope.context.with_view_search_path(&info.catalog, &info.schema),
-    ))?;
-    view_binder.can_contain_nulls = true;
     let record = scope.context.config.enable_view_dependencies;
     let previous = record.then(|| scope.context.start_recording_dependencies());
-    let bound = {
-        let mut view_scope = BindScope::root(&mut view_binder);
-        bind_node(&mut view_scope, &mut query.node)
-    };
+    let bound = bind_view_query(&scope.context, &view.query, &view.aliases, &info.catalog, &info.schema);
     if let Some(previous) = previous {
         let recorded = scope.context.stop_recording_dependencies(previous);
         add_recorded_dependencies(&mut info.dependencies, recorded, &info.catalog, info.temporary);
     }
     let bound = bound?;
-    if view.aliases.len() > bound.names.len() {
-        return Err(Error::binder("More VIEW aliases than columns in query result"));
-    }
     view.types = bound.types;
     view.names = bound.names;
     Ok(())
+}
+
+/// `Binder::BindView`: the columns the query of a view of `schema` returns.
+fn bind_view_query(
+    context: &crate::ClientContext,
+    query: &roastedduck_ast::SelectStatement,
+    aliases: &[ByteString],
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+) -> Result<roastedduck_catalog::ViewColumnInfo> {
+    let mut query = query.clone();
+    let mut binder = super::super::Binder::new(Arc::new(context.with_view_search_path(catalog, schema)))?;
+    binder.can_contain_nulls = true;
+    let bound = bind_node(&mut BindScope::root(&mut binder), &mut query.node)?;
+    if aliases.len() > bound.names.len() {
+        return Err(Error::binder("More VIEW aliases than columns in query result"));
+    }
+    Ok(roastedduck_catalog::ViewColumnInfo {
+        types: bound.types,
+        names: bound.names,
+    })
+}
+
+/// Binds the view `entry` of `schema` and keeps its columns (`ViewCatalogEntry::BindView`).
+pub fn bind_view(
+    context: &crate::ClientContext,
+    entry: &roastedduck_catalog::CatalogEntry,
+    view: &roastedduck_catalog::ViewEntry,
+    catalog: &[u8],
+    schema: &roastedduck_ast::SchemaKey,
+) -> Result<Arc<roastedduck_catalog::ViewColumnInfo>> {
+    roastedduck_common::stack::grow_to(entry.stack_size(), || {
+        view.columns.bind(entry.name(), || {
+            bind_view_query(context, &view.query, &view.aliases, catalog, schema)
+        })
+    })
 }
 
 /// Adds the dependencies the catalog lookups in `recorded` give an entry created in
@@ -557,7 +582,7 @@ pub fn bind_create_table_info(
         let mut target: Vec<ByteString> = table.columns.columns.iter().map(|c| c.name.clone()).collect();
         if target.len() > bound.types.len() {
             return Err(Error::binder(
-                "Target table has more colum names than query result.",
+                "Target table has more column names than query result.",
             ));
         }
         for name in bound.names.iter().skip(target.len()) {
@@ -613,6 +638,12 @@ fn verify_compression_types(
     };
     for column in columns {
         let compression = Storage::from_u8(column.compression_type as u8).unwrap_or(Storage::Auto);
+        if column.category == TableColumnType::Generated && compression != Storage::Auto {
+            return Err(Error::binder(roastedduck_common::byte_format!(
+                "Can't set a compression type on generated column {}, generated columns are not stored",
+                super::create_trigger::quoted(&column.name)
+            )));
+        }
         match compression_type_is_available(compression, storage_version) {
             CompressionAvailability::Available => {}
             CompressionAvailability::Deprecated => {

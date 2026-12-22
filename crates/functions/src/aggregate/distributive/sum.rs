@@ -528,7 +528,6 @@ fn decimal_overload(bind: BindFn) -> AggregateFunction {
         LogicalType::simple(LogicalTypeId::Decimal),
         bind,
     )
-    .with_named_parameters(&["arg"])
 }
 
 /// The `sum` set (DuckDB's `SumFun::GetFunctions`). `sum(BIGNUM)` is not supported yet.

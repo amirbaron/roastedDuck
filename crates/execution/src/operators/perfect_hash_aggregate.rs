@@ -590,12 +590,12 @@ impl Sink for PhysicalPerfectHashAggregate {
     ) -> Result<PerfectHashAggregateLocal> {
         Ok(PerfectHashAggregateLocal {
             table: self.new_table(ctx)?,
-            groups: ExpressionExecutor::new(self.groups.clone()),
+            groups: ExpressionExecutor::try_new(self.groups.clone())?,
             arguments: self
                 .aggregates
                 .iter()
-                .map(|aggregate| ExpressionExecutor::new(aggregate.children.clone()))
-                .collect(),
+                .map(|aggregate| ExpressionExecutor::try_new(aggregate.children.clone()))
+                .collect::<Result<_>>()?,
             filters: self
                 .aggregates
                 .iter()
@@ -603,9 +603,10 @@ impl Sink for PhysicalPerfectHashAggregate {
                     aggregate
                         .filter
                         .as_ref()
-                        .map(|filter| ExpressionExecutor::new(vec![filter.clone()]))
+                        .map(|filter| ExpressionExecutor::try_new(vec![filter.clone()]))
+                        .transpose()
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         })
     }
 

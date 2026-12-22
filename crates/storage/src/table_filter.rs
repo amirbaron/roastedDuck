@@ -505,10 +505,6 @@ impl TableFilter {
         matches!(self, Self::Optional(_) | Self::SelectivityOptional(_))
     }
 
-    /// Keeps the rows of `sel` (positions into the first `count` rows of `vector`) that
-    /// pass the filter (`ColumnSegment::FilterSelection`).
-    /// Whether the filter is a fixed function of the value that never passes NULLs, so a
-    /// codec may evaluate it on stored values alone (comparisons, IN lists and their ANDs).
     /// Whether evaluating the filter can raise an error: an expression filter that can.
     pub fn can_throw(&self) -> bool {
         self.any_expression(&|filter| filter.can_throw())
@@ -555,6 +551,8 @@ impl TableFilter {
         }
     }
 
+    /// Whether the filter is a fixed function of the value that never passes NULLs, so a
+    /// codec may evaluate it on stored values alone (comparisons, IN lists and their ANDs).
     pub fn is_static_value_filter(&self) -> bool {
         match self {
             Self::ConstantComparison { .. } | Self::In(_) => true,
@@ -563,6 +561,8 @@ impl TableFilter {
         }
     }
 
+    /// Keeps the rows of `sel` (positions into the first `count` rows of `vector`) that
+    /// pass the filter (`ColumnSegment::FilterSelection`).
     pub fn select(&self, vector: &Vector, count: usize, sel: &mut Vec<u32>) -> Result<()> {
         match self {
             Self::ConstantComparison { op, constant } => select_constant(vector, *op, constant, sel),

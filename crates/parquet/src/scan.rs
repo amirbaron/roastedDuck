@@ -5,7 +5,6 @@
 
 mod bound_schema;
 mod deserialize;
-mod given_statistics;
 mod input;
 mod projection;
 mod read_ahead;
@@ -18,8 +17,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{
-    FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
-    hive_parse, multi_file_parameters,
+    FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_column_statistics, bind_options,
+    combine_union_types, hive_parse, multi_file_parameters,
 };
 use roastedduck_function::cast::{CastFunctionSet, CastParameters};
 use roastedduck_function::{
@@ -487,10 +486,6 @@ fn parse_options(
             options.bound_schema = bound_schema::parse(value, context)?;
             continue;
         }
-        if lower == "column_statistics" {
-            options.column_statistics = given_statistics::parse(value)?;
-            continue;
-        }
         if value.is_null() {
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Cannot use NULL as argument to {key}"
@@ -716,10 +711,10 @@ fn bind_inputs(
             )));
         }
     }
-    let supplied_stats = Arc::new(given_statistics::bind(
+    let supplied_stats = Arc::new(bind_column_statistics(
         &names,
         &types,
-        &options.column_statistics,
+        &file_options.column_statistics,
         casts,
     )?);
     Ok(ParquetBindData {
@@ -929,6 +924,7 @@ impl ColumnRemap {
                 argument_types: &argument_types,
                 constants: &values,
                 constant_errors: &[],
+                locations: &[],
                 aliases: &[],
                 names: &[],
                 client: &data.client,
@@ -2031,32 +2027,23 @@ fn read_parquet_pushdown_filters(
     Ok(Arc::new(data.with_filters(filters.clone())))
 }
 
-/// The named parameters of `read_parquet`.
-fn read_parquet_parameters() -> Vec<(String, LogicalType)> {
-    // The multi-file parameters come first (`MultiFileFunction`).
-    let mut parameters = multi_file_parameters();
-    parameters.extend(
-        [
-            ("binary_as_string", LogicalType::BOOLEAN),
-            ("file_row_number", LogicalType::BOOLEAN),
-            ("column_statistics", LogicalType::ANY),
-            ("bound_schema", LogicalType::ANY),
-            ("debug_use_openssl", LogicalType::BOOLEAN),
-            ("compression", LogicalType::VARCHAR),
-            ("explicit_cardinality", LogicalType::UBIGINT),
-            ("schema", LogicalType::ANY),
-            ("encryption_config", LogicalType::ANY),
-            ("parquet_version", LogicalType::VARCHAR),
-            ("can_have_nan", LogicalType::BOOLEAN),
-            ("prefetch_strategy", LogicalType::VARCHAR),
-            ("utf8_validation", LogicalType::VARCHAR),
-            ("int96_as", LogicalType::VARCHAR),
-            ("maximum_files_for_stats", LogicalType::UBIGINT),
-        ]
-        .into_iter()
-        .map(|(name, ty)| (name.to_owned(), ty)),
-    );
-    parameters
+/// The options of the Parquet reader itself.
+fn parquet_parameters() -> Vec<(String, LogicalType)> {
+    [
+        ("binary_as_string", LogicalType::BOOLEAN),
+        ("debug_use_openssl", LogicalType::BOOLEAN),
+        ("compression", LogicalType::VARCHAR),
+        ("explicit_cardinality", LogicalType::UBIGINT),
+        ("encryption_config", LogicalType::ANY),
+        ("parquet_version", LogicalType::VARCHAR),
+        ("can_have_nan", LogicalType::BOOLEAN),
+        ("prefetch_strategy", LogicalType::VARCHAR),
+        ("utf8_validation", LogicalType::VARCHAR),
+        ("int96_as", LogicalType::VARCHAR),
+        ("maximum_files_for_stats", LogicalType::UBIGINT),
+    ]
+    .map(|(name, ty)| (name.to_owned(), ty))
+    .to_vec()
 }
 
 /// `ParquetScanSerialize`: the files, columns and options of the scan.
@@ -2096,7 +2083,7 @@ fn serialize_parquet_options(
     serializer.write_property_with_default(100, "binary_as_string", &options.binary_as_string)?;
     serializer.write_property_with_default(101, "file_row_number", &file_row_number)?;
     serializer.write_object_property(102, "file_options", |serializer| {
-        serialize_multi_file_options(serializer, file_options, &options.column_statistics)
+        serialize_multi_file_options(serializer, file_options)
     })?;
     serializer.write_optional_with(103, "schema", options.schema.is_empty(), |serializer| {
         serializer.on_list_begin(options.schema.len());
@@ -2140,7 +2127,6 @@ fn serialize_parquet_options(
 fn serialize_multi_file_options(
     serializer: &mut dyn roastedduck_serde::Serializer,
     options: &MultiFileOptions,
-    column_statistics: &Value,
 ) -> Result<()> {
     serializer.write_property_with_default(100, "filename", &options.filename)?;
     serializer.write_property_with_default(101, "hive_partitioning", &options.hive_partitioning)?;
@@ -2176,7 +2162,7 @@ fn serialize_multi_file_options(
     )?;
     if serializer.should_serialize(roastedduck_serde::StorageVersion::V2_0_0) {
         serializer.write_property_with_default(107, "allow_empty", &options.allow_empty)?;
-        serializer.write_property(112, "column_statistics", column_statistics)?;
+        serializer.write_property(112, "column_statistics", &options.column_statistics)?;
     }
     Ok(())
 }
@@ -2271,13 +2257,13 @@ fn read_parquet_function(name: &'static str, argument: LogicalType) -> TableFunc
                 _ => Some(data.initial_file_cardinality),
             }
         });
-    function.named_parameters = read_parquet_parameters();
-    if single {
-        let multi = multi_file_parameters();
-        function.named_parameters.retain(|(name, _)| {
-            !matches!(name.as_str(), "file_row_number" | "schema" | "column_statistics" | "bound_schema")
-                && !multi.iter().any(|(key, _)| key == name)
-        });
+    function.named_parameters = parquet_parameters();
+    if !single {
+        let options = std::mem::replace(&mut function.named_parameters, multi_file_parameters());
+        function.named_parameters.extend(options);
+        function
+            .named_parameters
+            .push(("bound_schema".to_owned(), LogicalType::ANY));
     }
     // DuckDB 2.0.1's MultiFileBindData does not support statement
     // caching, and its Parquet scan has no serialization callbacks.

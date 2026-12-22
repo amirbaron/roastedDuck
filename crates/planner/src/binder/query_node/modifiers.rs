@@ -12,9 +12,14 @@ use crate::binder::expression::{expand_star_expression, push_collation};
 use crate::binder::{BindScope, Binder};
 use crate::context::ClientContext;
 use crate::expression::{BoundOrderByNode, BoundOrderModifier, Expression, ExpressionKind};
-use crate::expression_binder::{BaseBinder, ExpressionBinder, OrderBinder, SelectBindState};
+use crate::expression_binder::{
+    BaseBinder, ExpressionBinder, OrderBinder, SelectBindState, parsed_has_parameter,
+};
 use crate::generated::enums::DistinctType;
 use crate::operator::{BoundLimitNode, LogicalKind, LogicalOperator};
+
+/// The largest LIMIT or OFFSET found while a query runs (`PhysicalLimit::MAX_LIMIT_VALUE`).
+const MAX_LIMIT_VALUE: i64 = 1 << 62;
 
 /// Where ORDER BY terms are matched: the node's own select list (SELECT), or the select
 /// lists of the operands' binders (set operations, which cannot add columns).
@@ -264,7 +269,19 @@ fn bind_limit_value(
             value.as_i128().unwrap_or_default() as i64
         };
         if constant < 0 {
-            return Err(Error::binder("LIMIT/OFFSET cannot be negative").with_position(expr.query_location));
+            return Err(Error::binder("LIMIT/OFFSET cannot be negative").with_location(expr.location()));
+        }
+        // In a plan DuckDB prepared earlier a parameter is an expression, whose value is checked
+        // when the first row reaches the LIMIT operator.
+        if constant > MAX_LIMIT_VALUE
+            && !value.is_null()
+            && scope
+                .binder
+                .with_parameters(|parameters| parameters.reuses_plan)
+                .unwrap_or(false)
+            && parsed_has_parameter(&mut original.clone())
+        {
+            return Ok(BoundLimitNode::ExpressionValue(Box::new(expr)));
         }
         return Ok(BoundLimitNode::ConstantValue(constant as u64));
     }
@@ -292,7 +309,7 @@ fn create_order_expression(
             "ORDER term out of range - should be between 1 and {}",
             types.len()
         ))
-        .with_position(expr.query_location));
+        .with_location(expr.location()));
     };
     // A selected column has its output name. Only extra sort columns
     // need the original expression's alias.
@@ -332,7 +349,7 @@ fn finalize_order_expression(
                 if !collation.is_empty() {
                     if types[index].id() != LogicalTypeId::Varchar {
                         return Err(Error::binder("COLLATE can only be applied to varchar columns")
-                            .with_position(result.query_location));
+                            .with_location(result.location()));
                     }
                     result.return_type = LogicalType::with_info(
                         LogicalTypeId::Varchar,

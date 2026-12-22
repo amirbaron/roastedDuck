@@ -147,7 +147,6 @@ pub fn list_functions() -> AggregateFunctionSet {
             LogicalType::list(template),
             Typed(List),
         )
-        .with_named_parameters(&["arg"])
         .with_bind(bind_list)
         .without_state_destructor(),
     )

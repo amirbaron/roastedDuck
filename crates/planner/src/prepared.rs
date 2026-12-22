@@ -40,6 +40,9 @@ pub struct StatementProperties {
     /// The databases that functions in the statement write to, in the order their
     /// calls were bound (`RegisterDBModify` by a function's `get_modified_databases`).
     pub modified_databases: Vec<roastedduck_common::ByteString>,
+    /// Whether the statement reads an entry of a database: a table, a view, a sequence or a
+    /// macro the user made (a `read_databases` that is not empty).
+    pub reads_database: bool,
 }
 
 impl Default for StatementProperties {
@@ -51,6 +54,7 @@ impl Default for StatementProperties {
             return_type: StatementReturnType::QueryResult,
             parameter_count: 0,
             modified_databases: Vec::new(),
+            reads_database: false,
         }
     }
 }
@@ -89,6 +93,20 @@ impl PreparedStatementData {
         context
     }
 
+    /// `PreparedStatementData::RequireRebind`, but for changes in the catalog: whether DuckDB
+    /// binds the statement again to run it with `values`, as constants, or runs the plan it
+    /// prepared.
+    pub fn requires_rebind(
+        &self,
+        values: &CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
+    ) -> bool {
+        self.properties.always_require_rebind
+            || !self.properties.bound_all_parameters
+            || values
+                .iter()
+                .any(|(name, data)| self.parameter_type(name).as_ref() != Some(data.value.logical_type()))
+    }
+
     /// Checks the number of supplied values (DuckDB's `CheckParameterCount`).
     pub fn check_parameter_count(&self, count: usize) -> Result<()> {
         let required = self.properties.parameter_count;
@@ -120,6 +138,9 @@ pub struct BoundParameterMap {
     pub parameters: CaseInsensitiveMap<SharedParameterData, roastedduck_common::ByteString>,
     /// Whether the statement must be bound again once all types are known.
     pub rebind: bool,
+    /// Whether DuckDB would run the plan it prepared with these values, where they are
+    /// parameters and not constants ([`PreparedStatementData::requires_rebind`]).
+    pub reuses_plan: bool,
 }
 
 impl BoundParameterMap {
@@ -130,6 +151,7 @@ impl BoundParameterMap {
             parameter_data,
             parameters: CaseInsensitiveMap::default(),
             rebind: false,
+            reuses_plan: false,
         }
     }
 

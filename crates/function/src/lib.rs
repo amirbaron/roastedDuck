@@ -41,6 +41,7 @@ pub mod reservoir;
 pub mod registered_files;
 mod scalar;
 pub mod scan_io;
+pub mod verification;
 mod table;
 
 pub use aggregate::{
@@ -58,10 +59,10 @@ pub use scalar::{
     AggregateResolver, AliasName, BindInput, BindLambda, BoundAggregateFunction, CollationHandling,
     DecimalArithmeticBindData, ExpressionWriter, FunctionData, FunctionErrors, FunctionState, LambdaExecutor,
     InvokeBindData, LambdaInput, ListLambdaBindData, Monotonicity, NullHandling, ScalarBind, ScalarFunction,
-    ScalarFunctionSet, ScalarKernel, ScalarSerialize, Stability, StatsBindData, StructExtractBindData, UnarySpecialization,
+    ScalarFunctionSet, ScalarKernel, ScalarSerialize, Stability, StatsBindData, StructExtractBindData, UnarySpecialization, Variadic,
 };
 pub use table::{
-    FileFilterPushdown, InOutResult, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan,
+    FileFilterPushdown, InOutResult, KeywordParameter, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan,
     PartitionRowGroup, PartitionStatistics, ProjectionExpression, TableFunction, TableFunctionBind, TableFunctionBindInput,
     TableFunctionBindOutput, TableFunctionBindReplace, TableFunctionFilterSupport,
     TableFunctionPartitionInfo, TableFunctionPartitionStats, TableFunctionPushdownFilters,

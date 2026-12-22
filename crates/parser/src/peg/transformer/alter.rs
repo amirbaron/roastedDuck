@@ -383,13 +383,20 @@ impl PegTransformer {
         QualifiedName::from_path(path)
     }
 
-    /// `TransformAlterSequenceOptions`: `RENAME TO name` (an `AlterTableInfo` in DuckDB)
-    /// or sequence options.
+    /// `TransformAlterSequenceOptions`: `RENAME TO name` or sequence options.
     pub(super) fn transform_alter_sequence_options(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<AlterInfo> {
         self.transform(parse_result.list()?.choice(0)?)
+    }
+
+    /// `TransformRenameAlterSequenceOptions`: `RENAME TO name`.
+    pub(super) fn transform_rename_alter_sequence_options(
+        &mut self,
+        _parse_result: &ParseResult,
+    ) -> Result<AlterInfo> {
+        Err(Error::not_implemented("Renaming sequences is not yet supported"))
     }
 
     /// `TransformSetSequenceOption`: only `OWNED BY` is supported.

@@ -3,15 +3,17 @@
 //! `ICUCalendarDiff`) over TIMESTAMPTZ.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{BindInput, FunctionData, FunctionState, Monotonicity, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{
+    BindInput, FunctionData, FunctionState, Monotonicity, ScalarFunction, ScalarFunctionSet, Stability,
+};
 use roastedduck_functions::scalar::date::date_part::Part;
 use roastedduck_functions::scalar::executor::{Str, binary, str_at, ternary};
+use roastedduck_functions::temporal::difference_in_units;
 use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Vector};
 
+use crate::datetime::{Calendar, MONDAY, field};
 use crate::icu_datefunc::{self, BindData, CalendarPtr, get_time_unsafe, set_time, subtract_field};
 use crate::icu_datetrunc::{PartTrunc, truncation_factory};
-use crate::icu4c::calendar::{Calendar, field};
-use crate::icu4c::grego::MONDAY;
 
 /// `ICUDateFunc::part_sub_t`: the number of parts between two instants.
 pub(crate) type PartSub = fn(&mut Calendar, Timestamp, Timestamp) -> Result<i64>;
@@ -19,21 +21,25 @@ pub(crate) type PartSub = fn(&mut Calendar, Timestamp, Timestamp) -> Result<i64>
 // ICU only has 32 bit precision for date parts, so it can overflow a high resolution.
 // Since there is no difference between ICU and the obvious calculations, we make these
 // using the DuckDB internal type.
-#[allow(clippy::unnecessary_wraps)] // the signature of the function pointer it is used as
 fn subtract_microsecond(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(end_date.0.wrapping_sub(start_date.0))
+    end_date.0.checked_sub(start_date.0).ok_or_else(|| {
+        Error::out_of_range(format!(
+            "Overflow in subtraction of INT64 ({} - {})!",
+            end_date.0, start_date.0
+        ))
+    })
 }
 
-fn subtract_millisecond(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(subtract_microsecond(calendar, start_date, end_date)? / Interval::MICROS_PER_MSEC)
+fn subtract_millisecond(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
+    difference_in_units(start_date.0, end_date.0, Interval::MICROS_PER_MSEC)
 }
 
-fn subtract_second(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(subtract_microsecond(calendar, start_date, end_date)? / Interval::MICROS_PER_SEC)
+fn subtract_second(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
+    difference_in_units(start_date.0, end_date.0, Interval::MICROS_PER_SEC)
 }
 
-fn subtract_minute(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
-    Ok(subtract_microsecond(calendar, start_date, end_date)? / Interval::MICROS_PER_MINUTE)
+fn subtract_minute(_calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
+    difference_in_units(start_date.0, end_date.0, Interval::MICROS_PER_MINUTE)
 }
 
 fn subtract_hour(calendar: &mut Calendar, start_date: Timestamp, end_date: Timestamp) -> Result<i64> {
@@ -262,7 +268,7 @@ fn part_set(
         )
         .with_bind(bind_difference),
     );
-    set.fallible()
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 icu_datefunc::ns_kernel!(date_diff_rows_ns, date_diff_rows, [1, 2]);
@@ -283,7 +289,7 @@ fn diff_set(name: &str) -> ScalarFunctionSet {
         )
         .with_bind(bind_difference),
     );
-    set.fallible()
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 /// `RegisterICUDateSubFunctions`.

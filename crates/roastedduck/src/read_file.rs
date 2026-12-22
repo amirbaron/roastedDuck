@@ -9,8 +9,9 @@ use std::time::UNIX_EPOCH;
 
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_csv::multi_file::{
-    FileList, MultiFileBindData, MultiFileOptions, bind_options, hive_parse, local_glob, parse_paths,
+    MultiFileBindData, MultiFileOptions, bind_options, expand_input, file_argument_types, hive_parse,
 };
+use roastedduck_csv::read_csv::transform_string_to_logical_type;
 use roastedduck_function::caching_file_system::CachingFileHandle;
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::external_file_cache::CacheValidationMode;
@@ -44,6 +45,10 @@ impl FunctionData for ReadFileData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
+    }
 }
 
 /// `MultiFileFunction::MultiFileBind` with `DirectMultiFileInfo`: the files of the
@@ -59,26 +64,34 @@ fn read_file_bind(
         .inputs
         .first()
         .ok_or_else(|| Error::internal("read_file without a file argument"))?;
-    let mut files = Vec::new();
-    for path in parse_paths(name, first)? {
-        let mut expanded = local_glob(&path)?;
-        expanded.sort();
-        files.extend(expanded);
-    }
-    let file_list = FileList { files };
     let mut file_options = MultiFileOptions::default();
-    file_options.auto_detect_hive_partitioning(&file_list, &context.casts)?;
-    let mut types = vec![
-        LogicalType::VARCHAR,
-        content_type.clone(),
-        LogicalType::BIGINT,
-        LogicalType::TIMESTAMP_TZ,
-    ];
-    let mut names: Vec<roastedduck_common::ByteString> = ["filename", "content", "size", "last_modified"]
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    let reader_bind = bind_options(&file_options, &file_list, &mut types, &mut names)?;
+    for (key, value) in input.named_parameters {
+        file_options.parse_option(key, value, &|text| {
+            transform_string_to_logical_type(context, text)
+        })?;
+    }
+    let file_list = expand_input(name, first, None, true)?;
+    let mut names: Vec<roastedduck_common::ByteString>;
+    let mut types;
+    let mut reader_bind = MultiFileBindData::default();
+    if file_options.allow_empty && file_list.files.is_empty() {
+        // `MultiFileFunction::IsEmptyResult`: one BOOLEAN column named "empty", no rows.
+        names = vec!["empty".into()];
+        types = vec![LogicalType::BOOLEAN];
+    } else {
+        file_options.auto_detect_hive_partitioning(&file_list, &context.casts)?;
+        names = ["filename", "content", "size", "last_modified"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        types = vec![
+            LogicalType::VARCHAR,
+            content_type.clone(),
+            LogicalType::BIGINT,
+            LogicalType::TIMESTAMP_TZ,
+        ];
+        reader_bind = bind_options(&file_options, &file_list, &mut types, &mut names)?;
+    }
     Ok(TableFunctionBindOutput {
         return_types: types.clone(),
         names,
@@ -346,8 +359,8 @@ fn read_file_scan(
     Ok(end < data.files.len())
 }
 
-/// One overload of `read_text` / `read_blob` (`MultiFileReader::CreateFunctionSet` adds
-/// the VARCHAR and LIST(VARCHAR) overloads; the multi-file options are erased).
+/// One overload of `read_text` / `read_blob` (`MultiFileReader::CreateFunctionSet`). A call
+/// reads one file per row, so of the multi-file options it only takes `allow_empty`.
 fn read_file_function(
     name: &'static str,
     content_type: &LogicalType,
@@ -357,6 +370,7 @@ fn read_file_function(
     let mut function = TableFunction::new(name, vec![argument])
         .with_bind(move |input| read_file_bind(name, &content_type, input))
         .with_scan(read_file_scan);
+    function.named_parameters = vec![("allow_empty".to_owned(), LogicalType::BOOLEAN)];
     function.projection_pushdown = true;
     function
 }
@@ -370,12 +384,9 @@ pub fn read_file_functions() -> Vec<TableFunctionSet> {
     .into_iter()
     .map(|(name, content_type)| {
         let mut set = TableFunctionSet::new(name);
-        set.add(read_file_function(name, &content_type, LogicalType::VARCHAR));
-        set.add(read_file_function(
-            name,
-            &content_type,
-            LogicalType::list(LogicalType::VARCHAR),
-        ));
+        for argument in file_argument_types() {
+            set.add(read_file_function(name, &content_type, argument));
+        }
         set
     })
     .collect()

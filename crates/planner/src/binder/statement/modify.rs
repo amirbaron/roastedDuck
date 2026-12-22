@@ -33,7 +33,7 @@ fn count_result(plan: LogicalOperator) -> BoundStatement {
 }
 
 /// `Binder::CheckInsertColumnCountMismatch`.
-pub(super) fn check_column_count(
+pub(crate) fn check_column_count(
     expected: usize,
     result: usize,
     columns_provided: bool,
@@ -145,16 +145,6 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
     )? {
         return Ok(expanded);
     }
-    if stmt.on_conflict_info.is_some() {
-        // ON CONFLICT is bound as the equivalent MERGE INTO.
-        let mut merge_into = super::merge_into::generate_merge_into(stmt, &found.entry)?;
-        return super::merge_into::bind_merge_into(scope, &mut merge_into);
-    }
-    let entry = Arc::clone(&found.entry);
-    let table = table_of(&entry)?;
-    let table_name = entry.name().to_owned();
-    let table_index = scope.generate_table_index();
-    let mut root_select = None;
     if stmt.column_order == InsertColumnOrder::InsertByName {
         if values_list(stmt).is_some() {
             return Err(Error::binder(
@@ -171,6 +161,18 @@ pub fn bind_insert(scope: &mut BindScope<'_>, stmt: &mut InsertStatement) -> Res
                 "INSERT BY NAME cannot be combined with an explicit column list",
             ));
         }
+    }
+    if stmt.on_conflict_info.is_some() {
+        // ON CONFLICT is bound as the equivalent MERGE INTO.
+        let mut merge_into = super::merge_into::generate_merge_into(stmt, &found.entry)?;
+        return super::merge_into::bind_merge_into(scope, &mut merge_into);
+    }
+    let entry = Arc::clone(&found.entry);
+    let table = table_of(&entry)?;
+    let table_name = entry.name().to_owned();
+    let table_index = scope.generate_table_index();
+    let mut root_select = None;
+    if stmt.column_order == InsertColumnOrder::InsertByName {
         let select = stmt
             .select_statement
             .as_mut()

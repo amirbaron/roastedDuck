@@ -1153,6 +1153,11 @@ impl LeafReader {
         let Some(dictionary) = &self.dictionary else {
             return Ok(None);
         };
+        // The dictionary holds the values of every row of the column chunk: a filter that
+        // can throw would raise errors for rows that are never returned.
+        if filter.can_throw() {
+            return Ok(None);
+        }
         if self.dictionary_filters.len() <= filter_index {
             self.dictionary_filters.resize(filter_index + 1, None);
         }

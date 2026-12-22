@@ -295,6 +295,17 @@ pub struct EntryLookup {
 }
 
 impl ClientContext {
+    /// `DUCKDB_LOG_WARNING(context, message)`: an error with `warnings_as_errors`.
+    pub fn log_warning(&self, message: impl AsRef<[u8]>) -> Result<()> {
+        use roastedduck_function::logging::{LogLevel, LogScope};
+        if let Some(logger) = self.function_client.logger()
+            && logger.should_log(LogScope::Connection, "", LogLevel::Warning)
+        {
+            logger.write_log_bytes(LogScope::Connection, "", LogLevel::Warning, message.as_ref())?;
+        }
+        Ok(())
+    }
+
     /// The common type of two types (DuckDB's `LogicalType::TryGetMaxLogicalType` with a
     /// client context): with `old_implicit_casting` any two types combine.
     pub fn try_max_logical_type(&self, left: &LogicalType, right: &LogicalType) -> Option<LogicalType> {
@@ -1199,9 +1210,9 @@ pub fn is_default_schema(schema: &SchemaKey) -> bool {
 
 /// Attaches `location` to a missing-entry error of a catalog lookup; errors about a
 /// missing catalog or schema have no position in DuckDB.
-pub fn position_missing_entry(error: Error, location: Option<u64>) -> Error {
+pub fn position_missing_entry(error: Error, location: roastedduck_common::QueryLocation) -> Error {
     if error.kind() == roastedduck_common::ErrorKind::Catalog {
-        error.with_position(location)
+        error.with_location(location)
     } else {
         error
     }

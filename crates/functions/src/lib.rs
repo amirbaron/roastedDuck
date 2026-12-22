@@ -60,22 +60,12 @@ pub fn constant_argument(
     function: &str,
     accept_null: bool,
 ) -> Result<roastedduck_types::Value> {
-    if input
-        .argument_types
-        .get(index)
-        .is_some_and(|ty| ty.id() == roastedduck_types::LogicalTypeId::Unknown)
-    {
-        return Err(parameter_not_resolved());
-    }
-    let Some(Some(value)) = input.constants.get(index) else {
-        return Err(Error::binder(format!(
-            "The \"{parameter}\" argument in function \"{function}\" must be a constant expression"
-        )));
-    };
+    let value = input.required_constant(function, index, parameter)?;
     if !accept_null && value.is_null() {
-        return Err(Error::binder(format!(
-            "The \"{parameter}\" argument in function \"{function}\" must not be NULL"
-        )));
+        return Err(input.argument_error(
+            index,
+            format!("The \"{parameter}\" argument in function \"{function}\" must not be NULL"),
+        ));
     }
     Ok(value.clone())
 }

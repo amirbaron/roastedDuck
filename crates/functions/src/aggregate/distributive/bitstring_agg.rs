@@ -248,11 +248,8 @@ fn bind_bitstring_agg(
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
     if input.argument_types.len() == 3 {
-        let (Some(min), Some(max)) = (&input.constants[1], &input.constants[2]) else {
-            return Err(Error::binder(
-                "bitstring_agg requires a constant min and max argument",
-            ));
-        };
+        let min = input.required_constant("bitstring_agg", 1, "min")?;
+        let max = input.required_constant("bitstring_agg", 2, "max")?;
         let bounds = Bounds(Some((min.clone(), max.clone())));
         return Ok(Some(Arc::new(bounds)));
     }
@@ -302,7 +299,6 @@ fn overloads<T: BitInput + 'static>(set: &mut AggregateFunctionSet, ty: &Logical
     let mut bounded = function.clone();
     bounded.arguments = vec![ty.clone(), ty.clone(), ty.clone()];
     // Min and max are given as arguments.
-    bounded.named_parameters = &["min", "max"];
     bounded.statistics = None;
     set.add(function);
     set.add(bounded);

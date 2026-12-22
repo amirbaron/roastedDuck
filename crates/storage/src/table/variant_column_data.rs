@@ -226,11 +226,16 @@ impl ShreddingAnalysis {
         let typed = match type_id {
             V::Object => {
                 let mut fields = Vec::new();
+                let mut names = std::collections::HashSet::new();
                 for position in stats.fields.order() {
                     let (name, field_column) = &stats.fields.keys()[position];
                     // Empty field names are not shredded.
                     if name.is_empty() {
                         continue;
+                    }
+                    // STRUCT field names ignore case, the keys of a VARIANT object do not.
+                    if !names.insert(name.as_bytes().to_ascii_lowercase()) {
+                        return Ok(None);
                     }
                     if let Some(field_type) =
                         self.shredded_type_of(*field_column, Some(total_value_count), force_partial)?

@@ -135,6 +135,7 @@ transform_rules! {
         "AlterDatabaseStmt" => transform_alter_database_stmt,
         "AlterSequenceStmt" => transform_alter_sequence_stmt,
         "AlterSequenceOptions" => transform_alter_sequence_options,
+        "RenameAlterSequenceOptions" => transform_rename_alter_sequence_options,
         "SetSequenceOption" => transform_set_sequence_option,
         "AlterTableOptions" => transform_alter_table_options,
         "AddColumn" => transform_add_column,

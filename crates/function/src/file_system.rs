@@ -733,6 +733,15 @@ pub fn verify_can_access_directory(path: impl AsRef<[u8]>) -> roastedduck_common
     verify_can_access(path.as_ref(), true)
 }
 
+/// Whether `disabled_filesystems` lists the local file system
+/// (`VirtualFileSystem::SubSystemIsDisabled("LocalFileSystem")`).
+pub fn local_file_system_disabled() -> bool {
+    opener()
+        .and_then(|client| client.object_cache())
+        .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
+        .is_some_and(|disabled| disabled.contains("LocalFileSystem"))
+}
+
 /// `HTTPUtil::Request`'s central check, for a request that does not go through a file system:
 /// an http request reaches an external resource, which the file access settings must allow.
 pub fn verify_can_request(url: impl AsRef<[u8]>) -> roastedduck_common::Result<()> {

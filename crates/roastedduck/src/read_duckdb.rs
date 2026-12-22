@@ -4,7 +4,7 @@
 //! long as it is read, and its table is scanned with the storage's table scan.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -12,7 +12,8 @@ use roastedduck_catalog::{CatalogEntry, EntryKind, Transaction};
 use roastedduck_common::{ByteString, Error, Result, STANDARD_VECTOR_SIZE, byte_format};
 use roastedduck_csv::multi_file::{
     COLUMN_IDENTIFIER_FILE_INDEX, COLUMN_IDENTIFIER_FILENAME, FileList, MultiFileBindData, MultiFileOptions,
-    bind_options, combine_union_types, create_file_list, hive_parse, multi_file_parameters, parse_paths,
+    bind_column_statistics, bind_options, combine_union_types, expand_input, file_argument_types, hive_parse,
+    multi_file_parameters, parse_paths,
 };
 use roastedduck_function::cast::{BoundCastInfo, CastFunctionSet, CastParameters};
 use roastedduck_function::{
@@ -21,6 +22,7 @@ use roastedduck_function::{
 };
 use roastedduck_planner::ClientContext;
 use roastedduck_planner::operator::{COLUMN_IDENTIFIER_EMPTY, COLUMN_IDENTIFIER_ROW_ID};
+use roastedduck_storage::statistics::BaseStatistics;
 use roastedduck_storage::{DataTable, ParallelTableScanState, StorageIndex, TableFilter, TableFilterSet};
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
@@ -267,6 +269,8 @@ struct ReadDuckDbData {
     union_readers: Vec<Arc<DuckDbReader>>,
     /// `DuckDBReadBindData::initial_file_cardinality`.
     initial_file_cardinality: Option<u64>,
+    /// The statistics the `column_statistics` option gives, by column index.
+    given_statistics: Arc<HashMap<usize, BaseStatistics>>,
     casts: Arc<CastFunctionSet>,
     /// The filters pushed into the scan, keyed by position in the scanned column ids.
     filters: Option<Arc<TableFilterSet>>,
@@ -296,6 +300,7 @@ impl ReadDuckDbData {
             initial_reader: Mutex::new(self.take_initial_reader()),
             union_readers: self.union_readers.clone(),
             initial_file_cardinality: self.initial_file_cardinality,
+            given_statistics: Arc::clone(&self.given_statistics),
             casts: Arc::clone(&self.casts),
             filters,
             index_scan: self.index_scan,
@@ -325,6 +330,36 @@ impl ReadDuckDbData {
         result.files = FileList { files };
         result.display_paths = None;
         result
+    }
+
+    /// The statistics of a column (`MultiFileScanStatsInternal`): the ones the caller gave, or
+    /// the file's own if a single one is read and it was opened while binding.
+    fn statistics(&self, column: usize) -> Option<BaseStatistics> {
+        if let Some(stats) = self.given_statistics.get(&column) {
+            return Some(stats.clone());
+        }
+        let added = self.reader_bind.filename_idx == Some(column)
+            || self
+                .reader_bind
+                .hive_partitioning_indexes
+                .iter()
+                .any(|(_, index)| *index == column);
+        if added || self.files.files.len() != 1 {
+            return None;
+        }
+        let reader = self
+            .initial_reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let name = self.names.get(column)?;
+        let local = reader
+            .columns
+            .iter()
+            .position(|(candidate, _)| candidate.eq_ignore_ascii_case(name))?;
+        let physical = reader.table().ok()?.logical_to_physical(local)?;
+        let stats = reader.storage().ok()?.column_statistics(physical)?;
+        (*stats.logical_type() == self.types[column]).then_some(stats)
     }
 
     /// Takes the reader opened while binding (`MultiFileFunction::MultiFileInitGlobal`
@@ -384,15 +419,13 @@ fn read_duckdb_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionB
         .inputs
         .first()
         .ok_or_else(|| Error::internal("read_duckdb without a file argument"))?;
-    // `DuckDBMultiFileInfo::GetGlobInput`: a path without glob matching no file is read as
-    // a directory of `*.db` files.
-    let paths = parse_paths(FUNCTION_NAME, first)?;
-    let files = create_file_list(FUNCTION_NAME, &paths, "db")?;
     let mut file_options = MultiFileOptions::default();
     let mut options = ReaderOptions::default();
     let parse_type = |text: &str| roastedduck_csv::read_csv::transform_string_to_logical_type(context, text);
     for (key, value) in input.named_parameters {
-        if file_options.parse_option(key, value, &parse_type)? {
+        if file_options.parse_mapping(key, value, context)?
+            || file_options.parse_option(key, value, &parse_type)?
+        {
             continue;
         }
         // `DuckDBMultiFileInfo::ParseOption`.
@@ -402,15 +435,34 @@ fn read_duckdb_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionB
             _ => return Err(Error::not_implemented(byte_format!("Unimplemented option {key}"))),
         }
     }
-    file_options.auto_detect_hive_partitioning(&files, &context.casts)?;
+    // `DuckDBMultiFileInfo::GetGlobInput`: a path without glob matching no file is read as
+    // a directory of `*.db` files.
+    let files = expand_input(FUNCTION_NAME, first, Some("db"), file_options.allow_empty)?;
+    let is_empty = files.files.is_empty();
+    if !is_empty {
+        file_options.check_mapping()?;
+        file_options.auto_detect_hive_partitioning(&files, &context.casts)?;
+    }
 
     // `MultiFileReader::BindReader` / `BindUnionReader`.
     let transaction = Arc::clone(&context.transaction);
     let mut names = Vec::new();
     let mut types = Vec::new();
     let mut union_readers = Vec::new();
-    let initial_reader = if file_options.union_by_name {
-        let mut union_names_map = std::collections::HashMap::new();
+    let initial_reader = if is_empty {
+        // `MultiFileFunction::IsEmptyResult`: one BOOLEAN column named "empty", no rows.
+        names.push("empty".into());
+        types.push(LogicalType::BOOLEAN);
+        None
+    } else if !file_options.schema.is_empty() {
+        // The files are only opened by the scan.
+        for field in &file_options.schema {
+            names.push(field.name.clone());
+            types.push(field.logical_type.clone());
+        }
+        None
+    } else if file_options.union_by_name {
+        let mut union_names_map = HashMap::new();
         for path in &files.files {
             let reader = Arc::new(DuckDbReader::open(&instance, &transaction, path, &options)?);
             let (file_names, file_types): (Vec<ByteString>, Vec<LogicalType>) =
@@ -436,7 +488,13 @@ fn read_duckdb_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionB
         }
         Some(Arc::new(reader))
     };
-    let reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
+    let reader_bind = if is_empty {
+        MultiFileBindData::default()
+    } else {
+        bind_options(&file_options, &files, &mut types, &mut names)?
+    };
+    let given_statistics =
+        bind_column_statistics(&names, &types, &file_options.column_statistics, &context.casts)?;
     // `DuckDBMultiFileInfo::FinalizeBindData`.
     let initial_file_cardinality = initial_reader
         .as_ref()
@@ -454,7 +512,7 @@ fn read_duckdb_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionB
         instance,
         transaction,
         files,
-        display_paths: Some(paths),
+        display_paths: Some(parse_paths(FUNCTION_NAME, first)?),
         names: names.clone(),
         types: types.clone(),
         file_options,
@@ -463,6 +521,7 @@ fn read_duckdb_bind(input: &TableFunctionBindInput<'_>) -> Result<TableFunctionB
         initial_reader: Mutex::new(initial_reader),
         union_readers,
         initial_file_cardinality,
+        given_statistics: Arc::new(given_statistics),
         casts: Arc::clone(&context.casts),
         filters: None,
         index_scan,
@@ -636,11 +695,23 @@ fn prepare_file(
         }
         let name = &data.names[global];
         let global_type = &data.types[global];
-        let Some(local) = reader
-            .columns
-            .iter()
-            .position(|(column, _)| column.eq_ignore_ascii_case(name))
-        else {
+        let field = data.file_options.schema.get(global);
+        let source = match field {
+            // A file column is matched by name; the files have no field ids.
+            Some(field) => field.identifier.as_bytes(),
+            None => Some(name.as_bytes()),
+        };
+        let local = source.and_then(|source| {
+            reader
+                .columns
+                .iter()
+                .position(|(column, _)| column.eq_ignore_ascii_case(source))
+        });
+        let Some(local) = local else {
+            if let Some(field) = field {
+                sources.push(constant(field.default_value.clone())?);
+                continue;
+            }
             if data.file_options.union_by_name {
                 sources.push(constant(Value::null(global_type.clone()))?);
                 continue;
@@ -1116,6 +1187,12 @@ fn read_duckdb_function(argument: LogicalType) -> TableFunction {
             .ok_or_else(|| Error::internal("read_duckdb filter pushdown without a filter set"))?;
         Ok(Arc::new(data.with_filters(Some(Arc::new(filters.clone())))) as Arc<dyn FunctionData>)
     }));
+    function.statistics = Some(Arc::new(|bind, column| {
+        let stats = usize::try_from(column)
+            .ok()
+            .and_then(|column| bind_data(bind).ok()?.statistics(column));
+        Ok(stats.map(|stats| Box::new(stats) as Box<dyn Any + Send>))
+    }));
     function.empty_column = true;
     function.get_virtual_columns = Some(Arc::new(read_duckdb_virtual_columns));
     function.projected_output = true;
@@ -1128,11 +1205,11 @@ fn read_duckdb_function(argument: LogicalType) -> TableFunction {
     function
 }
 
-/// `read_duckdb` (`MultiFileReader::CreateFunctionSet`: the VARCHAR and LIST(VARCHAR)
-/// overloads).
+/// `read_duckdb`.
 pub(crate) fn read_duckdb_functions() -> TableFunctionSet {
     let mut set = TableFunctionSet::new(FUNCTION_NAME);
-    set.add(read_duckdb_function(LogicalType::VARCHAR));
-    set.add(read_duckdb_function(LogicalType::list(LogicalType::VARCHAR)));
+    for argument in file_argument_types() {
+        set.add(read_duckdb_function(argument));
+    }
     set
 }

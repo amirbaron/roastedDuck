@@ -28,6 +28,19 @@ impl ColumnRefExpression {
 }
 
 impl ParsedExpression {
+    /// Where the expression is in the query text (`GetQueryLocation`).
+    pub const fn location(&self) -> roastedduck_common::QueryLocation {
+        roastedduck_common::QueryLocation {
+            offset: self.query_location,
+            length: self.query_location_length,
+        }
+    }
+
+    pub const fn set_location(&mut self, location: roastedduck_common::QueryLocation) {
+        self.query_location = location.offset;
+        self.query_location_length = location.length;
+    }
+
     /// An expression without alias or query location.
     pub const fn new(expression_type: ExpressionType, kind: ParsedExpressionKind) -> Self {
         Self {
@@ -50,11 +63,11 @@ impl ParsedExpression {
     }
 
     /// A call of function `name` with positional arguments
-    /// (`FunctionExpression(name, children)`).
+    /// (`FunctionExpression(name, children)`): an alias of a child does not name its argument.
     pub fn function(name: impl AsRef<[u8]>, children: Vec<Self>) -> Self {
         Self::function_with_arguments(
             QualifiedName::new(ByteString::from(name.as_ref())),
-            children.into_iter().map(FunctionArgument::from_child).collect(),
+            children.into_iter().map(FunctionArgument::new).collect(),
         )
     }
 

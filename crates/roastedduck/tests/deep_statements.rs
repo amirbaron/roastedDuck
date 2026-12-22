@@ -331,7 +331,7 @@ fn deep_prepared_statements() {
 #[test]
 fn deep_pending_queries() {
     fn streamed_rows(connection: &mut Connection, sql: &str) -> u64 {
-        let statement = connection.parse_statements(sql).unwrap().remove(0);
+        let statement = connection.extract_statements(sql).unwrap().remove(0);
         let query = statement.query.clone();
         let pending = connection
             .pending_query(&query, statement, Streaming::ToTheEnd)
@@ -364,7 +364,7 @@ fn deep_pending_queries() {
             );
             assert_eq!(streamed_rows(connection, &deep_case), 300_000);
             // A stream closed before its end drops the plan on its stack too.
-            let statement = connection.parse_statements(&nested(40)).unwrap().remove(0);
+            let statement = connection.extract_statements(&nested(40)).unwrap().remove(0);
             let query = statement.query.clone();
             let pending = connection
                 .pending_query(&query, statement, Streaming::ToTheEnd)
@@ -569,7 +569,8 @@ fn recursive_and_nested_macros() {
         }
         assert_eq!(
             error(connection, "SELECT * FROM t(1)"),
-            "Binder Error: infinite recursion detected: attempting to recursively expand table macro \"t\""
+            "Binder Error: infinite recursion detected: attempting to recursively expand table macro \"t\"\n\n\
+             LINE 1: SELECT * FROM t(1)\n                      ^^^^"
         );
         connection.query("CREATE MACRO m0(x) AS x + 1").unwrap();
         for i in 1..249 {

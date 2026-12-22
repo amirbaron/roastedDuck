@@ -4,7 +4,7 @@
 mod codec;
 #[test]
 fn native_unbound_and_show_names_match_cpp() {
-    let failures: Vec<String> = include_str!("data/unbound_show_names_1.5.6.tsv")
+    let failures: Vec<String> = include_str!("data/unbound_show_names_2.0.1.tsv")
         .lines()
         .filter_map(|line| codec::compare(line).err())
         .map(|error| String::from_utf8_lossy(error.raw_message_bytes()).into_owned())

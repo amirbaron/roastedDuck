@@ -59,11 +59,12 @@ fn bind_extract(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<
             "'variant_extract' expects the second argument to be of type VARCHAR or any integer type, not {path_type}"
         )));
     }
-    let Some(constant) = input.constant_argument(1)?.filter(|value| !value.is_null()) else {
-        return Err(Error::binder(
-            "'variant_extract' expects the second argument to be a constant expression",
-        ));
+    let parameter = if path_type.id() == LogicalTypeId::Varchar {
+        "field"
+    } else {
+        "index"
     };
+    let constant = crate::constant_argument(input, 1, parameter, "variant_extract", false)?;
     let component = if path_type.id() == LogicalTypeId::Varchar {
         VariantPathComponent::Key(constant.to_varchar_bytes()?)
     } else {

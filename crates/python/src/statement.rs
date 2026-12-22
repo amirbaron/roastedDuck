@@ -376,11 +376,8 @@ pub(super) enum Query<'a> {
 impl Query<'_> {
     pub(super) fn statements(self, connection: &mut roastedduck::Connection) -> Result<Vec<SqlStatement>> {
         match self {
-            Self::Text(text) => connection.parse_statements_bytes(text),
-            Self::Parsed(statement) => {
-                let query = statement.query.clone();
-                connection.preprocess_statements(query, vec![*statement])
-            }
+            Self::Text(text) => connection.extract_statements_bytes(text),
+            Self::Parsed(statement) => Ok(vec![*statement]),
         }
     }
 }

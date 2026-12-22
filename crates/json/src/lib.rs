@@ -36,11 +36,14 @@ pub fn json_type() -> LogicalType {
     LogicalType::VARCHAR.with_alias(JSON_TYPE_NAME)
 }
 
-/// A scalar macro of the extension: name, parameters and body (`JSON_MACROS`).
+/// One overload of a scalar macro of the extension (`JSON_MACROS`); consecutive entries with
+/// one name are its overloads.
 #[derive(Clone, Copy, Debug)]
 pub struct JsonMacro {
     pub name: &'static str,
     pub parameters: &'static [&'static str],
+    /// The declared types of the parameters; the ones beyond the list have none.
+    pub types: &'static [LogicalType],
     pub body: &'static str,
 }
 
@@ -49,21 +52,67 @@ pub const JSON_MACROS: &[JsonMacro] = &[
     JsonMacro {
         name: "json_group_array",
         parameters: &["x"],
+        types: &[],
         body: "CAST('[' || string_agg(CASE WHEN x IS NULL THEN 'null'::JSON ELSE to_json(x) END, ',') || ']' AS JSON)",
     },
     JsonMacro {
         name: "json_group_object",
         parameters: &["n", "v"],
+        types: &[],
         body: "CAST('{' || string_agg(CASE WHEN n IS NULL THEN error('json_group_object key cannot be NULL') ELSE to_json(n::VARCHAR) END || ':' || CASE WHEN v IS NULL THEN 'null'::JSON ELSE to_json(v) END, ',') || '}' AS JSON)",
     },
     JsonMacro {
         name: "json_group_structure",
         parameters: &["x"],
+        types: &[],
         body: "json_structure(json_group_array(x))->0",
     },
     JsonMacro {
         name: "json",
         parameters: &["x"],
+        types: &[],
         body: "json_extract(x, '$')",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_date",
+        parameters: &["x", "format"],
+        types: &[],
+        body: "x",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_date",
+        parameters: &["x", "format"],
+        types: &[LogicalType::DATE],
+        body: "strftime(x, format)",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_timestamp",
+        parameters: &["x", "format"],
+        types: &[],
+        body: "x",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_timestamp",
+        parameters: &["x", "format"],
+        types: &[LogicalType::TIMESTAMP],
+        body: "strftime(x, format)",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_timestamp",
+        parameters: &["x", "format"],
+        types: &[LogicalType::TIMESTAMP_NS],
+        body: "strftime(x, format)",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_timestamp",
+        parameters: &["x", "format"],
+        types: &[LogicalType::TIMESTAMP_TZ],
+        body: "strftime(x, format)",
+    },
+    JsonMacro {
+        name: "json_copy_strftime_if_timestamp",
+        parameters: &["x", "format"],
+        types: &[LogicalType::TIMESTAMP_TZ_NS],
+        body: "strftime(x, format)",
     },
 ];

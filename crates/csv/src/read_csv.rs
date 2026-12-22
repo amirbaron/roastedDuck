@@ -551,6 +551,7 @@ pub fn bind_csv_files(
         types = expected_types.to_vec();
         let _ = expected_names;
     }
+    file_options.verify_column_statistics(&names, &types, casts)?;
     Ok(ReadCsvData {
         files,
         options,
@@ -588,9 +589,13 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
     }
     let files = if single {
         file_options.auto_detect_hive_partitioning = false;
-        FileList { files: vec![crate::multi_file::FileEntry::single(function_name, first)?.path] }
+        let entry = crate::multi_file::FileEntry::single(function_name, first)?;
+        if entry.path.is_empty() {
+            return Err(Error::binder(format!("{function_name} requires a non-empty file name")));
+        }
+        FileList { files: vec![entry.path] }
     } else {
-        crate::multi_file::expand_input(function_name, first, "csv", file_options.allow_empty)?
+        crate::multi_file::expand_input(function_name, first, Some("csv"), file_options.allow_empty)?
     };
     let mut options = CsvReaderOptions::default();
     for (key, value) in input.named_parameters {
@@ -1387,12 +1392,13 @@ fn csv_parallel_scan() -> roastedduck_function::ParallelTableScan {
 
 /// The named parameters of `read_csv` (`ReadCSVAddNamedParameters`).
 pub fn read_csv_parameters() -> Vec<(String, LogicalType)> {
-    let mut parameters = single_csv_parameters();
-    parameters.extend(multi_file_parameters());
+    let mut parameters = multi_file_parameters();
+    parameters.extend(single_csv_parameters());
     parameters
 }
 
-fn single_csv_parameters() -> Vec<(String, LogicalType)> {
+/// The options of the CSV reader itself.
+pub(crate) fn single_csv_parameters() -> Vec<(String, LogicalType)> {
     let varchar = LogicalType::VARCHAR;
     let any = LogicalType::ANY;
     let boolean = LogicalType::BOOLEAN;
@@ -1464,22 +1470,9 @@ fn read_csv_function(name: &'static str, argument: LogicalType) -> TableFunction
     function.parallel_scan = Some(csv_parallel_scan());
     let single = name == "read_single_csv_file";
     if single {
-        function.positional_only_names = &["file"];
         function.named_parameters = single_csv_parameters();
     } else {
-        function.positional_only_names = if function.arguments[0].id() == LogicalTypeId::List {
-            &["paths"]
-        } else {
-            &["path"]
-        };
-        function.named_parameters = multi_file_parameters();
-        function
-            .named_parameters
-            .push(("schema".to_owned(), LogicalType::ANY));
-        function
-            .named_parameters
-            .push(("file_row_number".to_owned(), LogicalType::BOOLEAN));
-        function.named_parameters.extend(single_csv_parameters());
+        function.named_parameters = read_csv_parameters();
     }
     function.projection_pushdown = true;
     function.projected_output = true;

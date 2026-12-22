@@ -579,13 +579,10 @@ fn arg_min_max_n<const MAX: bool>(null_handling: NullHandling) -> AggregateFunct
 fn arg_set<const MAX: bool>(name: &str, null_handling: NullHandling, top_n: bool) -> AggregateFunctionSet {
     let mut set = AggregateFunctionSet::new(name);
     add_arg_min_max::<MAX>(&mut set, null_handling);
-    for function in &mut set.functions {
-        function.named_parameters = &["arg", "val"];
-    }
     if top_n {
         let mut function = arg_min_max_n::<MAX>(null_handling);
         function.collation = roastedduck_function::AggregateCollation::Argument(1);
-        set.add(function.with_named_parameters(&["arg", "val", "N"]));
+        set.add(function);
     }
     set.renamed(name)
 }

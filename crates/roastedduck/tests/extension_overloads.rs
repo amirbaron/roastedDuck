@@ -18,29 +18,10 @@ fn typed_placeholders_are_replaced_by_real_core_and_icu_implementations() -> Res
         connection
             .query("SELECT count(*) FROM duckdb_functions()")?
             .value(0, 0),
-        // roastedDuck's own count, pinned so that a change of the function catalog is seen:
-        // it is not C++'s. C++ 2.0.1's library reports 3,338: it also loads demo_capi, and
-        // has the 2.0.1 functions roastedDuck has not ported yet (M4). Since the 2.0 port,
-        // the autocomplete extension added duckdb_format_sql (two overloads); 2.0.1 dropped
-        // the verify_external / verify_serializer / verify_fetch_row pragmas (with their
-        // disable_ forms) and all_profiling_output, and added duckdb_available_metrics. M3
-        // added duckdb_triggers, M3 part 2 __internal_barrier (secure views), M3 part 3 the
-        // seven external resource functions (register_external_resource_type,
-        // duckdb_external_resource_types, create/destroy/register/deregister_external_resource,
-        // duckdb_external_resources) and duckdb_extension_repositories. M4 part 1 added 69
-        // rows: 2.0.1's new functions (lttb, setval, comparison functions, json_set & co,
-        // round_even, fmod, vertex_extract, duckdb_dialects, ...) and new overloads. M4 part 2
-        // added 109: the TIMESTAMPTZ_NS overloads, the variant_* functions,
-        // variant_comparator, variant_group_object/array and bitstring_byte_comparable. M5
-        // part 2 added parquet_page_index (two overloads).
-        // The refreshed registry took the count to 3,157. The invoke and
-        // index_key scalar functions each add one callable signature.
-        // Since 9136b66c the two geometry helpers, two internal JSON copy
-        // functions and three GeoJSON signatures add seven. Twelve more
-        // overloads accept structured file inputs, three readers handle
-        // individual files, and duckdb_secret_type_parameters adds one.
-        // Default sample sizes remove 16 duplicate reservoir_quantile signatures.
-        Value::bigint(3166)
+        // roastedDuck's own count, pinned so that a change of the function catalog is seen.
+        // C++ 2.0.1 reports 3,338: it also has duckdb_live_query_metrics, and
+        // add_numbers_together of the demo_capi extension.
+        Value::bigint(3336)
     );
     // Pin the additions by group as well as the total, so replacing a
     // missing signature with an unrelated one cannot satisfy both.
@@ -103,7 +84,7 @@ fn an_icu_placeholder_loads_and_delegates_before_executing_its_kernel() -> Resul
 /// Every fresh database gives its main database the same oid: roastedDuck's own value,
 /// pinned so that a change of the catalog's builtin entries is seen. It is not C++'s: the
 /// oid follows two catalog oids per builtin function entry, and C++ 2.0.1's library, with
-/// more functions (see above), reports 20,746.
+/// other functions (see above), reports 20,746.
 #[test]
 fn independently_initialized_main_identities_are_the_same() -> Result<()> {
     for _ in 0..3 {
@@ -112,15 +93,7 @@ fn independently_initialized_main_identities_are_the_same() -> Result<()> {
             connection
                 .query("SELECT database_oid FROM duckdb_databases() WHERE database_name='memory'")?
                 .value(0, 0),
-            // 2.0.1's pragma and table function changes (see above) took 12 off;
-            // duckdb_triggers added 2, __internal_barrier 2, M3 part 3's eight functions 16,
-            // M4 part 1's 21 new function entries 42, M4 part 2's (variant_* functions,
-            // variant_comparator, bitstring_byte_comparable) 14.
-            // The regenerated inventory adds six. Registering invoke as
-            // a builtin adds two more before the main database opens.
-            // The signed build at 191b850d had reached 20,702.
-            // duckdb_secret_type_parameters adds one builtin entry.
-            Value::bigint(20704)
+            Value::bigint(20744)
         );
     }
     Ok(())

@@ -552,9 +552,6 @@ pub struct AggregateFunction {
     pub frequency: Option<FrequencyAggregate>,
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
-    /// Parameters accepting names after the positional-only prefix. Display
-    /// names alone (DuckDB's `SetName`) do not make an argument nameable.
-    pub named_parameters: &'static [&'static str],
     /// Constants for the optional suffix of the declared signature.
     pub trailing_defaults: Vec<Value>,
     pub varargs: Option<LogicalType>,
@@ -628,7 +625,6 @@ impl AggregateFunction {
             name: name.into(),
             frequency: None,
             arguments,
-            named_parameters: &[],
             trailing_defaults: Vec::new(),
             varargs: None,
             return_type,
@@ -663,12 +659,6 @@ impl AggregateFunction {
     pub fn clear_catalog_entry(&mut self) {
         let empty: Arc<[u8]> = Arc::from(b"".as_slice());
         self.set_catalog_entry(&empty, &empty);
-    }
-
-    #[must_use]
-    pub fn with_named_parameters(mut self, names: &'static [&'static str]) -> Self {
-        self.named_parameters = names;
-        self
     }
 
     /// The constant substituted for an omitted parameter, if optional.

@@ -785,6 +785,7 @@ impl PyRelation {
                     let query = statement.query.clone();
                     connection.execute_python_statement(query, statement)?;
                 }
+                let last = connection.expand_to_single(last)?;
                 if values.is_none() && matches!(last.kind, SqlStatementKind::Select(_)) {
                     if !last.named_param_map.is_empty() {
                         return Err(Error::binder(

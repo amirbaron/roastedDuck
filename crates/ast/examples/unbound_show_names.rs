@@ -23,13 +23,8 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
         .collect()
 }
 fn wire<T: Serialize>(value: &T, latest: bool) -> Result<Vec<u8>> {
-    // The frozen C++ records are DuckDB 1.5.6's: its default (storage version v0.10.2) and
-    // its latest (v1.5.0).
-    let compatibility = StorageCompatibility::from_index(if latest {
-        roastedduck_serde::StorageVersion::V1_5_0
-    } else {
-        roastedduck_serde::StorageVersion::V0_10_2
-    });
+    // The records are DuckDB 2.0.1's (`tools/cpp-records`), for two storage versions.
+    let compatibility = StorageCompatibility::from_version_name(if latest { "v1.5.0" } else { "v0.10.2" })?;
     let options = SerializationOptions {
         compatibility,
         ..SerializationOptions::default()
@@ -126,7 +121,7 @@ fn outcome(mode: &str, name: ByteString, latest: bool) -> Result<(Vec<u8>, ByteS
     let logical = if mode.starts_with("bind-") {
         info.default_bind()?
     } else {
-        let type_render = info.to_sql_bytes()?;
+        let type_render = info.to_sql_bytes();
         let logical = LogicalType::with_info(LogicalTypeId::Unbound, TypeInfo::Unbound(info));
         if logical_type_to_string(&logical) != type_render {
             return Err(Error::internal("unbound type renderer differs from AST renderer"));

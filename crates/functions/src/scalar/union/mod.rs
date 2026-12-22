@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use roastedduck_common::string_util::{candidates_message_bytes, top_n_jaro_winkler};
 use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_function::{BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{
+    BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet, Variadic,
+};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
 use crate::scalar::executor::addressable;
@@ -37,22 +39,10 @@ fn union_members<'a>(input: &'a BindInput<'_>, error: &str) -> Result<&'a [(Byte
 fn bind_union_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
     let members = union_members(input, "union_extract can only take a union parameter")?;
     function.arguments[0] = input.argument_types[0].clone();
-    if input.argument_types[1].id() == LogicalTypeId::Unknown {
-        return Err(crate::parameter_not_resolved());
-    }
-    let key = match &input.constants[1] {
-        Some(value) if input.argument_types[1].id() == LogicalTypeId::Varchar => value,
-        _ => {
-            return Err(Error::binder(
-                "Key name for union_extract needs to be a constant string",
-            ));
-        }
-    };
+    let key = crate::constant_argument(input, 1, "tag", "union_extract", false)?;
     let key = key.as_bytes().unwrap_or_default();
     if key.is_empty() {
-        return Err(Error::binder(
-            "Key name for union_extract needs to be neither NULL nor empty",
-        ));
+        return Err(Error::binder("Key name for union_extract must not be empty"));
     }
     let key = ByteString::from(key.to_ascii_lowercase());
     let Some(index) = members
@@ -160,6 +150,7 @@ pub fn union_value_functions() -> ScalarFunctionSet {
     )
     .with_bind(bind_union_value);
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = Variadic::Named;
     function.null_handling = NullHandling::Special;
     function.serialize = Some(std::sync::Arc::new(
         crate::scalar::nested::serialize_variable_return,

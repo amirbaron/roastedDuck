@@ -409,21 +409,36 @@ impl PlanGenerator {
         limit: BoundLimitNode,
         offset: BoundLimitNode,
         child: PhysicalRef,
-    ) -> PhysicalRef {
-        // Keep the LIMIT node to apply OFFSET and trim the last chunk.
-        let child = limited_distinct(&child, &limit, &offset).unwrap_or(child);
+    ) -> Result<PhysicalRef> {
         let (threads, preserve_setting) = self.context.as_ref().map_or((1, true), |context| {
             (context.threads, context.preserve_insertion_order)
         });
+        if !matches!(offset, BoundLimitNode::Unset)
+            && let Some(context) = &self.context
+            && !order_preservation::preserve_insertion_order(child.as_ref(), preserve_setting)
+        {
+            context.client.log_warning(
+                "OFFSET is applied to a query whose row order is not guaranteed - the result may differ between \
+                 runs. This happens when the query contains order-breaking operators (e.g. hash joins or \
+                 aggregations), reads from a source that does not preserve order, or when \
+                 preserve_insertion_order=false. Add an ORDER BY to make the result deterministic.",
+            )?;
+        }
+        // Keep the LIMIT node to apply OFFSET and trim the last chunk.
+        let child = limited_distinct(&child, &limit, &offset).unwrap_or(child);
         if !order_preservation::preserve_insertion_order(child.as_ref(), preserve_setting) {
-            return Arc::new(PhysicalStreamingLimit::new(types, limit, offset, true, child));
+            return Ok(Arc::new(PhysicalStreamingLimit::new(
+                types, limit, offset, true, child,
+            )));
         }
         if order_preservation::use_batch_index(child.as_ref(), threads)
             && use_batch_limit(child.as_ref(), &limit, &offset)
         {
-            return Arc::new(PhysicalLimit::new(types, limit, offset, child));
+            return Ok(Arc::new(PhysicalLimit::new(types, limit, offset, child)));
         }
-        Arc::new(PhysicalStreamingLimit::new(types, limit, offset, false, child))
+        Ok(Arc::new(PhysicalStreamingLimit::new(
+            types, limit, offset, false, child,
+        )))
     }
 
     fn context(&self) -> Result<&PlanContext> {
@@ -1926,6 +1941,7 @@ impl PlanGenerator {
                 let omit = child.types().len() == types.len()
                     && expressions.iter().enumerate().all(|(i, expression)| {
                         matches!(&expression.kind, ExpressionKind::Reference(reference) if reference.index == i as u64)
+                            && types[i].equals_including_collation(&child.types()[i])
                     });
                 if omit {
                     child
@@ -2054,7 +2070,7 @@ impl PlanGenerator {
                 ) {
                     Arc::new(PhysicalLimitPercent::new(types, limit, offset, child))
                 } else {
-                    self.plan_limit(types, limit, offset, child)
+                    self.plan_limit(types, limit, offset, child)?
                 }
             }
             LogicalKind::Order {
@@ -2192,7 +2208,7 @@ impl PlanGenerator {
                                 BoundLimitNode::ConstantValue(rows),
                                 BoundLimitNode::Unset,
                                 sample,
-                            )
+                            )?
                         } else {
                             sample
                         }
@@ -2230,7 +2246,21 @@ fn except_or_intersect(
     if left.types() != right.types() {
         return Err(Error::invalid_input("Type mismatch for SET OPERATION"));
     }
-    let column_types = left.types().to_vec();
+    // A collation of either side applies, as for UNION, but it can be missing from an input (when
+    // the projection of a COLLATE was removed) or from the operator, whose types are the left ones.
+    let column_types: Vec<LogicalType> = left
+        .types()
+        .iter()
+        .zip(right.types())
+        .enumerate()
+        .map(|(index, (left, right))| {
+            let ty = LogicalType::force_max_logical_type(left, right);
+            match types.get(index) {
+                Some(result) if result.id() == ty.id() => LogicalType::force_max_logical_type(result, &ty),
+                _ => ty,
+            }
+        })
+        .collect();
     let mut conditions: Vec<JoinCondition> = column_types
         .iter()
         .enumerate()
@@ -2253,8 +2283,8 @@ fn except_or_intersect(
         let mut join_types = types.clone();
         join_types.push(LogicalType::BIGINT);
         (
-            window::partitioned_row_number(client, left)?,
-            window::partitioned_row_number(client, right)?,
+            window::partitioned_row_number(client, &column_types, left)?,
+            window::partitioned_row_number(client, &column_types, right)?,
             join_types,
         )
     } else {

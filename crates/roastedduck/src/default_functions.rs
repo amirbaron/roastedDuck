@@ -337,7 +337,16 @@ pub(crate) const DEFAULT_MACROS: &[DefaultMacro] = &[
         name: "format_type",
         parameters: &["type_oid", "typemod"],
         named_parameters: &[],
-        body: "(select format_pg_type(logical_type, type_name) from duckdb_types() t where t.type_oid=type_oid) || case when typemod>0 then concat('(', typemod//1000, ',', typemod%1000, ')') else '' end",
+        body: "(select format_pg_type(t.logical_type, t.type_name) from (select d.logical_type, d.type_name, case when d.internal then coalesce(map_type_id_to_pg_oid(d.type_oid), d.type_oid + 16384) else d.type_oid end pg_oid from duckdb_types() d where d.type_oid IS NOT NULL) t where t.pg_oid=type_oid) || case when typemod>0 then concat('(', typemod//1000, ',', typemod%1000, ')') else '' end",
+    },
+    // The id of a built-in type (its `LogicalTypeId`) to the PostgreSQL oid that
+    // `map_to_pg_oid` gives its name.
+    DefaultMacro {
+        schema: "pg_catalog",
+        name: "map_type_id_to_pg_oid",
+        parameters: &["type_id"],
+        named_parameters: &[],
+        body: "case type_id when 10 then 16 when 12 then 21 when 13 then 23 when 14 then 20 when 15 then 1082 when 16 then 1083 when 19 then 1114 when 21 then 1700 when 22 then 700 when 23 then 701 when 25 then 1043 when 26 then 17 when 27 then 1186 when 32 then 1184 when 34 then 1266 when 36 then 1560 when 54 then 2950 else null end",
     },
     DefaultMacro {
         schema: "pg_catalog",

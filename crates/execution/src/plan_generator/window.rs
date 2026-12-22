@@ -173,15 +173,15 @@ pub(crate) fn plan_window(
     Ok(plan)
 }
 
-/// `child` with a `ROW_NUMBER() OVER (PARTITION BY <all columns>)` column appended, which
-/// numbers duplicate rows (DuckDB's `CreatePartitionedRowNumExpression`, used by
+/// `child`, with its columns typed as `column_types`, and a `ROW_NUMBER() OVER (PARTITION BY
+/// <all columns>)` column appended, which numbers duplicate rows under the types' collations (DuckDB's `CreatePartitionedRowNumExpression`, used by
 /// `EXCEPT ALL` / `INTERSECT ALL`).
 pub(crate) fn partitioned_row_number(
     client: Option<&roastedduck_planner::ClientContext>,
+    column_types: &[LogicalType],
     child: PhysicalRef,
 ) -> Result<PhysicalRef> {
-    let input_types = child.types().to_vec();
-    let partitions = input_types
+    let partitions = column_types
         .iter()
         .enumerate()
         .map(|(index, ty)| super::collated_reference(client, ty, index))
@@ -211,7 +211,7 @@ pub(crate) fn partitioned_row_number(
             dropped_arguments: Vec::new(),
         })),
     );
-    let mut types = input_types;
+    let mut types = column_types.to_vec();
     types.push(LogicalType::BIGINT);
     Ok(Arc::new(PhysicalWindow::new(types, vec![row_number], 0, child)?))
 }

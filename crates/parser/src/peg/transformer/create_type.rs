@@ -53,18 +53,18 @@ impl PegTransformer {
         self.transform(parse_result.list()?.child(1)?.parens_content()?)
     }
 
-    /// `TransformEnumStringLiteralList`: `ENUM ('a', ...)`; the values must be unique.
+    /// `TransformEnumStringLiteralList`: `ENUM ('a', ...)`, or lists and arrays of it; the
+    /// values must be unique.
     pub(super) fn transform_enum_string_literal_list(
         &mut self,
         parse_result: &ParseResult,
     ) -> Result<LogicalType> {
-        let extract_parens = parse_result.list()?.child(1)?.parens_content()?;
-        let Some(string_list) = extract_parens.optional()? else {
-            return Ok(LogicalType::enum_type(Vec::new()));
-        };
+        let list = parse_result.list()?;
         let mut values = Vec::new();
-        for string_literal in string_list.list_elements()? {
-            values.push(string_literal.string_literal()?.0.to_owned());
+        if let Some(string_list) = list.child(1)?.parens_content()?.optional()? {
+            for string_literal in string_list.list_elements()? {
+                values.push(string_literal.string_literal()?.0.to_owned());
+            }
         }
         // `EnumTypeInfoTemplated` rejects duplicates.
         let mut seen = HashSet::with_capacity(values.len());
@@ -75,6 +75,11 @@ impl PegTransformer {
                 )));
             }
         }
-        Ok(LogicalType::enum_type(values))
+        let ty = LogicalType::enum_type(values);
+        let Some(array_bounds) = list.optional(2)? else {
+            return Ok(ty);
+        };
+        let nested = self.nested_type(ParsedExpression::type_of(&ty), Some(array_bounds))?;
+        super::common::unbound_type(nested)
     }
 }

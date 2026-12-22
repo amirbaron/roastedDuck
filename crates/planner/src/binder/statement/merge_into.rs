@@ -7,19 +7,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use roastedduck_ast::{
-    AggregateHandling, BaseTableRef, CommonTableExpressionMap, ComparisonExpression, ConjunctionExpression,
-    DistinctModifier, ExpressionType, InsertColumnOrder, InsertStatement, JoinRefType, JoinType,
+    AggregateHandling, BaseTableRef, CaseCheck, CaseExpression, CommonTableExpressionMap,
+    ComparisonExpression, ConjunctionExpression, Constraint, DistinctModifier, ExpressionType, ExternalDependency, InsertColumnOrder, InsertStatement, JoinRefType, JoinType,
     MergeActionCondition, MergeActionType, MergeIntoAction, MergeIntoStatement, OnConflictAction,
     ParsedExpression, ParsedExpressionKind, QueryNode, QueryNodeKind, ResultModifier, SelectNode,
     SelectStatement, StarExpression, SubqueryRef, TableRef, TableRefKind, UpdateSetInfo,
 };
 use roastedduck_catalog::{CatalogEntry, TableEntry};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::super::query_node::plan_subqueries;
 use super::super::tableref::bind_joinref::{JoinSpec, bind_bound_join};
-use super::super::tableref::bind_table_ref;
+use super::super::tableref::{InsertColumnCount, bind_table_ref};
 use super::super::{BindScope, Binder, BindingAlias, BoundStatement, Scope};
 use super::modify::{
     InsertColumnList, UpdateSet, bind_insert_column_list, bind_row_id_column, bind_update_constraints,
@@ -37,6 +37,7 @@ use crate::operator::{
     BoundConstraint, BoundMergeIntoAction, LogicalKind, LogicalMergeInto, LogicalOperator,
 };
 use crate::prepared::StatementReturnType;
+use crate::sql_export::expression::{collate, is_sql_representable, varchar_collation};
 
 /// A source column: the alias of its relation and its name.
 type SourceColumn = (BindingAlias, ByteString);
@@ -417,7 +418,7 @@ pub fn bind_merge_into(scope: &mut BindScope<'_>, stmt: &mut MergeIntoStatement)
             ref_type: JoinRefType::Regular,
             using_columns: &using_columns,
             condition: &mut join_condition,
-            location: None,
+            location: roastedduck_common::QueryLocation::default(),
         },
         (source_binder, source_bound),
         (target_binder, bound_table),
@@ -807,6 +808,66 @@ fn conjunction(expression_type: ExpressionType, mut children: Vec<ParsedExpressi
     )
 }
 
+/// `source` with the conflict columns cast to the types of `table`, so they are compared as
+/// they are inserted.
+fn cast_conflict_columns(table: &TableEntry, keys: &[Vec<ByteString>], source: TableRef) -> TableRef {
+    let mut cast_star = star();
+    let ParsedExpressionKind::Star(casts) = &mut cast_star.kind else {
+        return source;
+    };
+    for name in keys.iter().flatten() {
+        let Some((_, column)) = table.column(name) else {
+            continue;
+        };
+        let ty = &column.logical_type;
+        // A parsed cast resolves an ENUM or a named type again, by name or from all its values.
+        if !is_sql_representable(ty) || ty.alias().is_some() || ty.id() == LogicalTypeId::Enum {
+            continue;
+        }
+        let mut key = ParsedExpression::cast(ParsedExpression::column_ref([name]), ty);
+        if ty.id() == LogicalTypeId::Varchar {
+            // A cast from VARCHAR keeps the collation of its source.
+            key = collate(key, varchar_collation(ty).cloned().unwrap_or_default());
+        }
+        casts.replace_list.insert(name.clone(), key);
+    }
+    if casts.replace_list.is_empty() {
+        return source;
+    }
+    excluded_subquery(vec![cast_star], source, Vec::new())
+}
+
+/// The DISTINCT ON target that keeps every row with a NULL in a key apart: NULLs are distinct
+/// in a unique index, so those rows never conflict. `None` if no key column can be NULL.
+fn distinct_null_key(table: &TableEntry, key: &[ByteString]) -> Option<ParsedExpression> {
+    let is_nullable = |name: &&ByteString| {
+        let logical = table.column(name).map(|(logical, _)| logical as u64);
+        !table.constraints.iter().any(|constraint| {
+            matches!(constraint, Constraint::NotNull(not_null) if Some(not_null.index.0) == logical)
+        })
+    };
+    let any_null = key
+        .iter()
+        .filter(is_nullable)
+        .map(|name| {
+            ParsedExpression::operator(
+                ExpressionType::OperatorIsNull,
+                vec![ParsedExpression::column_ref([name])],
+            )
+        })
+        .reduce(|left, right| conjunction(ExpressionType::ConjunctionOr, vec![left, right]))?;
+    Some(ParsedExpression::new(
+        ExpressionType::CaseExpr,
+        ParsedExpressionKind::Case(CaseExpression {
+            case_checks: vec![CaseCheck {
+                when_expr: Box::new(any_null),
+                then_expr: Box::new(ParsedExpression::function("uuid", Vec::new())),
+            }],
+            else_expr: Box::new(ParsedExpression::constant(Value::null(LogicalType::SQLNULL))),
+        }),
+    ))
+}
+
 /// `Binder::GenerateMergeInto`: the MERGE INTO statement equivalent to an
 /// `INSERT ... ON CONFLICT`.
 #[allow(clippy::too_many_lines, reason = "mirrors Binder::GenerateMergeInto")]
@@ -910,25 +971,36 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
         using_columns = std::mem::take(&mut on_conflict_info.indexed_columns);
     }
 
-    // DEFAULT in a VALUES list.
-    if super::modify::values_list(stmt).is_some() {
-        let mut named_column_map = Vec::new();
-        if stmt.columns.is_empty() {
-            named_column_map.extend(table.physical_columns().map(|(_, logical, _)| logical));
-        } else {
-            for name in &stmt.columns {
-                let (logical, _) = table
-                    .column(name)
-                    .ok_or_else(|| super::table::missing_column_error(table, &stmt.table, name))?;
-                named_column_map.push(logical);
-            }
-        }
+    // The MERGE only uses the column list as aliases of its source: check it as a plain INSERT
+    // does.
+    let mut named_column_map = Vec::new();
+    if stmt.column_order == InsertColumnOrder::InsertByPosition {
+        named_column_map =
+            bind_insert_column_list(table, &stmt.table, &stmt.columns, stmt.default_values)?.named_column_map;
+    }
+    let has_values_list = super::modify::values_list(stmt).is_some();
+    if has_values_list {
         expand_default_in_values_list(stmt, table, stmt.table.clone(), &named_column_map)?;
     }
 
     // The source `excluded`.
     let mut source = match stmt.select_statement.take() {
-        Some(select) => subquery_ref(*select, Vec::new()),
+        Some(select) => {
+            let mut source = subquery_ref(*select, Vec::new());
+            if stmt.column_order == InsertColumnOrder::InsertByPosition && !has_values_list {
+                let columns_provided = !stmt.columns.is_empty();
+                source.external_dependency = ExternalDependency::new(Arc::new(InsertColumnCount {
+                    expected: if columns_provided {
+                        stmt.columns.len()
+                    } else {
+                        table.physical_columns().count()
+                    },
+                    columns_provided,
+                    table: stmt.table.clone(),
+                }));
+            }
+            source
+        }
         None => TableRef {
             external_dependency: roastedduck_ast::ExternalDependency::default(),
             alias: ByteString::new(),
@@ -962,14 +1034,15 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
             aliases.extend(table.physical_columns().map(|(_, _, column)| column.name.clone()));
         }
     }
+    source = cast_conflict_columns(table, &all_distinct_on_columns, source);
     // DISTINCT ON each key: one row per key value is inserted or updated.
     for distinct_on_columns in all_distinct_on_columns {
-        let distinct = DistinctModifier {
-            distinct_on_targets: distinct_on_columns
-                .into_iter()
-                .map(|column| ParsedExpression::column_ref([column]))
-                .collect(),
-        };
+        let mut distinct_on_targets: Vec<_> = distinct_on_columns
+            .iter()
+            .map(|column| ParsedExpression::column_ref([column]))
+            .collect();
+        distinct_on_targets.extend(distinct_null_key(table, &distinct_on_columns));
+        let distinct = DistinctModifier { distinct_on_targets };
         source = excluded_subquery(vec![star()], source, vec![ResultModifier::Distinct(distinct)]);
     }
 

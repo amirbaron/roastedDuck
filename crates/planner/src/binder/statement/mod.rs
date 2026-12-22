@@ -29,7 +29,7 @@ pub(super) mod modify;
 mod table;
 pub(crate) use table::bind_constraints;
 
-pub use create::rebind_table_dependencies;
+pub use create::{bind_view, rebind_table_dependencies};
 pub use create_index::bind_index_expressions;
 
 use super::query_node::{bind_node, bind_statement_with_ctes};
@@ -552,21 +552,18 @@ fn bind_pragma(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> Result<Bou
 /// DuckDB's `Binder::BindPragma`: the arguments are constants, and the catalog must hold
 /// the pragma with an overload for them.
 pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> Result<BoundPragmaInfo> {
-    let constant = |scope: &mut BindScope<'_>, parameter: &mut roastedduck_ast::ParsedExpression| {
-        let bound = {
-            let (inner, outer) = scope.split();
-            let mut binder = ConstantBinder::new(inner, outer, "PRAGMA value");
-            binder.bind(parameter, true)?
-        };
-        scope.context.evaluator.evaluate_scalar(&bound)
+    let mut bind = |parameter: &mut roastedduck_ast::ParsedExpression| {
+        let (inner, outer) = scope.split();
+        ConstantBinder::new(inner, outer, "PRAGMA value").bind(parameter, true)
     };
-    let mut parameters = Vec::with_capacity(pragma.parameters.len());
+    let mut arguments = Vec::with_capacity(pragma.parameters.len() + pragma.named_parameters.len());
     for parameter in &mut pragma.parameters {
-        parameters.push(constant(scope, parameter)?);
+        arguments.push(bind(parameter)?);
     }
-    let mut named_parameters = Vec::with_capacity(pragma.named_parameters.len());
+    let mut names = vec![roastedduck_common::ByteString::new(); arguments.len()];
     for (name, parameter) in pragma.named_parameters.iter_mut() {
-        named_parameters.push((name.to_owned(), constant(scope, parameter)?));
+        arguments.push(bind(parameter)?);
+        names.push(name.to_owned());
     }
     let context = Arc::clone(&scope.context);
     let lookup = |if_exists| {
@@ -604,27 +601,16 @@ pub fn bind_pragma_info(scope: &mut BindScope<'_>, pragma: &mut PragmaInfo) -> R
             pragma.name
         )));
     };
-    let types: Vec<LogicalType> = parameters
-        .iter()
-        .map(|value| value.logical_type().clone())
-        .collect();
-    let index = crate::function_binder::FunctionBinder::new(&context).bind_function(
+    let call = crate::function_binder::FunctionBinder::new(&context).bind_constant_call(
         entry.entry.name(),
         &functions.functions,
-        &types,
+        &arguments,
+        &names,
     )??;
-    let function = &functions.functions[index];
-    super::tableref::bind_named_parameters(
-        &function.named_parameters,
-        &mut named_parameters,
-        None,
-        &function.name,
-        None,
-    )?;
     Ok(BoundPragmaInfo {
-        named_parameters,
-        function: function.clone(),
-        parameters,
+        named_parameters: call.named_parameters,
+        function: functions.functions[call.overload].clone(),
+        parameters: call.parameters,
     })
 }
 
@@ -770,7 +756,7 @@ fn bind_execute(scope: &mut BindScope<'_>, execute: &mut ExecuteStatement) -> Re
         values.insert(name.to_owned(), data);
     }
     let planner = Planner::new(prepared.binding_context(Arc::clone(&scope.context)));
-    let (rebound, plan) = planner.prepare_with_values(prepared.unbound_statement.clone(), values)?;
+    let (rebound, plan) = planner.prepare_with_values(&prepared, values)?;
     let parameter_count = execute.named_values.len();
     scope.with_properties(|properties| {
         *properties = rebound.properties.clone();

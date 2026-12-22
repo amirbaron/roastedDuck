@@ -217,11 +217,7 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     if input.argument_types[1].id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
     }
-    let Some(quantile) = &input.constants[1] else {
-        return Err(Error::binder(
-            "RESERVOIR_QUANTILE can only take constant quantile parameters",
-        ));
-    };
+    let quantile = input.required_constant("reservoir_quantile", 1, "quantile")?;
     let quantiles = if !quantile.is_null() && quantile.logical_type().id() == LogicalTypeId::List {
         quantile
             .children()
@@ -232,11 +228,7 @@ fn bind(function: &mut AggregateFunction, input: &BindInput<'_>) -> Result<Optio
     } else {
         vec![check_quantile(quantile)?]
     };
-    let Some(size) = &input.constants[2] else {
-        return Err(Error::binder(
-            "RESERVOIR_QUANTILE can only take constant sample size parameters",
-        ));
-    };
+    let size = crate::constant_argument(input, 2, "sample_size", "reservoir_quantile", false)?;
     let size = size.default_cast_as(&LogicalType::INTEGER)?;
     let Some(size) = size.as_i128() else {
         return Err(Error::binder(
@@ -338,7 +330,6 @@ fn overloads(set: &mut AggregateFunctionSet, ty: &LogicalType) -> Result<()> {
                 _marker: PhantomData,
             }),
         )
-        .with_named_parameters(&["quantile", "sample_size"])
         .with_bind(bind);
         function.ops = typed_ops(physical, list)?;
         function.serialize = Some(Arc::new(serialize_bounds));

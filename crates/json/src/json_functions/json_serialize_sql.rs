@@ -13,7 +13,7 @@ use roastedduck_function::{
 };
 use roastedduck_serde::StorageCompatibility;
 use roastedduck_serde::json::JsonOptions;
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
 use crate::json_common::read_document;
 use crate::json_executors::{ColumnBuilder, StrBuilder, StrInput, addressable, all_constant};
@@ -57,16 +57,11 @@ fn serialize_bind(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Optio
     let mut json = JsonOptions::default();
     let mut format = false;
     for i in 1..input.argument_types.len() {
-        if input.argument_types[i].id() == LogicalTypeId::Unknown {
-            return Err(roastedduck_planner::expression_binder::parameter_not_resolved());
-        }
-        let Some(Some(value)) = input.constants.get(i) else {
-            return Err(Error::binder("json_serialize_sql: arguments must be constant"));
-        };
         let alias = input
             .aliases
             .get(i)
             .map_or(b"".as_slice(), roastedduck_common::ByteString::as_bytes);
+        let value = input.required_constant("json_serialize_sql", i, &String::from_utf8_lossy(alias))?;
         let flag = |name: &[u8]| -> Result<bool> {
             if input.argument_types[i].id() != LogicalTypeId::Boolean {
                 return Err(Error::binder(roastedduck_common::byte_format!(
@@ -82,7 +77,7 @@ fn serialize_bind(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Optio
             b"skip_default" => json.skip_default = flag(alias)?,
             _ => {
                 return Err(Error::binder(roastedduck_common::byte_format!(
-                    "json_serialize_sql: Unknown argument '{alias}'"
+                    "json_serialize_sql: Unknown argument \"{alias}\""
                 )));
             }
         }
@@ -125,17 +120,15 @@ fn serialize_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vect
     Ok(())
 }
 
-/// `JSONFunctions::GetSerializeSqlFunction`: the SQL and up to four BOOLEAN options.
+/// `JSONFunctions::GetSerializeSqlFunction`: the SQL and five BOOLEAN options.
 pub(crate) fn serialize_sql_function() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("json_serialize_sql");
-    for options in 0..=4 {
-        let mut arguments = vec![LogicalType::VARCHAR];
-        arguments.extend(std::iter::repeat_n(LogicalType::BOOLEAN, options));
-        set.add(
-            ScalarFunction::new("json_serialize_sql", arguments, json_type(), serialize_rows)
-                .with_bind(serialize_bind),
-        );
-    }
+    let mut arguments = vec![LogicalType::VARCHAR];
+    arguments.resize(1 + 4, LogicalType::BOOLEAN);
+    let mut function = ScalarFunction::new("json_serialize_sql", arguments, json_type(), serialize_rows)
+        .with_bind(serialize_bind);
+    function.trailing_defaults = vec![Value::boolean(false); 4];
+    set.add(function);
     set
 }
 

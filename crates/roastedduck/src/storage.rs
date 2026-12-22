@@ -107,7 +107,7 @@ pub(crate) fn verify_block_alloc_size(size: u64) -> Result<()> {
 }
 
 /// The storage options of an attach.
-fn storage_options(attach: &AttachOptions) -> Result<StorageOptions> {
+pub(crate) fn storage_options(attach: &AttachOptions) -> Result<StorageOptions> {
     let mut options = StorageOptions {
         file_io: attach.file_io,
         read_only: attach.read_only(),

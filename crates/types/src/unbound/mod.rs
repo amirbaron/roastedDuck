@@ -3,13 +3,16 @@
 
 mod default_bind;
 
-pub use default_bind::{builtin_type_has_bind_function, builtin_type_id, builtin_type_names};
+pub use default_bind::{
+    TypeSignature, builtin_type_has_bind_function, builtin_type_id, builtin_type_names,
+    builtin_type_signatures,
+};
 
 use roastedduck_serde::{
     DeserializeObject, Deserializer, Error, OptionalIdx, Result, SerializeObject, Serializer, write_enum,
 };
 
-use crate::Value;
+use crate::{LogicalTypeId, Value};
 use roastedduck_common::ByteString;
 
 /// A type name the parser could not resolve yet (DuckDB's `UnboundTypeInfo` holding a
@@ -112,6 +115,14 @@ fn read_expression_base(deserializer: &mut dyn Deserializer) -> Result<(bool, By
 }
 
 impl UnboundTypeInfo {
+    /// Where the type is in the query text.
+    pub const fn location(&self) -> roastedduck_common::QueryLocation {
+        roastedduck_common::QueryLocation {
+            offset: self.query_location,
+            length: self.query_location_length,
+        }
+    }
+
     /// Writes this type as a `TypeExpression` (a `ParsedExpression` object's members).
     fn serialize_expression(&self, serializer: &mut dyn Serializer, alias: &[u8]) -> Result<()> {
         write_id(serializer, 100, "class", expression_ids::CLASS_TYPE);
@@ -296,10 +307,9 @@ impl DeserializeObject for UnboundTypeInfo {
 }
 
 impl UnboundTypeInfo {
-    /// Native `TypeExpression` SQL text, also used by `ParsedExpression::GetName` during
-    /// legacy default binding when a parameter has no explicit alias.
-    pub fn to_sql_bytes(&self) -> roastedduck_common::Result<ByteString> {
-        use crate::identifier::{sql_identifier_bytes, type_identifier_bytes};
+    /// DuckDB's `TypeExpression::ToString` for the unbound type form of a type expression.
+    pub fn to_sql_bytes(&self) -> ByteString {
+        use crate::identifier::sql_identifier_bytes;
         use roastedduck_common::{byte_format, byte_write};
         let mut output = ByteString::new();
         if !self.catalog.is_empty() {
@@ -310,63 +320,62 @@ impl UnboundTypeInfo {
         }
         let render = |parameter: &TypeParameter| match &parameter.value {
             TypeParameterValue::Type(ty) => ty.to_sql_bytes(),
-            TypeParameterValue::Constant(value) => value.try_to_sql_string(),
+            TypeParameterValue::Constant(value) => value.to_sql_string(),
+        };
+        let named = |kind: &str| {
+            let fields: Vec<ByteString> = self
+                .parameters
+                .iter()
+                .map(|parameter| {
+                    byte_format!("{} {}", sql_identifier_bytes(&parameter.name), render(parameter))
+                })
+                .collect();
+            byte_format!("{kind}({})", ByteString::join(&fields, ", "))
         };
         if output.is_empty() {
+            // Type names compare like identifiers: case-insensitively.
             match (
-                self.name.as_bytes().to_ascii_uppercase().as_slice(),
+                self.name.to_ascii_uppercase().as_slice(),
                 self.parameters.as_slice(),
             ) {
-                (b"LIST", [child]) => return Ok(byte_format!("{}[]", render(child)?)),
-                (b"ARRAY", [child, size]) => {
-                    return Ok(byte_format!("{}[{}]", render(child)?, render(size)?));
-                }
-                (b"STRUCT" | b"UNION", []) => return Ok(self.name.as_bytes().to_ascii_uppercase().into()),
-                (b"STRUCT" | b"UNION", parameters) => {
-                    output.push_bytes(self.name.as_bytes().to_ascii_uppercase());
-                    output.push(b'(');
-                    for (i, parameter) in parameters.iter().enumerate() {
-                        if i > 0 {
-                            output.push_bytes(", ");
-                        }
-                        let _ = byte_write!(
-                            output,
-                            "{} {}",
-                            sql_identifier_bytes(&parameter.name),
-                            render(parameter)?
-                        );
-                    }
-                    output.push(b')');
-                    return Ok(output);
-                }
-                (b"MAP", [key, value]) => {
-                    return Ok(byte_format!("MAP({}, {})", render(key)?, render(value)?));
-                }
+                (b"LIST", [child]) => return byte_format!("{}[]", render(child)),
+                (b"ARRAY", [child, size]) => return byte_format!("{}[{}]", render(child), render(size)),
+                (b"STRUCT", []) => return "STRUCT".into(),
+                (b"STRUCT", _) => return named("STRUCT"),
+                (b"UNION", []) => return "UNION".into(),
+                (b"UNION", _) => return named("UNION"),
+                (b"MAP", [key, value]) => return byte_format!("MAP({}, {})", render(key), render(value)),
                 (b"VARCHAR", [.., last]) if last.name.eq_ignore_ascii_case("collation") => {
                     if let TypeParameterValue::Constant(value) = &last.value {
-                        return Ok(byte_format!(
+                        let collation = value.to_varchar().unwrap_or_default();
+                        return byte_format!(
                             "VARCHAR COLLATE {}",
-                            sql_identifier_bytes(&value.to_varchar_bytes()?)
-                        ));
+                            crate::identifier::sql_identifier(&collation)
+                        );
                     }
                 }
-                (b"INTERVAL", [_, ..]) => return Ok("INTERVAL".into()),
+                // Interval type parameters are ignored.
+                (b"INTERVAL", [_, ..]) => return "INTERVAL".into(),
                 _ => {}
             }
         }
-        output.push_bytes(type_identifier_bytes(&self.name));
-        if !self.parameters.is_empty() {
-            output.push(b'(');
-            for (i, parameter) in self.parameters.iter().enumerate() {
-                if i > 0 {
-                    output.push_bytes(", ");
-                }
-                output.push_bytes(render(parameter)?);
-            }
-            output.push(b')');
+        if is_builtin_type_name(&self.name) {
+            output.push_bytes(&self.name);
+        } else {
+            output.push_bytes(sql_identifier_bytes(&self.name));
         }
-        Ok(output)
+        if !self.parameters.is_empty() {
+            let parameters: Vec<ByteString> = self.parameters.iter().map(render).collect();
+            let _ = byte_write!(output, "({})", ByteString::join(&parameters, ", "));
+        }
+        output
     }
+}
+
+/// Whether SQL text prints a type name as written: the name of a builtin type other than `NULL`.
+/// Every other name is an identifier, quoted when it needs to be.
+pub fn is_builtin_type_name(name: &[u8]) -> bool {
+    builtin_type_id(name).is_some_and(|id| !matches!(id, LogicalTypeId::Unbound | LogicalTypeId::SqlNull))
 }
 
 #[cfg(test)]
@@ -375,7 +384,7 @@ mod tests {
     use roastedduck_serde::binary::{BinaryDeserializer, BinarySerializer};
 
     use super::*;
-    use crate::{LogicalType, LogicalTypeId, TypeInfo};
+    use crate::{LogicalType, TypeInfo};
 
     fn round_trip(ty: &LogicalType, options: SerializationOptions) -> LogicalType {
         let bytes = BinarySerializer::serialize(ty, options).unwrap();

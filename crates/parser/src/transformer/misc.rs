@@ -220,6 +220,7 @@ impl<'a> Transformer<'a> {
                         name,
                         scope: SetScope::Automatic,
                         value,
+                        from_pragma: true,
                     }));
                 }
             }
@@ -371,7 +372,12 @@ impl<'a> Transformer<'a> {
                 } else {
                     Some(Box::new(expr))
                 };
-                Ok(SqlStatementKind::Set(SetStatement { name, scope, value }))
+                Ok(SqlStatementKind::Set(SetStatement {
+                    name,
+                    scope,
+                    value,
+                    from_pragma: false,
+                }))
             }
             VariableSetKind::Reset => {
                 if stmt.scope == VariableSetScope::Local {
@@ -381,6 +387,7 @@ impl<'a> Transformer<'a> {
                     name,
                     scope: to_set_scope(stmt.scope),
                     value: None,
+                    from_pragma: false,
                 }))
             }
             _ => Err(Error::not_implemented("Can only SET or RESET a variable")),
@@ -493,6 +500,7 @@ impl<'a> Transformer<'a> {
             name: "schema".into(),
             scope: SetScope::Automatic,
             value: Some(Box::new(build::try_varchar_constant(&name)?)),
+            from_pragma: false,
         }))
     }
 

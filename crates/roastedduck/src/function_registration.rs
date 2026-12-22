@@ -129,10 +129,12 @@ pub(crate) struct CoreFunctions(Vec<Function>);
 
 impl CoreFunctions {
     pub(crate) fn register(self, catalog: &Catalog) -> Result<()> {
-        for function in self.0 {
-            function.register(catalog, true)?;
-        }
-        Ok(())
+        catalog.register_extension("core_functions", || {
+            for function in self.0 {
+                function.register(catalog, true)?;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -159,6 +161,41 @@ fn bind_cast_to_type(
     Ok(result)
 }
 
+/// Whether a map key of type `ty` compares with a collation.
+fn has_collation(ty: &LogicalType) -> bool {
+    match ty.id() {
+        LogicalTypeId::Varchar => {
+            ty.alias().is_none() && roastedduck_planner::expression_binder::collation(ty).is_some()
+        }
+        LogicalTypeId::List | LogicalTypeId::Array => ty.child_type().is_some_and(has_collation),
+        _ => false,
+    }
+}
+
+/// `map_contains` with a collated key searches the keys with `list_contains`, which compares
+/// with the collation (DuckDB's `BindMapContainsExpression`).
+fn bind_map_contains(
+    context: &roastedduck_planner::ClientContext,
+    mut bound: roastedduck_planner::Expression,
+) -> Result<roastedduck_planner::Expression> {
+    use roastedduck_planner::collation_binding::call;
+    let roastedduck_planner::ExpressionKind::Function(function) = &mut bound.kind else {
+        return Err(Error::internal("expected a map_contains function"));
+    };
+    let [map, key] = function.children.as_slice() else {
+        return Err(Error::internal("map_contains takes a map and a key"));
+    };
+    let collated = has_collation(&key.return_type)
+        || map.return_type.map_key_value().is_some_and(|(key, _)| has_collation(key));
+    if !collated {
+        return Ok(bound);
+    }
+    let mut children = std::mem::take(&mut function.children);
+    let key = children.pop();
+    let keys = call(context, "map_keys", children)?;
+    call(context, "list_contains", std::iter::once(keys).chain(key).collect())
+}
+
 impl StartupFunctions {
     pub(crate) fn new() -> Result<Self> {
         let mut scalars = BTreeMap::new();
@@ -177,6 +214,15 @@ impl StartupFunctions {
                     function.rewrite_expression = Some(
                         roastedduck_planner::function_binder::RewriteExpression::erased(bind_cast_to_type),
                     );
+                }
+            }
+            if name == "map_contains" || name == "contains" {
+                for function in &mut set.functions {
+                    if function.arguments[0].id() == LogicalTypeId::Map {
+                        function.rewrite_expression = Some(
+                            roastedduck_planner::function_binder::RewriteExpression::erased(bind_map_contains),
+                        );
+                    }
                 }
             }
             if scalars.insert(name.clone(), set).is_some() {
@@ -243,19 +289,6 @@ impl StartupFunctions {
     }
 }
 
-/// Entries present in the 2.0.1 source list that still lack a Rust scalar
-/// implementation. Keep them visible in the generated inventory and out
-/// of the callable catalog until there is an implementation to register.
-const PENDING_SCALARS: &[&str] = &[
-    "__cast",
-    "__internal_compressed_materialization_cast",
-    "__internal_tablefilter_bloom_filter",
-    "__internal_tablefilter_dynamic",
-    "__internal_tablefilter_optional",
-    "__internal_tablefilter_prefix_range",
-    "__internal_tablefilter_selectivity_optional",
-];
-
 fn take_functions(
     definitions: &[(FunctionKind, &str)],
     scalars: &mut BTreeMap<ByteString, ScalarFunctionSet>,
@@ -269,7 +302,6 @@ fn take_functions(
         };
         match function {
             Some(function) => result.push(function),
-            None if matches!(kind, FunctionKind::Scalar) && PENDING_SCALARS.contains(&name) => {}
             None => return Err(Error::internal(format!("Missing startup function definition: {name}"))),
         }
     }

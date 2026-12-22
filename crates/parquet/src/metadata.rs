@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_csv::multi_file::{FileList, glob_file_list, parse_paths};
+use roastedduck_csv::multi_file::{FileList, expand_input, file_argument_types};
 use roastedduck_function::cast::{CastFunctionSet, ValueCast as _};
 use roastedduck_function::{
     FunctionData, TableFunction, TableFunctionBindOutput, TableFunctionSet, TableScanState,
@@ -47,6 +47,10 @@ struct MetadataBindData {
 impl FunctionData for MetadataBindData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 
@@ -1035,19 +1039,14 @@ fn metadata_function(name: &'static str, kind: MetadataKind, argument: LogicalTy
                 }
                 probe = Some((column.to_varchar()?, constant.clone()));
             }
-            let mut files = Vec::new();
-            for path in parse_paths("ParquetMetadata", first)? {
-                let mut expanded = glob_file_list(&path, Some("parquet"))?;
-                expanded.sort();
-                files.extend(expanded);
-            }
+            let files = expand_input("ParquetMetadata", first, Some("parquet"), false)?;
             let (names, return_types) = names_types(&schema_of(kind));
             Ok(TableFunctionBindOutput {
                 return_types,
                 names,
                 bind_data: Some(Arc::new(MetadataBindData {
                     kind,
-                    files: FileList { files },
+                    files,
                     options,
                     casts,
                     probe,
@@ -1057,7 +1056,7 @@ fn metadata_function(name: &'static str, kind: MetadataKind, argument: LogicalTy
         .with_scan(metadata_scan)
 }
 
-/// The metadata functions (each over a VARCHAR or a LIST(VARCHAR) of files).
+/// The metadata functions (each with the overloads of a multi-file reader).
 pub fn metadata_functions() -> Vec<TableFunctionSet> {
     [
         ("parquet_metadata", MetadataKind::RowGroups),
@@ -1071,12 +1070,9 @@ pub fn metadata_functions() -> Vec<TableFunctionSet> {
     .into_iter()
     .map(|(name, kind)| {
         let mut set = TableFunctionSet::new(name);
-        set.add(metadata_function(name, kind, LogicalType::VARCHAR));
-        set.add(metadata_function(
-            name,
-            kind,
-            LogicalType::list(LogicalType::VARCHAR),
-        ));
+        for argument in file_argument_types() {
+            set.add(metadata_function(name, kind, argument));
+        }
         set
     })
     .collect()

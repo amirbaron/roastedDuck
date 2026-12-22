@@ -245,7 +245,7 @@ fn union_casts() {
     let narrower = LogicalType::union_type(vec![("i".into(), LogicalType::BIGINT)]);
     assert_eq!(
         cast(&value, &narrower, false),
-        "Conversion Error: Type UNION(i INTEGER, s VARCHAR) can't be cast as UNION(i BIGINT). The member 's' is not present in target union"
+        "Conversion Error: Type UNION(i INTEGER, s VARCHAR) can't be cast as UNION(i BIGINT). The member \"s\" is not present in target union"
     );
 }
 

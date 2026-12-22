@@ -63,10 +63,11 @@ impl CopyInfo {
         {
             format!("({expr})")
         } else {
-            string(&self.file_path)
+            format!(" {}", string(&self.file_path))
         };
-        let direction = if self.is_from { "FROM" } else { "TO" };
-        format!("COPY {source} {direction} {file}{}", self.options_sql())
+        // DuckDB prints two spaces before the path of a COPY TO.
+        let direction = if self.is_from { "FROM" } else { "TO " };
+        format!("COPY {source} {direction}{file}{}", self.options_sql())
     }
 }
 

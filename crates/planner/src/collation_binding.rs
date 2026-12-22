@@ -148,11 +148,15 @@ fn push_varchar_collation(
     if entries.is_empty() {
         return Ok((source, false));
     }
+    let alias = source.alias.clone();
     let mut source = source;
+    let mut pushed = false;
     for entry in entries {
         if !entry.combinable() && kind == CollationType::CombinableCollations {
-            return Ok((source, false));
+            // only apply the (preceding) combinable collations
+            break;
         }
+        pushed = true;
         source = match entry {
             ResolvedCollation::Builtin(collation) => {
                 // The collation's own function object (`CollateCatalogEntry::function`),
@@ -167,8 +171,9 @@ fn push_varchar_collation(
                 FunctionBinder::new(context).bind_scalar_overload(entry.function, vec![source], false)?
             }
         };
+        source.alias.clone_from(&alias);
     }
-    Ok((source, true))
+    Ok((source, pushed))
 }
 
 /// Checks that `collation` names collations that can be combined (the check
@@ -176,9 +181,11 @@ fn push_varchar_collation(
 /// the collations extensions registered, with whether they are combinable.
 pub fn test_collation(collation: &str, extensions: &[(roastedduck_common::ByteString, bool)]) -> Result<()> {
     resolve_collations(&collation.as_bytes().to_ascii_lowercase(), |argument| {
-        Ok(extensions
-            .iter()
-            .find(|(name, _)| name.as_bytes() == argument)
+        let extension = extensions.iter().find(|(name, _)| name.as_bytes() == argument);
+        if extension.is_none() && !COLLATIONS.iter().any(|entry| entry.name.as_bytes() == argument) {
+            return Err(missing_collation(argument, extensions));
+        }
+        Ok(extension
             .map(|(_, combinable)| roastedduck_catalog::CollationEntry {
                 function: roastedduck_function::ScalarFunction::new(
                     "",
@@ -191,6 +198,33 @@ pub fn test_collation(collation: &str, extensions: &[(roastedduck_common::ByteSt
             }))
     })
     .map(|_| ())
+}
+
+/// The catalog's error for a collation that does not exist, with the most similar name.
+fn missing_collation(name: &[u8], extensions: &[(roastedduck_common::ByteString, bool)]) -> Error {
+    let mut names: Vec<&[u8]> = builtin_collation_names().map(str::as_bytes).collect();
+    names.extend(extensions.iter().map(|(name, _)| name.as_bytes()));
+    names.sort_unstable();
+    let mut best = (0.0, None);
+    for candidate in names {
+        let score = roastedduck_common::string_util::similarity_rating(candidate, name);
+        if score > best.0 {
+            best = (score, Some(candidate));
+        }
+    }
+    let hint = best.1.map_or_else(roastedduck_common::ByteString::new, |similar| {
+        roastedduck_common::byte_format!("\nDid you mean \"{similar}\"?")
+    });
+    let error = Error::catalog(roastedduck_common::byte_format!(
+        "Collation with name {name} does not exist!{hint}"
+    ))
+        .with_subtype("MISSING_ENTRY")
+        .with_extra_info("name", name)
+        .with_extra_info("type", "Collation");
+    match best.1 {
+        Some(similar) => error.with_extra_info("candidates", similar),
+        None => error,
+    }
 }
 
 /// The collations a lowercase `a.b.c` collation applies, combinable ones first;
@@ -216,9 +250,7 @@ fn resolve_collations(
             None => match COLLATIONS.iter().find(|entry| entry.name.as_bytes() == argument) {
                 Some(entry) => ResolvedCollation::Builtin(entry),
                 None => {
-                    return Err(Error::catalog(roastedduck_common::byte_format!(
-                        "Collation with name {argument} does not exist!"
-                    )));
+                    return Err(missing_collation(argument, &[]));
                 }
             },
         };
@@ -272,7 +304,8 @@ fn needs_nested_key(context: &ClientContext, ty: &LogicalType) -> bool {
     false
 }
 
-fn call(context: &ClientContext, name: &str, arguments: Vec<Expression>) -> Result<Expression> {
+/// Binds a call of the built-in scalar function `name`.
+pub fn call(context: &ClientContext, name: &str, arguments: Vec<Expression>) -> Result<Expression> {
     let found = context
         .get_entry(
             "system",

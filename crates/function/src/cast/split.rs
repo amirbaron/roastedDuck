@@ -263,8 +263,9 @@ impl<'a> Cursor<'a> {
 
 /// Turns the raw text of an element into the text DuckDB stores in the VARCHAR child
 /// (DuckDB's `HandleString`): outside nested brackets, quotes are removed and a backslash
-/// escapes the next character when inside quotes or before a quote. With
-/// `respect_scopes == false` (struct keys) brackets are ordinary characters.
+/// escapes the next character when inside quotes or before a quote. Text inside nested
+/// brackets is kept verbatim, and brackets inside its quotes do not open or close a scope.
+/// With `respect_scopes == false` (struct keys) brackets are ordinary characters.
 fn unescape<'a>(raw: &'a [u8], respect_scopes: bool, scratch: &'a mut Vec<u8>) -> &'a [u8] {
     if !raw.iter().any(|&c| matches!(c, b'\\' | b'\'' | b'"')) {
         return raw;
@@ -279,31 +280,26 @@ fn unescape<'a>(raw: &'a [u8], respect_scopes: bool, scratch: &'a mut Vec<u8>) -
             scratch.push(c);
             continue;
         }
-        if scopes.is_empty() {
-            if c == b'\\' && (quote.is_some() || matches!(raw.get(i + 1), Some(b'\'' | b'"'))) {
+        let top_level = scopes.is_empty();
+        match c {
+            b'\\' if quote.is_some() || (top_level && matches!(raw.get(i + 1), Some(b'\'' | b'"'))) => {
                 escaped = true;
-                continue;
-            }
-            if c == b'\'' || c == b'"' {
-                match quote {
-                    None => {
-                        quote = Some(c);
-                        continue;
-                    }
-                    Some(q) if q == c => {
-                        quote = None;
-                        continue;
-                    }
-                    Some(_) => {}
+                if top_level {
+                    continue;
                 }
             }
-        }
-        if quote.is_none() {
-            if scopes.top() == Some(c) {
-                scopes.pop();
+            b'\'' | b'"' if quote.is_none_or(|open| open == c) => {
+                quote = if quote.is_none() { Some(c) } else { None };
+                if top_level {
+                    continue;
+                }
             }
-            if let (true, Some(close)) = (respect_scopes, closer(c)) {
-                scopes.push(close);
+            _ if quote.is_some() => {}
+            _ if scopes.top() == Some(c) => scopes.pop(),
+            _ => {
+                if let (true, Some(close)) = (respect_scopes, closer(c)) {
+                    scopes.push(close);
+                }
             }
         }
         scratch.push(c);
@@ -768,7 +764,7 @@ mod tests {
             Some(&[
                 Some("{'a': 1}"),
                 Some("(1,2)"),
-                Some("[1, 'x]y]"),
+                Some("[1, 'x]y']"),
                 Some("[a, \"b\\\"c\"]"),
             ]),
         ),
@@ -801,7 +797,7 @@ mod tests {
         ("['a\\\\'b]", Some(&[Some("a\\b")])),
         ("['a'\\'b']", None),
         ("[\"\\\\\\\"]", None),
-        ("[['a]']]", Some(&[Some("['a]]")])),
+        ("[['a]']]", Some(&[Some("['a]']")])),
         ("[[\\'a]]", Some(&[Some("[\\'a]")])),
         ("[a[b]c]", Some(&[Some("a[b]c")])),
         ("[a(b]", None),
@@ -818,7 +814,7 @@ mod tests {
         ("[\\\\a]", Some(&[Some("\\\\a")])),
         ("['\\a']", Some(&[Some("a")])),
         ("['\\\\a']", Some(&[Some("\\a")])),
-        ("[{a: '}'}]", Some(&[Some("{a: '}}")])),
+        ("[{a: '}'}]", Some(&[Some("{a: '}'}")])),
         ("[[\\]]]", None),
         ("[[a\\']]", Some(&[Some("[a\\']")])),
         ("[NULL]", Some(&[None])),

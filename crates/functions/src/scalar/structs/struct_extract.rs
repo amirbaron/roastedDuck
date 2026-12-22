@@ -42,14 +42,7 @@ fn bind_key(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Opti
     if input.argument_types[1].id() == LogicalTypeId::Unknown {
         return Err(crate::parameter_not_resolved());
     }
-    let key = match &input.constants[1] {
-        Some(value) if input.argument_types[1].id() == LogicalTypeId::Varchar => value,
-        _ => {
-            return Err(Error::binder(
-                "The \"entry\" argument in function \"struct_extract\" must be a constant expression",
-            ));
-        }
-    };
+    let key = input.required_constant("struct_extract", 1, "entry")?;
     let key = ByteString::from(key.as_bytes().unwrap_or_default());
     if key.is_empty() {
         return Err(Error::binder("Key name for struct_extract must not be empty"));
@@ -83,12 +76,7 @@ fn bind_index(
         if input.argument_types[1].id() == LogicalTypeId::Unknown {
             return Err(crate::parameter_not_resolved());
         }
-        let Some(key) = &input.constants[1] else {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "The \"index\" argument in function \"{}\" must be a constant expression",
-                function.name
-            )));
-        };
+        let key = input.required_constant(&function.name, 1, "index")?;
         let index = as_bigint(key)?;
         if index <= 0 || index as u64 > children.len() as u64 {
             return Err(Error::binder(roastedduck_common::byte_format!(

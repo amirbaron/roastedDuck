@@ -100,19 +100,8 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
     if input.argument_types.len() < 2 {
         return Err(Error::binder("index_key: requires at least two arguments - path (STRUCT), index_name"));
     }
-    let constant = |index: usize, argument: &str| {
-        input
-            .constants
-            .get(index)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| {
-                Error::binder(format!(
-                    "The \"{argument}\" argument in function \"index_key\" must be a constant expression"
-                ))
-            })
-    };
-    let path = Path::parse(constant(0, "path")?)?;
-    let name = constant(1, "name")?.to_varchar_bytes()?;
+    let path = Path::parse(input.required_constant("index_key", 0, "path")?)?;
+    let name = input.required_constant("index_key", 1, "name")?.to_varchar_bytes()?;
     let context = input
         .client
         .transaction_context()

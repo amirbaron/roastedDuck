@@ -144,12 +144,10 @@ pub(crate) fn read_bind(
 
 /// `JSONReadManyFunctionData::Bind`.
 pub(crate) fn read_many_bind(
-    _function: &mut ScalarFunction,
+    function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let Some(Some(paths_val)) = input.constants.get(1) else {
-        return Err(Error::binder("List of paths must be constant"));
-    };
+    let paths_val = input.required_constant(&function.name, 1, "path")?;
     let mut paths = Vec::new();
     for path_val in paths_val.children().unwrap_or_default() {
         let (path, path_type) = check_path(path_val)?;

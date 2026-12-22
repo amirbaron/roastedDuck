@@ -126,6 +126,7 @@ fn perform_remap(
     source_map: &CaseInsensitiveMap<RemapIndex, ByteString>,
     target_map: &CaseInsensitiveMap<RemapIndex, ByteString>,
     result: &mut CaseInsensitiveMap<RemapEntry, ByteString>,
+    parent_type: &LogicalType,
 ) -> Result<()> {
     let (remap_source, struct_value) = match remap_value.logical_type().id() {
         LogicalTypeId::Varchar => (remap_value.to_varchar_bytes()?, None),
@@ -160,11 +161,20 @@ fn perform_remap(
             ));
         }
     };
-    let source = source_map.get(&remap_source).ok_or_else(|| {
-        Error::binder(roastedduck_common::byte_format!(
-            "Source value {remap_source} not found"
-        ))
-    })?;
+    // A LIST has exactly one child. Readers may name it as the file does (`array`, `bag`)
+    // instead of `list`; the mapping is unambiguous either way.
+    let source = source_map
+        .get(&remap_source)
+        .or_else(|| {
+            (parent_type.id() == LogicalTypeId::List)
+                .then(|| source_map.get(b"list".as_slice()))
+                .flatten()
+        })
+        .ok_or_else(|| {
+            Error::binder(roastedduck_common::byte_format!(
+                "Source value {remap_source} not found"
+            ))
+        })?;
     let target = target_map.get(remap_target).ok_or_else(|| {
         Error::binder(roastedduck_common::byte_format!(
             "Target value {remap_target} not found"
@@ -177,6 +187,11 @@ fn perform_remap(
         target_type: target.ty.clone(),
         ..RemapEntry::default()
     };
+    if source.ty.id() == LogicalTypeId::SqlNull && struct_value.is_none() {
+        // NULL casts to a nested type without a mapping of its fields.
+        result.insert(remap_target, remap);
+        return Ok(());
+    }
     if source_nested || target_nested || struct_value.is_some() {
         if source.ty.id() != target.ty.id() {
             return Err(Error::binder(roastedduck_common::byte_format!(
@@ -200,7 +215,14 @@ fn perform_remap(
                 return Err(Error::internal("nested remap without child maps"));
             };
             for (name, value) in struct_fields(&struct_value).unwrap_or_default() {
-                perform_remap(&name, &value, source_children, target_children, &mut children)?;
+                perform_remap(
+                    &name,
+                    &value,
+                    source_children,
+                    target_children,
+                    &mut children,
+                    &source.ty,
+                )?;
             }
             remap.children = Some(children);
         }
@@ -289,7 +311,7 @@ fn construct_map(
         .map(|(name, child_type)| {
             let entry = remap_map.get(&name).ok_or_else(|| {
                 Error::binder(roastedduck_common::byte_format!(
-                    "Missing target value {name} for remap"
+                    "Missing target value \"{name}\" for remap"
                 ))
             })?;
             let children = match (&entry.children, is_remappable(&child_type)) {
@@ -369,6 +391,12 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
         }
     }
     let (from_type, to_type, defaults_type) = (&types[0], &types[1], &types[3]);
+    if types[2].id() != LogicalTypeId::SqlNull && !types[2].is_struct() {
+        return Err(Error::binder(roastedduck_common::byte_format!(
+            "The mapping provided to 'remap_struct' should be of type STRUCT if it's not NULL, not '{}'",
+            types[2]
+        )));
+    }
     if defaults_type.id() != LogicalTypeId::SqlNull && !defaults_type.is_struct() {
         return Err(Error::binder(
             "The defaults provided to 'remap_struct' should be of type STRUCT if they're not NULL",
@@ -384,16 +412,12 @@ fn bind(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<A
             "Can't change source type ({from_type}) to target type ({to_type}), type conversion not allowed"
         )));
     }
-    let Some(remap_value) = input.constants.get(2).cloned().flatten() else {
-        return Err(Error::binder(
-            "Remap keys for remap_struct needs to be a constant value",
-        ));
-    };
+    let remap_value = input.required_constant("remap_struct", 2, "mapping")?.clone();
     let source_map = RemapIndex::map(from_type)?;
     let target_map = RemapIndex::map(to_type)?;
     let mut remap_map = CaseInsensitiveMap::default();
     for (target, value) in struct_fields(&remap_value).unwrap_or_default() {
-        perform_remap(&target, &value, &source_map, &target_map, &mut remap_map)?;
+        perform_remap(&target, &value, &source_map, &target_map, &mut remap_map, from_type)?;
     }
     if input.constants.get(3).is_none_or(Option::is_none) {
         return Err(Error::binder("Default values must be constants"));
@@ -442,11 +466,27 @@ fn remap_children(
                 };
                 remap_nested(&inputs[index], &child_default, &info.children, ty)
             }
-            (_, Some(default_index)) => default_field(default_index),
+            (_, Some(default_index)) => {
+                let default = default_field(default_index)?;
+                if is_nested_default(info, default.logical_type(), ty) {
+                    remap_nested(&default, &default, &info.children, ty)
+                } else {
+                    Ok(default)
+                }
+            }
             (Some(index), None) => Ok(inputs[index].clone()),
             (None, None) => Err(Error::internal("remap without source or default")),
         })
         .collect()
+}
+
+/// Whether a target struct without a source is filled from a struct default, whose fields may
+/// come in another order than the target's.
+fn is_nested_default(info: &RemapColumnInfo, default: &LogicalType, target: &LogicalType) -> bool {
+    info.index.is_none()
+        && !info.children.is_empty()
+        && default.id() == LogicalTypeId::Struct
+        && target.id() == LogicalTypeId::Struct
 }
 
 /// `RemapNested` for one value of the (cast) source type.
@@ -549,7 +589,11 @@ fn remap_field(
         return remap_vectors(source, &child_defaults, &info.children, target, count);
     }
     if let Some(index) = info.default_index {
-        return field_as_target(field_vector(defaults, index, count)?, target, count);
+        let default = field_vector(defaults, index, count)?;
+        if is_nested_default(info, default.logical_type(), target) {
+            return remap_vectors(&default, &default, &info.children, target, count);
+        }
+        return field_as_target(default, target, count);
     }
     field_as_target(
         source.ok_or_else(|| Error::internal("remap without source or default"))?,

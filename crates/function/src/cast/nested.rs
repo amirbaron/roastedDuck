@@ -12,7 +12,7 @@ use roastedduck_types::format::{NestedQuoting, write_nested_string};
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, ValidityMask, Vector, VectorKind};
 
 use super::executor::cast_rows_to_string;
-use super::{BoundCastInfo, CastFunctionSet, CastParameters};
+use super::{BoundCastInfo, CastFunctionSet, CastParameters, map_keys};
 
 /// A nested source made addressable by row.
 pub(super) struct NestedInput<'a> {
@@ -166,7 +166,23 @@ pub(super) fn write_element(text: &Vector, row: usize, quoting: Option<NestedQuo
     }
 }
 
-/// LIST -> LIST (and MAP -> MAP): the entries are kept, the child vector is cast.
+/// Whether the valid lists hold all `size` child elements exactly once and in order.
+fn covers_child(entries: &[ListEntry], validity: &ValidityMask, size: usize) -> bool {
+    let mut next = 0;
+    for (row, entry) in entries.iter().enumerate() {
+        if validity.is_valid(row) {
+            let elements = entry.range();
+            if elements.start != next {
+                return false;
+            }
+            next = elements.end;
+        }
+    }
+    next == size
+}
+
+/// LIST -> LIST (and MAP -> MAP): the child vector is cast; the entries are kept when they
+/// cover it, and otherwise point at the cast copies of their elements.
 pub(super) fn list_to_list(
     child_cast: &BoundCastInfo,
     source: &Vector,
@@ -178,17 +194,30 @@ pub(super) fn list_to_list(
     let target = result.logical_type().clone();
     let child_type = target.child_type().ok_or_else(|| missing_child(&target))?;
     let (child, size) = input.vector.list_child().ok_or_else(|| missing_child(&target))?;
-    let (new_child, converted) = cast_child(child_cast, child, child_type, size, params)?;
+    let entries = &input.vector.values::<ListEntry>()[..input.rows];
+    let validity = input.vector.validity();
     let mut out = Vector::flat(target.clone(), input.rows);
-    for (entry, source_entry) in out
-        .values_mut::<ListEntry>()
-        .iter_mut()
-        .zip(input.vector.values::<ListEntry>())
-    {
-        *entry = *source_entry;
-    }
-    out.set_validity(input.vector.validity().clone());
-    out.set_list_child(new_child, size);
+    out.set_validity(validity.clone());
+    let converted = if covers_child(entries, validity, size) {
+        let (new_child, converted) = cast_child(child_cast, child, child_type, size, params)?;
+        out.values_mut::<ListEntry>()[..input.rows].copy_from_slice(entries);
+        out.set_list_child(new_child, size);
+        converted
+    } else {
+        // Only elements of a list are cast: the others would cost work and could raise errors.
+        let mut selection = Vec::new();
+        for (row, entry) in out.values_mut::<ListEntry>()[..input.rows].iter_mut().enumerate() {
+            if validity.is_valid(row) {
+                let elements = entries[row].range();
+                *entry = ListEntry::new(selection.len(), elements.len());
+                selection.extend(elements.map(|element| Some(element as u32)));
+            }
+        }
+        let selected = child.select_rows(&selection);
+        let (new_child, converted) = cast_child(child_cast, &selected, child_type, selection.len(), params)?;
+        out.set_list_child(new_child, selection.len());
+        converted
+    };
     *result = input.finish(out);
     Ok(converted)
 }
@@ -508,8 +537,16 @@ fn from_map(
         LogicalTypeId::Map => {
             let target_entry = target.child_type().ok_or_else(|| missing_child(target))?;
             let entry_cast = set.get_cast_function(source_entry, target_entry)?;
+            // Keys keep the validity of the source map unless they are converted.
+            let converts_keys =
+                source.map_key_value().map(|(key, _)| key) != target.map_key_value().map(|(key, _)| key);
             BoundCastInfo::new(move |source, result, count, params| {
-                list_to_list(&entry_cast, source, result, count, params)
+                let converted = list_to_list(&entry_cast, source, result, count, params)?;
+                if converts_keys {
+                    Ok(verify_converted_map(result, count, params)? && converted)
+                } else {
+                    Ok(converted)
+                }
             })
         }
         LogicalTypeId::Varchar => {
@@ -527,6 +564,29 @@ fn from_map(
         }
         _ => return Ok(None),
     }))
+}
+
+/// Distinct source keys can convert to one key, and under `TRY_CAST` to NULL. `result` is the
+/// flat or constant vector written by [`list_to_list`].
+fn verify_converted_map(result: &mut Vector, count: usize, params: &mut CastParameters) -> Result<bool> {
+    let rows = if result.kind() == VectorKind::Constant {
+        1
+    } else {
+        count
+    };
+    let mut validity = result.validity().clone();
+    let (entries, _) = result
+        .list_child()
+        .ok_or_else(|| missing_child(result.logical_type()))?;
+    let keys = entries
+        .struct_children()
+        .and_then(|fields| fields.first())
+        .ok_or_else(|| missing_child(result.logical_type()))?;
+    let valid = map_keys::verify(keys, &result.values::<ListEntry>()[..rows], &mut validity, params)?;
+    if !valid {
+        result.set_validity(validity);
+    }
+    Ok(valid)
 }
 
 /// Casts whose source is LIST, ARRAY or MAP.

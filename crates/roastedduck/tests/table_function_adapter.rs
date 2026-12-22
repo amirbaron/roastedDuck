@@ -7,7 +7,7 @@ fn adapter(offset: i64) -> TableFunctionSet {
     let mut function = TableFunction::new("client_adapter_probe", Vec::new());
     function.bind_replace = Some(Arc::new(move |_| {
         Ok(Some(TableFunctionReplacement {
-            query: format!("SELECT i + {offset} AS i FROM range(10001)t(i)"),
+            query: format!("SELECT i + {offset} AS i FROM range(10001)t(i)").into(),
             error: "Expected adapter query".to_owned(),
         }))
     }));

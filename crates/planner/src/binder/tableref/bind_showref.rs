@@ -250,6 +250,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
         }
         b"\"schemas\"" => {
             // The current schema by its object ids, as nested schemas share names.
+            scope.binder.set_always_require_rebind();
             let catalog = scope.context.default_catalog();
             let schema = scope.context.default_schema();
             let current = match find_schema(scope, &catalog, &schema)? {
@@ -266,6 +267,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
         }
         b"\"tables\"" => {
             // The schemas of the search path, by their object ids.
+            scope.binder.set_always_require_rebind();
             let mut schemas = Vec::new();
             for (catalog, schema) in scope.context.full_search_path() {
                 if let Some((catalog_name, entry)) = find_schema(scope, &catalog, &schema)? {
@@ -283,6 +285,7 @@ fn bind_show_table(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundSta
             })
         }
         _ if show.show_type == ShowType::ShowFrom => {
+            scope.binder.set_always_require_rebind();
             // `SHOW TABLES FROM [catalog.][schema path]`: a lone name is a catalog or a schema
             // (`BindSchemaOrCatalog`); of several, the first is the catalog when it names one.
             let mut schema_path: Vec<ByteString> =
@@ -551,6 +554,10 @@ fn bind_show_name(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<Bound
         if show.query.is_none() {
             return Err(Error::binder("SHOW requires a setting name, a table name or a query"));
         }
+        scope.context.log_warning(
+            "Using \"SHOW (query)\" to describe a query is deprecated and will be removed in a future release, \
+             use \"DESCRIBE (query)\" instead.",
+        )?;
         return bind_describe(scope, show);
     }
     let settings = scope.context.function_client.settings();
@@ -573,7 +580,11 @@ fn bind_show_name(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<Bound
                 "Setting with name \"{name}\" does not exist"
             )))
         }
-        "table" => bind_describe(scope, show),
+        "table" => {
+            let result = bind_describe(scope, show)?;
+            warn_show_describes_table(&scope.context, &name)?;
+            Ok(result)
+        }
         _ => match bind_describe(scope, show) {
             Err(error) if can_be_setting && error.kind() == roastedduck_common::ErrorKind::Catalog => {
                 match try_bind_show_setting(scope, show)? {
@@ -581,9 +592,23 @@ fn bind_show_name(scope: &mut BindScope<'_>, show: &mut ShowRef) -> Result<Bound
                     None => Err(error),
                 }
             }
-            result => result,
+            Err(error) => Err(error),
+            Ok(result) => {
+                warn_show_describes_table(&scope.context, &name)?;
+                Ok(result)
+            }
         },
     }
+}
+
+/// `WarnShowDescribesTable`: `SHOW name` described the table `name`.
+fn warn_show_describes_table(context: &crate::ClientContext, name: impl AsRef<[u8]>) -> Result<()> {
+    let name = name.as_ref();
+    context.log_warning(roastedduck_common::byte_format!(
+        "\"SHOW {name}\" resolved to a table. Describing a table with SHOW is deprecated and will be removed in \
+         a future release - use \"DESCRIBE {name}\" instead, or \"SET show_behavior='setting'\" to make SHOW \
+         resolve settings only."
+    ))
 }
 
 /// `Binder::TryBindShowSetting`: the setting's current value as one row, its column named

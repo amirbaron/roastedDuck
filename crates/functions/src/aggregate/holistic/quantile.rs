@@ -14,7 +14,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
     Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed,
 };
-use roastedduck_function::cast::numeric::i128_to_f64;
+use roastedduck_function::cast::numeric::{i128_to_f64, interpolate_f64, interpolate_i128};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{
     Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Timestamp, Value, Vector,
@@ -359,8 +359,7 @@ impl Continuous for FloatQuantile {
     }
 
     fn interpolate(lo: f32, d: f64, hi: f32) -> Result<f32> {
-        let delta = f64::from(hi - lo);
-        Ok(lo + (delta * d) as f32)
+        Ok(interpolate_f64(f64::from(lo), d, f64::from(hi)) as f32)
     }
 }
 
@@ -378,8 +377,7 @@ macro_rules! decimal_quantile {
             }
 
             fn interpolate(lo: $ty, d: f64, hi: $ty) -> Result<$ty> {
-                let delta = hi.wrapping_sub(lo) as f64;
-                Ok(lo.wrapping_add((delta * d) as $ty))
+                Ok(interpolate_f64(lo as f64, d, hi as f64) as $ty)
             }
         }
     )*};
@@ -395,7 +393,7 @@ impl Continuous for DecimalQuantile<i128> {
     }
 
     fn interpolate(lo: i128, d: f64, hi: i128) -> Result<i128> {
-        roastedduck_function::cast::numeric::interpolate_i128(lo, d, hi)
+        interpolate_i128(lo, d, hi)
     }
 }
 
@@ -1026,9 +1024,6 @@ pub fn quantile_disc_functions() -> AggregateFunctionSet {
             .order_independent(),
     );
     for function in &mut set.functions {
-        if function.arguments.len() == 2 {
-            function.named_parameters = &["quantile"];
-        }
         function.deserialize = Some(deserialize_quantile);
     }
     set.renamed("quantile_disc")
@@ -1060,6 +1055,7 @@ pub fn quantile_cont_functions() -> AggregateFunctionSet {
         LogicalType::TIMESTAMP,
         LogicalType::TIME,
         LogicalType::TIMESTAMP_TZ,
+        LogicalType::TIMESTAMP_TZ_NS,
         LogicalType::TIME_TZ,
     ] {
         for list in [false, true] {
@@ -1074,9 +1070,6 @@ pub fn quantile_cont_functions() -> AggregateFunctionSet {
         }
     }
     for function in &mut set.functions {
-        if function.arguments.len() == 2 {
-            function.named_parameters = &["quantile"];
-        }
         function.deserialize = Some(deserialize_quantile);
     }
     set.renamed("quantile_cont")

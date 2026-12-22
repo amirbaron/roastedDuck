@@ -23,20 +23,23 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
     expr: &mut ParsedExpression,
     depth: u64,
 ) -> Result<BindResult> {
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Function(function) = &mut expr.kind else {
         return Err(Error::internal("expected a function call"));
     };
     let lookup = bind_and_qualify_function(&*binder, function, location, true)?
         .ok_or_else(|| Error::internal("function lookup returned nothing"))?;
     let entry = lookup.entry;
-    let is_aggregate = matches!(entry.kind, EntryKind::AggregateFunction(_));
-    if !is_aggregate
+    let takes_modifiers = matches!(
+        entry.kind,
+        EntryKind::AggregateFunction(_) | EntryKind::WindowFunction(_)
+    );
+    if !takes_modifiers
         && (function.distinct || function.filter.is_some() || !function.order_bys.orders.is_empty())
     {
         return Err(Error::invalid_input(roastedduck_common::byte_format!(
-            "Function \"{}\" is a {}. \"DISTINCT\", \"FILTER\", and \"ORDER BY\" are only applicable to aggregate \
-             functions.",
+            "Function \"{}\" is a {}. \"DISTINCT\", \"FILTER\", and \"ORDER BY\" are only applicable to window \
+             and aggregate functions.",
             function.function_name().clone(),
             entry.catalog_type().display_name()
         )));
@@ -60,7 +63,14 @@ pub fn bind_function_expression<B: ExpressionBinder + ?Sized>(
             let functions = functions.clone();
             crate::expression_binder::scope_resolution::bind_aggregate(binder, expr, &functions, depth)
         }
+        EntryKind::WindowFunction(_) => {
+            let message = binder.unsupported_window_message();
+            super::bind_unsupported_expression(binder, expr, depth, &message)
+        }
         EntryKind::Macro(macro_entry) => {
+            if !entry.internal {
+                binder.binder_ref().register_database_read();
+            }
             // Expanding the macro copies, walks, binds and drops its body, as deep as the
             // body nests: on a stack that fits it.
             roastedduck_common::stack::grow_to(macro_entry.depth.stack_size(), || {
@@ -85,7 +95,7 @@ pub(super) fn bind_operator_as_function<B: ExpressionBinder + ?Sized>(
     if binder.binder_ref().binding_mode().extracts_names() {
         return Ok(Expression::constant(Value::null(LogicalType::SQLNULL)).into());
     }
-    let location = expr.query_location;
+    let location = expr.location();
     let ParsedExpressionKind::Function(function) = &mut expr.kind else {
         return Err(Error::internal("expected an operator function"));
     };
@@ -96,7 +106,7 @@ pub(super) fn bind_operator_as_function<B: ExpressionBinder + ?Sized>(
             "{} is not a scalar function",
             function.function_name()
         ))
-        .with_position(location));
+        .with_location(location));
     };
     bind_scalar_function(binder, expr, functions, depth, location)
 }
@@ -107,7 +117,7 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     expr: &mut ParsedExpression,
     functions: &ScalarFunctionSet,
     depth: u64,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<BindResult> {
     let ParsedExpressionKind::Function(function) = &mut expr.kind else {
         return Err(Error::internal("expected a function call"));
@@ -138,39 +148,37 @@ fn bind_scalar_function<B: ExpressionBinder + ?Sized>(
     {
         return bind_comparison_call(&context, comparison_type, children, location);
     }
-    let resolve_names = !function.is_legacy_function_call
-        && function
-            .arguments
-            .iter()
-            .any(roastedduck_ast::FunctionArgument::has_name)
-        && functions
-            .functions
-            .iter()
-            .any(|overload| overload.positional_only || !overload.parameter_names.is_empty());
     let resolver = FunctionBinder::new(&context);
-    let result = if resolve_names {
-        resolver.bind_named_scalar(functions, &function.arguments, children, function.is_operator)?
+    let names: Vec<_> = function.arguments.iter().map(|argument| argument.name.clone()).collect();
+    let result = if function.is_legacy_function_call && names.iter().any(|name| !name.is_empty()) {
+        // An old view passes every argument by position. A call that does not bind like that
+        // may use names the function declares, such as those of `**kwargs`.
+        match resolver.bind_scalar_function(functions, children.clone(), function.is_operator)? {
+            Ok(bound) => Ok(bound),
+            Err(error) => resolver
+                .bind_scalar_call(functions, children, names, function.is_operator)?
+                .map_err(|_| error),
+        }
     } else {
-        resolver.bind_scalar_function(functions, children, function.is_operator)?
+        resolver.bind_scalar_call(functions, children, names, function.is_operator)?
     };
     let mut bound = result.map_err(|error| {
         error
             .error
-            .with_source_range(location, expr.query_location_length)
+            .with_location(location)
     })?;
     if let crate::expression::ExpressionKind::Function(bound_function) = &mut bound.kind {
-        if !resolve_names && !bound_function.function.named_varargs {
-            bound_function.named_arguments = function
-                .arguments
-                .iter()
-                .filter(|argument| !argument.name.is_empty())
-                .map(|argument| argument.name.clone())
-                .collect();
-        }
         if bound_function.function.stability == roastedduck_function::Stability::ConsistentWithinQuery
             || bound_function.bind_info.as_deref().is_some_and(roastedduck_function::FunctionData::requires_rebind)
         {
             binder.binder_ref().set_always_require_rebind();
+        }
+        if bound_function
+            .bind_info
+            .as_deref()
+            .is_some_and(roastedduck_function::FunctionData::reads_database)
+        {
+            binder.binder_ref().register_database_read();
         }
         // `get_modified_databases`: e.g. `nextval` writes to the sequence's database.
         if let Some(database) = bound_function
@@ -220,7 +228,7 @@ fn bind_comparison_call(
     context: &std::sync::Arc<crate::ClientContext>,
     comparison_type: ExpressionType,
     children: Vec<Expression>,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<BindResult> {
     let [left, right]: [Expression; 2] = children
         .try_into()
@@ -233,7 +241,7 @@ fn bind_comparison_call(
         return Err(Error::binder(format!(
             "Cannot compare values of type {left_type} and type {right_type} - an explicit cast is required"
         ))
-        .with_position(location));
+        .with_location(location));
     };
     let try_cast = input_type.id() == LogicalTypeId::Enum;
     let left = add_cast_to_type(context, left, &input_type, try_cast)?;
@@ -280,19 +288,8 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
         );
     // `DUCKDB_LOG_WARNING(context, msg)`.
     let warn_deprecated = || -> Result<()> {
-        if !warn_deprecated_syntax {
-            return Ok(());
-        }
-        if let Some(logger) = context.function_client.logger() {
-            use roastedduck_function::logging::{LogLevel, LogScope};
-            if logger.should_log(LogScope::Connection, "", LogLevel::Warning) {
-                logger.write_log(
-                    LogScope::Connection,
-                    "",
-                    LogLevel::Warning,
-                    DEPRECATED_LAMBDA_ARROW,
-                )?;
-            }
+        if warn_deprecated_syntax {
+            context.log_warning(DEPRECATED_LAMBDA_ARROW)?;
         }
         Ok(())
     };
@@ -315,7 +312,7 @@ fn try_bind_lambda_or_json<B: ExpressionBinder + ?Sized>(
         return Ok(BindResult::Unbound(lambda_error));
     }
     // Not a lambda: the arrow is the JSON operator, bound as an argument of the function.
-    let location = expr.query_location;
+    let location = expr.location();
     let json_result = bind_scalar_function(binder, expr, functions, depth, location)?;
     Ok(match json_result {
         BindResult::Unbound(json_error) => BindResult::error(format!(
@@ -354,7 +351,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     }) else {
         return Ok(BindResult::error("This scalar function does not support lambdas!"));
     };
-    let location = expr.query_location;
+    let location = expr.location();
     let call_text = expr.to_string();
     let ParsedExpressionKind::Function(function) = &mut expr.kind else {
         return Err(Error::internal("expected a function call"));
@@ -530,7 +527,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     let result = FunctionBinder::new(&context)
         .with_lambda(lambda_input)
         .bind_scalar_function(functions, children, is_operator)?;
-    let mut bound = result.map_err(|error| error.with_position(location).error)?;
+    let mut bound = result.map_err(|error| error.with_location(location).error)?;
     let ExpressionKind::Function(bound_function) = &mut bound.kind else {
         return Ok(bound.into());
     };
@@ -574,7 +571,7 @@ fn bind_lambda_function<B: ExpressionBinder + ?Sized>(
     if keeps_lambda {
         if lambda_expr.is_volatile() {
             bound_function.function.stability = roastedduck_function::Stability::Volatile;
-        } else if !lambda_expr.is_consistent() {
+        } else if lambda_expr.requires_rebind() {
             bound_function.function.stability = roastedduck_function::Stability::ConsistentWithinQuery;
             binder.binder_ref().set_always_require_rebind();
         }

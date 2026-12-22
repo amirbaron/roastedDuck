@@ -285,7 +285,7 @@ impl Planner {
         mut statement: SqlStatement,
         values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
     ) -> Result<PlannedStatement> {
-        self.create_plan_with_values_mut(&mut statement, values, None)
+        self.create_plan_with_values_mut(&mut statement, BoundParameterMap::new(values), None)
     }
 
     /// Bind a relation while retaining injected external scan references in its tree.
@@ -294,7 +294,7 @@ impl Planner {
         let mut replacements = Vec::new();
         let plan = self.create_plan_with_values_mut(
             &mut bound,
-            CaseInsensitiveMap::default(),
+            BoundParameterMap::default(),
             Some(&mut replacements),
         )?;
         if let roastedduck_ast::SqlStatementKind::Select(original) = &mut statement.kind {
@@ -306,16 +306,16 @@ impl Planner {
     fn create_plan_with_values_mut(
         &self,
         statement: &mut SqlStatement,
-        values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
+        parameters: BoundParameterMap,
         retain_external: Option<&mut Vec<roastedduck_ast::TableRef>>,
     ) -> Result<PlannedStatement> {
-        self.create_plan_in_mode(statement, values, retain_external, BindingMode::Standard)
+        self.create_plan_in_mode(statement, parameters, retain_external, BindingMode::Standard)
     }
 
     fn create_plan_in_mode(
         &self,
         statement: &mut SqlStatement,
-        values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
+        parameters: BoundParameterMap,
         retain_external: Option<&mut Vec<roastedduck_ast::TableRef>>,
         mode: BindingMode,
     ) -> Result<PlannedStatement> {
@@ -328,10 +328,17 @@ impl Planner {
         let parameter_count = statement.named_param_map.len();
         let mut binder = Binder::new(Arc::clone(&self.context))?;
         binder.set_binding_mode(mode);
+        binder.set_statement_parameters(
+            statement
+                .named_param_map
+                .iter()
+                .map(|(name, _)| name.to_owned())
+                .collect(),
+        );
         if retain_external.is_some() {
             binder.capture_external_replacements();
         }
-        binder.set_parameters(BoundParameterMap::new(values));
+        binder.set_parameters(parameters);
         let bound = {
             let mut scope = BindScope::root(&mut binder);
             bind_statement(&mut scope, statement)
@@ -430,7 +437,7 @@ impl Planner {
     pub fn prepare(&self, statement: SqlStatement) -> Result<PreparedStatementData> {
         let mut planned = self.create_plan_in_mode(
             &mut statement.clone(),
-            CaseInsensitiveMap::default(),
+            BoundParameterMap::default(),
             None,
             BindingMode::Prepare,
         )?;
@@ -442,10 +449,13 @@ impl Planner {
     /// Plans a prepared statement again with parameter values, as `EXECUTE` does.
     pub fn prepare_with_values(
         &self,
-        statement: SqlStatement,
+        prepared: &PreparedStatementData,
         values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
     ) -> Result<(PreparedStatementData, LogicalOperator)> {
-        let planned = self.create_plan_with_values(statement.clone(), values)?;
+        let statement = prepared.unbound_statement.clone();
+        let mut parameters = BoundParameterMap::new(values);
+        parameters.reuses_plan = !prepared.requires_rebind(&parameters.parameter_data);
+        let planned = self.create_plan_with_values_mut(&mut statement.clone(), parameters, None)?;
         let prepared = self.prepared_data(statement, &planned);
         let plan = planned
             .plan

@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+roastedduck-ast.workspace = true
 roastedduck-common.workspace = true
 roastedduck-types.workspace = true
 roastedduck-serde.workspace = true

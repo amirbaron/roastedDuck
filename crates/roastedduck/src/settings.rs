@@ -603,7 +603,9 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
             check_external_file_cache_block_size(option, value)?;
         }
         "allocator_flush_threshold" => {
-            roastedduck_buffer::parse_memory_limit(&value.to_varchar()?)?;
+            // `StringUtil::ParseFormattedBytes`.
+            roastedduck_buffer::try_parse_formatted_bytes(&value.to_varchar()?)
+                .map_err(Error::invalid_input)?;
         }
         "operator_memory_limit" if !value.is_null() => {
             optional_memory_limit(&value.to_varchar()?)?;
@@ -637,9 +639,9 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
                 roastedduck_buffer::system_available_memory,
             )?;
         }
-        // `DebugVerificationModeSetting`: the vector, serialization, function and
-        // compression verifications are not performed by roastedDuck, so switching one on
-        // is refused rather than ignored.
+        // `DebugVerificationModeSetting`: the vector, serialization and compression
+        // verifications are not performed by roastedDuck, so switching one on is refused
+        // rather than ignored.
         "debug_verification_mode" => {
             if !value.is_null() {
                 check_enum_value(
@@ -655,7 +657,10 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
                     ],
                 )?;
                 let mode = value.to_varchar()?;
-                if !mode.eq_ignore_ascii_case("DEFAULT") && !mode.eq_ignore_ascii_case("NONE") {
+                if !["DEFAULT", "NONE", "VERIFY_FUNCTIONS"]
+                    .iter()
+                    .any(|supported| mode.eq_ignore_ascii_case(supported))
+                {
                     return Err(Error::not_implemented(format!(
                         "debug_verification_mode = '{mode}' is not supported yet: roastedDuck does not perform \
                          this verification"
@@ -685,6 +690,9 @@ pub(crate) fn check_value(option: &str, value: &Value) -> Result<()> {
     }
     Ok(())
 }
+
+/// What `max_temp_directory_size` reads as without a limit. Assigning it removes the limit.
+pub(crate) const DEFAULT_MAX_TEMP_DIRECTORY_SIZE: &str = "90% of available disk space";
 
 impl Settings {
     /// `DBConfig::CheckLock`: with `lock_configuration` set only `schema`, `search_path`
@@ -885,7 +893,7 @@ impl Settings {
                 allowed.push(option);
             } else if find_extension(&name, EXTENSION_SETTINGS).is_none() {
                 return Err(Error::invalid_input(format!(
-                    "Unknown configuration option '{name}' in allowed_configs"
+                    "Unknown configuration option \"{name}\" in allowed_configs"
                 )));
             } else {
                 allowed_extensions.push(name);
@@ -1818,9 +1826,11 @@ impl SettingsSnapshot {
                 Value::varchar(roastedduck_buffer::format_bytes(self.block_allocator_memory()))
             }
             "max_temp_directory_size" => match (assigned, self.max_swap()) {
-                (Some(value), _) => normalized_bytes(value)?,
+                (Some(value), _) if value.as_str() != Some(DEFAULT_MAX_TEMP_DIRECTORY_SIZE) => {
+                    normalized_bytes(value)?
+                }
                 (None, Some(limit)) => Value::varchar(roastedduck_buffer::format_bytes(limit)),
-                (None, None) => Value::varchar("90% of available disk space"),
+                _ => Value::varchar(DEFAULT_MAX_TEMP_DIRECTORY_SIZE),
             },
             // The getter exposes the buffer manager's path; a NULL assignment
             // disables temporary storage and therefore reads back as an empty path.

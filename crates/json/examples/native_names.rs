@@ -60,6 +60,7 @@ fn outcome(mode: &str, name: ByteString) -> Result<ByteString> {
                 argument_types: &types,
                 constants: &constants,
                 constant_errors: &[],
+                locations: &[],
                 aliases: &[],
                 names: &[],
                 client: &client,

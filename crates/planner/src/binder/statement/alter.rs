@@ -172,10 +172,18 @@ pub fn bind_alter(scope: &mut BindScope<'_>, info: &mut AlterInfo) -> Result<Bou
                     AlterAction::Rename(rename.new_view_name.clone())
                 }
                 AlterInfoKind::SetComment(comment) => AlterAction::SetComment(comment.comment_value.clone()),
-                AlterInfoKind::SetColumnComment(comment) => AlterAction::SetColumnComment {
-                    column: comment.column_name.clone(),
-                    comment: comment.comment_value.clone(),
-                },
+                AlterInfoKind::SetColumnComment(comment) => {
+                    // The comment is kept by the name of the column in the view's query.
+                    if let EntryKind::View(view) = &found.entry.kind
+                        && view.columns.get().is_none()
+                    {
+                        super::bind_view(&scope.context, &found.entry, view, &found.catalog, &found.schema)?;
+                    }
+                    AlterAction::SetColumnComment {
+                        column: comment.column_name.clone(),
+                        comment: comment.comment_value.clone(),
+                    }
+                }
                 AlterInfoKind::ChangeOwnership(change) => AlterAction::ChangeOwnership {
                     owner_schema: change.owner_schema.clone(),
                     owner_name: change.owner_name.clone(),
@@ -1004,9 +1012,10 @@ fn is_add_unique_constraint(alter: &AlterTableInfo) -> bool {
 /// `DuckTableEntry::AddConstraint`).
 fn add_constraint(table: &TableEntry, table_name: &[u8], constraint: &Constraint) -> Result<AlterAction> {
     let Constraint::Unique(unique) = constraint else {
-        return Err(Error::internal(
-            "unsupported constraint type in ALTER TABLE statement",
-        ));
+        return Err(Error::not_implemented(format!(
+            "No support for adding {} constraints with ALTER TABLE",
+            constraint.constraint_type().name()
+        )));
     };
     let keys = unique_keys(table_name, table, unique)?;
     let mut names = unique.columns.clone();

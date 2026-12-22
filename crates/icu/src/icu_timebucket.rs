@@ -2,13 +2,16 @@
 //! months on the calendar of a time zone (UTC unless one is given).
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet};
+use roastedduck_function::{FunctionState, ScalarFunction, ScalarFunctionSet, Stability};
 use roastedduck_functions::scalar::date::date_part::Part;
 use roastedduck_functions::scalar::executor::{Str, addressable, binary, str_at, ternary};
 use roastedduck_types::{DataChunk, Interval, LogicalType, Timestamp, Vector};
 
+use crate::datetime::{Calendar, field};
 use crate::icu_dateadd::{add, sub_interval};
-use crate::icu_datefunc::{self, BindData, TzCalendar, get_time_unsafe, set_time, set_time_zone};
+use crate::icu_datefunc::{
+    self, BindData, CalendarCache, MICROS_PER_MSEC, TzCalendar, extract_field, get_time_unsafe, set_time,
+};
 use crate::icu_datesub::subtract_factory;
 use crate::icu_datetrunc::truncation_factory;
 use crate::icu_timezone::from_naive;
@@ -93,6 +96,27 @@ fn width_convertible_to_micros_common(
     add(calendar, origin, Interval::new(0, 0, result_micros))
 }
 
+/// `FormerOccurrence`: adding resolves a local time that occurs twice (e.g. when the clocks are
+/// turned back) to its latter occurrence. If that is after `ts`, `ts` lies between the two
+/// occurrences, and its bucket starts at the former one.
+fn former_occurrence(calendar: &mut Calendar, bucket: Timestamp, ts: Timestamp) -> Result<Timestamp> {
+    let mut offset_at = |instant| -> Result<i64> {
+        set_time(calendar, instant);
+        let zone_offset = extract_field(calendar, field::ZONE_OFFSET)?;
+        Ok(i64::from(zone_offset) + i64::from(extract_field(calendar, field::DST_OFFSET)?))
+    };
+    let ts_offset = offset_at(ts)?;
+    let bucket_offset = offset_at(bucket)?;
+    if ts_offset <= bucket_offset {
+        return Ok(bucket);
+    }
+    let former = Timestamp(bucket.0 - (ts_offset - bucket_offset) * MICROS_PER_MSEC);
+    if ts < former || offset_at(former)? != ts_offset {
+        return Ok(bucket);
+    }
+    Ok(former)
+}
+
 /// `WidthConvertibleToDaysCommon`.
 fn width_convertible_to_days_common(
     bucket_width_days: i32,
@@ -110,7 +134,14 @@ fn width_convertible_to_days_common(
         i32::try_from(result_days).map_err(|_| Error::out_of_range("Timestamp out of range"))?;
     let mut bucket = add(calendar, origin, Interval::new(0, result_days, 0))?;
     if ts < bucket {
-        bucket = add(calendar, bucket, Interval::new(0, -bucket_width_days, 0))?;
+        bucket = former_occurrence(&mut calendar.calendar, bucket, ts)?;
+    }
+    while ts < bucket {
+        bucket = add(
+            calendar,
+            bucket,
+            Interval::new(0, bucket_width_days.wrapping_neg(), 0),
+        )?;
     }
     Ok(bucket)
 }
@@ -152,7 +183,18 @@ fn width_convertible_to_months_common(
             ))
         })?;
     }
-    add(calendar_p, truncated_origin, Interval::new(result_months, 0, 0))
+    let mut bucket = add(calendar_p, truncated_origin, Interval::new(result_months, 0, 0))?;
+    if ts < bucket {
+        bucket = former_occurrence(&mut calendar_p.calendar, bucket, ts)?;
+    }
+    while ts < bucket {
+        bucket = add(
+            calendar_p,
+            bucket,
+            Interval::new(bucket_width_months.wrapping_neg(), 0, 0),
+        )?;
+    }
+    Ok(bucket)
 }
 
 /// The bucket of `ts` for a classified width (the `Width*Operator`s); infinite values
@@ -243,22 +285,30 @@ fn origin_operator(
 fn time_zone_operator(
     bucket_width: Interval,
     ts: Timestamp,
-    tz: &str,
+    tz: &[u8],
     calendar: &mut TzCalendar,
+    cache: &mut CalendarCache,
 ) -> Result<Timestamp> {
-    set_time_zone(&mut calendar.calendar, tz)?;
+    cache.set_time_zone(&mut calendar.calendar, tz)?;
     let kind = classify_bucket_width_error_throw(bucket_width)?;
     let origin = from_naive(&mut calendar.calendar, default_origin(kind))?;
     bucket(kind, bucket_width, ts, origin, calendar)
 }
 
-/// The calendar of a call, in UTC unless `keep_zone`.
-fn calendar_of(state: &FunctionState, keep_zone: bool) -> Result<TzCalendar> {
+/// The calendar of a call in the session's time zone, and the time zones it named so far.
+fn calendar_of(state: &mut FunctionState) -> Result<(TzCalendar, &mut CalendarCache)> {
     let info: &BindData = icu_datefunc::bind_data(state.bind_data.as_ref())?;
-    let mut calendar = TzCalendar::new(&info.calendar, &info.cal_setting);
-    if !keep_zone {
-        set_time_zone(&mut calendar.calendar, "UTC")?;
-    }
+    let calendar = TzCalendar::new(&info.calendar, &info.cal_setting);
+    Ok((
+        calendar,
+        CalendarCache::of_call(&mut state.local, &info.calendar)?,
+    ))
+}
+
+/// The calendar of a call in UTC.
+fn utc_calendar_of(state: &mut FunctionState) -> Result<TzCalendar> {
+    let (mut calendar, cache) = calendar_of(state)?;
+    cache.set_time_zone(&mut calendar.calendar, b"UTC")?;
     Ok(calendar)
 }
 
@@ -269,7 +319,7 @@ fn constant_interval(vector: &Vector) -> Option<Interval> {
 
 /// `ICUTimeBucketFunction`.
 fn time_bucket_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
-    let mut calendar = calendar_of(state, false)?;
+    let mut calendar = utc_calendar_of(state)?;
     let bucket_width_arg = args.column(0);
     if bucket_width_arg.is_constant() {
         let Some(bucket_width) = constant_interval(bucket_width_arg) else {
@@ -295,7 +345,7 @@ fn time_bucket_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Ve
 
 /// `ICUTimeBucketOffsetFunction`.
 fn time_bucket_offset_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
-    let mut calendar = calendar_of(state, false)?;
+    let mut calendar = utc_calendar_of(state)?;
     let bucket_width_arg = args.column(0);
     if bucket_width_arg.is_constant() {
         let Some(bucket_width) = constant_interval(bucket_width_arg) else {
@@ -319,9 +369,29 @@ fn time_bucket_offset_rows(args: &DataChunk, state: &mut FunctionState, result: 
     }
 }
 
+/// `ICUTimeBucketOffsetFunction<timestamp_tz_ns_t>`: with a constant bucket width the
+/// timestamps are truncated to microseconds. With a varying one DuckDB 2.0.1 reads the
+/// nanosecond counts as if they were microseconds, and its tests record those results.
+fn time_bucket_offset_rows_ns(
+    args: &DataChunk,
+    state: &mut FunctionState,
+    result: &mut Vector,
+) -> Result<()> {
+    if args.column(0).is_constant() {
+        let args = icu_datefunc::trunc_ns_args(args, &[1])?;
+        return time_bucket_offset_rows(&args, state, result);
+    }
+    let columns = vec![
+        args.column(0).clone(),
+        args.column(1).clone().reinterpret(LogicalType::TIMESTAMP_TZ)?,
+        args.column(2).clone(),
+    ];
+    time_bucket_offset_rows(&DataChunk::new(columns, args.len()), state, result)
+}
+
 /// `ICUTimeBucketOriginFunction`.
 fn time_bucket_origin_rows(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> Result<()> {
-    let mut calendar = calendar_of(state, false)?;
+    let mut calendar = utc_calendar_of(state)?;
     let bucket_width_arg = args.column(0);
     let origin_arg = args.column(2);
     if bucket_width_arg.is_constant() && origin_arg.is_constant() {
@@ -368,24 +438,24 @@ fn time_bucket_time_zone_rows(
     state: &mut FunctionState,
     result: &mut Vector,
 ) -> Result<()> {
-    let mut calendar = calendar_of(state, true)?;
+    let (mut calendar, cache) = calendar_of(state)?;
     let count = args.len();
     let bucket_width_arg = args.column(0);
     let tz_arg = addressable(args.column(2), count);
     if bucket_width_arg.is_constant() && tz_arg.is_constant() {
-        let tz = str_at(&tz_arg, 0).map(|tz| String::from_utf8_lossy(tz).into_owned());
+        let tz = str_at(&tz_arg, 0);
         let (Some(bucket_width), Some(tz)) = (constant_interval(bucket_width_arg), tz) else {
             *result = Vector::constant_null(LogicalType::TIMESTAMP_TZ);
             return Ok(());
         };
-        set_time_zone(&mut calendar.calendar, &tz)?;
+        cache.set_time_zone(&mut calendar.calendar, tz)?;
         let kind = classify_bucket_width(bucket_width);
         if kind == BucketWidthType::Unclassified {
             return ternary::<Interval, Timestamp, Str, Timestamp>(
                 args,
                 result,
                 |bucket_width, ts, tz, out| {
-                    *out = time_zone_operator(bucket_width, ts, &String::from_utf8_lossy(tz), &mut calendar)?;
+                    *out = time_zone_operator(bucket_width, ts, tz, &mut calendar, cache)?;
                     Ok(true)
                 },
             );
@@ -398,7 +468,7 @@ fn time_bucket_time_zone_rows(
         })
     } else {
         ternary::<Interval, Timestamp, Str, Timestamp>(args, result, |bucket_width, ts, tz, out| {
-            *out = time_zone_operator(bucket_width, ts, &String::from_utf8_lossy(tz), &mut calendar)?;
+            *out = time_zone_operator(bucket_width, ts, tz, &mut calendar, cache)?;
             Ok(true)
         })
     }
@@ -465,13 +535,12 @@ pub(crate) fn time_bucket_functions() -> ScalarFunctionSet {
     ] {
         set.add(ScalarFunction::new("time_bucket", arguments, tstz(), kernel).with_bind(icu_datefunc::bind));
     }
-    set.fallible()
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
 /// A scalar kernel.
 type ScalarKernel = fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()>;
 
 icu_datefunc::ns_kernel!(time_bucket_rows_ns, time_bucket_rows, [1]);
-icu_datefunc::ns_kernel!(time_bucket_offset_rows_ns, time_bucket_offset_rows, [1]);
 icu_datefunc::ns_kernel!(time_bucket_origin_rows_ns, time_bucket_origin_rows, [1]);
 icu_datefunc::ns_kernel!(time_bucket_time_zone_rows_ns, time_bucket_time_zone_rows, [1]);

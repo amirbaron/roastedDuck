@@ -146,7 +146,7 @@ impl Sink for PhysicalPartitionedAggregate {
         Ok(PartitionedAggregateLocal {
             current_partition: Vec::new(),
             state: None,
-            execute_state: UngroupedAggregateExecuteState::new(&self.aggregates),
+            execute_state: UngroupedAggregateExecuteState::new(&self.aggregates)?,
         })
     }
 

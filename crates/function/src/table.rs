@@ -47,7 +47,7 @@ pub type TableFunctionBind =
 #[derive(Clone, Debug)]
 pub struct TableFunctionReplacement {
     /// The SQL of a single SELECT statement.
-    pub query: String,
+    pub query: roastedduck_common::ByteString,
     /// The parser error raised when `query` is not a single SELECT statement.
     pub error: String,
 }
@@ -329,6 +329,16 @@ pub fn named_parameters_in_map_order<T, K: AsRef<[u8]>>(
     indices.into_iter().map(|index| &named_parameters[index])
 }
 
+/// A parameter that a call can only pass by name (DuckDB's
+/// `FunctionParameterKind::KEYWORD_ONLY`).
+#[derive(Debug, Clone)]
+pub struct KeywordParameter {
+    pub name: &'static str,
+    pub ty: LogicalType,
+    /// The value for calls that leave it out; a parameter without one is required.
+    pub default: Option<Value>,
+}
+
 /// One overload of a table function.
 #[derive(Clone)]
 #[allow(
@@ -338,13 +348,18 @@ pub fn named_parameters_in_map_order<T, K: AsRef<[u8]>>(
 pub struct TableFunction {
     pub name: Arc<str>,
     pub arguments: Vec<LogicalType>,
-    /// Names of the leading positional-only parameters in a 2.0 signature.
-    /// Empty for registrations that only supply types.
-    pub positional_only_names: &'static [&'static str],
+    /// The values of the last `arguments`, for calls that leave them out.
+    pub trailing_defaults: Vec<Value>,
+    /// The parameters that a call can only pass by name.
+    pub keyword_only: Vec<KeywordParameter>,
     /// Type of any additional trailing arguments, for variadic functions.
     pub varargs: Option<LogicalType>,
-    /// The accepted `name := value` parameters and their types.
+    /// The options a call can pass as `name := value`, and their types (DuckDB's
+    /// `TypedKwargs`).
     pub named_parameters: Vec<(String, LogicalType)>,
+    /// A single result column takes the alias of the call, as in PostgreSQL (DuckDB's
+    /// `TableFunctionReturnType::SET_RETURNING_FUNCTION`).
+    pub set_returning: bool,
     pub bind: Option<TableFunctionBind>,
     /// Replaces the call by a subquery before `bind` (DuckDB's `bind_replace`).
     pub bind_replace: Option<TableFunctionBindReplace>,
@@ -439,9 +454,11 @@ impl TableFunction {
         Self {
             name: name.into(),
             arguments,
-            positional_only_names: &[],
+            trailing_defaults: Vec::new(),
+            keyword_only: Vec::new(),
             varargs: None,
             named_parameters: Vec::new(),
+            set_returning: false,
             bind: None,
             bind_replace: None,
             bind_replace_select: None,

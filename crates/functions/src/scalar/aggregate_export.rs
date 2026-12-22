@@ -372,23 +372,7 @@ fn parse_signature_type(input: &BindInput<'_>, value: &Value) -> Result<LogicalT
 /// (`BindFunctionInput::GetConstant`).
 fn constant_argument(input: &BindInput<'_>, index: usize, accept_null: bool) -> Result<Value> {
     const NAMES: [&str; 5] = ["data", "name", "signature", "constant_parameters", "order_by"];
-    let value = input
-        .constants
-        .get(index)
-        .cloned()
-        .flatten()
-        .ok_or_else(|| {
-            Error::binder(
-                "to_aggregate_state: the aggregate name, signature and constant parameters must be constant",
-            )
-        })?;
-    if !accept_null && value.is_null() {
-        return Err(Error::binder(format!(
-            "The {} argument in function to_aggregate_state must not be NULL",
-            NAMES[index]
-        )));
-    }
-    Ok(value)
+    crate::constant_argument(input, index, NAMES[index], "to_aggregate_state", accept_null)
 }
 
 /// `ParseConstantParameters`: the optional fourth argument of `to_aggregate_state`.

@@ -23,6 +23,11 @@ impl ExternalDependency {
     pub fn is_empty(&self) -> bool {
         self.owner.is_none()
     }
+
+    /// The attached value, if it is a `T`.
+    pub fn get<T: std::any::Any>(&self) -> Option<&T> {
+        self.owner.as_deref()?.downcast_ref()
+    }
 }
 impl std::fmt::Debug for ExternalDependency {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

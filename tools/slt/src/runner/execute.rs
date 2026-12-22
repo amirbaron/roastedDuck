@@ -226,10 +226,10 @@ impl<E: Engine> Runner<'_, E> {
                     }
                 })?;
         }
-        match ctx.error_line {
-            Some(line) => Err(Failure {
+        match ctx.error {
+            Some((line, message)) => Err(Failure {
                 line,
-                message: format!("{}: concurrent loop iteration failed", self.file_name),
+                message: format!("{}: concurrent loop iteration failed: {message}", self.file_name),
             }),
             None => Ok(()),
         }
@@ -299,7 +299,7 @@ impl<E: Engine> Runner<'_, E> {
                 command.line.unwrap_or_default()
             );
             self.finish_processing_file();
-            ctx.error_line = Some(command.line);
+            ctx.error = Some((command.line, message));
         }
         Ok(())
     }

@@ -71,7 +71,7 @@ pub(crate) fn create_secret(input: &CreateSecretInput) -> Result<KeyValueSecret>
         let Some(ty) = parameters.get(&key) else {
             let default = if input.provider.is_empty() { "default " } else { "" };
             return Err(Error::binder(byte_format!(
-                "Unknown parameter '{name}' for secret type '{}' with {default}provider 'credential_chain'",
+                "Unknown parameter \"{name}\" for secret type \"{}\" with {default}provider \"credential_chain\"",
                 input.secret_type
             )));
         };

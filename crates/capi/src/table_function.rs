@@ -167,6 +167,10 @@ impl FunctionData for CTableBindData {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
+    }
 }
 
 /// The C API bind data of a scan.

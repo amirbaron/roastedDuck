@@ -2,7 +2,10 @@
 //! `GlobMultiFileList`, the local file system's glob and `HivePartitioning`). Shared by
 //! the readers of all file formats.
 
+mod column_statistics;
 pub mod schema;
+
+pub use column_statistics::bind_column_statistics;
 
 use roastedduck_function::file_system::native_path;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -30,6 +33,9 @@ pub struct MultiFileOptions {
     pub hive_types_schema: Vec<(roastedduck_common::ByteString, LogicalType)>,
     /// `allow_empty`: a pattern matching no file reads as an empty result.
     pub allow_empty: bool,
+    /// `column_statistics`: a map of column paths to maps of statistic names to values, or
+    /// NULL. See [`bind_column_statistics`].
+    pub column_statistics: Value,
 }
 
 impl Default for MultiFileOptions {
@@ -44,6 +50,7 @@ impl Default for MultiFileOptions {
             schema: Vec::new(),
             hive_types_schema: Vec::new(),
             allow_empty: false,
+            column_statistics: Value::default(),
         }
     }
 }
@@ -85,6 +92,16 @@ impl MultiFileOptions {
         Ok(())
     }
 
+
+    /// Checks `column_statistics` against the columns of the scan (`VerifyColumnStatistics`).
+    pub fn verify_column_statistics(
+        &self,
+        names: &[ByteString],
+        types: &[LogicalType],
+        casts: &CastFunctionSet,
+    ) -> Result<()> {
+        bind_column_statistics(names, types, &self.column_statistics, casts).map(drop)
+    }
 
     /// The type given or detected for the partition `name` (case-insensitively).
     pub fn hive_type(&self, name: impl AsRef<[u8]>) -> Option<&LogicalType> {
@@ -151,9 +168,8 @@ pub enum FileExpandResult {
     MultipleFiles,
 }
 
-/// The named parameters of every multi-file reader (`MultiFileReader::AddParameters`).
-/// A reader (`MultiFileFunction`) adds them first, which decides where they come in the
-/// map of its named parameters.
+/// The options of every multi-file reader (`MultiFileReader::AddParameters`), which declare
+/// them before their own.
 pub fn multi_file_parameters() -> Vec<(String, LogicalType)> {
     vec![
         ("filename".to_owned(), LogicalType::ANY),
@@ -161,6 +177,9 @@ pub fn multi_file_parameters() -> Vec<(String, LogicalType)> {
         ("union_by_name".to_owned(), LogicalType::BOOLEAN),
         ("hive_types".to_owned(), LogicalType::ANY),
         ("hive_types_autocast".to_owned(), LogicalType::BOOLEAN),
+        ("schema".to_owned(), LogicalType::ANY),
+        ("file_row_number".to_owned(), LogicalType::BOOLEAN),
+        ("column_statistics".to_owned(), LogicalType::ANY),
         ("allow_empty".to_owned(), LogicalType::BOOLEAN),
     ]
 }
@@ -238,6 +257,7 @@ impl MultiFileOptions {
                 }
                 self.allow_empty = value.as_bool().unwrap_or(false);
             }
+            "column_statistics" => self.column_statistics = column_statistics::parse(value)?,
             "hive_types_autocast" | "hive_type_autocast" => {
                 if value.is_null() {
                     return Err(null_argument(key));
@@ -454,6 +474,12 @@ pub fn bind_options(
         }
         for key in partitions.keys() {
             let index = if let Some(index) = names.iter().position(|name| name.eq_ignore_ascii_case(key)) {
+                if bind_data.filename_idx == Some(index) {
+                    return Err(Error::binder(roastedduck_common::byte_format!(
+                        "Option filename adds column \"{}\", but a hive partition column with this name also exists. Try setting a different name: filename='<filename column name>'",
+                        options.filename_column
+                    )));
+                }
                 return_types[index] = options.hive_logical_type(key);
                 index
             } else {
@@ -564,12 +590,12 @@ impl FileEntry {
         )))
     }
 
-    pub fn expand(&self, extension: &str, allow_empty: bool) -> Result<Vec<ByteString>> {
+    pub fn expand(&self, extension: Option<&str>, allow_empty: bool) -> Result<Vec<ByteString>> {
         if self.options.is_some() {
             roastedduck_function::file_system::verify_can_access_file(&self.path)?;
             return Ok(vec![self.path.clone()]);
         }
-        let mut files = glob_file_list_with(&self.path, Some(extension), allow_empty)?;
+        let mut files = glob_file_list_with(&self.path, extension, allow_empty)?;
         files.sort();
         Ok(files)
     }
@@ -588,11 +614,7 @@ impl FileEntry {
                 input.logical_type()
             )));
         }
-        let entry = Self::parse(name, input)?;
-        if entry.path.is_empty() {
-            return Err(Error::binder(format!("{name} requires a non-empty file name")));
-        }
-        Ok(entry)
+        Self::parse(name, input)
     }
 }
 
@@ -622,10 +644,23 @@ pub fn parse_paths(function_name: &str, input: &Value) -> Result<Vec<ByteString>
         .collect())
 }
 
+/// The types of the file argument of the overloads of a multi-file reader
+/// (`MultiFileReader::CreateFunctionSet`): a path, a list of files, or a file struct.
+pub fn file_argument_types() -> [LogicalType; 3] {
+    [
+        LogicalType::VARCHAR,
+        LogicalType::list(LogicalType::ANY),
+        LogicalType::variant(),
+    ]
+}
+
+/// The files of the first argument of a multi-file reader (`MultiFileReader::CreateFileList`).
+/// A path without glob that matches no file is read as a directory of files with `extension`, if
+/// there is one.
 pub fn expand_input(
     function_name: &str,
     value: &Value,
-    extension: &str,
+    extension: Option<&str>,
     allow_empty: bool,
 ) -> Result<FileList> {
     let mut files = Vec::new();
@@ -732,6 +767,10 @@ impl GlobFiles {
 impl roastedduck_function::FunctionData for GlobData {
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn supports_statement_cache(&self) -> bool {
+        false
     }
 }
 

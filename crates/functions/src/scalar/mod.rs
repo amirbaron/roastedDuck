@@ -126,6 +126,7 @@ pub fn scalar_functions() -> Vec<ScalarFunctionSet> {
     with_aliases(&mut sets, string::substring::substring_functions(), &["substr"]);
     sets.push(string::substring::substring_grapheme_functions());
     sets.extend(generic::generic_functions());
+    sets.extend(generic::internal_only_functions());
     for (set, aliases) in geometry::geometry_functions() {
         with_aliases(&mut sets, set, aliases);
     }

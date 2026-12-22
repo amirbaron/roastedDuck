@@ -202,7 +202,7 @@ impl PostgresSecretStorage {
         };
         if self.get(name, Some(transaction))?.is_none() && if_not_found == OnEntryNotFound::ThrowException {
             return Err(Error::invalid_input(format!(
-                "Failed to remove non-existent persistent secret '{name}' in secret storage '{}'",
+                "Failed to remove non-existent persistent secret \"{name}\" in secret storage '{}'",
                 self.name
             )));
         }

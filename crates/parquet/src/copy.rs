@@ -929,7 +929,8 @@ fn parquet_copy_from_bind(
             }
             _ => {
                 return Err(Error::not_implemented(roastedduck_common::byte_format!(
-                    "Unsupported option for COPY FROM: {name}"
+                    "Unsupported option for COPY FROM: {}",
+                    quoted_identifier(name)
                 )));
             }
         }

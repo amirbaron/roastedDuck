@@ -151,7 +151,7 @@ fn remove_duplicate_using_columns(using_columns: Vec<ByteString>) -> Vec<ByteStr
 }
 
 /// The `NATURAL JOIN` columns: names of the left side also present on the right.
-fn natural_join_columns(left: &Binder, right: &Binder, location: Option<u64>) -> Result<Vec<ByteString>> {
+fn natural_join_columns(left: &Binder, right: &Binder, location: roastedduck_common::QueryLocation) -> Result<Vec<ByteString>> {
     let mut lhs_columns = Vec::new();
     let mut seen = CaseInsensitiveSet::<ByteString>::default();
     for binding in left.bind_context.bindings() {
@@ -189,7 +189,7 @@ fn natural_join_columns(left: &Binder, right: &Binder, location: Option<u64>) ->
             candidates(left),
             candidates(right)
         ))
-        .with_position(location));
+        .with_location(location));
     }
     Ok(result)
 }
@@ -218,7 +218,7 @@ fn bind_join_side(
 /// against the top `k` rows of the target:
 /// `left JOIN (SELECT * FROM target WHERE ranking IS NOT NULL ORDER BY ranking LIMIT k)
 /// target_alias ON TRUE`. The target stays visible under its alias, else its table name.
-fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: Option<u64>) -> Result<BoundStatement> {
+fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: roastedduck_common::QueryLocation) -> Result<BoundStatement> {
     use roastedduck_ast::{
         LimitModifier, LimitValueType, OrderByNode, OrderByNullType, OrderModifier, ResultModifier, SubqueryRef,
         TableRefKind,
@@ -294,7 +294,7 @@ fn bind_nearest_join(scope: &mut BindScope<'_>, join: &mut JoinRef, location: Op
 pub fn bind_join(
     scope: &mut BindScope<'_>,
     join: &mut JoinRef,
-    location: Option<u64>,
+    location: roastedduck_common::QueryLocation,
 ) -> Result<BoundStatement> {
     if join.ref_type == JoinRefType::Nearest {
         return bind_nearest_join(scope, join, location);
@@ -334,7 +334,7 @@ pub struct JoinSpec<'a> {
     pub using_columns: &'a [ByteString],
     /// The `ON` condition; USING columns are added to it.
     pub condition: &'a mut Option<Box<ParsedExpression>>,
-    pub location: Option<u64>,
+    pub location: roastedduck_common::QueryLocation,
 }
 
 /// Finishes binding a join whose sides are bound in `left` and `right` (the rest of
@@ -379,10 +379,10 @@ pub fn bind_bound_join(
             let left_set = left_binder.bind_context.using_binding(using_column)?;
             let right_set = right_binder.bind_context.using_binding(using_column)?;
             if left_set.is_none() {
-                left_binder.bind_context.matching_binding(using_column, None)?;
+                left_binder.bind_context.matching_binding(using_column, roastedduck_common::QueryLocation::default())?;
             }
             if right_set.is_none() {
-                right_binder.bind_context.matching_binding(using_column, None)?;
+                right_binder.bind_context.matching_binding(using_column, roastedduck_common::QueryLocation::default())?;
             }
             left_sets.push(left_set);
             right_sets.push(right_set);

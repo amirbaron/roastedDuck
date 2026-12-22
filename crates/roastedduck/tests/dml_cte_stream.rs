@@ -217,7 +217,7 @@ fn completed_pending_writes_survive_connection_reuse() -> Result<()> {
     let mut connection = connection()?;
     connection.query("SET threads=1")?;
     let sql = "INSERT INTO u VALUES (7) RETURNING i";
-    let statement = connection.parse_statements(sql)?.remove(0);
+    let statement = connection.extract_statements(sql)?.remove(0);
     let pending = connection.pending_query(sql, statement, Streaming::Off)?;
     for _ in 0..1000 {
         if matches!(

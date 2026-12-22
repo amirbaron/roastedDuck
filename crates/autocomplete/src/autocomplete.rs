@@ -345,16 +345,17 @@ fn suggest_column_name(context: &ClientContext) -> Vec<AutoCompleteCandidate> {
             }
             EntryKind::View(view) => {
                 let bonus = if entry.internal { 0 } else { 3 };
-                if view.names.is_empty() {
-                    // Only the aliases.
-                    suggestions.extend(view.aliases.iter().map(|alias| column(alias, bonus)));
-                } else {
+                if let Some(columns) = view.columns.get() {
                     suggestions.extend(
-                        view.names
+                        columns
+                            .names
                             .iter()
                             .enumerate()
                             .map(|(n, name)| column(view.aliases.get(n).unwrap_or(name), bonus)),
                     );
+                } else {
+                    // Only the aliases.
+                    suggestions.extend(view.aliases.iter().map(|alias| column(alias, bonus)));
                 }
             }
             _ => {

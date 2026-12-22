@@ -303,7 +303,6 @@ fn binned_function<const EXACT: bool>() -> AggregateFunction {
         LogicalType::simple(LogicalTypeId::Map),
         bind_binned::<EXACT>,
     )
-    .with_named_parameters(&["arg", "bins"])
 }
 
 /// The `histogram` set: binned first, then the plain histogram.

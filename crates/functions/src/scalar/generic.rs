@@ -237,6 +237,58 @@ pub fn barrier_functions() -> ScalarFunctionSet {
     set("__internal_barrier", vec![function])
 }
 
+/// The functions DuckDB represents bound casts and pushed-down filters with. They are in the
+/// catalog, but binding a call of one is an error; plans here have their own expressions and
+/// filters for them.
+pub fn internal_only_functions() -> Vec<ScalarFunctionSet> {
+    let table_filter = || Error::binder("Table filter functions are for internal use only!");
+    let functions: [(&str, LogicalType, fn() -> Error); 7] = [
+        ("__cast", LogicalType::ANY, || {
+            Error::invalid_input("Cast function cannot be called directly")
+        }),
+        (
+            "__internal_compressed_materialization_cast",
+            LogicalType::ANY,
+            || Error::binder("Compressed materialization functions are for internal use only!"),
+        ),
+        (
+            "__internal_tablefilter_bloom_filter",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_dynamic",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_optional",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_prefix_range",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+        (
+            "__internal_tablefilter_selectivity_optional",
+            LogicalType::BOOLEAN,
+            table_filter,
+        ),
+    ];
+    functions
+        .into_iter()
+        .map(|(name, return_type, error)| {
+            let function = ScalarFunction::new(name, vec![LogicalType::ANY], return_type, move |_, _, _| {
+                Err(error())
+            })
+            .with_bind(move |_, _| Err(error()));
+            set(name, vec![function])
+        })
+        .collect()
+}
+
 /// `constant_or_null(constant, x, ...)`: the constant where every other argument is
 /// non-NULL (used by the optimizer).
 pub fn constant_or_null_functions() -> ScalarFunctionSet {
@@ -407,6 +459,7 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
         Ok(None)
     });
     function.varargs = Some(LogicalType::ANY);
+    function.variadic = roastedduck_function::Variadic::Both;
     function.null_handling = NullHandling::Special;
     set(name, vec![function])
 }
@@ -447,14 +500,16 @@ fn bind_create_sort_key(
     }
     let mut modifiers = Vec::new();
     for index in (1..input.argument_types.len()).step_by(2) {
-        let Some(specifier) = &input.constants[index] else {
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "sort_specifier must be a constant value - but got {}",
-                input.aliases[index]
-            )));
-        };
+        let specifier = input.required_constant_at(&function.name, index)?;
         if specifier.is_null() {
-            return Err(Error::binder("sort_specifier cannot be NULL"));
+            return Err(input.argument_error(
+                index,
+                roastedduck_common::byte_format!(
+                    "Argument #{} in function \"{}\" must not be NULL",
+                    index + 1,
+                    function.name
+                ),
+            ));
         }
         modifiers.push(OrderModifiers::parse(&specifier.to_varchar()?)?);
     }
@@ -682,25 +737,10 @@ pub fn current_setting_functions() -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        let key = &input.argument_types[0];
-        if key.id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let constant = input.constants.first().cloned().flatten();
-        let (LogicalTypeId::Varchar, Some(key)) = (key.id(), constant) else {
-            return Err(Error::parser(
-                "Key name for current_setting needs to be a constant string",
-            ));
-        };
-        let name = if key.is_null() {
-            String::new()
-        } else {
-            key.to_varchar()?
-        };
+        let name =
+            crate::constant_argument(input, 0, "setting_name", "current_setting", false)?.to_varchar()?;
         if name.is_empty() {
-            return Err(Error::parser(
-                "Key name for current_setting needs to be neither NULL nor empty",
-            ));
+            return Err(Error::parser("Key name for current_setting must not be empty"));
         }
         let settings = input
             .client

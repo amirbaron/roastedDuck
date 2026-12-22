@@ -6,9 +6,9 @@ use roastedduck_function::{ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::{DataChunk, Date, Interval, LogicalType, NativeType, Time, Timestamp, Vector};
 
 use super::date_part::interval_micros;
-use crate::operator::subtract_overflow;
+use crate::operator::{add_overflow, subtract_overflow};
 use crate::scalar::executor::{addressable, binary, ternary};
-use crate::temporal::{date_add_interval, timestamp_add_interval, timestamp_from_datetime};
+use crate::temporal::{timestamp_add_interval, timestamp_from_datetime};
 
 const DEFAULT_ORIGIN_MICROS: i64 = 10_959 * Interval::MICROS_PER_DAY;
 const DEFAULT_ORIGIN_MONTHS: i32 = 360;
@@ -66,8 +66,6 @@ trait Bucketed: NativeType + PartialEq {
     fn to_date(self) -> Date;
     /// `Cast<date_t, T>`.
     fn from_date(date: Date) -> Result<Self>;
-    /// `Interval::Add(T, interval)`.
-    fn add(self, interval: Interval) -> Result<Self>;
 }
 
 impl Bucketed for Date {
@@ -85,9 +83,6 @@ impl Bucketed for Date {
     }
     fn from_date(date: Date) -> Result<Self> {
         Ok(date)
-    }
-    fn add(self, interval: Interval) -> Result<Self> {
-        date_add_interval(self, interval)
     }
 }
 
@@ -109,9 +104,6 @@ impl Bucketed for Time {
     fn from_date(_: Date) -> Result<Self> {
         Ok(Time(0))
     }
-    fn add(self, interval: Interval) -> Result<Self> {
-        Ok(crate::temporal::time_add_interval(self, interval).0)
-    }
 }
 
 impl Bucketed for Timestamp {
@@ -129,9 +121,6 @@ impl Bucketed for Timestamp {
     }
     fn from_date(date: Date) -> Result<Self> {
         timestamp_from_datetime(date, Time(0))
-    }
-    fn add(self, interval: Interval) -> Result<Self> {
-        timestamp_add_interval(self, interval)
     }
 }
 
@@ -153,7 +142,17 @@ fn bucket_micros(width: i64, value: i64, origin: i64) -> Result<Timestamp> {
             .checked_sub(width)
             .ok_or_else(|| subtract_overflow(result, width))?;
     }
-    Ok(Timestamp(result.wrapping_add(origin)))
+    let result = Timestamp(
+        result
+            .checked_add(origin)
+            .ok_or_else(|| add_overflow(result, origin))?,
+    );
+    if !result.is_finite() {
+        return Err(Error::out_of_range(
+            "Overflow in TIME_BUCKET: the result is not a finite TIMESTAMP",
+        ));
+    }
+    Ok(result)
 }
 
 /// DuckDB's `WidthConvertibleToMonthsCommon`.
@@ -168,7 +167,9 @@ fn bucket_months(width: i32, value: i32, origin: i32) -> Result<Date> {
             .checked_sub(width)
             .ok_or_else(|| subtract_overflow(result, width))?;
     }
-    result = result.wrapping_add(origin);
+    result = result
+        .checked_add(origin)
+        .ok_or_else(|| add_overflow(result, origin))?;
     let (year, month) = if result < 0 && result % 12 != 0 {
         (1970 + result / 12 - 1, result % 12 + 13)
     } else {
@@ -209,8 +210,10 @@ fn bucket_offset<T: Bucketed>(width: Interval, value: T, offset: Interval, kind:
             Ok(T::from_timestamp(timestamp_add_interval(bucketed, offset)?))
         }
         Width::Months => {
-            let months = epoch_months(value.add(offset.try_invert()?)?);
-            T::from_date(bucket_months(width.months, months, DEFAULT_ORIGIN_MONTHS)?)?.add(offset)
+            let shifted = timestamp_add_interval(value.to_timestamp()?, offset.try_invert()?)?;
+            let bucketed = bucket_months(width.months, epoch_months(shifted), DEFAULT_ORIGIN_MONTHS)?;
+            let bucketed = timestamp_from_datetime(bucketed, Time(0))?;
+            Ok(T::from_timestamp(timestamp_add_interval(bucketed, offset)?))
         }
         Width::Unclassified => bucket_offset(width, value, offset, classify_or_error(width)?),
     }

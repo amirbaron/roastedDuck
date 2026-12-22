@@ -333,7 +333,7 @@ fn create_huggingface_secret(input: &CreateSecretInput) -> Result<KeyValueSecret
         let Some(ty) = parameters.get(std::str::from_utf8(&lower).unwrap_or("")) else {
             let default_string = if input.provider.is_empty() { "default " } else { "" };
             return Err(Error::binder(byte_format!(
-                "Unknown parameter '{name}' for secret type 'huggingface' with {default_string}provider '{provider}'"
+                "Unknown parameter \"{name}\" for secret type \"huggingface\" with {default_string}provider \"{provider}\""
             )));
         };
         token = value
@@ -599,7 +599,7 @@ fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
         let lower = std::str::from_utf8(native.as_bytes()).unwrap_or("").to_owned();
         let Some(ty) = parameters.get(&lower) else {
             return Err(Error::binder(byte_format!(
-                "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
+                "Unknown parameter \"{name}\" for secret type \"{}\" with {default_string}provider \"{provider}\"",
                 input.secret_type
             )));
         };
@@ -861,11 +861,24 @@ impl LocalFileStorage {
                 );
             }
         }
+        Self::with_files(path, files)
+    }
+
+    fn with_files(path: &str, files: BTreeMap<ByteString, SecretFile>) -> Self {
         Self {
             path: path.to_owned(),
             files,
             catalog: Arc::default(),
         }
+    }
+
+    /// The secrets' files are local files: with the local file system disabled they are
+    /// neither read, written nor removed.
+    fn verify_accessible(&self) -> Result<()> {
+        if roastedduck_function::file_system::local_file_system_disabled() {
+            roastedduck_function::file_system::verify_can_access_directory(&self.path)?;
+        }
+        Ok(())
     }
 
     fn file_path(&self, name: &[u8]) -> Result<ByteString> {
@@ -893,12 +906,16 @@ impl LocalFileStorage {
     /// The secret `name`, read from its file if needed.
     fn get(&mut self, name: &[u8]) -> Result<Option<KeyValueSecret>> {
         let key = ByteString::from(name.to_ascii_lowercase());
+        match self.files.get(&key) {
+            None => return Ok(None),
+            Some(SecretFile {
+                loaded: Some(secret), ..
+            }) => return Ok(Some(secret.clone())),
+            Some(_) => self.verify_accessible()?,
+        }
         let Some(file) = self.files.get_mut(&key) else {
             return Ok(None);
         };
-        if let Some(secret) = &file.loaded {
-            return Ok(Some(secret.clone()));
-        }
         let path = file.path.clone();
         // `BufferedFileReader`: one read of the whole file.
         let logger = FileSystemLogger::open(&path);
@@ -922,7 +939,7 @@ impl LocalFileStorage {
             return Err(Error::new_bytes(
                 ErrorKind::Serialization,
                 byte_format!(
-                    "Failed to deserialize secret '{key}' from '{path}': file appears empty! Please remove the file, \
+                    "Failed to deserialize secret \"{key}\" from '{path}': file appears empty! Please remove the file, \
                      restart and try again"
                 ),
             ));
@@ -972,6 +989,7 @@ impl LocalFileStorage {
     /// `LocalFileSecretStorage::WriteSecret`: a private file, written to a temporary
     /// path first.
     fn write(&mut self, secret: &KeyValueSecret) -> Result<()> {
+        self.verify_accessible()?;
         std::fs::create_dir_all(&self.path).map_err(|error| {
             Error::new_bytes(
                 ErrorKind::Io,
@@ -1013,6 +1031,7 @@ impl LocalFileStorage {
     }
 
     fn remove(&mut self, name: &[u8]) -> Result<()> {
+        self.verify_accessible()?;
         let key = ByteString::from(name.to_ascii_lowercase());
         let file = self.file_path(name)?;
         std::fs::remove_file(native_path(&file)?).map_err(|error| {
@@ -1148,7 +1167,7 @@ fn type_not_found(secret_type: &str) -> Error {
             ),
             extension,
         )),
-        None => Error::invalid_input(format!("Secret type '{secret_type}' not found")),
+        None => Error::invalid_input(format!("Secret type \"{secret_type}\" not found")),
     }
 }
 
@@ -1348,7 +1367,7 @@ impl SecretManager {
         drop(state);
         if !known {
             return Err(Error::invalid_input(format!(
-                "Unknown secret storage found: '{}'",
+                "Unknown secret storage found: \"{}\"",
                 storage.unwrap_or_default()
             )));
         }
@@ -1420,8 +1439,14 @@ impl SecretManager {
         // A failed attempt must be retryable with the same permissions.
         if state.config.allow_persistent_secrets {
             let path = expand_home(&state.config.secret_path);
-            roastedduck_function::file_system::verify_can_access_directory(&path)?;
-            state.local_file = Some(LocalFileStorage::new(&path));
+            state.local_file = Some(match roastedduck_function::file_system::verify_can_access_directory(&path) {
+                Ok(()) => LocalFileStorage::new(&path),
+                // Without the local file system there are no persistent secrets to load.
+                Err(_) if roastedduck_function::file_system::local_file_system_disabled() => {
+                    LocalFileStorage::with_files(&path, BTreeMap::new())
+                }
+                Err(error) => return Err(error),
+            });
         }
         state.initialized = true;
         Ok(())
@@ -1501,7 +1526,7 @@ impl SecretManager {
             let lower = std::str::from_utf8(&native).unwrap_or("");
             let Some(ty) = parameters.get(lower) else {
                 return Err(Error::binder(byte_format!(
-                    "Unknown parameter '{name}' for secret type '{}' with {default_string}provider '{provider}'",
+                    "Unknown parameter \"{name}\" for secret type \"{}\" with {default_string}provider \"{provider}\"",
                     input.secret_type
                 )));
             };
@@ -1713,16 +1738,16 @@ impl SecretManager {
         }
         let key = ByteString::from(name.to_ascii_lowercase());
         let mut matches = Vec::new();
+        if persist_type != SecretPersistType::Persistent
+            && state.temporary.get(&key, Some(transaction)).is_some()
+        {
+            matches.push(TEMPORARY_STORAGE.to_owned());
+        }
         if persist_type != SecretPersistType::Temporary
             && let Some(local) = state.local_file.as_mut()
             && local.catalog_get(&key, Some(transaction))?.is_some()
         {
             matches.push(LOCAL_FILE_STORAGE.to_owned());
-        }
-        if persist_type != SecretPersistType::Persistent
-            && state.temporary.get(&key, Some(transaction)).is_some()
-        {
-            matches.push(TEMPORARY_STORAGE.to_owned());
         }
         if persist_type != SecretPersistType::Persistent
             && connection_catalog().is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some())
@@ -1745,9 +1770,8 @@ impl SecretManager {
             }
         }
         if matches.len() > 1 {
-            matches.sort();
             return Err(Error::invalid_input(byte_format!(
-                "Ambiguity found for secret name '{name}', secret occurs in multiple storages: [{}] Please specify which secret to drop using: 'DROP <PERSISTENT|TEMPORARY> SECRET [FROM <storage>]'.",
+                "Ambiguity found for secret name \"{name}\", secret occurs in multiple storages: [{}] Please specify which secret to drop using: 'DROP <PERSISTENT|TEMPORARY> SECRET [FROM <storage>]'.",
                 matches.join(",")
             )));
         }
@@ -1794,11 +1818,11 @@ impl SecretManager {
             .is_some_and(|catalog| catalog.get(&key, Some(transaction)).is_some());
         let mut matches = Vec::new();
         if storage.is_empty() {
-            if in_local && persist_type != SecretPersistType::Temporary {
-                matches.push(LOCAL_FILE_STORAGE);
-            }
             if in_memory && persist_type != SecretPersistType::Persistent {
                 matches.push(TEMPORARY_STORAGE);
+            }
+            if in_local && persist_type != SecretPersistType::Temporary {
+                matches.push(LOCAL_FILE_STORAGE);
             }
             if in_connection && persist_type != SecretPersistType::Persistent {
                 matches.push(CONNECTION_STORAGE);
@@ -1810,7 +1834,7 @@ impl SecretManager {
                         matches.push(LOCAL_FILE_STORAGE);
                     } else if if_not_found == OnEntryNotFound::ThrowException {
                         return Err(Error::invalid_input(byte_format!(
-                            "Failed to remove non-existent persistent secret '{name}' in secret storage \
+                            "Failed to remove non-existent persistent secret \"{name}\" in secret storage \
                              '{LOCAL_FILE_STORAGE}'"
                         )));
                     }
@@ -1829,20 +1853,20 @@ impl SecretManager {
                         matches.push(TEMPORARY_STORAGE);
                     } else if if_not_found == OnEntryNotFound::ThrowException {
                         return Err(Error::invalid_input(byte_format!(
-                            "Failed to remove non-existent temporary secret '{name}'"
+                            "Failed to remove non-existent temporary secret \"{name}\""
                         )));
                     }
                 }
                 _ => {
                     return Err(Error::invalid_input(byte_format!(
-                        "Unknown storage type found for drop secret: '{storage}'"
+                        "Unknown storage type found for drop secret: \"{storage}\""
                     )));
                 }
             }
         }
         if matches.len() > 1 {
             return Err(Error::invalid_input(byte_format!(
-                "Ambiguity found for secret name '{name}', secret occurs in multiple storages: [{}] Please specify \
+                "Ambiguity found for secret name \"{name}\", secret occurs in multiple storages: [{}] Please specify \
                  which secret to drop using: 'DROP <PERSISTENT|TEMPORARY> SECRET [FROM <storage>]'.",
                 matches.join(",")
             )));
@@ -1850,7 +1874,7 @@ impl SecretManager {
         match matches.first() {
             None if storage.is_empty() && if_not_found == OnEntryNotFound::ThrowException => {
                 Err(Error::invalid_input(byte_format!(
-                    "Failed to remove non-existent secret with name '{name}'"
+                    "Failed to remove non-existent secret with name \"{name}\""
                 )))
             }
             None => Ok(()),

@@ -651,7 +651,8 @@ impl StatisticsPropagator<'_> {
                 .push(ReplacementBinding::with_type(*old, *new, ty.clone()));
             self.statistics_map.remove(old);
         }
-        // The operator itself now reads the projection; its ancestors follow.
+        // Only the operator itself reads the compressed values. Its ancestors see the restored
+        // ones and keep the types of their expressions, with their collations (`RebindAncestors`).
         op.for_each_expression_mut(|expression| replacer.visit_expression(expression));
 
         // Re-key the binding map.
@@ -670,7 +671,7 @@ impl StatisticsPropagator<'_> {
                 self.statistics_map.entry(*binding).or_insert(stats);
             }
         }
-        self.replacements.push(replacer);
+        self.replacements.push(replacer.without_types());
         Ok(())
     }
 
@@ -718,15 +719,10 @@ impl StatisticsPropagator<'_> {
         projection.resolve_operator_types()?;
         let new_bindings = projection.column_bindings();
         let mut replacer = ColumnBindingReplacer::default();
-        for (((old, new), ty), stats) in bindings
-            .iter()
-            .zip(&new_bindings)
-            .zip(&projection.types)
-            .zip(statistics)
-        {
+        for ((old, new), stats) in bindings.iter().zip(&new_bindings).zip(statistics) {
             replacer
                 .replacement_bindings
-                .push(ReplacementBinding::with_type(*old, *new, ty.clone()));
+                .push(ReplacementBinding::new(*old, *new));
             if let Some(stats) = stats {
                 self.statistics_map.insert(*new, stats);
             }

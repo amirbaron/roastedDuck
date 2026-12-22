@@ -179,7 +179,7 @@ fn failures_before_a_statement_runs_invalidate_the_transaction() {
             .unwrap();
         // A parse error is syntactic: only the standard policy invalidates.
         con.query("BEGIN").unwrap();
-        assert!(con.parse_statements_to_run(b"inser into t values (1)").is_err());
+        assert!(con.extract_statements_to_run(b"inser into t values (1)").is_err());
         if policy == "standard_policy" {
             assert_eq!(error(&mut con, "SELECT 1"), aborted);
         } else {

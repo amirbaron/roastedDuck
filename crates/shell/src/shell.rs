@@ -872,7 +872,7 @@ impl Shell {
         query: impl AsRef<[u8]>,
         pager: PagerMode,
     ) -> Result<SuccessState> {
-        let mut statements = match self.conn()?.parse_statements_to_run(query.as_ref()) {
+        let mut statements = match self.conn()?.extract_statements_to_run(query.as_ref()) {
             Ok(statements) => statements,
             Err(error) => {
                 self.print_database_error(error.to_bytes());

@@ -4,32 +4,64 @@
 //! them, and which function a name is an alias of.
 
 mod definitions;
-mod parameter_names;
+mod signatures;
 
 use definitions::FUNCTION_DEFINITIONS;
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
-/// The parameter names DuckDB 2.0.1's signature gives the built-in `kind` ("scalar" or
-/// "aggregate") overload of `name` with `argument_types` (as displayed), if it has one
-/// (`GetParameterNames`: the signature's names win over the description's).
-pub fn signature_parameter_names(name: &str, kind: &str, argument_types: &[String]) -> Option<Vec<String>> {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-    static TABLE: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
-    let key = |name: &str, kind: &str, types: &str| format!("{name}\u{2}{kind}\u{2}{types}");
-    let table = TABLE.get_or_init(|| {
-        parameter_names::SIGNATURE_PARAMETER_NAMES
-            .iter()
-            .map(|&(name, kind, types, names)| (key(name, kind, types), names))
-            .collect()
-    });
-    let names = table.get(&key(name, kind, &argument_types.join("\u{1}")))?;
-    let names: Vec<String> = if names.is_empty() {
-        Vec::new()
-    } else {
-        names.split(',').map(str::to_owned).collect()
-    };
-    (names.len() == argument_types.len()).then_some(names)
+/// One parameter of a built-in overload (DuckDB's `FunctionParameter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignatureParameter {
+    /// `None` for a parameter declared without a name, which prints as its bare type.
+    pub name: Option<&'static str>,
+    /// Whether a call can only pass it by position.
+    pub positional_only: bool,
+    /// The default as displayed, if a call can leave the parameter out.
+    pub default: Option<&'static str>,
+}
+
+/// The parameters DuckDB's signature gives the built-in `kind` ("scalar", "aggregate", "table" or
+/// "pragma") overload of `name` with `arguments`, without the variadic and keyword-only ones and
+/// the options; `None` if there is no such overload.
+pub fn signature_parameters(
+    name: &[u8],
+    kind: &str,
+    arguments: &[LogicalType],
+) -> Option<Vec<SignatureParameter>> {
+    let table = signatures::SIGNATURE_PARAMETERS;
+    let first = table.partition_point(|row| row.0.as_bytes() < name);
+    let mut overloads = table[first..]
+        .iter()
+        .take_while(|row| row.0.as_bytes() == name)
+        .filter(|row| row.1 == kind)
+        .peekable();
+    overloads.peek()?;
+    let types: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    let types = types.join("\u{1}");
+    let (.., parameters) = overloads.find(|row| row.2 == types)?;
+    if arguments.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        parameters
+            .split(',')
+            .map(|parameter| {
+                let (name, default) = match parameter.split_once('=') {
+                    Some((name, default)) => (name, Some(default)),
+                    None => (parameter, None),
+                };
+                let (name, positional_only) = match name.strip_suffix('/') {
+                    Some(name) => (name, true),
+                    None => (name, false),
+                };
+                SignatureParameter {
+                    name: (!name.is_empty()).then_some(name),
+                    positional_only,
+                    default,
+                }
+            })
+            .collect(),
+    )
 }
 
 /// One entry of a function list: the strings of its function struct, with variants

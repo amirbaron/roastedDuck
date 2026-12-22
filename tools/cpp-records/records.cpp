@@ -12,18 +12,25 @@
 //   statements           kind, query wire (v0.10.2) and source of a SELECT/CREATE/ALTER/COPY
 //   dml-names            kind, name  INSERT rendering, JOIN USING and COPY wires (v1.5.0)
 //   json-serialize-sql   query       `json_serialize_sql` with the legacy parser (v0.10.2)
+//   error-metadata       0|1, name   JSON of an exception with extra info, 1: and a location
+//   unbound-show-names   mode, name  wire and SQL of unbound types and SHOW ... FROM; the mode
+//                                    is legacy|latest (v0.10.2, v1.5.0) / what is named
+//   json-copy            type, name  what COPY ... (FORMAT json) writes for one named column
 //
 // Byte strings are lowercase hex. Parse errors are the exception's JSON (`what()`),
 // other errors `ErrorData::Message()`.
 
 #include "duckdb.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
 #include "duckdb/common/storage_compatibility.hpp"
 #include "duckdb/function/cast/cast_function_set.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
@@ -34,10 +41,12 @@
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
 #include "duckdb/parser/transformer.hpp"
 #include "legacy_parser_extension.hpp"
 #include "postgres_parser.hpp"
 
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -445,12 +454,117 @@ int DmlNames() {
 	return 0;
 }
 
+//! `error-metadata`: a binder exception naming something, with a source location or not.
+int ErrorMetadata() {
+	string line;
+	while (std::getline(std::cin, line)) {
+		auto fields = Fields(line);
+		auto extra_info = Exception::InitializeExtraInfo(fields[0] == "1" ? QueryLocation(7, 3) : QueryLocation());
+		extra_info["name"] = Unhex(fields[1]);
+		std::cout << fields[0] << '\t' << fields[1] << '\t' << Hex(BinderException(extra_info, "m").what()) << '\n';
+	}
+	return 0;
+}
+
+//! `unbound-show-names`: a type or a SHOW ... FROM with one of its names raw. The `bind-`
+//! modes write the type that binding the unbound one by default gives.
+int UnboundShowNames() {
+	auto type_expression = [](QualifiedName name, vector<unique_ptr<ParsedExpression>> children) {
+		return unique_ptr<ParsedExpression>(make_uniq<TypeExpression>(std::move(name), std::move(children)));
+	};
+	string line;
+	while (std::getline(std::cin, line)) {
+		auto fields = Fields(line);
+		auto slash = fields[0].find('/');
+		string version = fields[0].substr(0, slash) == "latest" ? "v1.5.0" : "v0.10.2";
+		auto mode = fields[0].substr(slash + 1);
+		Identifier name(Unhex(fields[1]));
+		string wire, status = "ok", rendering;
+		try {
+			if (StringUtil::StartsWith(mode, "show-")) {
+				auto show = make_uniq<ShowRef>();
+				show->show_type = ShowType::SHOW_FROM;
+				show->SetQualifiedName(mode == "show-catalog" ? name : Identifier("c"),
+				                       mode == "show-schema" ? name : Identifier("s"),
+				                       mode == "show-table" ? name : Identifier("t"));
+				unique_ptr<TableRef> table = std::move(show);
+				wire = Wire(table, version);
+				rendering = table->ToString();
+			} else {
+				QualifiedName type_name(mode == "catalog" ? name : Identifier(), mode == "schema" ? name : Identifier(),
+				                        mode == "name" ? name : Identifier("custom"));
+				vector<unique_ptr<ParsedExpression>> children;
+				if (mode == "enum" || mode == "bind-enum") {
+					type_name = QualifiedName(Identifier("ENUM"));
+					children.push_back(make_uniq<ConstantExpression>(Literal::String("x")));
+				} else if (mode == "field" || mode == "bind-mix") {
+					type_name = QualifiedName(Identifier("STRUCT"));
+					children.push_back(type_expression(Identifier("INTEGER"), {}));
+				}
+				if (!children.empty()) {
+					children[0]->SetAlias(name);
+				}
+				if (mode == "bind-mix") {
+					children.push_back(type_expression(Identifier("VARCHAR"), {}));
+					children[1]->SetAlias("b");
+				}
+				auto type = LogicalType::UNBOUND(type_expression(std::move(type_name), std::move(children)));
+				if (StringUtil::StartsWith(mode, "bind-")) {
+					type = UnboundType::TryDefaultBind(type);
+				}
+				wire = Wire(type, version);
+				rendering = type.ToString();
+			}
+		} catch (std::exception &ex) {
+			wire = "";
+			status = "error";
+			rendering = ErrorData(ex).RawMessage();
+		}
+		std::cout << fields[0] << '\t' << fields[1] << '\t' << Hex(wire) << '\t' << status << '\t' << Hex(rendering)
+		          << '\n';
+	}
+	return 0;
+}
+
+//! `json-copy`: the file that a JSON COPY of one column with the raw name writes, or its
+//! error.
+int JsonCopy() {
+	DuckDB db(nullptr);
+	Connection con(db);
+	// Written in the working directory, and removed.
+	const string path = "json-copy-record.json";
+	string line;
+	while (std::getline(std::cin, line)) {
+		auto fields = Fields(line);
+		string value = fields[0] == "integer" ? "1"
+		               : fields[0] == "date"  ? "DATE '2020-01-02'"
+		                                      : "TIMESTAMP '2020-01-02 03:04:05'";
+		auto name = StringUtil::Replace(Unhex(fields[1]), "\"", "\"\"");
+		auto result = con.Query("COPY (SELECT " + value + " AS \"" + name + "\") TO '" + path +
+		                        "' (FORMAT json, DATEFORMAT '%Y''%m', TIMESTAMPFORMAT '%d''%H')");
+		string outcome;
+		if (result->HasError()) {
+			// Without the excerpt of the query, which names the file.
+			auto message = result->GetErrorObject().RawMessage();
+			outcome = "ERR:" + Hex(message.substr(0, message.find("\n\nLINE ")));
+		} else {
+			std::ifstream file(path, std::ios::binary);
+			std::stringstream content;
+			content << file.rdbuf();
+			outcome = "OK:" + Hex(content.str());
+			std::remove(path.c_str());
+		}
+		std::cout << fields[0] << '\t' << fields[1] << '\t' << outcome << '\n';
+	}
+	return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
 	if (argc < 2) {
 		std::cerr << "usage: records cast-names|current-query|aggregate-identity|select legacy|peg|statements|"
-		             "dml-names|json-serialize-sql\n";
+		             "dml-names|json-serialize-sql|error-metadata|unbound-show-names|json-copy\n";
 		return 2;
 	}
 	string mode = argv[1];
@@ -475,6 +589,15 @@ int main(int argc, char **argv) {
 		}
 		if (mode == "json-serialize-sql") {
 			return JsonSerializeSql();
+		}
+		if (mode == "error-metadata") {
+			return ErrorMetadata();
+		}
+		if (mode == "unbound-show-names") {
+			return UnboundShowNames();
+		}
+		if (mode == "json-copy") {
+			return JsonCopy();
 		}
 	} catch (std::exception &ex) {
 		std::cerr << mode << ": " << ErrorData(ex).Message() << '\n';

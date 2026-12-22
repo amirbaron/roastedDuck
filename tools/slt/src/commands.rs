@@ -151,5 +151,5 @@ pub struct ExecuteContext {
     /// The SQL of the command being executed, after loop replacement.
     pub sql: String,
     /// In a concurrent loop: the line of the first failed statement or query.
-    pub error_line: Option<Option<usize>>,
+    pub error: Option<(Option<usize>, String)>,
 }

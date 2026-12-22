@@ -26,6 +26,8 @@ struct RegexpBindData {
     options: RegexOptions,
     /// The compiled constant pattern, if the pattern argument is constant.
     constant: Option<Regex>,
+    /// Why the constant pattern does not compile, which executing the function reports.
+    invalid_constant: Option<Error>,
     /// `regexp_replace`'s `g` option.
     global_replace: bool,
     /// `regexp_extract`'s group (`None` for a NULL group: always the empty string).
@@ -39,6 +41,20 @@ struct RegexpBindData {
 impl FunctionData for RegexpBindData {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn init_error(&self) -> Option<&Error> {
+        self.invalid_constant.as_ref()
+    }
+}
+
+/// Compiles the constant pattern argument, if there is one. An invalid pattern fails while
+/// executing, where TRY can catch it.
+fn compile_constant(pattern: Option<&str>, options: RegexOptions, full: bool) -> (Option<Regex>, Option<Error>) {
+    match pattern.map(|pattern| compile(pattern.as_bytes(), options, full)) {
+        Some(Ok(regex)) => (Some(regex), None),
+        Some(Err(error)) => (None, Some(error)),
+        None => (None, None),
     }
 }
 
@@ -103,12 +119,12 @@ fn function_name(name: &roastedduck_common::ByteString) -> String {
 fn bind_matches(full: bool) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> BindResult {
     move |function, input| {
         let options = options_from(input, 2, &function.name, None, None)?;
-        let constant = constant_pattern(input.constants.get(1))
-            .map(|pattern| compile(pattern.as_bytes(), options, full))
-            .transpose()?;
+        let pattern = constant_pattern(input.constants.get(1));
+        let (constant, invalid_constant) = compile_constant(pattern.as_deref(), options, full);
         Ok(Some(Arc::new(RegexpBindData {
             options,
             constant,
+            invalid_constant,
             global_replace: false,
             group: None,
             names: Vec::new(),
@@ -251,11 +267,7 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     let mut global_replace = false;
     let options = options_from(input, 3, &function.name, Some(&mut global_replace), None)?;
     let pattern = constant_pattern(input.constants.get(1));
-    // Defer invalid patterns to the fallible execution path. PREPARE
-    // only needs the type and a valid pattern can be cached immediately.
-    let constant = pattern
-        .as_ref()
-        .and_then(|pattern| compile(pattern.as_bytes(), options, false).ok());
+    let (constant, invalid_constant) = compile_constant(pattern.as_deref(), options, false);
     // A valid pattern without byte escapes and a valid replacement cannot throw
     // (`RegexReplaceBind`).
     if let (Some(pattern), Some(regex), Some(Some(replacement))) =
@@ -271,6 +283,7 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     Ok(Some(Arc::new(RegexpBindData {
         options,
         constant,
+        invalid_constant,
         global_replace,
         group: None,
         names: Vec::new(),
@@ -313,10 +326,10 @@ fn replace_set() -> ScalarFunctionSet {
         vec![varchar(), varchar(), varchar()],
         vec![varchar(), varchar(), varchar(), varchar()],
     ] {
-        set.add(
-            ScalarFunction::new("regexp_replace", arguments, varchar(), replace_kernel)
-                .with_bind(bind_replace),
-        );
+        let mut function = ScalarFunction::new("regexp_replace", arguments, varchar(), replace_kernel)
+            .with_bind(bind_replace);
+        function.null_handling = NullHandling::Special;
+        set.add(function);
     }
     set.fallible()
 }
@@ -429,14 +442,10 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         .argument_types
         .get(2)
         .is_some_and(|ty| ty.id() == LogicalTypeId::List);
-    let constant = match pattern
-        .as_ref()
-        .map(|pattern| compile(pattern.as_bytes(), options, false))
-    {
-        Some(Ok(regex)) => Some(regex),
-        Some(Err(error)) if names_list => return Err(pattern_failed(error)),
-        _ => None,
-    };
+    let (constant, invalid_constant) = compile_constant(pattern.as_deref(), options, false);
+    if names_list && let Some(error) = invalid_constant {
+        return Err(pattern_failed(error));
+    }
     let mut group = Some(0);
     let mut names = Vec::new();
     if input.argument_types.len() >= 3 {
@@ -484,6 +493,7 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
     Ok(Some(Arc::new(RegexpBindData {
         options,
         constant,
+        invalid_constant,
         global_replace: false,
         group,
         names,
@@ -667,12 +677,12 @@ fn varchar_lists(lists: &[Option<Vec<Option<Vec<u8>>>>], constant: bool) -> Resu
 
 fn bind_extract_all(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResult {
     let options = options_from(input, 3, &function.name, None, None)?;
-    let constant = constant_pattern(input.constants.get(1))
-        .map(|pattern| compile(pattern.as_bytes(), options, false))
-        .transpose()?;
+    let pattern = constant_pattern(input.constants.get(1));
+    let (constant, invalid_constant) = compile_constant(pattern.as_deref(), options, false);
     Ok(Some(Arc::new(RegexpBindData {
         options,
         constant,
+        invalid_constant,
         global_replace: false,
         group: Some(0),
         names: Vec::new(),
@@ -708,6 +718,9 @@ fn extract_all_kernel(
                     cache
                         .get(columns[1].string_value(&pattern), data.options, false)
                         .map_err(|error| {
+                            if data.invalid_constant.is_some() {
+                                return error;
+                            }
                             Error::invalid_input(format!(
                                 "Pattern failed to parse, error: '{}'",
                                 error.raw_message()
@@ -764,6 +777,7 @@ fn bind_extract_all_struct(function: &mut ScalarFunction, input: &BindInput<'_>)
     Ok(Some(Arc::new(RegexpBindData {
         options,
         constant: Some(regex),
+        invalid_constant: None,
         global_replace: false,
         group: None,
         names,

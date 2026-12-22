@@ -55,8 +55,10 @@ pub fn load_shell_extension(db: &Database, conn: &mut Connection, last_result: &
     });
     let mut getenv_set = ScalarFunctionSet::new("getenv");
     getenv_set.add(getenv);
-    conn.create_scalar_function_set(getenv_set)?;
-    conn.create_table_function_set(history_table())?;
+    db.register_extension("shell", || {
+        conn.create_scalar_function_set(getenv_set)?;
+        conn.create_table_function_set(history_table())
+    })?;
     let last_result = Arc::clone(last_result);
     db.add_replacement_scan(ReplacementScan(Arc::new(
         move |input: &ReplacementScanInput<'_>| shell_scan_last_result(input, &last_result),

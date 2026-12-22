@@ -2,7 +2,9 @@
 //! `CommonSubExpressionOptimizer`): they move into a projection below the operator,
 //! which then references their results.
 
-use roastedduck_planner::{ColumnBinding, Expression, ExpressionKind, LogicalOperator, LogicalOperatorType};
+use roastedduck_planner::{
+    ColumnBinding, Expression, ExpressionKind, ExpressionType, LogicalOperator, LogicalOperatorType,
+};
 
 use crate::optimizer::Optimizer;
 
@@ -25,6 +27,8 @@ struct CseState {
     expressions: Vec<Expression>,
     /// Inside a short-circuiting expression past its first child.
     short_circuited: bool,
+    /// Inside a `TRY`, whose errors must not reach the new projection.
+    inside_try: bool,
 }
 
 impl CseState {
@@ -53,12 +57,19 @@ pub fn extract_common_subexpressions(optimizer: &Optimizer, plan: &mut LogicalOp
 fn count_expressions(expression: &Expression, state: &mut CseState) {
     if matches!(
         expression.kind,
-        ExpressionKind::ColumnRef(_) | ExpressionKind::Constant(_) | ExpressionKind::Parameter(_)
+        ExpressionKind::ColumnRef(_)
+            | ExpressionKind::Constant(_)
+            | ExpressionKind::Parameter(_)
+            // A lambda has no value of its own to share.
+            | ExpressionKind::Lambda(_)
     ) {
         return;
     }
     // Aggregates cannot move into a projection; only their arguments can.
-    if !matches!(expression.kind, ExpressionKind::Aggregate(_)) && !expression.is_volatile() {
+    if !matches!(expression.kind, ExpressionKind::Aggregate(_))
+        && !expression.is_volatile()
+        && !state.inside_try
+    {
         match state.node_index(expression) {
             Some(index) => state.nodes[index].count += 1,
             None if !state.short_circuited => state.nodes.push(CseNode {
@@ -81,9 +92,12 @@ fn count_expressions(expression: &Expression, state: &mut CseState) {
         }
         state.short_circuited = saved;
     } else {
+        let saved = state.inside_try;
+        state.inside_try |= expression.expression_type == ExpressionType::OperatorTry;
         for child in expression.children() {
             count_expressions(child, state);
         }
+        state.inside_try = saved;
     }
 }
 
@@ -112,7 +126,8 @@ fn perform_replacement(expression: &mut Expression, state: &mut CseState) {
         }
         return;
     }
-    if let Some(node_index) = state.node_index(expression)
+    if !state.inside_try
+        && let Some(node_index) = state.node_index(expression)
         && state.nodes[node_index].count > 1
     {
         let column_index = if let Some(index) = state.nodes[node_index].column_index {
@@ -131,7 +146,10 @@ fn perform_replacement(expression: &mut Expression, state: &mut CseState) {
         );
         return;
     }
+    let saved = state.inside_try;
+    state.inside_try |= expression.expression_type == ExpressionType::OperatorTry;
     expression.for_each_child_mut(|child| perform_replacement(child, state));
+    state.inside_try = saved;
 }
 
 /// DuckDB's `ExtractCommonSubExpresions`.

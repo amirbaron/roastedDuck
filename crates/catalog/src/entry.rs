@@ -18,6 +18,8 @@ pub enum CatalogType {
     Collation,
     ScalarFunction,
     AggregateFunction,
+    /// `WINDOW_FUNCTION_ENTRY`.
+    WindowFunction,
     TableFunction,
     PragmaFunction,
     CopyFunction,
@@ -41,6 +43,7 @@ impl CatalogType {
             Self::Collation => A::CollationEntry,
             Self::ScalarFunction => A::ScalarFunctionEntry,
             Self::AggregateFunction => A::AggregateFunctionEntry,
+            Self::WindowFunction => A::WindowFunctionEntry,
             Self::TableFunction => A::TableFunctionEntry,
             Self::PragmaFunction => A::PragmaFunctionEntry,
             Self::CopyFunction => A::CopyFunctionEntry,
@@ -63,6 +66,7 @@ impl CatalogType {
             A::CollationEntry => Self::Collation,
             A::ScalarFunctionEntry => Self::ScalarFunction,
             A::AggregateFunctionEntry => Self::AggregateFunction,
+            A::WindowFunctionEntry => Self::WindowFunction,
             A::TableFunctionEntry => Self::TableFunction,
             A::PragmaFunctionEntry => Self::PragmaFunction,
             A::CopyFunctionEntry => Self::CopyFunction,
@@ -85,6 +89,7 @@ impl CatalogType {
             Self::Collation => "Collation",
             Self::ScalarFunction => "Scalar Function",
             Self::AggregateFunction => "Aggregate Function",
+            Self::WindowFunction => "Window Function",
             Self::TableFunction => "Table Function",
             Self::PragmaFunction => "Pragma Function",
             Self::CopyFunction => "Copy Function",
@@ -105,7 +110,7 @@ pub struct SchemaEntry {
     pub schemas: Arc<CatalogSet>,
     /// Tables and views share one namespace.
     pub tables: Arc<CatalogSet>,
-    /// Scalar/aggregate functions and macros share one namespace.
+    /// Scalar, aggregate and window functions and macros share one namespace.
     pub functions: Arc<CatalogSet>,
     pub table_functions: Arc<CatalogSet>,
     pub pragma_functions: Arc<CatalogSet>,
@@ -499,9 +504,8 @@ pub struct ViewEntry {
     pub query: SelectStatement,
     /// Column names given in `CREATE VIEW v(a, b)`.
     pub aliases: Vec<roastedduck_common::ByteString>,
-    /// The result types and names of the query when the view was created.
-    pub types: Vec<LogicalType>,
-    pub names: Vec<roastedduck_common::ByteString>,
+    /// The result types and names of the query, once bound.
+    pub columns: crate::ViewColumns,
     /// `COMMENT ON COLUMN` values, by column name.
     pub column_comments:
         roastedduck_common::OrderedMap<roastedduck_common::ByteString, roastedduck_types::Value>,
@@ -517,6 +521,21 @@ pub struct ViewEntry {
 }
 
 impl ViewEntry {
+    /// The definition of view `name` (`ViewCatalogEntry::GetInfo`).
+    pub fn create_info(&self, name: roastedduck_common::ByteString) -> roastedduck_ast::CreateViewInfo {
+        let columns = self.columns.get();
+        roastedduck_ast::CreateViewInfo {
+            view_name: name,
+            aliases: self.aliases.clone(),
+            types: columns.as_ref().map(|columns| columns.types.clone()).unwrap_or_default(),
+            query: Box::new(self.query.clone()),
+            names: columns.as_ref().map(|columns| columns.names.clone()).unwrap_or_default(),
+            column_comments: self.column_comments.clone(),
+            security_type: self.security_type,
+            defer_binding: false,
+        }
+    }
+
     /// The view with the depth of its query measured.
     #[must_use]
     pub fn measured(mut self) -> Self {
@@ -570,6 +589,8 @@ pub enum EntryKind {
     Schema(SchemaEntry),
     ScalarFunction(ScalarFunctionSet),
     AggregateFunction(AggregateFunctionSet),
+    /// A function that needs OVER (`WindowFunctionCatalogEntry`).
+    WindowFunction(&'static crate::WindowFunction),
     TableFunction(TableFunctionSet),
     /// A COPY file format (`CopyFunctionCatalogEntry`).
     CopyFunction(Box<roastedduck_function::CopyFunction>),
@@ -670,6 +691,8 @@ pub struct CatalogEntry {
     /// Built-in objects that users cannot drop.
     pub internal: bool,
     pub temporary: bool,
+    /// The extension that registered the entry (empty without one).
+    pub extension_name: roastedduck_common::ByteString,
     pub kind: EntryKind,
     /// The entries this one depends on (DuckDB's dependency manager subjects, see
     /// [`crate::dependencies::manager_dependencies`]); dropping one that a blocking
@@ -704,6 +727,7 @@ impl CatalogEntry {
             oid,
             internal: false,
             temporary: false,
+            extension_name: roastedduck_common::ByteString::new(),
             kind,
             dependencies: Vec::new(),
             logical_dependencies: Vec::new(),
@@ -730,7 +754,9 @@ impl CatalogEntry {
         self.tree_depth = match &mut self.kind {
             EntryKind::View(view) => {
                 view.depth = query_depth(&mut view.query.node);
-                view.depth.max(trees_depth([], view.types.iter()))
+                let columns = view.columns.get();
+                let types = columns.iter().flat_map(|columns| &columns.types);
+                view.depth.max(trees_depth([], types))
             }
             EntryKind::Macro(function) | EntryKind::TableMacro(function) => function.depth,
             EntryKind::Table(table) => {
@@ -850,6 +876,7 @@ impl CatalogEntry {
             EntryKind::Schema(_) => CatalogType::Schema,
             EntryKind::ScalarFunction(_) => CatalogType::ScalarFunction,
             EntryKind::AggregateFunction(_) => CatalogType::AggregateFunction,
+            EntryKind::WindowFunction(_) => CatalogType::WindowFunction,
             EntryKind::TableFunction(_) => CatalogType::TableFunction,
             EntryKind::CopyFunction(_) => CatalogType::CopyFunction,
             EntryKind::PragmaFunction(_) => CatalogType::PragmaFunction,

@@ -7,25 +7,23 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::cast::executor::{RowError, addressable, cast_rows};
-use roastedduck_function::cast::{BindCastFn, BoundCastInfo, CastFunctionSet, CastParameters};
+use roastedduck_function::cast::{BindCastFn, BoundCastInfo, CastFunctionSet};
 use roastedduck_function::{
     BindInput, FunctionClient, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet, Stability,
     TableFunction, TableFunctionBindOutput, TableFunctionSet,
 };
-use roastedduck_functions::scalar::executor::{Str, binary, unary};
+use roastedduck_functions::scalar::executor::{Str, binary, str_at, unary};
 use roastedduck_functions::temporal::{time_add_interval, time_tz_normalized_micros};
 use roastedduck_types::{
     DataChunk, Date, Interval, LogicalType, LogicalTypeId, Time, TimeTz, Timestamp, Value, Vector,
     implicit_cast_cost, timestamp as ts,
 };
 
+use crate::datetime::{Calendar, TimeZone, field};
 use crate::icu_datefunc::{
-    self, BindData, CalendarPtr, MICROS_PER_MSEC, extract_field, extract_offset_seconds, set_time,
-    set_time_zone,
+    self, BindData, CalendarCache, CalendarPtr, MICROS_PER_MSEC, extract_field, set_time, time_tz_offset,
+    try_time_tz_offset,
 };
-use crate::icu4c::calendar::{Calendar, field};
-use crate::icu4c::timezone::TimeZone;
-use crate::icu4c::zone_names::ZONE_NAMES;
 
 // ---------------------------------------------------------------------- pg_timezone_names
 
@@ -33,24 +31,30 @@ use crate::icu4c::zone_names::ZONE_NAMES;
 fn time_zone_rows(output: &mut DataChunk) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |elapsed| elapsed.as_millis() as f64);
-    let mut names = Vec::with_capacity(ZONE_NAMES.len());
-    let mut abbrevs = Vec::with_capacity(ZONE_NAMES.len());
-    let mut offsets = Vec::with_capacity(ZONE_NAMES.len());
-    let mut is_dst = Vec::with_capacity(ZONE_NAMES.len());
-    for zone in ZONE_NAMES.iter().take(STANDARD_VECTOR_SIZE) {
-        // The LONG name is the one we looked up
-        names.push(Value::varchar(zone.name));
+        .map_or(0, |elapsed| elapsed.as_millis() as i64);
+    let ids = TimeZone::available_ids();
+    let mut names = Vec::with_capacity(ids.len());
+    let mut abbrevs = Vec::with_capacity(ids.len());
+    let mut offsets = Vec::with_capacity(ids.len());
+    let mut is_dst = Vec::with_capacity(ids.len());
+    for &long_id in ids.iter().take(STANDARD_VECTOR_SIZE) {
         // We don't have the zone tree for determining abbreviated names, so the SHORT name
         // is the shortest, lexicographically first equivalent TZ without a slash.
-        abbrevs.push(Value::varchar(zone.abbrev));
-        let tz = TimeZone::create(zone.name);
-        let (raw_offset_ms, dst_offset_ms) = tz.get_offset(now);
-        // What PG reports is the total offset for today, which is the ICU total offset
-        // (i.e., "raw") plus the DST offset.
-        let total = i64::from(raw_offset_ms + dst_offset_ms);
+        let short_id = TimeZone::equivalent_ids(long_id)
+            .filter(|id| !id.contains('/'))
+            .chain([long_id])
+            .min_by_key(|id| (id.len(), *id))
+            .unwrap_or(long_id);
+        let zone = TimeZone::try_create(long_id)
+            .ok_or_else(|| Error::internal(format!("Unknown time zone '{long_id}'")))?;
+        let offset = zone.offsets(now);
+        names.push(Value::varchar(long_id));
+        abbrevs.push(Value::varchar(short_id));
+        // What PG reports is the total offset for today, which is the "raw" offset plus the
+        // DST offset.
+        let total = i64::from(offset.total());
         offsets.push(Value::interval(Interval::from_micros(total * MICROS_PER_MSEC)));
-        is_dst.push(Value::boolean(dst_offset_ms != 0));
+        is_dst.push(Value::boolean(offset.dst != 0));
     }
     let count = names.len();
     output.set_columns(
@@ -238,11 +242,12 @@ pub(crate) fn to_naive_ns(calendar: &mut Calendar, instant: i64) -> Result<i64> 
     try_to_naive_ns(calendar, instant)?.map_err(Error::conversion)
 }
 
-/// The `CastData` of the ICU casts: the bind data of the connection's settings.
-fn cast_bind_data(casts: &CastFunctionSet) -> Option<Arc<BindData>> {
+/// `ICUDateFunc::BindCastData`: the bind data of the connection's settings.
+fn cast_bind_data(casts: &CastFunctionSet) -> Result<Option<Arc<BindData>>> {
     casts
         .client()
-        .map(|client| Arc::new(BindData::from_client(client)))
+        .map(|client| BindData::from_client(client).map(Arc::new))
+        .transpose()
 }
 
 /// Whether `disable_timestamptz_casts` is set for the connection.
@@ -323,7 +328,7 @@ fn bind_cast_from_naive(
              use \"AT TIME ZONE ...\"",
         ));
     }
-    let Some(info) = cast_bind_data(casts) else {
+    let Some(info) = cast_bind_data(casts)? else {
         return Ok(None);
     };
     let source_id = source.id();
@@ -395,7 +400,7 @@ fn bind_cast_to_naive(
             type_id_name(target.id())
         )));
     }
-    let Some(info) = cast_bind_data(casts) else {
+    let Some(info) = cast_bind_data(casts)? else {
         return Ok(None);
     };
     let source_precision = match source.id() {
@@ -438,7 +443,7 @@ fn bind_cast_to_naive(
 pub(crate) fn to_time_tz_operation(calendar: &mut Calendar, timetz: TimeTz) -> Result<TimeTz> {
     // Normalise to +00:00, add TZ offset, then set offset to TZ
     let time = Time(time_tz_normalized_micros(timetz));
-    let offset = extract_offset_seconds(calendar)?;
+    let offset = time_tz_offset(calendar)?;
     let (time, _) = time_add_interval(
         time,
         Interval::new(0, 0, i64::from(offset) * Interval::MICROS_PER_SEC),
@@ -446,36 +451,42 @@ pub(crate) fn to_time_tz_operation(calendar: &mut Calendar, timetz: TimeTz) -> R
     Ok(TimeTz::new(time, offset))
 }
 
-/// `ICUToTimeTZ::ToTimeTZ`: the local time and offset of `instant`, `None` if it has none.
-pub(crate) fn to_time_tz(calendar: &mut Calendar, instant: Timestamp) -> Result<Option<TimeTz>> {
+/// `ICUToTimeTZ::ToTimeTZ`: the local time and offset of `instant`.
+pub(crate) fn to_time_tz(
+    calendar: &mut Calendar,
+    instant: Timestamp,
+) -> std::result::Result<TimeTz, RowError> {
     if !instant.is_finite() {
-        return Ok(None);
+        return Err(RowError::Invalid(
+            "Can't get TIME of infinite TIMESTAMP".to_owned(),
+        ));
     }
     // Time in current TZ
     let mut micros = set_time(calendar, instant) as i32;
-    let hour = extract_field(calendar, field::HOUR_OF_DAY)?;
-    let minute = extract_field(calendar, field::MINUTE)?;
-    let second = extract_field(calendar, field::SECOND)?;
-    let millis = extract_field(calendar, field::MILLISECOND)?;
-    micros += millis * MICROS_PER_MSEC as i32;
+    let mut part = |field| extract_field(calendar, field).map_err(RowError::Fatal);
+    let hour = part(field::HOUR_OF_DAY)?;
+    let minute = part(field::MINUTE)?;
+    let second = part(field::SECOND)?;
+    micros += part(field::MILLISECOND)? * MICROS_PER_MSEC as i32;
     if !Time::is_valid_hms(hour, minute, second, micros) {
-        return Ok(None);
+        return Err(RowError::Null);
     }
     let time = Time::from_hms_micros(hour, minute, second, micros);
 
     // Offset in current TZ
-    let offset = extract_offset_seconds(calendar)?;
-    Ok(Some(TimeTz::new(time, offset)))
+    let offset = try_time_tz_offset(calendar)
+        .map_err(RowError::Fatal)?
+        .map_err(RowError::Invalid)?;
+    Ok(TimeTz::new(time, offset))
 }
 
 /// `ICUToTimeTZ::BindCastToTimeTZ`.
-#[allow(clippy::unnecessary_wraps)] // a cast bind callback
 fn bind_cast_to_time_tz(
     casts: &CastFunctionSet,
     _source: &LogicalType,
     _target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
-    let Some(info) = cast_bind_data(casts) else {
+    let Some(info) = cast_bind_data(casts)? else {
         return Ok(None);
     };
     Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
@@ -483,14 +494,7 @@ fn bind_cast_to_time_tz(
         let source = addressable(source, count);
         let values = source.values::<Timestamp>();
         cast_rows::<TimeTz>(&source, result, count, params, |slot| {
-            if !values[slot].is_finite() {
-                return Err(RowError::Invalid(
-                    "Can't get TIME of infinite TIMESTAMP".to_owned(),
-                ));
-            }
             to_time_tz(&mut calendar, values[slot])
-                .map_err(RowError::Fatal)?
-                .ok_or(RowError::Null)
         })
     })))
 }
@@ -499,30 +503,21 @@ fn bind_cast_to_time_tz(
 /// offset (with DST), as a TIMETZ string without an offset does
 /// (`ICUStrptime::VarcharToTimeTZ`), so `'00:00:00'::TIME::TIMETZ` equals
 /// `'00:00:00'::TIMETZ`.
-#[allow(clippy::unnecessary_wraps)] // a cast bind callback
 fn bind_cast_from_time(
     casts: &CastFunctionSet,
     _source: &LogicalType,
     _target: &LogicalType,
 ) -> Result<Option<BoundCastInfo>> {
-    let Some(info) = cast_bind_data(casts) else {
+    let Some(info) = cast_bind_data(casts)? else {
         return Ok(None);
     };
     Ok(Some(BoundCastInfo::new(move |source, result, count, params| {
         let mut calendar: CalendarPtr = info.calendar.clone();
-        // `TryGetTimeTZOffset`: the offset must fit a TIMETZ.
-        let offset = extract_offset_seconds(&mut calendar)?;
-        let in_range = (TimeTz::MIN_OFFSET..=TimeTz::MAX_OFFSET).contains(&offset);
+        let offset = try_time_tz_offset(&mut calendar)?;
         let source = addressable(source, count);
         let values = source.values::<Time>();
         cast_rows::<TimeTz>(&source, result, count, params, |slot| {
-            if !in_range {
-                // `TimeTZOffsetError`.
-                return Err(RowError::Invalid(format!(
-                    "Time zone offset {} is out of range, expected a value between -15:59:59 and +15:59:59",
-                    Interval::new(0, 0, i64::from(offset) * Interval::MICROS_PER_SEC)
-                )));
-            }
+            let offset = offset.clone().map_err(RowError::Invalid)?;
             Ok(TimeTz::new(values[slot], offset))
         })
     })))
@@ -573,163 +568,126 @@ pub(crate) fn add_casts(casts: &mut CastFunctionSet) {
 
 // ---------------------------------------------------------------------- timezone()
 
-/// The operation `timezone(tz, value)` applies in the calendar's (new) zone.
-type TimeZoneOp<T> = fn(&mut Calendar, T) -> Result<T>;
+/// The operation `timezone(tz, value)` applies on the calendar of the time zone.
+type TimeZoneOp<S, D> = fn(&mut Calendar, S) -> Result<D>;
 
-/// `ICUTimeZoneFunc::Execute`.
-fn time_zone_execute<T: roastedduck_types::NativeType + Copy>(
+/// `ICUTimeZoneFunc::Execute`. Infinite values stay infinite without the zone being looked
+/// up, unless it is constant.
+fn time_zone_execute<S, D>(
     args: &DataChunk,
-    state: &FunctionState,
+    state: &mut FunctionState,
     result: &mut Vector,
-    op: TimeZoneOp<T>,
-    is_finite: fn(T) -> bool,
-) -> Result<()> {
+    op: TimeZoneOp<S, D>,
+    infinite: fn(S) -> Option<D>,
+) -> Result<()>
+where
+    S: roastedduck_types::NativeType + Copy,
+    D: roastedduck_types::NativeType + Copy + Default,
+{
     let info: &BindData = icu_datefunc::bind_data(state.bind_data.as_ref())?;
-    let mut calendar: CalendarPtr = info.calendar.clone();
+    let cache = CalendarCache::of_call(&mut state.local, &info.calendar)?;
 
     // Two cases: constant TZ, variable TZ
     let tz_vec = args.column(0);
     if tz_vec.is_constant() {
-        if tz_vec.is_null(0) {
+        let Some(tz_id) = str_at(tz_vec, 0) else {
             *result = Vector::constant_null(result.logical_type().clone());
             return Ok(());
-        }
-        let tz_id = String::from_utf8_lossy(
-            roastedduck_functions::scalar::executor::str_at(tz_vec, 0).unwrap_or_default(),
-        )
-        .into_owned();
-        set_time_zone(&mut calendar, &tz_id)?;
+        };
+        let calendar = cache.calendar(tz_id)?;
         let columns = DataChunk::new(vec![args.column(1).clone()], args.len());
-        unary::<T, T>(&columns, result, |value, out| {
-            *out = op(&mut calendar, value)?;
+        unary::<S, D>(&columns, result, |value, out| {
+            *out = op(calendar, value)?;
             Ok(true)
         })
     } else {
-        binary::<Str, T, T>(args, result, |tz_id, value, out| {
-            if is_finite(value) {
-                set_time_zone(&mut calendar, &String::from_utf8_lossy(tz_id))?;
-                *out = op(&mut calendar, value)?;
-            } else {
-                *out = value;
-            }
+        binary::<Str, S, D>(args, result, |tz_id, value, out| {
+            *out = match infinite(value) {
+                Some(value) => value,
+                None => op(cache.calendar(tz_id)?, value)?,
+            };
             Ok(true)
         })
     }
 }
 
-/// `timezone(VARCHAR, TIMESTAMP)`, `timezone(VARCHAR, TIMESTAMPTZ)` and
-/// `timezone(VARCHAR, TIMETZ)` (`ICUTimeZoneFunc::AddFunction`).
+/// The infinities of a microsecond timestamp.
+fn infinite_timestamp(value: Timestamp) -> Option<Timestamp> {
+    (!value.is_finite()).then_some(value)
+}
+
+/// The infinities of a nanosecond timestamp.
+fn infinite_timestamp_ns(value: i64) -> Option<i64> {
+    (!Timestamp::is_finite_raw(value)).then_some(value)
+}
+
+/// The infinities of a date, as timestamps.
+fn infinite_date(value: Date) -> Option<Timestamp> {
+    if value == Date::INFINITY {
+        Some(Timestamp::INFINITY)
+    } else if value == Date::NEG_INFINITY {
+        Some(Timestamp::NEG_INFINITY)
+    } else {
+        None
+    }
+}
+
+/// `ICUFromNaiveTimestamp::Operation(Calendar *, date_t)`: the instant of the date's midnight
+/// in the calendar's zone.
+fn from_naive_date(calendar: &mut Calendar, date: Date) -> Result<Timestamp> {
+    if let Some(infinity) = infinite_date(date) {
+        return Ok(infinity);
+    }
+    let naive = Timestamp::from_date(date)
+        .ok_or_else(|| Error::conversion("Date and time not in timestamp range"))?;
+    from_naive(calendar, naive)
+}
+
+/// `timezone(tz, value)` for naive timestamps, instants, TIMETZ and dates
+/// (`ICUTimeZoneFunc::AddFunction`).
 pub(crate) fn timezone_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("timezone");
-    set.add(
-        ScalarFunction::new(
-            "timezone",
-            vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP],
-            LogicalType::TIMESTAMP_TZ,
-            |args, state, result| {
-                time_zone_execute::<Timestamp>(args, state, result, from_naive, Timestamp::is_finite)
-            },
-        )
-        .with_bind(icu_datefunc::bind),
+    let mut add = |source: LogicalType, target: LogicalType, kernel: ScalarKernel| {
+        set.add(
+            ScalarFunction::new("timezone", vec![LogicalType::VARCHAR, source], target, kernel)
+                .with_bind(icu_datefunc::bind),
+        );
+    };
+    add(
+        LogicalType::TIMESTAMP,
+        LogicalType::TIMESTAMP_TZ,
+        |args, state, result| time_zone_execute(args, state, result, from_naive, infinite_timestamp),
     );
-    set.add(
-        ScalarFunction::new(
-            "timezone",
-            vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ],
-            LogicalType::TIMESTAMP,
-            |args, state, result| {
-                time_zone_execute::<Timestamp>(args, state, result, to_naive, Timestamp::is_finite)
-            },
-        )
-        .with_bind(icu_datefunc::bind),
+    add(
+        LogicalType::TIMESTAMP_TZ,
+        LogicalType::TIMESTAMP,
+        |args, state, result| time_zone_execute(args, state, result, to_naive, infinite_timestamp),
     );
-    set.add(
-        ScalarFunction::new(
-            "timezone",
-            vec![LogicalType::VARCHAR, LogicalType::TIME_TZ],
-            LogicalType::TIME_TZ,
-            |args, state, result| {
-                time_zone_execute::<TimeTz>(args, state, result, to_time_tz_operation, |_| true)
-            },
-        )
-        .with_bind(icu_datefunc::bind),
+    add(
+        LogicalType::TIME_TZ,
+        LogicalType::TIME_TZ,
+        |args, state, result| time_zone_execute(args, state, result, to_time_tz_operation, |_| None),
     );
-    set.add(
-        ScalarFunction::new(
-            "timezone",
-            vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_NS],
-            LogicalType::TIMESTAMP_TZ_NS,
-            |args, state, result| {
-                time_zone_execute::<i64>(args, state, result, from_naive_ns, Timestamp::is_finite_raw)
-            },
-        )
-        .with_bind(icu_datefunc::bind),
+    add(
+        LogicalType::TIMESTAMP_NS,
+        LogicalType::TIMESTAMP_TZ_NS,
+        |args, state, result| time_zone_execute(args, state, result, from_naive_ns, infinite_timestamp_ns),
     );
-    set.add(
-        ScalarFunction::new(
-            "timezone",
-            vec![LogicalType::VARCHAR, LogicalType::TIMESTAMP_TZ_NS],
-            LogicalType::TIMESTAMP_NS,
-            |args, state, result| {
-                time_zone_execute::<i64>(args, state, result, to_naive_ns, Timestamp::is_finite_raw)
-            },
-        )
-        .with_bind(icu_datefunc::bind),
+    add(
+        LogicalType::TIMESTAMP_TZ_NS,
+        LogicalType::TIMESTAMP_NS,
+        |args, state, result| time_zone_execute(args, state, result, to_naive_ns, infinite_timestamp_ns),
     );
-    set.add(
-        ScalarFunction::new(
-            "timezone",
-            vec![LogicalType::VARCHAR, LogicalType::DATE],
-            LogicalType::TIMESTAMP_TZ,
-            |args, state, result| time_zone_date_execute(args, state, result),
-        )
-        .with_bind(icu_datefunc::bind),
+    add(
+        LogicalType::DATE,
+        LogicalType::TIMESTAMP_TZ,
+        |args, state, result| time_zone_execute(args, state, result, from_naive_date, infinite_date),
     );
-    set.fallible()
+    set.fallible().with_stability(Stability::ConsistentWithinQuery)
 }
 
-/// `timezone(VARCHAR, DATE)` (2.0.1 `Execute<ICUFromNaiveTimestamp, date_t, timestamp_tz_t>`):
-/// the instant of the date's midnight in the zone; infinite dates stay infinite.
-fn time_zone_date_execute(args: &DataChunk, state: &FunctionState, result: &mut Vector) -> Result<()> {
-    let info: &BindData = icu_datefunc::bind_data(state.bind_data.as_ref())?;
-    let mut calendar: CalendarPtr = info.calendar.clone();
-    let date_op = |calendar: &mut Calendar, date: Date| -> Result<Timestamp> {
-        if date == Date::INFINITY {
-            return Ok(Timestamp::INFINITY);
-        }
-        if date == Date::NEG_INFINITY {
-            return Ok(Timestamp::NEG_INFINITY);
-        }
-        let naive = Timestamp::from_date(date)
-            .ok_or_else(|| Error::conversion("Date out of range in timestamp conversion"))?;
-        from_naive(calendar, naive)
-    };
-    let tz_vec = args.column(0);
-    if tz_vec.is_constant() {
-        if tz_vec.is_null(0) {
-            *result = Vector::constant_null(result.logical_type().clone());
-            return Ok(());
-        }
-        let tz_id = String::from_utf8_lossy(
-            roastedduck_functions::scalar::executor::str_at(tz_vec, 0).unwrap_or_default(),
-        )
-        .into_owned();
-        set_time_zone(&mut calendar, &tz_id)?;
-        let columns = DataChunk::new(vec![args.column(1).clone()], args.len());
-        unary::<Date, Timestamp>(&columns, result, |value, out| {
-            *out = date_op(&mut calendar, value)?;
-            Ok(true)
-        })
-    } else {
-        binary::<Str, Date, Timestamp>(args, result, |tz_id, value, out| {
-            if value.is_finite() {
-                set_time_zone(&mut calendar, &String::from_utf8_lossy(tz_id))?;
-            }
-            *out = date_op(&mut calendar, value)?;
-            Ok(true)
-        })
-    }
-}
+/// A scalar kernel.
+type ScalarKernel = fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()>;
 
 // ---------------------------------------------------------------------- local now
 
@@ -754,10 +712,9 @@ impl FunctionData for BindDataNow {
 }
 
 /// `ICULocalTimestampFunc::BindNow`.
-#[allow(clippy::unnecessary_wraps)] // a bind callback
 fn bind_now(_function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
     Ok(Some(Arc::new(BindDataNow {
-        data: BindData::from_client(input.client),
+        data: BindData::from_client(input.client)?,
         now: Timestamp(input.client.transaction_start_micros()),
     })))
 }
@@ -771,7 +728,7 @@ fn local_timestamp(state: &FunctionState) -> Result<Timestamp> {
 
 /// `current_localtimestamp()` and `current_localtime()`.
 pub(crate) fn local_now_functions() -> Vec<ScalarFunctionSet> {
-    let mut timestamp = ScalarFunction::new(
+    let timestamp = ScalarFunction::new(
         "current_localtimestamp",
         vec![],
         LogicalType::TIMESTAMP,
@@ -782,7 +739,6 @@ pub(crate) fn local_now_functions() -> Vec<ScalarFunctionSet> {
         },
     )
     .with_bind(bind_now);
-    timestamp.stability = Stability::Consistent;
     let mut timestamp_set = ScalarFunctionSet::new("current_localtimestamp");
     timestamp_set.add(timestamp);
 
@@ -799,9 +755,9 @@ pub(crate) fn local_now_functions() -> Vec<ScalarFunctionSet> {
     .with_bind(bind_now);
     let mut time_set = ScalarFunctionSet::new("current_localtime");
     time_set.add(time);
-    vec![timestamp_set, time_set]
+    // The bind reads the start of the transaction.
+    [timestamp_set, time_set]
+        .into_iter()
+        .map(|set| set.with_stability(Stability::ConsistentWithinQuery))
+        .collect()
 }
-
-/// Unused parameter marker for casts that do not look at their parameters.
-#[allow(dead_code)]
-fn unused(_: &mut CastParameters) {}

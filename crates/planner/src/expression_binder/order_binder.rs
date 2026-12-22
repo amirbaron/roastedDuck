@@ -53,7 +53,7 @@ impl<'a> OrderBinder<'a> {
             None => expr.alias.clone(),
         };
         let mut result = Expression::constant(Value::ubigint(index)).with_alias(alias);
-        result.query_location = expr.query_location;
+        result.set_location(expr.location());
         result
     }
 
@@ -65,7 +65,7 @@ impl<'a> OrderBinder<'a> {
         let index = list.len();
         // Made before the term joins the list: named by the term's own alias.
         let mut reference = Expression::constant(Value::ubigint(index as u64)).with_alias(expr.alias.clone());
-        reference.query_location = expr.query_location;
+        reference.set_location(expr.location());
         self.bind_state.projection_map.insert(&expr, index);
         list.push(expr);
         Ok(reference)
@@ -86,7 +86,7 @@ impl<'a> OrderBinder<'a> {
                              this behavior.",
                             self.query_component
                         ))
-                        .with_position(expr.query_location));
+                        .with_location(expr.location()));
                     }
                     return Ok(None);
                 }
@@ -141,7 +141,7 @@ impl<'a> OrderBinder<'a> {
                 let mut result =
                     Expression::constant(Value::struct_value(vec![("index".into(), Value::ubigint(index))]))
                         .with_alias(expr.alias.clone());
-                result.query_location = expr.query_location;
+                result.set_location(expr.location());
                 return Ok(Some(result));
             }
             ExpressionClass::ColumnRef | ExpressionClass::PositionalReference => {

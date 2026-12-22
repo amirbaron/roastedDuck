@@ -4,6 +4,7 @@ use roastedduck_ast::{OnCreateConflict, SchemaKey};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::{AggregateFunctionSet, ScalarFunctionSet, TableFunctionSet};
 use roastedduck_types::Value;
+use roastedduck_types::identifier::write_quoted_bytes;
 
 use crate::{
     CatalogEntry, CatalogName, CatalogSet, CatalogType, EntryKind, SchemaEntry, StorageHook, Transaction,
@@ -44,6 +45,8 @@ pub struct Catalog {
     default_entries: Arc<std::sync::Mutex<Vec<(ByteString, ByteString, DefaultEntryKind)>>>,
     /// The storage of a database file (unset in memory), for `pragma_metadata_info`.
     storage: OnceLock<std::sync::Weak<roastedduck_storage::storage_manager::StorageManager>>,
+    /// The extension whose entries are being registered ([`Catalog::register_extension`]).
+    registering_extension: std::sync::Mutex<ByteString>,
     /// The locks transactions writing to the database hold and checkpoints take.
     locks: roastedduck_storage::checkpoint_lock::DatabaseLocks,
 }
@@ -127,6 +130,7 @@ impl Catalog {
             default_table: std::sync::Mutex::default(),
             default_entries: Arc::default(),
             storage: OnceLock::new(),
+            registering_extension: std::sync::Mutex::default(),
             locks: roastedduck_storage::checkpoint_lock::DatabaseLocks::default(),
         };
         if registered && !catalog.name().eq_ignore_ascii_case(b"system") {
@@ -145,7 +149,34 @@ impl Catalog {
 
     /// Allocates from this instance, including constructors preceding conflicts.
     pub fn new_entry(&self, name: impl Into<ByteString>, kind: EntryKind) -> CatalogEntry {
-        CatalogEntry::with_oid(name, kind, self.name.next_oid())
+        let mut entry = CatalogEntry::with_oid(name, kind, self.name.next_oid());
+        entry.extension_name.clone_from(
+            &self
+                .registering_extension
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        entry
+    }
+
+    /// Registers the entries of the extension `name`, which `register` creates (the
+    /// `extension_name` DuckDB's `ExtensionLoader` gives them).
+    pub fn register_extension<T>(&self, name: &str, register: impl FnOnce() -> Result<T>) -> Result<T> {
+        let set = |name: ByteString| {
+            *self
+                .registering_extension
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+        };
+        set(name.into());
+        let result = register();
+        set(ByteString::new());
+        result
+    }
+
+    /// Registers a built-in window function in `main`.
+    pub fn register_window_function(&self, function: &'static crate::WindowFunction) -> Result<()> {
+        self.register_builtin(function.name.into(), EntryKind::WindowFunction(function))
     }
 
     pub fn oid_allocator(&self) -> Arc<crate::OidAllocator> {
@@ -711,6 +742,7 @@ impl Catalog {
         let mut entry = self.new_entry(existing.name(), kind);
         entry.oid = existing.oid;
         entry.internal = true;
+        entry.extension_name.clone_from(&existing.extension_name);
         schema.functions.replace_committed(entry);
         Ok(())
     }
@@ -745,6 +777,7 @@ impl Catalog {
         let mut entry = self.new_entry(existing.name(), kind);
         entry.oid = existing.oid;
         entry.internal = true;
+        entry.extension_name.clone_from(&existing.extension_name);
         schema.table_functions.replace_committed(entry);
         Ok(())
     }
@@ -779,6 +812,7 @@ impl Catalog {
         let mut entry = self.new_entry(existing.name(), kind);
         entry.oid = existing.oid;
         entry.internal = true;
+        entry.extension_name.clone_from(&existing.extension_name);
         schema.functions.replace_committed(entry);
         Ok(())
     }
@@ -860,9 +894,10 @@ impl Catalog {
         let schema_entry = schema_entry.as_schema()?;
         let set = match ty {
             CatalogType::Table | CatalogType::View => &schema_entry.tables,
-            CatalogType::ScalarFunction | CatalogType::AggregateFunction | CatalogType::Macro => {
-                &schema_entry.functions
-            }
+            CatalogType::ScalarFunction
+            | CatalogType::AggregateFunction
+            | CatalogType::WindowFunction
+            | CatalogType::Macro => &schema_entry.functions,
             CatalogType::TableFunction | CatalogType::TableMacro => &schema_entry.table_functions,
             CatalogType::PragmaFunction => &schema_entry.pragma_functions,
             CatalogType::CopyFunction => &schema_entry.copy_functions,
@@ -891,7 +926,10 @@ impl Catalog {
             CatalogType::Collation => &schema.collations,
             CatalogType::Index => &schema.indexes,
             CatalogType::Schema => &schema.schemas,
-            CatalogType::ScalarFunction | CatalogType::AggregateFunction | CatalogType::Macro => &schema.functions,
+            CatalogType::ScalarFunction
+            | CatalogType::AggregateFunction
+            | CatalogType::WindowFunction
+            | CatalogType::Macro => &schema.functions,
         }
     }
 
@@ -1802,15 +1840,15 @@ impl Catalog {
         if let Some(other) = self.owner(transaction, &owner) {
             return Err(dependency_error(roastedduck_common::byte_format!(
                 "{} can not become the owner, it is already owned by {}",
-                owner.name(),
-                other.name()
+                write_quoted_bytes(owner.name(), b'"'),
+                write_quoted_bytes(other.name(), b'"')
             )));
         }
         if let Some((_, owned)) = self.owned_entries(transaction, schema, entry).first() {
             return Err(dependency_error(roastedduck_common::byte_format!(
                 "{} already owns {}. Cannot have circular dependencies",
-                entry.name(),
-                owned.name()
+                write_quoted_bytes(entry.name(), b'"'),
+                write_quoted_bytes(owned.name(), b'"')
             )));
         }
         if let Some(other) = self.owner(transaction, entry) {
@@ -1819,8 +1857,8 @@ impl Catalog {
             }
             return Err(dependency_error(roastedduck_common::byte_format!(
                 "{} is already owned by {}",
-                entry.name(),
-                other.name()
+                write_quoted_bytes(entry.name(), b'"'),
+                write_quoted_bytes(other.name(), b'"')
             )));
         }
         let mut owned = entry
@@ -1908,29 +1946,43 @@ impl Catalog {
                     .iter_mut()
                     .find(|candidate| candidate.name.eq_ignore_ascii_case(column))
                 else {
+                    let names: Vec<ByteString> =
+                        table.columns.iter().map(|column| column.name.clone()).collect();
+                    let candidates = roastedduck_common::string_util::candidates_error_message_bytes(
+                        &names,
+                        column,
+                        b"Did you mean",
+                    );
                     return Err(Error::binder(roastedduck_common::byte_format!(
-                        "Table \"{}\" does not have a column with name \"{column}\"",
+                        "Table \"{}\" does not have a column with name \"{column}\"\n{candidates}",
                         entry.name()
                     )));
                 };
                 target.comment = comment;
             }
             EntryKind::View(view) => {
-                let exists = (0..view.types.len()).any(|index| {
-                    view.aliases
-                        .get(index)
-                        .or_else(|| view.names.get(index))
-                        .is_some_and(|name| name.as_bytes() == column)
-                });
-                if !exists {
-                    return Err(Error::binder(roastedduck_common::byte_format!(
-                        "View \"{}\" does not have a column with name \"{column}\"",
-                        entry.name()
-                    )));
-                }
-                match view.column_comments.get_mut(column) {
+                // `ResolveColumnName`: the column is addressed by its alias, the comment is kept by the
+                // name in the query.
+                let resolved = match view.columns.get() {
+                    None => ByteString::from(column),
+                    Some(columns) => columns
+                        .names
+                        .iter()
+                        .enumerate()
+                        .find(|(index, name)| {
+                            view.aliases.get(*index).unwrap_or(name).eq_ignore_ascii_case(column)
+                        })
+                        .map(|(_, name)| name.clone())
+                        .ok_or_else(|| {
+                            Error::binder(roastedduck_common::byte_format!(
+                                "View \"{}\" does not have a column with name \"{column}\"",
+                                entry.name()
+                            ))
+                        })?,
+                };
+                match view.column_comments.get_mut(&resolved) {
                     Some(existing) => *existing = comment,
-                    None => view.column_comments.push(column.into(), comment),
+                    None => view.column_comments.push(resolved, comment),
                 }
             }
             _ => return Err(Error::internal("COMMENT ON COLUMN of an unexpected entry")),
@@ -2172,6 +2224,7 @@ fn entry_to_string(entry: &CatalogEntry) -> ByteString {
         CatalogType::TableFunction => "table function",
         CatalogType::ScalarFunction => "scalar function",
         CatalogType::AggregateFunction => "aggregate function",
+        CatalogType::WindowFunction => "window function",
         CatalogType::PragmaFunction => "pragma function",
         CatalogType::CopyFunction => "copy function",
         CatalogType::Macro => "macro function",

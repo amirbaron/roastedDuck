@@ -167,6 +167,8 @@ pub struct Binding {
     pub types: Vec<LogicalType>,
     pub names: Vec<roastedduck_common::ByteString>,
     name_map: CaseInsensitiveMap<u64, roastedduck_common::ByteString>,
+    /// The names added by [`Binding::add_column_alias`].
+    column_aliases: Vec<(ByteString, u64)>,
 }
 
 impl Binding {
@@ -186,6 +188,7 @@ impl Binding {
             types,
             names,
             name_map: CaseInsensitiveMap::default(),
+            column_aliases: Vec::new(),
         };
         binding.initialize()?;
         if let BindingKind::Table { virtual_columns, .. } = &binding.kind {
@@ -238,6 +241,25 @@ impl Binding {
     /// The alias (DuckDB's `GetAlias`).
     pub fn alias_name(&self) -> &ByteString {
         &self.alias.alias
+    }
+
+    /// Makes column `column_index` also reachable as `column_alias`, unless a column has
+    /// that name already (DuckDB's `AddColumnAlias`); `*` still only expands `names`.
+    pub fn add_column_alias(&mut self, column_alias: ByteString, column_index: u64) {
+        if !self.name_map.contains_key(&column_alias) {
+            self.name_map.insert(column_alias.clone(), column_index);
+            self.column_aliases.push((column_alias, column_index));
+        }
+    }
+
+    /// The spelling under which `column_name` names column `column_index` (DuckDB's
+    /// `GetRegisteredColumnName`): the column's own name, or its alias.
+    pub fn registered_column_name(&self, column_name: &[u8], column_index: u64) -> Option<&ByteString> {
+        self.column_aliases
+            .iter()
+            .find(|(alias, index)| *index == column_index && alias.eq_ignore_ascii_case(column_name))
+            .map(|(alias, _)| alias)
+            .or_else(|| self.names.get(column_index as usize))
     }
 
     /// The index of `column_name` (case-insensitive).
@@ -316,7 +338,9 @@ impl Binding {
             let index = column_index as usize;
             let ty = self.types.get(index).cloned().unwrap_or_default();
             let name = if alias.is_empty() {
-                self.names.get(index).cloned().unwrap_or_default()
+                self.registered_column_name(column_name, column_index)
+                    .cloned()
+                    .unwrap_or_default()
             } else {
                 roastedduck_common::ByteString::from(alias)
             };

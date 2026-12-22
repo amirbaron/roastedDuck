@@ -70,7 +70,7 @@ impl Operator for PhysicalProjection {
     }
 
     fn local_operator_state(&self, _: &ExecutionContext, (): &()) -> Result<ExpressionExecutor> {
-        Ok(ExpressionExecutor::new(self.expressions.clone()))
+        ExpressionExecutor::try_new(self.expressions.clone())
     }
 
     fn execute(

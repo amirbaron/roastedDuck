@@ -6,7 +6,8 @@
 use std::path::PathBuf;
 
 use roastedduck::{Config, Database, ErrorKind, Result, Streaming, Value};
-use roastedduck_ast::{SqlStatementKind, TransactionInvalidationPolicy, TransactionType};
+use roastedduck_ast::StatementType;
+use roastedduck_planner::StatementReturnType;
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -41,39 +42,41 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn import_extraction_exposes_implicit_and_explicit_transaction_bodies() -> Result<()> {
+fn an_import_expands_when_it_is_submitted() -> Result<()> {
     let fixture = Fixture::new("extraction", false);
     let mut connection = Database::open_in_memory()?.connect()?;
-    let parsed = connection.parse_statements(&fixture.sql())?;
-    assert_eq!(parsed.len(), 4);
-    for (index, transaction_type) in [
-        (0, TransactionType::BeginTransaction),
-        (3, TransactionType::Commit),
+    let written = connection.extract_statements(&format!("BEGIN; {}; COMMIT", fixture.sql()))?;
+    assert_eq!(written.len(), 3);
+    assert_eq!(written[1].statement_type(), StatementType::PragmaStatement);
+    let result = connection.query(fixture.sql())?;
+    // No step returns rows, so neither does the statement.
+    assert_eq!(result.statement_type(), StatementType::PragmaStatement);
+    assert_eq!(result.return_type(), StatementReturnType::Nothing);
+    assert_eq!((result.row_count(), result.column_count()), (0, 1));
+    Ok(())
+}
+
+#[test]
+fn an_import_cannot_end_the_transaction_it_runs_in_or_return_rows_midway() -> Result<()> {
+    let fixture = Fixture::new("refused", false);
+    let schema = fixture.0.join("schema.sql");
+    let mut connection = Database::open_in_memory()?.connect()?;
+    for (sql, message) in [
+        (
+            "CREATE TABLE imported(i INTEGER); COMMIT;",
+            "A statement that expands into several cannot contain a transaction statement:  COMMIT;",
+        ),
+        (
+            "CREATE TABLE imported(i INTEGER); SELECT 42;",
+            "A statement that expands into a row-returning statement followed by others cannot be served as one \
+             result",
+        ),
     ] {
-        let SqlStatementKind::Transaction(info) = &parsed[index].kind else {
-            panic!("missing synthetic transaction statement");
-        };
-        assert_eq!(info.transaction_type, transaction_type);
-        assert_eq!(
-            info.invalidation_policy,
-            TransactionInvalidationPolicy::AllErrorsInvalidateTransaction
-        );
-        assert!(info.auto_rollback);
+        std::fs::write(&schema, sql).unwrap();
+        let error = connection.query(fixture.sql()).unwrap_err();
+        assert_eq!(error.raw_message().trim(), message);
+        assert!(connection.query("FROM imported").is_err());
     }
-    assert!(matches!(parsed[1].kind, SqlStatementKind::Create(_)));
-    assert!(matches!(parsed[2].kind, SqlStatementKind::Copy(_)));
-    assert!(connection.is_auto_commit());
-    let chained = connection.parse_statements(&format!("BEGIN; {}; COMMIT", fixture.sql()))?;
-    assert_eq!(chained.len(), 6);
-    assert!(matches!(chained[1].kind, SqlStatementKind::Set(_)));
-    assert!(matches!(chained[4].kind, SqlStatementKind::Set(_)));
-    connection.query("BEGIN")?;
-    let active = connection.parse_statements(&fixture.sql())?;
-    assert_eq!(active.len(), 4);
-    assert!(matches!(active[0].kind, SqlStatementKind::Set(_)));
-    assert!(matches!(active[3].kind, SqlStatementKind::Set(_)));
-    assert!(!connection.is_auto_commit());
-    connection.query("ROLLBACK")?;
     Ok(())
 }
 
@@ -198,34 +201,29 @@ fn policy_config_snapshots_retain_metadata_without_replaying_transaction_state()
 }
 
 #[test]
-fn failed_extracted_prepare_leaves_the_synthetic_transaction_for_its_query_owner() -> Result<()> {
+fn a_prepared_import_expands_at_each_execution() -> Result<()> {
     let fixture = Fixture::new("prepared-owner", true);
     let mut connection = Database::open_in_memory()?.connect()?;
-    connection.query("CREATE TABLE stable(i INTEGER); INSERT INTO stable VALUES (1)")?;
-    let mut statements = connection.parse_statements(&fixture.sql())?.into_iter();
+    let written = connection.extract_statements(&fixture.sql())?.remove(0);
+    let prepared = connection.prepare_statement(written)?;
     let parameters = roastedduck_common::CaseInsensitiveMap::<Value>::new();
     for _ in 0..2 {
-        let prepared = connection.prepare_statement(statements.next().unwrap())?;
-        connection.execute_prepared(&prepared, &parameters, Streaming::Off)?;
+        assert_eq!(
+            connection
+                .execute_prepared(&prepared, &parameters, Streaming::Off)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Catalog
+        );
+        assert!(connection.is_auto_commit());
+        assert!(connection.query("FROM imported").is_err());
     }
-    assert_eq!(
-        connection
-            .prepare_statement(statements.next().unwrap())
-            .unwrap_err()
-            .kind(),
-        ErrorKind::Catalog
-    );
-    assert!(!connection.is_auto_commit());
-    assert_eq!(
-        connection.query("FROM stable").unwrap_err().kind(),
-        ErrorKind::Transaction
-    );
-    assert!(connection.is_auto_commit());
-    assert_eq!(
-        connection
-            .query("SELECT count(*) FROM duckdb_tables() WHERE table_name='imported'")?
-            .value(0, 0),
-        Value::bigint(0)
-    );
+    std::fs::write(
+        fixture.0.join("load.sql"),
+        "COPY imported FROM 'imported.csv' (FORMAT CSV, HEADER false);",
+    )
+    .unwrap();
+    connection.execute_prepared(&prepared, &parameters, Streaming::Off)?;
+    assert_eq!(connection.query("FROM imported")?.row_count(), 2);
     Ok(())
 }

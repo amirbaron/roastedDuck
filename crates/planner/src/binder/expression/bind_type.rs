@@ -180,8 +180,7 @@ impl TypeBinder<'_> {
             // position. Only the exceptions built with the lookup's error context (a
             // missing type, a missing schema of its path) get a caret.
             if error.holds_extra_info("position") {
-                position_missing_entry(error, info.query_location)
-                    .with_source_range(info.query_location, info.query_location_length)
+                position_missing_entry(error, info.location())
             } else {
                 error
             }
@@ -199,7 +198,7 @@ impl TypeBinder<'_> {
                 "Type \"{}\" does not take any type parameters",
                 info.name
             ))
-            .with_source_range(info.query_location, info.query_location_length));
+            .with_location(info.location()));
         }
         if roastedduck_types::builtin_type_id(&info.name) == Some(LogicalTypeId::Varchar)
             && let Some(collation) = varchar_collation(info)
@@ -222,7 +221,12 @@ impl TypeBinder<'_> {
             && crs.logical_type().id() == LogicalTypeId::Varchar
             && let Some(crs) = crs.as_str()
         {
-            return bind_geometry_crs(crs, self.context.config.ignore_unknown_crs);
+            return bind_geometry_crs(crs, self.context.config.ignore_unknown_crs).map_err(|error| {
+                error.with_location(roastedduck_common::QueryLocation {
+                    offset: parameter.query_location,
+                    length: parameter.query_location_length,
+                })
+            });
         }
         // Lookup creates the root entry before its parameter expressions create
         // child entries, even when binding a modifier subsequently fails.
@@ -299,9 +303,9 @@ fn user_type(info: &UnboundTypeInfo, entry: &roastedduck_catalog::CatalogEntry) 
     if !info.parameters.is_empty() {
         return Err(Error::binder(roastedduck_common::byte_format!(
             "Type \"{}\" does not take any type parameters",
-            info.name
+            entry.name()
         ))
-        .with_source_range(info.query_location, info.query_location_length));
+        .with_location(info.location()));
     }
     Ok(ty.user_type.clone())
 }

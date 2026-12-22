@@ -71,7 +71,7 @@ impl Operator for PhysicalFilter {
 
     fn local_operator_state(&self, _: &ExecutionContext, (): &()) -> Result<FilterState> {
         Ok(FilterState {
-            executor: ExpressionExecutor::new(vec![self.predicate.clone()]),
+            executor: ExpressionExecutor::try_new(vec![self.predicate.clone()])?,
             selection: Vec::new(),
         })
     }

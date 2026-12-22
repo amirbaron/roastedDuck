@@ -69,6 +69,18 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether the call reads an entry of a database (`StatementProperties::RegisterDBRead`
+    /// in a scalar function's bind).
+    fn reads_database(&self) -> bool {
+        false
+    }
+
+    /// The error of preparing the call for execution (what DuckDB's `init_local_state`
+    /// throws), which is raised even if no row is evaluated, unless the call is inside TRY.
+    fn init_error(&self) -> Option<&roastedduck_common::Error> {
+        None
+    }
+
     /// Whether a reader has replaced an input with an expression
     /// whose original SQL is no longer present in the logical plan.
     fn has_pushed_projection(&self) -> bool {
@@ -78,6 +90,12 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
     /// The binding depends on catalog state even without a table scan.
     fn requires_rebind(&self) -> bool {
         false
+    }
+
+    /// Whether a prepared statement can keep a plan with this bind data
+    /// (`SupportStatementCache`): not when binding read files, whose contents can change.
+    fn supports_statement_cache(&self) -> bool {
+        true
     }
 }
 
@@ -287,6 +305,8 @@ pub struct BindInput<'a> {
     /// Errors evaluating foldable arguments. A bind callback that requires a
     /// value can propagate its error without evaluating other arguments twice.
     pub constant_errors: &'a [(usize, roastedduck_common::Error)],
+    /// Where each argument expression starts in the query, and its length.
+    pub locations: &'a [(Option<u64>, u32)],
     /// The alias of each argument expression (`a := x` names, or the column name of a
     /// column reference).
     pub aliases: &'a [roastedduck_common::ByteString],
@@ -317,6 +337,60 @@ impl BindInput<'_> {
         }
         Ok(self.constants.get(index).and_then(Option::as_ref))
     }
+
+    /// The value of argument `index`, called `parameter`, of `function`, which must be
+    /// constant (DuckDB's `BindFunctionInput::GetConstant`): an argument whose type is not
+    /// known yet defers the bind, and the errors point at the argument.
+    pub fn required_constant(
+        &self,
+        function: impl AsRef<[u8]>,
+        index: usize,
+        parameter: &str,
+    ) -> Result<&Value> {
+        self.required_constant_named(function, index, &format!("The \"{parameter}\" argument"))
+    }
+
+    /// [`Self::required_constant`] for an argument without a declared name.
+    pub fn required_constant_at(&self, function: impl AsRef<[u8]>, index: usize) -> Result<&Value> {
+        self.required_constant_named(function, index, &format!("Argument #{}", index + 1))
+    }
+
+    fn required_constant_named(
+        &self,
+        function: impl AsRef<[u8]>,
+        index: usize,
+        argument: &str,
+    ) -> Result<&Value> {
+        if self
+            .argument_types
+            .get(index)
+            .is_some_and(|ty| ty.id() == roastedduck_types::LogicalTypeId::Unknown)
+        {
+            return Err(roastedduck_common::Error::new(
+                roastedduck_common::ErrorKind::ParameterNotResolved,
+                "Parameter types could not be resolved",
+            ));
+        }
+        let function = function.as_ref();
+        self.constant_argument(index)?.ok_or_else(|| {
+            self.argument_error(
+                index,
+                roastedduck_common::byte_format!(
+                    "{argument} in function \"{function}\" must be a constant expression"
+                ),
+            )
+        })
+    }
+
+    /// A binder error that points at argument `index`.
+    pub fn argument_error(
+        &self,
+        index: usize,
+        message: impl Into<roastedduck_common::ByteString>,
+    ) -> roastedduck_common::Error {
+        let (location, length) = self.locations.get(index).copied().unwrap_or_default();
+        roastedduck_common::Error::binder(message.into()).with_source_range(location, length)
+    }
 }
 
 /// Specialises a chosen overload for a call (DuckDB's `bind_scalar_function_t`).
@@ -334,19 +408,43 @@ pub enum Monotonicity {
     NonIncreasing,
 }
 
+/// How a variadic overload receives its additional arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variadic {
+    /// By position (`*args`).
+    Positional,
+    /// By name (`**kwargs`).
+    Named,
+    /// By position, then by name.
+    Both,
+}
+
+impl Variadic {
+    pub fn accepts_positional(self) -> bool {
+        self != Self::Named
+    }
+
+    pub fn accepts_named(self) -> bool {
+        self != Self::Positional
+    }
+}
+
 /// One overload of a scalar function.
 #[derive(Clone)]
 pub struct ScalarFunction {
     pub name: roastedduck_common::ByteString,
     pub arguments: Vec<LogicalType>,
+    /// The values of the last parameters, for a call that leaves them out.
+    pub trailing_defaults: Vec<Value>,
     /// Type of any additional trailing arguments, for variadic functions.
     pub varargs: Option<LogicalType>,
-    /// A variadic named signature captures aliases as argument names.
-    pub named_varargs: bool,
+    /// How a call passes the additional arguments.
+    pub variadic: Variadic,
+    /// Whether arguments passed by position are named after their expressions if no overload
+    /// matches otherwise (DuckDB's `SetCaptureArgumentAliases`, for `struct_pack(a, b)`).
+    pub capture_argument_aliases: bool,
     /// The signature exposes no parameter names to the caller (C API v1).
     pub positional_only: bool,
-    /// Declared keyword parameters of a fixed-arity overload, in call order.
-    pub parameter_names: &'static [&'static str],
     pub return_type: LogicalType,
     pub kernel: ScalarKernel,
     pub null_handling: NullHandling,
@@ -437,10 +535,11 @@ impl ScalarFunction {
         Self {
             name: name.into(),
             arguments,
+            trailing_defaults: Vec::new(),
             varargs: None,
-            named_varargs: false,
+            variadic: Variadic::Positional,
+            capture_argument_aliases: false,
             positional_only: false,
-            parameter_names: &[],
             return_type,
             kernel: Arc::new(kernel),
             null_handling: NullHandling::Default,
@@ -467,10 +566,10 @@ impl ScalarFunction {
         }
     }
 
-    #[must_use]
-    pub fn with_parameter_names(mut self, names: &'static [&'static str]) -> Self {
-        self.parameter_names = names;
-        self
+    /// The value of parameter `index` for a call that leaves it out.
+    pub fn argument_default(&self, index: usize) -> Option<&Value> {
+        let required = self.arguments.len().checked_sub(self.trailing_defaults.len())?;
+        self.trailing_defaults.get(index.checked_sub(required)?)
     }
 
     /// Request the corresponding unary catalog function after resolving
@@ -644,6 +743,16 @@ impl ScalarFunctionSet {
     #[must_use]
     pub fn fallible(mut self) -> Self {
         self.set_fallible();
+        self
+    }
+
+    /// Sets the stability of every overload (DuckDB's `ScalarFunctionSet::SetStability`),
+    /// as a builder.
+    #[must_use]
+    pub fn with_stability(mut self, stability: Stability) -> Self {
+        for function in &mut self.functions {
+            function.stability = stability;
+        }
         self
     }
 

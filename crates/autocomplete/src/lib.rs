@@ -340,11 +340,7 @@ fn parse_formatter_config(map: &Value) -> Result<FormatterConfig> {
 fn format_sql_bind(input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
     let mut config = FormatterConfig::default();
     if input.argument_types.len() >= 2 {
-        let Some(Some(map)) = input.constants.get(1) else {
-            return Err(Error::binder(
-                "The config argument in function duckdb_format_sql must be a constant expression",
-            ));
-        };
+        let map = input.required_constant("duckdb_format_sql", 1, "config")?;
         config = parse_formatter_config(map)?;
     }
     Ok(Some(Arc::new(FormatSqlBindData { config })))

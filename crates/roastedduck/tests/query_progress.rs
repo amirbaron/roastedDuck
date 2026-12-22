@@ -33,7 +33,7 @@ fn unsupported_source_reports_zero_only_when_a_stream_is_ready() -> Result<()> {
     for allow_stream in [Streaming::Off, Streaming::ToTheEnd] {
         let mut connection = connection()?;
         let sql = "SELECT 42::BIGINT AS answer";
-        let statement = connection.parse_statements(sql)?.remove(0);
+        let statement = connection.extract_statements(sql)?.remove(0);
         let pending = connection.pending_query(sql, statement, allow_stream)?;
         let client = connection.client_handle();
         assert_eq!(client.query_progress().percentage, 0.0);
@@ -73,7 +73,7 @@ fn pending_progress_counts_the_emitted_aggregate_but_excludes_the_collector() ->
     for allow_stream in [Streaming::Off, Streaming::ToTheEnd] {
         let mut connection = connection()?;
         let sql = "SELECT sum(i % 97)::BIGINT FROM range(1000000)t(i)";
-        let statement = connection.parse_statements(sql)?.remove(0);
+        let statement = connection.extract_statements(sql)?.remove(0);
         let pending = connection.pending_query(sql, statement, allow_stream)?;
         let client = connection.client_handle();
         let mut known_zero = false;
@@ -117,7 +117,7 @@ fn pending_progress_counts_the_emitted_aggregate_but_excludes_the_collector() ->
 fn empty_range_counts_only_the_aggregate_and_close_resets_progress() -> Result<()> {
     let mut connection = connection()?;
     let sql = "SELECT count(*)::BIGINT FROM range(0)";
-    let statement = connection.parse_statements(sql)?.remove(0);
+    let statement = connection.extract_statements(sql)?.remove(0);
     let pending = connection.pending_query(sql, statement, Streaming::ToTheEnd)?;
     let client = connection.client_handle();
     for _ in 0..100 {
@@ -179,7 +179,7 @@ fn streaming_limit_keeps_a_reusable_connection_in_verification_mode() -> Result<
     con.query("CREATE TABLE t AS SELECT i FROM range(300007) r(i)")?;
     for limit in [20000, 300007] {
         let sql = format!("WITH c AS MATERIALIZED (SELECT * FROM t) SELECT i FROM c LIMIT {limit}");
-        let statement = con.parse_statements(&sql)?.remove(0);
+        let statement = con.extract_statements(&sql)?.remove(0);
         let pending = con.pending_query(&sql, statement, Streaming::ToTheEnd)?;
         let QueryResult::Stream(stream) = con.execute_pending(&pending)? else {
             return Err(Error::internal("expected streaming CTE result"));

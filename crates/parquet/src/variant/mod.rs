@@ -361,7 +361,7 @@ pub fn functions() -> Vec<ScalarFunctionSet> {
     let mut function = ScalarFunction::new(
         "variant_to_parquet_variant",
         vec![LogicalType::variant()],
-        parquet_variant_type(),
+        LogicalType::ANY,
         |args, _, result| {
             let input = args.column(0);
             let count = args.len();
@@ -378,8 +378,12 @@ pub fn functions() -> Vec<ScalarFunctionSet> {
             Ok(())
         },
     );
+    function = function.with_bind(|function, _| {
+        function.return_type = parquet_variant_type();
+        Ok(None)
+    });
     function.null_handling = NullHandling::Special;
-    to_parquet.add(function);
+    to_parquet.add(function.fallible());
 
     let mut from_bytes = ScalarFunctionSet::new("variant_bytes_to_variant");
     let mut function = ScalarFunction::new(

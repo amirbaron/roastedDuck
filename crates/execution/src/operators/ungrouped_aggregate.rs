@@ -2,7 +2,7 @@ use crate::operator::aggregate_names;
 use roastedduck_common::tree_renderer::RenderParams;
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use roastedduck_common::{Error, Result};
@@ -35,6 +35,8 @@ pub struct AggregateStates {
     /// The memory of states combined into these, which may now own it (DuckDB's
     /// `stored_allocators`).
     stored_memory: Vec<StateMemory>,
+    /// The rows aggregated into each state (`UngroupedAggregateState::counts`).
+    counts: Vec<AtomicU64>,
 }
 
 // SAFETY: the buffer is uniquely owned; states are only touched through `&mut self` or
@@ -76,6 +78,7 @@ impl AggregateStates {
             ops: aggregates.iter().map(|a| a.function.ops.clone()).collect(),
             state_memory: buffer_manager.map(|manager| StateMemory::new(manager.clone())),
             stored_memory: Vec::new(),
+            counts: aggregates.iter().map(|_| AtomicU64::new(0)).collect(),
         };
         for (index, ops) in states.ops.iter().enumerate() {
             // SAFETY: each offset is within the buffer and aligned for that state.
@@ -105,6 +108,7 @@ impl AggregateStates {
         arguments: &[Vector],
         count: usize,
     ) -> Result<()> {
+        self.counts[index].fetch_add(count as u64, Ordering::Relaxed);
         let data = self.input(aggregate);
         // SAFETY: the state was initialised for this aggregate; its owner is the only one
         // updating it.
@@ -124,6 +128,7 @@ impl AggregateStates {
             if aggregate.is_distinct() {
                 continue;
             }
+            *target.counts[index].get_mut() += *self.counts[index].get_mut();
             // The target's growth is charged to the target's memory.
             let data = target.input(aggregate);
             // SAFETY: both states are initialised; the caller holds `target` exclusively, and
@@ -154,6 +159,15 @@ impl AggregateStates {
                     .ops
                     .finalize(&[self.state(index)], data, &mut result, 0)?;
             };
+            if self.counts[index].load(Ordering::Relaxed) == 0
+                && roastedduck_function::verification::verify_functions()
+            {
+                roastedduck_function::verification::verify_empty_aggregate(
+                    aggregate.function.name.as_bytes(),
+                    aggregate.function.null_handling,
+                    &result,
+                )?;
+            }
             columns.push(result);
         }
         Ok(columns)
@@ -170,22 +184,23 @@ pub(crate) struct UngroupedAggregateExecuteState {
 }
 
 impl UngroupedAggregateExecuteState {
-    pub(crate) fn new(aggregates: &[BoundAggregate]) -> Self {
-        Self {
+    pub(crate) fn new(aggregates: &[BoundAggregate]) -> Result<Self> {
+        Ok(Self {
             arguments: aggregates
                 .iter()
-                .map(|a| ExpressionExecutor::new(a.children.clone()))
-                .collect(),
+                .map(|a| ExpressionExecutor::try_new(a.children.clone()))
+                .collect::<Result<_>>()?,
             filters: aggregates
                 .iter()
                 .map(|a| {
                     a.filter
                         .as_ref()
-                        .map(|f| ExpressionExecutor::new(vec![f.clone()]))
+                        .map(|f| ExpressionExecutor::try_new(vec![f.clone()]))
+                        .transpose()
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             selection: Vec::new(),
-        }
+        })
     }
 
     /// The arguments of aggregate `index` over the rows of `chunk` that pass its filter,
@@ -418,7 +433,7 @@ impl Sink for PhysicalUngroupedAggregate {
             states: AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager)),
             abandoned: self.aggregates.iter().map(|_| None).collect(),
             distinct,
-            execute_state: UngroupedAggregateExecuteState::new(&self.aggregates),
+            execute_state: UngroupedAggregateExecuteState::new(&self.aggregates)?,
         })
     }
 

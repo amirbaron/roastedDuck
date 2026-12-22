@@ -55,6 +55,7 @@ impl PegTransformer {
             name: info.name,
             scope: SetScope::Automatic,
             value,
+            from_pragma: true,
         })))
     }
 

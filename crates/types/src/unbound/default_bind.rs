@@ -5,7 +5,7 @@
 //! every database knows. Serialization uses it too: when targeting versions before
 //! v1.5, DuckDB writes an unbound builtin type as the bound type.
 
-use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_common::{ByteString, byte_format, Error, ErrorKind, QueryLocation, Result};
 
 use super::{TypeParameter, TypeParameterValue, UnboundTypeInfo};
 use crate::{EnumTypeInfo, LogicalType, LogicalTypeId, TypeInfo, Value};
@@ -22,6 +22,8 @@ struct TypeArgument {
     /// The parameter's name: its alias (`ParsedExpression::GetAlias`), empty without one.
     name: ByteString,
     value: Value,
+    /// Where the parameter is in the query text.
+    location: QueryLocation,
 }
 
 impl TypeArgument {
@@ -144,21 +146,56 @@ pub fn builtin_type_has_bind_function(name: impl AsRef<[u8]>) -> Option<bool> {
         .map(|&(_, _, bind)| bind.is_some())
 }
 
+/// How a parameterised type can be written, for `duckdb_types()`.
+#[derive(Clone, Debug)]
+pub struct TypeSignature {
+    /// The declared modifiers, by name.
+    pub parameters: Vec<(&'static str, LogicalType)>,
+    /// The type of the modifiers beyond them, if accepted.
+    pub varargs: Option<LogicalType>,
+}
+
+/// The constructors of the builtin type called `name`; none for a type without modifiers.
+pub fn builtin_type_signatures(name: impl AsRef<[u8]>) -> Vec<TypeSignature> {
+    BUILTIN_TYPES
+        .iter()
+        .find(|(builtin, _, _)| builtin.as_bytes().eq_ignore_ascii_case(name.as_ref()))
+        .and_then(|&(_, _, register)| register)
+        .map(|register| register())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|constructor| TypeSignature {
+            parameters: constructor
+                .parameters
+                .into_iter()
+                .map(|parameter| (parameter.name, parameter.ty))
+                .collect(),
+            varargs: constructor.args.or(constructor.kwargs),
+        })
+        .collect()
+}
+
 impl UnboundTypeInfo {
     /// Binds this type, and the types among its parameters, where they name builtin types
     /// (DuckDB's `TryDefaultBindTypeExpression`, which names the modifiers by their
     /// aliases). A name that is not builtin stays an UNBOUND type; invalid modifiers are
-    /// DuckDB's binder errors.
+    /// DuckDB's binder errors, which here do not say where in the query they are.
     pub fn default_bind(&self) -> Result<LogicalType> {
-        self.bind_with_parameter_aliases()
+        self.bind(false)
     }
 
     /// Binds parameters with their aliases, as catalog type binding and `make_type` do.
     pub fn bind_with_parameter_aliases(&self) -> Result<LogicalType> {
+        self.bind(true)
+    }
+
+    /// Binds this type; its errors point into the query if `located`.
+    fn bind(&self, located: bool) -> Result<LogicalType> {
+        let location = if located { self.location() } else { QueryLocation::default() };
         let arguments = self
             .parameters
             .iter()
-            .map(TypeParameter::bind_argument)
+            .map(|parameter| parameter.bind_argument(located))
             .collect::<Result<Vec<_>>>()?;
         let Some(&(_, id, bind)) = BUILTIN_TYPES
             .iter()
@@ -170,25 +207,34 @@ impl UnboundTypeInfo {
             ));
         };
         match bind {
-            Some(register) => bind_constructors(&self.name, &register(), &arguments),
+            Some(register) => bind_constructors(&self.name, &register(), &arguments, location),
             None if arguments.is_empty() => Ok(LogicalType::simple(id)),
-            None => Err(Error::binder(roastedduck_common::byte_format!(
-                "Type \"{}\" does not take any type parameters",
-                self.name
-            ))),
+            None => Err(Error::binder(byte_format!(
+                "Type {} does not take any type parameters",
+                quoted(&self.name)
+            ))
+            .with_location(location)),
         }
     }
 }
 
 impl TypeParameter {
-    fn bind_argument(&self) -> Result<TypeArgument> {
+    fn bind_argument(&self, located: bool) -> Result<TypeArgument> {
         let value = match &self.value {
-            TypeParameterValue::Type(ty) => Value::type_value(ty.bind_with_parameter_aliases()?),
+            TypeParameterValue::Type(ty) => Value::type_value(ty.bind(located)?),
             TypeParameterValue::Constant(value) => value.clone(),
         };
         Ok(TypeArgument {
             name: self.name.clone(),
             value,
+            location: if located {
+                QueryLocation {
+                    offset: self.query_location,
+                    length: self.query_location_length,
+                }
+            } else {
+                QueryLocation::default()
+            },
         })
     }
 }
@@ -299,12 +345,12 @@ impl Constructor {
     }
 
     /// `ConstructorToString`: `MAP(key TYPE, value TYPE)`.
-    fn to_display(&self, type_name: &[u8]) -> String {
-        let mut parts: Vec<String> = self
+    fn to_display(&self, type_name: &[u8]) -> ByteString {
+        let mut parts: Vec<ByteString> = self
             .parameters
             .iter()
             .map(|parameter| {
-                let mut part = format!("{} {}", parameter.name, parameter.ty);
+                let mut part = byte_format!("{} {}", parameter.name, parameter.ty);
                 if let Some(default) = &parameter.default {
                     use std::fmt::Write as _;
                     let _ = write!(part, " := {}", default.to_varchar().unwrap_or_default());
@@ -313,12 +359,12 @@ impl Constructor {
             })
             .collect();
         if let Some(args) = &self.args {
-            parts.push(format!("{args}..."));
+            parts.push(byte_format!("{args}..."));
         }
         if let Some(kwargs) = &self.kwargs {
-            parts.push(format!("kwargs := {kwargs}..."));
+            parts.push(byte_format!("kwargs := {kwargs}..."));
         }
-        format!("{}({})", String::from_utf8_lossy(type_name), parts.join(", "))
+        byte_format!("{}({})", type_name, ByteString::join(&parts, ", "))
     }
 }
 
@@ -343,42 +389,49 @@ fn match_type(value: &Value) -> LogicalType {
 }
 
 /// `ArgumentsToString`: `(VARCHAR, name := INTEGER)`.
-fn arguments_to_string(arguments: &[TypeArgument]) -> String {
-    let parts: Vec<String> = arguments
+fn arguments_to_string(arguments: &[TypeArgument]) -> ByteString {
+    let parts: Vec<ByteString> = arguments
         .iter()
         .map(|argument| {
             let name = if argument.name.is_empty() {
-                String::new()
+                ByteString::new()
             } else {
-                format!("{} := ", String::from_utf8_lossy(argument.name.as_bytes()))
+                byte_format!("{} := ", argument.name)
             };
-            format!("{name}{}", argument.value.logical_type())
+            byte_format!("{name}{}", argument.value.logical_type())
         })
         .collect();
-    format!("({})", parts.join(", "))
+    byte_format!("({})", ByteString::join(&parts, ", "))
 }
 
-fn candidate_list(type_name: &[u8], constructors: &[&Constructor]) -> String {
-    let mut result = String::from("\n\tCandidate definitions:");
+fn candidate_list(type_name: &[u8], constructors: &[&Constructor]) -> ByteString {
+    let mut result = ByteString::from("\n\tCandidate definitions:");
     for constructor in constructors {
-        result.push_str("\n\t");
-        result.push_str(&constructor.to_display(type_name));
+        result.push_bytes("\n\t");
+        result.push_bytes(constructor.to_display(type_name));
     }
     result
 }
 
 /// A quoted name in a binder error (an `Identifier`'s formatting).
-fn quoted(name: &[u8]) -> String {
-    format!("\"{}\"", String::from_utf8_lossy(name))
+fn quoted(name: &[u8]) -> ByteString {
+    crate::identifier::write_quoted_bytes(name, b'"')
 }
 
 /// `CastArgument`: a modifier as the type its parameter declares.
-fn cast_argument(type_name: &[u8], argument_name: &str, value: &Value, target: &LogicalType) -> Result<Value> {
+fn cast_argument(
+    type_name: &[u8],
+    argument_name: &ByteString,
+    value: &Value,
+    target: &LogicalType,
+    location: QueryLocation,
+) -> Result<Value> {
     if value.is_null() {
-        return Err(Error::binder(format!(
+        return Err(Error::binder(byte_format!(
             "Type parameter {argument_name} for type {} cannot be NULL",
             quoted(type_name)
-        )));
+        ))
+        .with_location(location));
     }
     if target.id() == LogicalTypeId::Any || value.logical_type() == target {
         return Ok(value.clone());
@@ -388,11 +441,12 @@ fn cast_argument(type_name: &[u8], argument_name: &str, value: &Value, target: &
     if let Some(cast) = value.as_i128().and_then(|integer| integer_as(target, integer)) {
         return Ok(cast);
     }
-    Err(Error::binder(format!(
+    Err(Error::binder(byte_format!(
         "Type parameter {argument_name} for type {} must be of type {target}, but {} could not be converted",
         quoted(type_name),
         value.to_varchar().unwrap_or_default()
-    )))
+    ))
+    .with_location(location))
 }
 
 /// An integer modifier as the integer parameter type `target`, if it fits.
@@ -413,6 +467,7 @@ fn normalize_arguments(
     type_name: &[u8],
     constructor: &Constructor,
     arguments: &[TypeArgument],
+    type_location: QueryLocation,
 ) -> Result<Vec<TypeArgument>> {
     let parameter_count = constructor.parameters.len();
     let mut slots: Vec<Option<&TypeArgument>> = vec![None; parameter_count];
@@ -436,11 +491,12 @@ fn normalize_arguments(
         }
         let lowered = argument.name.as_bytes().to_ascii_lowercase();
         if seen.contains(&lowered) {
-            return Err(Error::binder(format!(
+            return Err(Error::binder(byte_format!(
                 "Duplicate type parameter {} for type {}",
                 String::from_utf8_lossy(argument.name.as_bytes()),
                 quoted(type_name)
-            )));
+            ))
+            .with_location(argument.location));
         }
         seen.push(lowered);
         match constructor.parameter_index(argument.name.as_bytes()) {
@@ -448,11 +504,12 @@ fn normalize_arguments(
             None => extra.push((index, argument)),
             Some(slot) => {
                 if slots[slot].is_some() {
-                    return Err(Error::binder(format!(
+                    return Err(Error::binder(byte_format!(
                         "Type parameter {} for type {} was provided both by position and by name",
                         quoted(constructor.parameters[slot].name.as_bytes()),
                         quoted(type_name)
-                    )));
+                    ))
+                    .with_location(argument.location));
                 }
                 slots[slot] = Some(argument);
             }
@@ -464,30 +521,34 @@ fn normalize_arguments(
             (Some(argument), _) => &argument.value,
             (None, Some(default)) => default,
             (None, None) => {
-                return Err(Error::binder(format!(
+                return Err(Error::binder(byte_format!(
                     "Missing type parameter {} for type {}",
                     quoted(parameter.name.as_bytes()),
                     quoted(type_name)
-                )));
+                ))
+                .with_location(type_location));
             }
         };
         let argument_name = quoted(parameter.name.as_bytes());
+        let location = supplied.map_or(type_location, |argument| argument.location);
         result.push(TypeArgument {
             name: parameter.name.into(),
-            value: cast_argument(type_name, &argument_name, value, &parameter.ty)?,
+            value: cast_argument(type_name, &argument_name, value, &parameter.ty, location)?,
+            location,
         });
     }
     for (index, argument) in extra {
         // A named modifier is received by `**kwargs`, an unnamed one by `*args`.
         let (argument_name, target) = if argument.name.is_empty() {
-            (format!("{}", index + 1), constructor.args.as_ref())
+            (byte_format!("{}", index + 1), constructor.args.as_ref())
         } else {
             (quoted(argument.name.as_bytes()), constructor.kwargs.as_ref())
         };
         let target = target.cloned().unwrap_or(LogicalType::ANY);
         result.push(TypeArgument {
             name: argument.name.clone(),
-            value: cast_argument(type_name, &argument_name, &argument.value, &target)?,
+            value: cast_argument(type_name, &argument_name, &argument.value, &target, argument.location)?,
+            location: argument.location,
         });
     }
     Ok(result)
@@ -495,7 +556,12 @@ fn normalize_arguments(
 
 /// `TypeConstructorSet::Bind`: chooses the constructor the modifiers fit, by the cost of
 /// their implicit casts, and binds it.
-fn bind_constructors(type_name: &[u8], constructors: &[Constructor], arguments: &[TypeArgument]) -> Result<LogicalType> {
+fn bind_constructors(
+    type_name: &[u8],
+    constructors: &[Constructor],
+    arguments: &[TypeArgument],
+    location: QueryLocation,
+) -> Result<LogicalType> {
     let mut positional = Vec::new();
     let mut named: Vec<(&[u8], LogicalType)> = Vec::new();
     for argument in arguments {
@@ -504,11 +570,12 @@ fn bind_constructors(type_name: &[u8], constructors: &[Constructor], arguments: 
         } else if named.is_empty() {
             positional.push(match_type(&argument.value));
         } else {
-            return Err(Error::binder(format!(
+            return Err(Error::binder(byte_format!(
                 "Type parameter {} for type {} cannot follow a named type parameter",
                 argument.value.to_varchar().unwrap_or_default(),
                 quoted(type_name)
-            )));
+            ))
+            .with_location(argument.location));
         }
     }
     let mut lowest = i64::MAX;
@@ -526,30 +593,38 @@ fn bind_constructors(type_name: &[u8], constructors: &[Constructor], arguments: 
         }
     }
     let all: Vec<&Constructor> = constructors.iter().collect();
-    match candidates.as_slice() {
-        [] if arguments.is_empty() => Err(Error::binder(format!(
+    let message = match candidates.as_slice() {
+        [constructor] => {
+            let modifiers = normalize_arguments(type_name, constructor, arguments, location)?;
+            return (constructor.bind)(&modifiers).map_err(|error| {
+                // A binder error that is not about one modifier is about the whole type.
+                if error.kind() == ErrorKind::Binder {
+                    error.with_location(location)
+                } else {
+                    error
+                }
+            });
+        }
+        [] if arguments.is_empty() => byte_format!(
             "Type {} requires type parameters{}",
             quoted(type_name),
             candidate_list(type_name, &all)
-        ))),
-        [] => Err(Error::binder(format!(
+        ),
+        [] => byte_format!(
             "Type {} does not accept type parameters {}{}",
             quoted(type_name),
             arguments_to_string(arguments),
             candidate_list(type_name, &all)
-        ))),
-        [constructor] => {
-            let modifiers = normalize_arguments(type_name, constructor, arguments)?;
-            (constructor.bind)(&modifiers)
-        }
-        _ => Err(Error::binder(format!(
+        ),
+        _ => byte_format!(
             "Could not choose a definition of type {} for the type parameters {}. In order to select one, \
              please add explicit type casts.{}",
             quoted(type_name),
             arguments_to_string(arguments),
             candidate_list(type_name, &candidates)
-        ))),
-    }
+        ),
+    };
+    Err(Error::binder(message).with_location(location))
 }
 
 fn type_modifier(argument: &TypeArgument) -> Result<LogicalType> {
@@ -557,6 +632,11 @@ fn type_modifier(argument: &TypeArgument) -> Result<LogicalType> {
         .type_value()
         .cloned()
         .ok_or_else(|| Error::internal("type modifier is not a type"))
+}
+
+/// A binder error about one modifier, which it points at.
+fn modifier_error(modifier: &TypeArgument, message: impl Into<String>) -> Error {
+    Error::binder(message.into()).with_location(modifier.location)
 }
 
 fn modifier_u8(argument: &TypeArgument) -> u8 {
@@ -581,10 +661,14 @@ fn float_constructors() -> Vec<Constructor> {
     vec![
         Constructor::new(|_| Ok(LogicalType::FLOAT)),
         Constructor::new(|modifiers| match modifier_i64(&modifiers[0]) {
-            ..1 => Err(Error::binder("precision for type float must be at least 1 bit")),
+            ..1 => Err(modifier_error(
+                &modifiers[0],
+                "precision for type float must be at least 1 bit",
+            )),
             1..=24 => Ok(LogicalType::FLOAT),
             25..=53 => Ok(LogicalType::DOUBLE),
-            _ => Err(Error::binder(
+            _ => Err(modifier_error(
+                &modifiers[0],
                 "precision for type float must be less than 54 bits",
             )),
         })
@@ -599,12 +683,16 @@ fn decimal_constructors() -> Vec<Constructor> {
         Constructor::new(|modifiers| {
             let (width, scale) = (modifier_u8(&modifiers[0]), modifier_u8(&modifiers[1]));
             if !(1..=MAX_DECIMAL_WIDTH).contains(&width) {
-                return Err(Error::binder(format!(
-                    "DECIMAL type width must be between 1 and {MAX_DECIMAL_WIDTH}"
-                )));
+                return Err(modifier_error(
+                    &modifiers[0],
+                    format!("DECIMAL type width must be between 1 and {MAX_DECIMAL_WIDTH}"),
+                ));
             }
             if scale > width {
-                return Err(Error::binder("DECIMAL type scale cannot be greater than width"));
+                return Err(modifier_error(
+                    &modifiers[1],
+                    "DECIMAL type scale cannot be greater than width",
+                ));
             }
             Ok(LogicalType::decimal(width, scale))
         })
@@ -624,7 +712,8 @@ fn timestamp_constructors() -> Vec<Constructor> {
                 4..=6 => LogicalType::TIMESTAMP,
                 7..=9 => LogicalType::simple(LogicalTypeId::TimestampNs),
                 _ => {
-                    return Err(Error::binder(
+                    return Err(modifier_error(
+                        &modifiers[0],
                         "TIMESTAMP only supports until nano-second precision (9)",
                     ));
                 }
@@ -634,15 +723,19 @@ fn timestamp_constructors() -> Vec<Constructor> {
     ]
 }
 
-/// `RegisterVarcharConstructors`: the length is accepted and ignored; a collation needs a
-/// connection to check it.
+/// `RegisterVarcharConstructors`: the length is accepted and ignored. A collation can only
+/// be checked with a connection, which the planner does; here the type was bound before, and
+/// binding it again (to serialize it) must not lose the collation.
 fn varchar_constructors() -> Vec<Constructor> {
     vec![
         Constructor::new(|_| Ok(LogicalType::VARCHAR)),
         Constructor::new(|_| Ok(LogicalType::VARCHAR)).parameter("length", LogicalType::BIGINT),
-        Constructor::new(|_| {
-            Err(Error::binder(
-                "Cannot bind varchar with collation without a connection",
+        Constructor::new(|modifiers| {
+            Ok(LogicalType::with_info(
+                LogicalTypeId::Varchar,
+                TypeInfo::String(crate::StringTypeInfo {
+                    collation: modifiers[0].value.as_bytes().unwrap_or_default().into(),
+                }),
             ))
         })
         .parameter("collation", LogicalType::VARCHAR),
@@ -672,10 +765,16 @@ fn enum_constructors() -> Vec<Constructor> {
             if modifiers.is_empty() {
                 return Err(Error::binder("ENUM type requires at least one argument"));
             }
-            let values = modifiers
+            let values: Vec<ByteString> = modifiers
                 .iter()
                 .map(|modifier| ByteString::from(modifier.value.as_bytes().unwrap_or_default()))
                 .collect();
+            let mut seen = std::collections::HashSet::with_capacity(values.len());
+            if let Some(value) = values.iter().find(|value| !seen.insert(value.as_bytes())) {
+                return Err(Error::invalid_input(byte_format!(
+                    "Attempted to create ENUM type with duplicate value {value}"
+                )));
+            }
             Ok(LogicalType::with_info(
                 LogicalTypeId::Enum,
                 TypeInfo::Enum(EnumTypeInfo { values }),
@@ -697,12 +796,13 @@ fn array_constructors() -> Vec<Constructor> {
             let child = type_modifier(&modifiers[0])?;
             let size = modifier_i64(&modifiers[1]);
             if size < 1 {
-                return Err(Error::binder("ARRAY type size must be at least 1"));
+                return Err(modifier_error(&modifiers[1], "ARRAY type size must be at least 1"));
             }
             if size > MAX_ARRAY_SIZE {
-                return Err(Error::binder(format!(
-                    "ARRAY type size must be at most {MAX_ARRAY_SIZE}"
-                )));
+                return Err(modifier_error(
+                    &modifiers[1],
+                    format!("ARRAY type size must be at most {MAX_ARRAY_SIZE}"),
+                ));
             }
             Ok(LogicalType::array(child, size as u32))
         })

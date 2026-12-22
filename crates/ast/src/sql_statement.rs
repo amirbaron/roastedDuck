@@ -367,6 +367,8 @@ pub struct SetStatement {
     pub scope: SetScope,
     /// The new value for `SET`; `None` for `RESET`.
     pub value: Option<Box<ParsedExpression>>,
+    /// Written as the deprecated `PRAGMA name = value`.
+    pub from_pragma: bool,
 }
 
 /// The bound target and literal options plus any options that still need

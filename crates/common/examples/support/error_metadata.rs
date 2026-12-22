@@ -1,5 +1,5 @@
 //! Frozen C++ native exception metadata and JSON comparison.
-use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_common::{ByteString, Error, QueryLocation, Result};
 fn decode(hex: &str) -> Result<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
         return Err(Error::invalid_input("odd oracle hex length"));
@@ -19,10 +19,13 @@ fn decode(hex: &str) -> Result<Vec<u8>> {
 pub fn compare(line: &str) -> Result<()> {
     let fields: Vec<_> = line.split('\t').collect();
     let name = ByteString::from(decode(fields[1])?);
-    let mut error = Error::binder("m").with_extra_info("name", &name);
-    if fields[0] == "1" {
-        error = error.with_position(Some(7));
-    }
+    let location = QueryLocation {
+        offset: (fields[0] == "1").then_some(7),
+        length: 3,
+    };
+    let error = Error::binder("m")
+        .with_location(location)
+        .with_extra_info("name", &name);
     assert_eq!(
         error
             .extra_info()

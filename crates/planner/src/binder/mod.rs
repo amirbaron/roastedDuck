@@ -239,6 +239,8 @@ pub struct GlobalBinderState {
     properties: Mutex<StatementProperties>,
     parameters: Mutex<Option<BoundParameterMap>>,
     mode: Mutex<BindingMode>,
+    /// The parameters the statement itself has (`statement_parameters`).
+    statement_parameters: Mutex<Vec<roastedduck_common::ByteString>>,
     /// The tables found when extracting names (`table_names`).
     table_names: Mutex<BTreeSet<roastedduck_common::ByteString>>,
     /// The triggers of the statement: what their expansion and validation share.
@@ -492,6 +494,25 @@ impl Binder {
         *self.global.mode.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Sets the parameters found in the statement (`SetStatementParameters`).
+    pub fn set_statement_parameters(&self, names: Vec<roastedduck_common::ByteString>) {
+        *self
+            .global
+            .statement_parameters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = names;
+    }
+
+    /// `StatementHasParameter`.
+    pub fn statement_has_parameter(&self, name: &[u8]) -> bool {
+        self.global
+            .statement_parameters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|parameter| parameter.eq_ignore_ascii_case(name))
+    }
+
     /// Records a table the statement uses (`AddTableName`).
     pub fn add_table_name(&self, name: roastedduck_common::ByteString) {
         self.global
@@ -548,6 +569,11 @@ impl Binder {
     /// Requires binding again before every execution (DuckDB's `SetAlwaysRequireRebind`).
     pub fn set_always_require_rebind(&self) {
         self.with_properties(|properties| properties.always_require_rebind = true);
+    }
+
+    /// Records that the statement reads an entry of a database (DuckDB's `RegisterDBRead`).
+    pub fn register_database_read(&self) {
+        self.with_properties(|properties| properties.reads_database = true);
     }
 
     /// The next name for an unnamed subquery (`unnamed_subquery`, `unnamed_subquery2`, ...).

@@ -20,8 +20,8 @@ use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::cast::ValueCast;
 use roastedduck_function::logging::{LogLevel, LogScope};
 use roastedduck_function::{
-    FunctionClient, FunctionData, TableFunction, TableFunctionBindInput, TableFunctionBindOutput,
-    TableFunctionReplacement, TableFunctionSet, TableScanState,
+    FunctionClient, FunctionData, KeywordParameter, TableFunction, TableFunctionBindInput,
+    TableFunctionBindOutput, TableFunctionReplacement, TableFunctionSet, TableScanState,
 };
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
@@ -64,17 +64,6 @@ pub(crate) struct ExternalResourceType {
     pub search_path: String,
 }
 
-/// `QualifiedName::TryParse`: the components of a dotted (and partly quoted) name, none empty.
-fn try_parse_qualified_name(input: &str) -> std::result::Result<QualifiedName, String> {
-    let components = QualifiedName::parse_components(input.as_bytes())?;
-    if components.is_empty() || components.iter().any(|component| component.is_empty()) {
-        return Err(format!(
-            "Zero-length identifier in qualified name! (input: {input})"
-        ));
-    }
-    Ok(QualifiedName::from_path(components))
-}
-
 /// `QualifiedName::Parse(name).ToString()`: a callback name with each component quoted as
 /// needed, so that a name needing quotes is valid SQL and a stored string cannot inject SQL.
 fn callback_sql_name(name: &str) -> Result<String> {
@@ -86,12 +75,14 @@ fn callback_sql_name(name: &str) -> Result<String> {
 /// `ValidateFunctionName`: the callbacks are resolved only when they run, so an unusable name
 /// is refused here (the registry is append-only).
 fn validate_function_name(ty: &ExternalResourceType, key: &str, value: &str) -> Result<()> {
-    try_parse_qualified_name(value).map(|_| ()).map_err(|error| {
-        Error::invalid_input(format!(
-            "external resource type \"{}\": '{key}' is not a valid function name: {error}",
-            ty.name
-        ))
-    })
+    QualifiedName::try_parse(value.as_bytes())
+        .map(|_| ())
+        .map_err(|error| {
+            Error::invalid_input(format!(
+                "external resource type \"{}\": '{key}' is not a valid function name: {error}",
+                ty.name
+            ))
+        })
 }
 
 /// `ValidateType`: the invariants of a registry entry.
@@ -797,21 +788,6 @@ fn register_external_resource_type() -> TableFunctionSet {
     let mut function = TableFunction::new("register_external_resource_type", vec![LogicalType::VARCHAR])
         .with_bind(|input| {
             let context = bind_context(input, "register_external_resource_type")?;
-            // `kind` and `create_function` are keyword-only parameters without a default.
-            for required in ["kind", "create_function"] {
-                if !input
-                    .named_parameters
-                    .iter()
-                    .any(|(key, _)| key.as_bytes().eq_ignore_ascii_case(required.as_bytes()))
-                {
-                    return Err(Error::binder(format!(
-                        "No function matches the given name and argument types \
-                         'register_external_resource_type(...)': the keyword argument '{required}' is required.\n\
-                         \tCandidate functions:\n\tregister_external_resource_type(\"name\" VARCHAR, /, *, kind VARCHAR, \
-                         create_function VARCHAR, **\"options\" ANY)\n"
-                    )));
-                }
-            }
             let name = &input.inputs[0];
             if name.is_null() || string_value(name).is_empty() {
                 return Err(Error::invalid_input(
@@ -860,9 +836,14 @@ fn register_external_resource_type() -> TableFunctionSet {
             }
             success_row(state, output)
         });
+    function.keyword_only = ["kind", "create_function"]
+        .map(|name| KeywordParameter {
+            name,
+            ty: LogicalType::VARCHAR,
+            default: None,
+        })
+        .to_vec();
     function.named_parameters = [
-        "kind",
-        "create_function",
         "status_function",
         "destroy_function",
         "resolve_function",
@@ -1536,7 +1517,7 @@ fn resources_bind_replace(input: &TableFunctionBindInput<'_>) -> Result<Option<T
         )));
     }
     Ok(Some(TableFunctionReplacement {
-        query: branches.join(" UNION ALL "),
+        query: branches.join(" UNION ALL ").into(),
         error: String::new(),
     }))
 }

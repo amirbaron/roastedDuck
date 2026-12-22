@@ -41,7 +41,17 @@ impl CheckVerifier {
     fn verify(&self, check: &CheckConstraint, chunk: &DataChunk) -> Result<()> {
         let mut executor = ExpressionExecutor::new(vec![check.expression.clone()]);
         let mut result = DataChunk::default();
-        executor.execute(chunk, &mut result)?;
+        if let Err(error) = executor.execute(chunk, &mut result) {
+            return Err(Error::new_bytes(
+                ErrorKind::Constraint,
+                roastedduck_common::byte_format!(
+                    "CHECK constraint failed on table {} with expression {} (Error: {})",
+                    roastedduck_types::identifier::write_quoted_bytes(self.table.as_ref(), b'"'),
+                    check.text,
+                    error.raw_message_bytes()
+                ),
+            ));
+        }
         let count = chunk.len();
         let vector = result.column(0).flattened(count);
         if vector.logical_type() != &LogicalType::INTEGER {
@@ -76,7 +86,7 @@ impl ConstraintVerifier for CheckVerifier {
                 return Err(Error::new_bytes(
                     ErrorKind::Constraint,
                     roastedduck_common::byte_format!(
-                        "Incorrect value for generated column \"{text}\" : {}",
+                        "Incorrect value for generated column '{text}' : {}",
                         error.raw_message_bytes()
                     ),
                 ));
@@ -158,13 +168,13 @@ pub fn table_constraints(
                 bound_columns,
                 text,
             } => checks.push(CheckConstraint {
-                expression: expression.clone(),
+                expression: unnamed(expression),
                 bound_columns: bound_columns.clone(),
                 text: text.clone(),
             }),
             BoundConstraint::Unique { .. } => {}
             BoundConstraint::Generated { expression, text } => {
-                generated.push((expression.clone(), text.clone()));
+                generated.push((unnamed(expression), text.clone()));
             }
             BoundConstraint::ForeignKey(fk) => {
                 let other = if fk.fk_type == ForeignKeyType::FkTypeSelfReferenceTable {
@@ -207,6 +217,18 @@ pub fn table_constraints(
         }));
     }
     Ok(constraints)
+}
+
+/// `expression` without the column names its errors would mention: a constraint reads the
+/// columns of the row by position.
+fn unnamed(expression: &Expression) -> Expression {
+    fn clear(expression: &mut Expression) {
+        expression.alias = roastedduck_common::ByteString::new();
+        expression.for_each_child_mut(clear);
+    }
+    let mut expression = expression.clone();
+    clear(&mut expression);
+    expression
 }
 
 /// The storage of table `schema.name`, looked up in the first catalog that has it.
