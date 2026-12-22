@@ -17,8 +17,12 @@ use crate::uri::{QuackUri, normalize_fingerprint};
 /// How often a waiting request looks whether it was cancelled or is out of time.
 const WAIT_SLICE: Duration = Duration::from_millis(100);
 
-/// The longest wait between two tries.
-const MAX_RETRY_WAIT: Duration = Duration::from_secs(60);
+/// The waits before a message goes again to a server that has too many connections.
+const RETRY_WAITS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(400),
+    Duration::from_millis(1600),
+];
 
 /// How long to try to reach a server.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -75,29 +79,6 @@ impl fmt::Debug for Proxy {
     }
 }
 
-/// How often to try again with a server that has too many connections: it closes a new one
-/// without an answer.
-#[derive(Clone, Copy, Debug)]
-pub struct Retries {
-    pub count: u64,
-    /// The time before the second try.
-    pub wait: Duration,
-    /// How much longer to wait before each further one.
-    pub backoff: f64,
-}
-
-impl Default for Retries {
-    /// The defaults of the settings `http_retries`, `http_retry_wait_ms` and
-    /// `http_retry_backoff`.
-    fn default() -> Self {
-        Self {
-            count: 3,
-            wait: Duration::from_millis(100),
-            backoff: 4.0,
-        }
-    }
-}
-
 /// Where a server is, and what every request to it needs.
 #[derive(Clone)]
 pub struct Endpoint {
@@ -107,7 +88,6 @@ pub struct Endpoint {
     pub proxy: Option<Proxy>,
     /// Headers of every request (`EXTRA_HTTP_HEADERS` of the secret).
     pub headers: Vec<(String, String)>,
-    pub retries: Retries,
 }
 
 /// The answer to a request.
@@ -194,9 +174,13 @@ impl Problem {
 /// Why a request has no answer.
 enum Failure {
     /// The server closed the connection before the first byte of an answer. It does so with a
-    /// connection above its limit and with one that was idle for too long, and has read
-    /// nothing from either: to a request it did read it answers, even while it stops.
-    Unanswered(Error),
+    /// connection above its limit and with one that was idle for too long.
+    Unanswered {
+        error: Error,
+        /// Whether it did not get the message, or only by way of a connection that it closed
+        /// because it was idle.
+        is_safe: bool,
+    },
     Other(Error),
 }
 
@@ -220,6 +204,8 @@ impl fmt::Debug for Endpoint {
 #[derive(Clone, Copy)]
 pub struct Limits<'a> {
     pub timeout: Duration,
+    /// Whether it makes no difference if the server gets the message twice.
+    pub is_repeatable: bool,
     /// Whether the query that waits for the request was cancelled.
     pub is_cancelled: &'a dyn Fn() -> bool,
     /// Told about every request that went out, for a log.
@@ -269,9 +255,10 @@ impl HttpClient {
 
     /// Sends a message and returns the answer.
     ///
-    /// A message is sent again only if the server closed the connection without a word or had no
-    /// room for it. After anything else, such as a timeout or half an answer, it may have acted
-    /// on the message; DuckDB sends it again even then.
+    /// A message is sent again if the server had no room for it, which DuckDB reports as an error,
+    /// or closed the connection without a word. After that, it may also have read the message and
+    /// crashed, so one that must not arrive twice only goes again if the connection had been idle:
+    /// a server closes those, and one that crashed does not know the client's session any more.
     pub fn post(&mut self, message: &[u8], limits: Limits<'_>) -> Result<Vec<u8>> {
         let deadline = Instant::now().checked_add(limits.timeout);
         let patience = || {
@@ -283,26 +270,24 @@ impl HttpClient {
             }
             Ok(())
         };
-        let retries = self.endpoint.retries;
-        let mut wait = retries.wait.min(MAX_RETRY_WAIT);
-        // Settings may say anything, even NaN.
-        let backoff = Some(retries.backoff)
-            .filter(|backoff| (1.0..=100.0).contains(backoff))
-            .unwrap_or(1.0);
-        let mut attempt = 0;
+        let mut waits = RETRY_WAITS.into_iter();
         loop {
             let started = (SystemTime::now(), Instant::now());
             let answer = self.try_post(message, limits.timeout, &patience);
             observe(started, answer.as_ref(), limits);
-            match answer {
-                Ok(answer) if answer.is_refusal() && attempt < retries.count => {}
-                Ok(answer) => return self.check_status(answer),
-                Err(Failure::Unanswered(_)) if attempt < retries.count => {}
-                Err(Failure::Unanswered(error) | Failure::Other(error)) => return Err(error),
+            let may_repeat = match &answer {
+                Ok(answer) => answer.is_refusal(),
+                Err(Failure::Unanswered { is_safe, .. }) => *is_safe || limits.is_repeatable,
+                Err(Failure::Other(_)) => false,
+            };
+            if let Some(wait) = waits.next().filter(|_| may_repeat) {
+                self.pause(wait, &patience)?;
+                continue;
             }
-            self.pause(wait, &patience)?;
-            wait = wait.mul_f64(backoff).min(MAX_RETRY_WAIT);
-            attempt += 1;
+            return match answer {
+                Ok(answer) => self.check_status(answer),
+                Err(Failure::Unanswered { error, .. } | Failure::Other(error)) => Err(error),
+            };
         }
     }
 
@@ -312,11 +297,21 @@ impl HttpClient {
         timeout: Duration,
         patience: Patience<'_>,
     ) -> Result<Answer, Failure> {
-        let mut channel = match self.channel.take().filter(is_open) {
+        let idle = self.channel.take().filter(is_open);
+        let was_idle = idle.is_some();
+        let mut channel = match idle {
             Some(channel) => channel,
             None => self.connect(timeout, patience)?,
         };
-        let answer = self.exchange(&mut channel, message, patience)?;
+        let answer = self
+            .exchange(&mut channel, message, patience)
+            .map_err(|failure| match failure {
+                Failure::Unanswered { error, is_safe } => Failure::Unanswered {
+                    error,
+                    is_safe: is_safe || was_idle,
+                },
+                other @ Failure::Other(_) => other,
+            })?;
         if answer.keep_alive {
             self.channel = Some(channel);
         }
@@ -422,7 +417,7 @@ impl HttpClient {
                     let is_closed = failure.error().io_error().is_some_and(is_closed)
                         || failure.error().code() == ErrorCode::ZERO_RETURN;
                     return Err(if is_closed {
-                        Failure::Unanswered(error)
+                        Failure::Unanswered { error, is_safe: true }
                     } else {
                         Failure::Other(error)
                     });
@@ -455,7 +450,10 @@ impl HttpClient {
         patience: Patience<'_>,
     ) -> Result<Answer, Failure> {
         let broken = |error: io::Error| self.transport_error(&error, Problem::of(&error));
-        let unanswered = || Failure::Unanswered(self.problem(Problem::NoAnswer));
+        let unanswered = || Failure::Unanswered {
+            error: self.problem(Problem::NoAnswer),
+            is_safe: false,
+        };
         let head = self.request_head(message.len());
         let sent = channel.send(&head, message, patience);
         match sent {
@@ -592,7 +590,7 @@ fn observe(started: (SystemTime, Instant), answer: Result<&Answer, &Failure>, li
         started: started.0,
         clock: started.1,
         answer: head.as_ref().map_err(|failure| match failure {
-            Failure::Unanswered(error) | Failure::Other(error) => error,
+            Failure::Unanswered { error, .. } | Failure::Other(error) => error,
         }),
     });
 }

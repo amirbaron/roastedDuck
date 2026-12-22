@@ -2,12 +2,12 @@
 //! behave.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Retries, pinned_tls};
+use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, pinned_tls};
 use roastedduck_quack::http::server::{HttpServer, Options, Reply, Service};
 use roastedduck_quack::keys;
 use roastedduck_quack::uri::QuackUri;
@@ -35,6 +35,7 @@ impl Service for Echo {
 
 const LIMITS: Limits<'_> = Limits {
     timeout: Duration::from_secs(20),
+    is_repeatable: true,
     is_cancelled: &|| false,
     observer: None,
 };
@@ -64,7 +65,6 @@ fn client(uri: &QuackUri) -> HttpClient {
             .map(|fingerprint| pinned_tls(fingerprint).unwrap()),
         proxy: None,
         headers: vec![("X-Extra".into(), "yes\r\nX-Injected: no".into())],
-        retries: Retries::default(),
     }))
 }
 
@@ -113,6 +113,36 @@ fn a_client_tries_again_while_the_server_is_full() {
     drop(first);
     assert_eq!(second.join().unwrap().unwrap(), b"b");
     server.close();
+}
+
+#[test]
+fn only_a_repeatable_message_goes_again_without_an_answer() {
+    for (is_repeatable, expected) in [(true, 4), (false, 1)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = QuackUri::parse(&format!("quack:{}", listener.local_addr().unwrap()), false).unwrap();
+        // Reads each message, and then closes the connection as if it had crashed.
+        let received = std::thread::spawn(move || {
+            let mut received = 0;
+            loop {
+                let mut stream = listener.accept().unwrap().0;
+                let mut start = [0; 4];
+                stream.read_exact(&mut start).unwrap();
+                if &start == b"stop" {
+                    return received;
+                }
+                received += 1;
+            }
+        });
+        let limits = Limits {
+            is_repeatable,
+            ..LIMITS
+        };
+        let error = client(&uri).post(b"a", limits).unwrap_err();
+        assert!(error.raw_message().contains("Server returned nothing"), "{error}");
+        let mut stop = TcpStream::connect((uri.host(), uri.port())).unwrap();
+        stop.write_all(b"stop").unwrap();
+        assert_eq!(received.join().unwrap(), expected);
+    }
 }
 
 #[test]

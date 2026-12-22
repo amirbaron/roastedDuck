@@ -12,7 +12,7 @@ use roastedduck_function::cast::{CastFunctionSet, ValueCast};
 use roastedduck_function::logging::{ClientLogger, LogScope};
 use roastedduck_httpfs::{HttpLogger, LogResponse, PlainRequest};
 use roastedduck_planner::ClientContext;
-use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Observed, Proxy, Retries, pinned_tls};
+use roastedduck_quack::http::client::{Endpoint, HttpClient, Limits, Observed, Proxy, pinned_tls};
 use roastedduck_quack::message::{
     ConnectionRequest, ConnectionResponse, FetchRequest, FetchResponse, MessageType, PrepareRequest,
     PrepareResponse, QUACK_VERSION, Request, Response,
@@ -224,7 +224,6 @@ fn endpoint(
             proxy: None,
             headers,
             uri,
-            retries: Retries::default(),
         });
     }
     let database = crate::Database::from_instance(&Arc::downgrade(instance))
@@ -244,7 +243,6 @@ fn endpoint(
         port,
         authorization,
     });
-    let (count, wait, backoff) = parameters.retries();
     let mut all_headers = parameters.headers().to_vec();
     all_headers.retain(|(name, _)| !headers.iter().any(|(own, _)| own.eq_ignore_ascii_case(name)));
     all_headers.extend(headers);
@@ -256,7 +254,6 @@ fn endpoint(
         proxy,
         headers: all_headers,
         uri,
-        retries: Retries { count, wait, backoff },
     })
 }
 
@@ -560,6 +557,8 @@ impl Channel {
             message,
             Limits {
                 timeout: caller.patience.unwrap_or(REQUEST_TIMEOUT),
+                // The server knows what it did for all others: batches have numbers.
+                is_repeatable: message_type != MessageType::PrepareRequest,
                 is_cancelled: &|| caller.check().is_err(),
                 observer: log_http.as_ref().map(|log| log as &dyn Fn(Observed<'_>)),
             },
