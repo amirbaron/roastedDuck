@@ -91,7 +91,7 @@ impl PegTransformer {
     pub(super) fn transform_external_resource_type(&mut self, parse_result: &ParseResult) -> Result<String> {
         let choice = parse_result.list()?.choice(0)?;
         if let ParseResultKind::String { text, .. } = &choice.kind {
-            return Ok(text.clone());
+            return Ok(text.to_string());
         }
         let name = super::names::name_text(choice).or_else(|_| self.transform::<String>(choice))?;
         Ok(name.to_ascii_lowercase())

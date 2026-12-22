@@ -176,7 +176,7 @@ fn set_table_ref_location(table_ref: &mut TableRef, offset: Option<usize>, lengt
 
 /// The child a pass-through rule returns: the alternative a choice matched, or the one
 /// child of a sequence that has a rule.
-fn passthrough_child(parse_result: &ParseResult) -> Result<&ParseResult> {
+fn passthrough_child<'a>(parse_result: &'a ParseResult<'a>) -> Result<&'a ParseResult<'a>> {
     let list = parse_result.list()?;
     let first = list.child(0)?;
     if let ParseResultKind::Choice { result, .. } = &first.kind {
