@@ -161,10 +161,10 @@ pub fn strftime_functions() -> ScalarFunctionSet {
         };
     }
     add!(Date, LogicalType::DATE);
-    add!(Timestamp, LogicalType::TIMESTAMP);
-    add!(i64, LogicalType::TIMESTAMP_NS);
     add_reversed!(Date, LogicalType::DATE);
+    add!(Timestamp, LogicalType::TIMESTAMP);
     add_reversed!(Timestamp, LogicalType::TIMESTAMP);
+    add!(i64, LogicalType::TIMESTAMP_NS);
     add_reversed!(i64, LogicalType::TIMESTAMP_NS);
     add!(Timestamp, LogicalType::TIMESTAMP_TZ);
     add_reversed!(Timestamp, LogicalType::TIMESTAMP_TZ);
