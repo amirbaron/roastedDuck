@@ -3,9 +3,9 @@
 //! plan, so filtering the producer can avoid whole recursive partitions.
 
 use crate::expression_util::{can_throw, column_bindings, replace_column_refs};
-use crate::join_order::relation_statistics::{self, DomainSource, RelationStats};
 use crate::logical_operator_deep_copy::deep_copy;
 use crate::optimizer::Optimizer;
+use crate::relation_statistics::{DomainEvidence, DomainSource, RelationStats, RelationStatsExtractor};
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Result, stack::grow};
 use roastedduck_planner::operator::{JoinCondition, LogicalComparisonJoin};
@@ -280,73 +280,47 @@ fn collect(op: &LogicalOperator, eligible: &HashMap<u64, u64>, filters: &mut Can
     }
 }
 
-struct Producer {
-    stats: RelationStats,
-    types: Vec<LogicalType>,
+/// The CTEs that can be read, the innermost first.
+struct Scope<'a> {
+    index: u64,
+    producer: &'a LogicalOperator,
+    /// The rows the producer has left if it was restricted.
+    restricted: Option<RelationStats>,
+    outer: Option<&'a Self>,
 }
 
-type Scope = HashMap<u64, Producer>;
+fn find<'a>(scope: Option<&'a Scope<'a>>, index: u64) -> Option<&'a Scope<'a>> {
+    std::iter::successors(scope, |scope| scope.outer).find(|scope| scope.index == index)
+}
 
 /// Use the same domain evidence as join ordering, before it has run. Do
 /// not guess an input size for an unrecognized or recursive producer.
-fn estimate(optimizer: &Optimizer, op: &mut LogicalOperator, scope: &Scope) -> Option<RelationStats> {
-    match &op.kind {
-        LogicalKind::Get(_) if op.children.is_empty() => {
-            Some(relation_statistics::extract_get_stats(op, optimizer.context()))
-        }
-        LogicalKind::CteRef {
-            cte_index,
-            is_recurring: false,
-            ..
-        } => {
-            let mut stats = scope.get(cte_index)?.stats.clone();
-            stats.rebind(&op.column_bindings());
-            Some(stats)
-        }
-        LogicalKind::Projection { .. }
-        | LogicalKind::Filter { .. }
-        | LogicalKind::Aggregate(_)
-        | LogicalKind::Distinct { .. } => {
-            let mut input = grow(|| estimate(optimizer, &mut op.children[0], scope))?;
-            match &op.kind {
-                LogicalKind::Projection { .. } => {
-                    Some(relation_statistics::extract_projection_stats(op, &input))
-                }
-                LogicalKind::Aggregate(a) => Some(relation_statistics::extract_aggregation_stats(
-                    a,
-                    &op.column_bindings(),
-                    &input,
-                )),
-                LogicalKind::Filter { .. } => {
-                    input.apply_filter(&op.expressions);
-                    Some(input)
-                }
-                LogicalKind::Distinct { distinct_targets, .. } => {
-                    input.apply_distinct(distinct_targets);
-                    Some(input)
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+fn extractor<'a>(optimizer: &'a Optimizer, scope: Option<&'a Scope<'a>>) -> RelationStatsExtractor<'a> {
+    RelationStatsExtractor::with_ctes(optimizer.context(), move |index| {
+        find(scope, index).map(|scope| scope.producer)
+    })
 }
 
 impl Candidate {
     /// Require a build at most a quarter the size of the producer and a
     /// measured domain reduction of at least half on one of the keys.
     #[allow(clippy::cast_precision_loss, reason = "ratios of estimated row counts")]
-    fn cost(&mut self, optimizer: &Optimizer, scope: &Scope, target: &RelationStats) -> Option<(f64, u64)> {
-        let stats;
-        let source = match &mut self.source {
-            Source::Reader(index) => &scope.get(index)?.stats,
-            Source::Scan(scan, rows) => {
-                if *rows > target.cardinality {
-                    return None;
+    fn cost(
+        &self,
+        extractor: &mut RelationStatsExtractor<'_>,
+        scope: Option<&Scope<'_>>,
+        target: &RelationStats,
+    ) -> Option<(f64, u64)> {
+        let source = match &self.source {
+            Source::Reader(index) => {
+                let source = find(scope, *index)?;
+                match &source.restricted {
+                    Some(stats) => stats,
+                    None => extractor.extract(source.producer)?,
                 }
-                stats = estimate(optimizer, scan, scope)?;
-                &stats
             }
+            Source::Scan(_, rows) if *rows > target.cardinality => return None,
+            Source::Scan(scan, _) => extractor.extract(scan)?,
         };
         if source.cardinality > target.cardinality / 4 {
             return None;
@@ -364,11 +338,18 @@ impl Candidate {
         (fraction <= 0.5).then_some((fraction, source.cardinality))
     }
 
-    fn build(self, optimizer: &Optimizer, scope: &Scope, target: &mut LogicalOperator) -> Result<bool> {
+    fn build(
+        self,
+        optimizer: &Optimizer,
+        scope: Option<&Scope<'_>>,
+        target: &mut LogicalOperator,
+    ) -> Result<bool> {
         let mut source = match self.source {
             Source::Scan(scan, _) => deep_copy(optimizer, &scan),
             Source::Reader(index) => {
-                let types = scope[&index].types.clone();
+                let Some(types) = find(scope, index).map(|scope| scope.producer.types.clone()) else {
+                    return Ok(false);
+                };
                 LogicalOperator::new(LogicalKind::CteRef {
                     table_index: optimizer.generate_table_index(),
                     cte_index: index,
@@ -414,42 +395,46 @@ impl Candidate {
     }
 }
 
+/// Filter the producer by the best candidate, if one is good enough. Returns the statistics
+/// it then has.
 fn restrict(
     optimizer: &Optimizer,
-    scope: &Scope,
+    scope: Option<&Scope<'_>>,
     producer: &mut LogicalOperator,
     mut candidates: Vec<Candidate>,
-) -> Result<Option<Producer>> {
-    let Some(mut stats) = estimate(optimizer, producer, scope) else {
+) -> Result<Option<RelationStats>> {
+    let mut extractor = extractor(optimizer, scope);
+    let Some(mut stats) = extractor
+        .extract(producer)
+        .filter(|stats| stats.cardinality != 0)
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    let best = candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| Some((i, c.cost(&mut extractor, scope, &stats)?)))
+        .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let Some((index, (fraction, _))) = best else {
         return Ok(None);
     };
     producer.resolve_operator_types()?;
-    if stats.cardinality != 0 {
-        let best = candidates
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, c)| Some((i, c.cost(optimizer, scope, &stats)?)))
-            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        if let Some((index, (fraction, _))) = best
-            && candidates.swap_remove(index).build(optimizer, scope, producer)?
-        {
-            #[allow(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "estimated selectivity lies in [0,1]"
-            )]
-            let rows = (stats.cardinality as f64 * fraction).ceil() as u64;
-            stats.apply_cardinality(rows);
-            for col in &mut stats.columns {
-                col.evidence = relation_statistics::DomainEvidence::default();
-            }
-        }
+    if !candidates.swap_remove(index).build(optimizer, scope, producer)? {
+        return Ok(None);
     }
-    Ok(Some(Producer {
-        stats,
-        types: producer.types.clone(),
-    }))
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "estimated selectivity lies in [0,1]"
+    )]
+    let rows = (stats.cardinality as f64 * fraction).ceil() as u64;
+    stats.apply_cardinality(rows);
+    for col in &mut stats.columns {
+        col.evidence = DomainEvidence::default();
+    }
+    Ok(Some(stats))
 }
 
 /// A definition may read only enclosing CTEs that are already available.
@@ -459,28 +444,30 @@ fn apply(
     optimizer: &Optimizer,
     op: &mut LogicalOperator,
     filters: &mut Candidates,
-    scope: &mut Scope,
+    scope: Option<&Scope<'_>>,
 ) -> Result<()> {
     if let LogicalKind::MaterializedCte { table_index, .. } = op.kind
         && let [producer, consumer] = op.children.as_mut_slice()
     {
-        let entry = if let Some(candidates) = filters.remove(&table_index) {
-            restrict(optimizer, scope, producer, candidates)?
-        } else {
-            None
-        };
+        let mut restricted = None;
+        if let Some(candidates) = filters.remove(&table_index) {
+            restricted = restrict(optimizer, scope, producer, candidates)?;
+            // Its readers need them.
+            producer.resolve_operator_types()?;
+        }
         grow(|| apply(optimizer, producer, filters, scope))?;
-        if let Some(entry) = entry {
-            scope.insert(table_index, entry);
-        }
-        grow(|| apply(optimizer, consumer, filters, scope))?;
-        scope.remove(&table_index);
+        let scope = Scope {
+            index: table_index,
+            producer,
+            restricted,
+            outer: scope,
+        };
+        grow(|| apply(optimizer, consumer, filters, Some(&scope)))
     } else {
-        for child in &mut op.children {
-            grow(|| apply(optimizer, child, filters, scope))?;
-        }
+        op.children
+            .iter_mut()
+            .try_for_each(|child| grow(|| apply(optimizer, child, filters, scope)))
     }
-    Ok(())
 }
 
 pub(super) fn push(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Result<()> {
@@ -509,5 +496,5 @@ pub(super) fn push(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Result<
     if filters.is_empty() {
         return Ok(());
     }
-    apply(optimizer, plan, &mut filters, &mut Scope::new())
+    apply(optimizer, plan, &mut filters, None)
 }

@@ -18,7 +18,7 @@ use crate::expression_rewriter::ExpressionRewriter;
 use crate::extension::{OptimizerRuleRegistry, OptimizerRules};
 use crate::filter_pullup::FilterPullup;
 use crate::filter_pushdown::FilterPushdown;
-use crate::join_order::JoinOrderOptimizer;
+use crate::join_order::{JoinOrderOptimizer, JoinOrderSettings};
 use crate::remove_unused_columns::remove_unused_columns;
 use crate::statistics_propagator::StatisticsPropagator;
 
@@ -150,6 +150,9 @@ pub struct OptimizerConfig {
     pub prefer_range_joins: bool,
     /// `preserve_insertion_order`.
     pub preserve_insertion_order: bool,
+    /// `approximate_join_order_threshold`: from this many relations on, the join order is
+    /// searched greedily.
+    pub approximate_join_order_threshold: u64,
     /// `late_materialization_max_rows`: the largest LIMIT/SAMPLE late materialization
     /// rewrites.
     pub late_materialization_max_rows: u64,
@@ -172,6 +175,7 @@ impl Default for OptimizerConfig {
             force_no_cross_product: false,
             prefer_range_joins: false,
             preserve_insertion_order: true,
+            approximate_join_order_threshold: 12,
             late_materialization_max_rows: 50,
             verify_column_bindings: false,
             verification_projection: false,
@@ -198,6 +202,12 @@ impl OptimizerConfig {
                 .and_then(|value| value.as_bool())
                 .unwrap_or(default)
         };
+        let count = |name: &str, default: u64| {
+            setting(name, &roastedduck_types::LogicalType::UBIGINT)
+                .and_then(|value| value.as_i128())
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(default)
+        };
         Self {
             enabled: boolean("enable_optimizer", defaults.enabled),
             disabled: setting("disabled_optimizers", &roastedduck_types::LogicalType::VARCHAR)
@@ -207,13 +217,14 @@ impl OptimizerConfig {
             force_no_cross_product: boolean("debug_force_no_cross_product", defaults.force_no_cross_product),
             prefer_range_joins: boolean("prefer_range_joins", defaults.prefer_range_joins),
             preserve_insertion_order: boolean("preserve_insertion_order", defaults.preserve_insertion_order),
-            late_materialization_max_rows: setting(
+            approximate_join_order_threshold: count(
+                "approximate_join_order_threshold",
+                defaults.approximate_join_order_threshold,
+            ),
+            late_materialization_max_rows: count(
                 "late_materialization_max_rows",
-                &roastedduck_types::LogicalType::UBIGINT,
-            )
-            .and_then(|value| value.as_i128())
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(defaults.late_materialization_max_rows),
+                defaults.late_materialization_max_rows,
+            ),
             verify_column_bindings: boolean("debug_verify_column_bindings", defaults.verify_column_bindings),
             verification_projection: boolean("debug_verification_projection", defaults.verification_projection),
             verify_stats: boolean("debug_verify_stats", defaults.verify_stats),
@@ -544,12 +555,11 @@ impl Optimizer {
         // Join ordering also turns cross products with filters into joins and sets the
         // estimated cardinalities.
         let plan = self.run(OptimizerType::JoinOrder, plan, |optimizer, plan| {
-            JoinOrderOptimizer::new(
-                optimizer.context(),
-                optimizer.config.force_no_cross_product,
-                optimizer.context().config.max_expression_depth,
-            )
-            .optimize(plan, None)
+            let settings = JoinOrderSettings {
+                approximate_threshold: optimizer.config.approximate_join_order_threshold,
+                force_no_cross_product: optimizer.config.force_no_cross_product,
+            };
+            JoinOrderOptimizer::new(optimizer.context(), settings).optimize(plan)
         })?;
         let plan = self.run(OptimizerType::AggregateReuse, plan, |optimizer, mut plan| {
             aggregate_rewrite::reuse::optimize(optimizer, &mut plan)?;
@@ -705,7 +715,7 @@ impl Optimizer {
         })?;
         // Hash joins filter their probe side scans by the range of their build keys.
         let plan = self.run(OptimizerType::JoinFilterPushdown, plan, |optimizer, mut plan| {
-            crate::join_filter_pushdown::push_join_filters(&mut plan, &optimizer.context().casts)?;
+            crate::join_filter_pushdown::push_join_filters(&mut plan, optimizer.context())?;
             Ok(plan)
         })?;
         let plan = self.run(OptimizerType::RowNumberRewriter, plan, |_, mut plan| {

@@ -1,22 +1,23 @@
-//! Scaled products for DuckDB's CardinalityValue. A large equality join
-//! can overflow both the numerator and the denominator, even though the
-//! quotient is a perfectly ordinary row count.
-use std::ops::{Div, Mul};
+//! Estimated row counts beyond the range of a double (DuckDB's `CardinalityValue`). A large
+//! equality join can overflow both the product of its inputs and that of its domains, even
+//! though the quotient is an ordinary row count. Both are kept, scaled, up to the final
+//! division, so that equal estimates of different plans stay equal.
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Product {
-    // Zero, or in [1, 2). Inputs are row counts or positive domain factors.
+use std::cmp::Ordering;
+use std::ops::{Div, Mul, MulAssign};
+
+/// `significand * 2^exponent`, the significand zero or in `[0.5, 1)` as `frexp` returns it.
+#[derive(Clone, Copy, Debug)]
+struct Product {
     significand: f64,
     exponent: i64,
 }
 
 impl Product {
-    pub const ONE: Self = Self {
-        significand: 1.0,
-        exponent: 0,
-    };
+    const MANTISSA: u64 = (1 << 52) - 1;
 
-    pub fn new(value: f64) -> Self {
+    /// Values are row counts, domain sizes and selectivities, and products of significands.
+    fn new(value: f64) -> Self {
         if value == 0.0 {
             return Self {
                 significand: 0.0,
@@ -26,33 +27,24 @@ impl Product {
         debug_assert!(value.is_normal() && value > 0.0);
         let bits = value.to_bits();
         Self {
-            significand: f64::from_bits((bits & ((1 << 52) - 1)) | 1.0f64.to_bits()),
-            exponent: (bits >> 52) as i64 - 1023,
+            significand: f64::from_bits((bits & Self::MANTISSA) | 0.5f64.to_bits()),
+            exponent: (bits >> 52) as i64 - 1022,
         }
     }
 
-    pub fn is_zero(self) -> bool {
-        self.significand == 0.0
+    fn scale(self, factor: f64) -> Self {
+        let mut result = Self::new(self.significand * factor);
+        if result.significand != 0.0 {
+            result.exponent += self.exponent;
+        }
+        result
     }
 
-    pub fn value(self) -> f64 {
-        match self.exponent {
-            _ if self.is_zero() => 0.0,
-            ..=-1076 => 0.0,
-            -1075..=-1023 => {
-                (self.significand * f64::MIN_POSITIVE) * 2.0_f64.powi((self.exponent + 1022) as i32)
-            }
-            -1022..=1023 => self.significand * f64::from_bits(((self.exponent + 1023) as u64) << 52),
-            _ => f64::INFINITY,
+    fn compare(self, other: Self) -> Ordering {
+        if self.significand == 0.0 || other.significand == 0.0 || self.exponent == other.exponent {
+            return self.significand.total_cmp(&other.significand);
         }
-    }
-
-    pub fn rows(self) -> u64 {
-        if self.is_zero() {
-            0
-        } else {
-            (self.value() as u64).max(1)
-        }
+        self.exponent.cmp(&other.exponent)
     }
 }
 
@@ -60,28 +52,124 @@ impl Mul for Product {
     type Output = Self;
 
     fn mul(self, other: Self) -> Self {
-        let mut result = Self::new(self.significand * other.significand);
-        result.exponent += self.exponent + other.exponent;
+        let mut result = self.scale(other.significand);
+        if result.significand != 0.0 {
+            result.exponent += other.exponent;
+        }
         result
     }
 }
 
-impl Mul<f64> for Product {
-    type Output = Self;
+/// An estimated number of rows or a selectivity, both possibly fractional.
+#[derive(Clone, Copy, Debug)]
+pub struct CardinalityValue {
+    numerator: Product,
+    /// A significand; its exponent is part of the numerator's.
+    denominator: f64,
+}
 
-    fn mul(self, factor: f64) -> Self {
-        self * Self::new(factor)
+impl CardinalityValue {
+    pub fn new(value: f64) -> Self {
+        Self::fraction(Product::new(value), Product::new(1.0))
+    }
+
+    pub fn one() -> Self {
+        Self::new(1.0)
+    }
+
+    fn fraction(mut numerator: Product, denominator: Product) -> Self {
+        numerator.exponent -= denominator.exponent;
+        Self {
+            numerator,
+            denominator: denominator.significand,
+        }
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.numerator.significand == 0.0
+    }
+
+    /// The value as a double: infinity beyond its range, so that costs do not tie.
+    pub fn as_f64(self) -> f64 {
+        if self.is_zero() {
+            return 0.0;
+        }
+        let quotient = Product::new(self.numerator.significand / self.denominator);
+        let exponent = quotient.exponent + self.numerator.exponent;
+        let power = |exponent: i64| f64::from_bits(((exponent + 1023) as u64) << 52);
+        match exponent {
+            1025.. => f64::INFINITY,
+            // 2^1024 itself is out of range.
+            -1021.. => quotient.significand * 2.0 * power(exponent - 1),
+            -1074.. => quotient.significand * power(exponent + 64) * power(-64),
+            _ => 0.0,
+        }
+    }
+
+    /// The value as a row count. A positive estimate does not become an empty input.
+    pub fn rows(self) -> u64 {
+        let value = self.as_f64();
+        if value < 1.0 {
+            return u64::from(!self.is_zero());
+        }
+        value as u64
+    }
+
+    pub fn min(self, other: Self) -> Self {
+        if self < other { self } else { other }
+    }
+
+    pub fn max(self, other: Self) -> Self {
+        if self > other { self } else { other }
     }
 }
 
-impl Div for Product {
+impl From<f64> for CardinalityValue {
+    fn from(value: f64) -> Self {
+        Self::new(value)
+    }
+}
+
+impl Mul for CardinalityValue {
+    type Output = Self;
+
+    fn mul(self, other: Self) -> Self {
+        Self::fraction(
+            self.numerator * other.numerator,
+            Product::new(self.denominator * other.denominator),
+        )
+    }
+}
+
+impl MulAssign for CardinalityValue {
+    fn mul_assign(&mut self, other: Self) {
+        *self = *self * other;
+    }
+}
+
+impl Div for CardinalityValue {
     type Output = Self;
 
     fn div(self, other: Self) -> Self {
         debug_assert!(!other.is_zero());
-        let mut result = Self::new(self.significand / other.significand);
-        result.exponent += self.exponent - other.exponent;
-        result
+        Self::fraction(
+            self.numerator.scale(other.denominator),
+            other.numerator.scale(self.denominator),
+        )
+    }
+}
+
+impl PartialEq for CardinalityValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for CardinalityValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let left = self.numerator.scale(other.denominator);
+        let right = other.numerator.scale(self.denominator);
+        Some(left.compare(right))
     }
 }
 
@@ -90,16 +178,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn divide_before_rounding_or_saturating() {
-        let factor = Product::new((1u64 << 60) as f64);
-        let domain = (0..19).fold(Product::ONE, |d, _| d * factor);
-        assert_eq!(domain.value(), f64::INFINITY);
+    fn divides_before_rounding_or_saturating() {
+        let factor = CardinalityValue::new((1u64 << 60) as f64);
+        let domain = (0..19).fold(CardinalityValue::one(), |product, _| product * factor);
+        assert_eq!(domain.as_f64(), f64::INFINITY);
         assert_eq!(domain.rows(), u64::MAX);
-        assert_eq!((domain * factor / domain).rows(), 1u64 << 60);
-        let tiny = Product::ONE / domain;
-        assert_eq!(tiny.value(), 0.0);
-        assert_eq!(tiny.rows(), 1);
-        assert_eq!((tiny * domain).value(), 1.0);
-        assert_eq!((Product::new(0.0) * domain).rows(), 0);
+        assert_eq!((domain * factor / domain).rows(), 1 << 60);
+        let tiny = CardinalityValue::one() / domain;
+        assert_eq!((tiny.as_f64(), tiny.rows()), (0.0, 1));
+        assert_eq!((tiny * domain).as_f64(), 1.0);
+        assert_eq!((CardinalityValue::new(0.0) * domain).rows(), 0);
+        assert!(tiny < CardinalityValue::one() && CardinalityValue::new(0.0) < tiny);
+    }
+
+    #[test]
+    fn converts_as_a_double_does() {
+        for value in [0.0, 0.2, 1.0, 3.5, 1e300, f64::MAX, f64::MIN_POSITIVE] {
+            assert_eq!(CardinalityValue::new(value).as_f64(), value);
+        }
+        let small = CardinalityValue::new(f64::MIN_POSITIVE);
+        let half = small / CardinalityValue::new(4.0);
+        assert_eq!(half.as_f64(), f64::MIN_POSITIVE / 4.0);
+        let third = CardinalityValue::one() / CardinalityValue::new(3.0);
+        assert_eq!((third * CardinalityValue::new(3.0)).as_f64(), 1.0);
+        assert_eq!(CardinalityValue::new(10.0), CardinalityValue::new(30.0) * third);
     }
 }

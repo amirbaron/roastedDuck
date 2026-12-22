@@ -9,6 +9,7 @@
 //! - [`filter_pullup`], [`filter_pushdown`] and [`filter_combiner`]: moving filters to
 //!   where they are cheapest, into joins and table scans;
 //! - [`join_order`]: join ordering with cardinality estimation (`DPhyp`);
+//! - `relation_statistics`: the estimates of rows and value domains it starts from;
 //! - [`remove_unused_columns`] and [`column_lifetime_analyzer`]: reading and keeping
 //!   only the columns that are used;
 //! - [`build_probe_side`]: picking the cheaper hash join build side;
@@ -53,6 +54,7 @@ mod optimizer;
 pub mod remove_duplicate_groups;
 mod redundant_order_keys;
 mod regex_range_filter;
+mod relation_statistics;
 pub mod remove_unused_columns;
 pub mod row_group_pruner;
 pub mod rule;

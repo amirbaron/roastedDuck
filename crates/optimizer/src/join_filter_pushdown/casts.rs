@@ -23,8 +23,8 @@ fn small_integer(ty: &LogicalType) -> bool {
 
 impl FilterColumn {
     pub(super) fn descend(&mut self, mut expression: &Expression, search: Search) -> bool {
-        let allow_casts =
-            search == Search::Scan || matches!(search, Search::Order(options) if options.allow_casts);
+        let allow_casts = matches!(search, Search::Scan | Search::Estimate)
+            || matches!(search, Search::Order(options) if options.allow_casts);
         loop {
             let ty = &expression.return_type;
             if ty.id() == LogicalTypeId::Interval || (ty.is_nested() && ty.id() != LogicalTypeId::Variant) {
@@ -92,13 +92,37 @@ fn can_fail(source: &LogicalType, target: &LogicalType) -> bool {
     from > to || (signed(source) != signed(target) && (signed(source) || from >= to))
 }
 
+/// The smallest and the largest value a scanned column can have.
+pub(super) type ValueRange = (i128, i128);
+
+/// Whether every value of `range` has a representation in the integer type `ty`.
+fn holds(ty: &LogicalType, (low, high): ValueRange) -> bool {
+    if !small_integer(ty) {
+        return false;
+    }
+    let bits = 8 * ty.physical_type().size();
+    let (min, max) = if signed(ty) {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    };
+    min <= low && high <= max
+}
+
 impl CastPath {
+    /// The casts from the scan's type `storage` to the type of the join key. `range` holds the
+    /// values of the column, so that a cast which narrows them safely counts as one that cannot
+    /// fail: the filter then compares the stored values without casting them.
     pub(super) fn bind(
         self,
         casts: &CastFunctionSet,
         storage: &LogicalType,
+        range: Option<ValueRange>,
         comparison: ExpressionType,
     ) -> Option<Vec<RuntimeFilterCast>> {
+        let can_fail = |source: &LogicalType, target: &LogicalType| {
+            can_fail(source, target) && !range.is_some_and(|range| holds(target, range))
+        };
         let mut steps = match self {
             Self::Identity => return Some(Vec::new()),
             Self::StorageOnly => return None,

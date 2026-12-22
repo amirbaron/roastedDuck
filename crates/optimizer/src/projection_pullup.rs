@@ -174,29 +174,13 @@ impl Pullup<'_> {
         let protect_errors = has_join_below(child);
         let mut parent = at(self.root, &self.path[..top]);
         for &i in &self.path[top..] {
-            // Do not evaluate computed expressions after NULL extension, or
-            // invalidate existing positional maps that prune input columns.
+            // Do not evaluate computed expressions after NULL extension.
             if computed
                 && matches!(
                     parent.join_type(),
                     Some(JoinType::Left | JoinType::Right | JoinType::Outer)
                 )
             {
-                return self.child(0, 0);
-            }
-            let mapped = match &parent.kind {
-                LogicalKind::ComparisonJoin(join) => {
-                    !join.left_projection_map.is_empty() || !join.right_projection_map.is_empty()
-                }
-                LogicalKind::AnyJoin {
-                    left_projection_map,
-                    right_projection_map,
-                    ..
-                } => !left_projection_map.is_empty() || !right_projection_map.is_empty(),
-                LogicalKind::Filter { projection_map } => !projection_map.is_empty(),
-                _ => false,
-            };
-            if mapped {
                 return self.child(0, 0);
             }
             let mut blocked = false;
