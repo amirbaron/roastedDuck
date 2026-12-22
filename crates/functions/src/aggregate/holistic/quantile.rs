@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, AggregateOps, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
+    Typed,
 };
 use roastedduck_function::cast::numeric::{i128_to_f64, interpolate_f64, interpolate_i128};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
@@ -20,7 +21,7 @@ use roastedduck_types::{
     Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Timestamp, Value, Vector,
 };
 
-use crate::aggregate::nested::list::append_list;
+use crate::aggregate::nested::list::{append_list, list_parts};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
 use crate::signature::type_id;
 use crate::values::as_double;
@@ -607,12 +608,22 @@ impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
         quantile_state_layout(input)
     }
 
-    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        export_buffered(state, ty, Q::Stored::export)
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        export_buffered::<Q::Stored>(states, result)
     }
 
-    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        import_buffered(state, value, ty, Q::Stored::import)
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        import_buffered::<Q::Stored>(states, values)
     }
 }
 
@@ -663,35 +674,45 @@ fn quantile_neg(value: &Value) -> Value {
     Value::double(-as_double(value).unwrap_or_default())
 }
 
-/// The export of a buffer of values (`StateListType`): the list of the values, NULL when
+/// The export of buffers of values (`StateListType`): the list of the values, NULL when
 /// empty.
-fn export_buffered<T>(state: &[T], ty: &LogicalType, export: impl Fn(&T, &LogicalType) -> Result<Value>) -> Result<Value> {
-    if state.is_empty() {
-        return Ok(Value::null(ty.clone()));
+fn export_buffered<K: StoredKind>(
+    states: &StateExport<'_, Vec<K::Owned>>,
+    result: &mut Vector,
+) -> Result<()> {
+    for (row, state) in states.iter() {
+        if state.is_empty() {
+            result.set_null(row);
+        } else {
+            append_list(
+                result,
+                row,
+                |child, offset| K::write_slice(state, child, offset),
+                state.len(),
+            )?;
+        }
     }
-    let child = ty.child_type().cloned().unwrap_or_default();
-    let values = state
-        .iter()
-        .map(|value| export(value, &child))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Value::list(child, values))
+    Ok(())
 }
 
-/// The import of a buffer of values; NULL elements are refused (`reject_null_elements`).
-fn import_buffered<T>(
-    state: &mut Vec<T>,
-    value: &Value,
-    ty: &LogicalType,
-    import: impl Fn(&Value, &LogicalType) -> Result<T>,
+/// The import of buffers of values; NULL elements are refused (`reject_null_elements`).
+fn import_buffered<K: StoredKind>(
+    states: &mut StateImport<'_, Vec<K::Owned>>,
+    values: &Vector,
 ) -> Result<()> {
-    let child = ty.child_type().cloned().unwrap_or_default();
-    for element in value.children().unwrap_or_default() {
-        if element.is_null() {
-            return Err(Error::invalid_input(
-                "Invalid aggregate state - the list cannot contain NULL values",
-            ));
+    let (entries, elements, size) = list_parts(values)?;
+    let elements = K::prepare(elements, size)?;
+    for (row, state) in states.iter_mut() {
+        let range = entries.values[entries.slot(row)].range();
+        state.reserve(range.len());
+        for element in range {
+            let Some(value) = K::get(&elements, element) else {
+                return Err(Error::invalid_input(
+                    "Invalid aggregate state - the list cannot contain NULL values",
+                ));
+            };
+            state.push(K::to_owned(value));
         }
-        state.push(import(element, &child)?);
     }
     Ok(())
 }
@@ -1289,22 +1310,22 @@ impl<M: MadKind> Aggregate for Mad<M> {
         quantile_state_layout(input)
     }
 
-    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        export_buffered(state, ty, |value, child| {
-            crate::aggregate::stored::export_native(*value, child)
-        })
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        export_buffered::<Fixed<M::Input>>(states, result)
     }
 
-    fn import_state(
+    fn import_states(
         &self,
-        state: &mut Self::State,
+        states: &mut StateImport<'_, Self::State>,
         _: AggregateInput<'_>,
-        value: &Value,
-        ty: &LogicalType,
+        values: &Vector,
     ) -> Result<()> {
-        import_buffered(state, value, ty, |value, _| {
-            crate::aggregate::stored::import_native(value)
-        })
+        import_buffered::<Fixed<M::Input>>(states, values)
     }
 }
 

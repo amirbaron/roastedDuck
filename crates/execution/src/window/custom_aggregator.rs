@@ -14,7 +14,7 @@ use super::mask::WindowMask;
 /// Whether the aggregate has a custom window callback usable here (DuckDB's
 /// `CanAggregate`; the aggregation mode is always `WINDOW`).
 pub(crate) fn can_aggregate(aggregator: &WindowAggregator, has_arg_orders: bool) -> bool {
-    aggregator.function.ops.window().is_some() && !has_arg_orders
+    aggregator.function.ops.window().is_some() && !has_arg_orders && !aggregator.distinct
 }
 
 /// The partition data and shared state of a hash group.

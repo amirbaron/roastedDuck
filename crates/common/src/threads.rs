@@ -7,13 +7,18 @@
 //! helpers that start threads of their own (I/O transfers, pool reapers) take them from
 //! [`HELPER_THREADS`] and do without when the budget is spent.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The most threads the process runs for one purpose, whatever a setting or the data asks
 /// for: 8 × the cores, at least 256 and at most 1,024. More could not run at once anyway.
 pub fn max_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    cores.saturating_mul(8).clamp(256, 1024)
+    // Every query asks, and the answer takes a system call.
+    static MAX_THREADS: OnceLock<usize> = OnceLock::new();
+    *MAX_THREADS.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        cores.saturating_mul(8).clamp(256, 1024)
+    })
 }
 
 /// A process-wide budget of threads: a counting semaphore that never waits. A thread is

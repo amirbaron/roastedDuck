@@ -3,13 +3,15 @@
 //! refused) and their exported state types.
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::state_export::fields;
-use roastedduck_function::aggregate::{BinaryAggregate, ExportableState, StateTypeInput};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{
+    BinaryAggregate, ExportableState, StateExport, StateImport, StateTypeInput,
+};
 use roastedduck_function::{AggregateFunctionSet, NullHandling};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, Vector};
 
 use crate::aggregate::algebraic::stddev::{
-    CorrState, CovarState, StddevState, binary_double, combined_count, import_nested, nested_type,
+    CorrState, CovarState, StddevState, binary_double, combined_count, nested_type,
 };
 
 /// Sum and count of one side (DuckDB's `RegrState`).
@@ -28,17 +30,17 @@ impl ExportableState for RegrAvgState {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        Ok(fields::make(ty, vec![Value::double(self.sum), Value::ubigint(self.count)]))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.sum);
+        states.write(&mut fields[1], |state| state.count);
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
-        if let Some(field) = fields::get(value, 0) {
-            self.sum = fields::f64_of(field)?;
-        }
-        if let Some(field) = fields::get(value, 1) {
-            self.count = fields::u64_of(field)?;
-        }
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.sum = value);
+        states.read(&fields[1], |state, value| state.count = value);
         Ok(())
     }
 }
@@ -106,12 +108,13 @@ impl BinaryAggregate for RegrCount {
         Some(LogicalType::UBIGINT)
     }
 
-    fn export_state(state: &u64, _: &LogicalType) -> Result<Value> {
-        Ok(Value::ubigint(*state))
+    fn export_states(states: &StateExport<'_, u64>, result: &mut Vector) -> Result<()> {
+        states.write(result, |state| *state);
+        Ok(())
     }
 
-    fn import_state(state: &mut u64, value: &Value, _: &LogicalType) -> Result<()> {
-        *state = fields::u64_of(value)?;
+    fn import_states(states: &mut StateImport<'_, u64>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| *state = value);
         Ok(())
     }
 }
@@ -155,17 +158,24 @@ impl ExportableState for SlopeState {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let types = fields::types(ty);
-        Ok(fields::make(
-            ty,
-            vec![self.cov_pop.export(&types[0])?, self.var_pop.export(&types[1])?],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        CovarState::export(&states.field(|state| &state.cov_pop), &mut fields[0])?;
+        StddevState::export(&states.field(|state| &state.var_pop), &mut fields[1])?;
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()> {
-        import_nested(&mut self.cov_pop, value, 0, ty)?;
-        import_nested(&mut self.var_pop, value, 1, ty)
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        CovarState::import(
+            &mut states.field(&fields[0], |state| &mut state.cov_pop),
+            &fields[0],
+        )?;
+        StddevState::import(
+            &mut states.field(&fields[1], |state| &mut state.var_pop),
+            &fields[1],
+        )?;
+        Ok(())
     }
 }
 
@@ -214,30 +224,25 @@ impl ExportableState for InterceptState {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let types = fields::types(ty);
-        Ok(fields::make(
-            ty,
-            vec![
-                Value::ubigint(self.count),
-                Value::double(self.sum_x),
-                Value::double(self.sum_y),
-                self.slope.export(&types[3])?,
-            ],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.count);
+        states.write(&mut fields[1], |state| state.sum_x);
+        states.write(&mut fields[2], |state| state.sum_y);
+        SlopeState::export(&states.field(|state| &state.slope), &mut fields[3])?;
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()> {
-        if let Some(field) = fields::get(value, 0) {
-            self.count = fields::u64_of(field)?;
-        }
-        if let Some(field) = fields::get(value, 1) {
-            self.sum_x = fields::f64_of(field)?;
-        }
-        if let Some(field) = fields::get(value, 2) {
-            self.sum_y = fields::f64_of(field)?;
-        }
-        import_nested(&mut self.slope, value, 3, ty)
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.count = value);
+        states.read(&fields[1], |state, value| state.sum_x = value);
+        states.read(&fields[2], |state, value| state.sum_y = value);
+        SlopeState::import(
+            &mut states.field(&fields[3], |state| &mut state.slope),
+            &fields[3],
+        )?;
+        Ok(())
     }
 }
 
@@ -301,22 +306,26 @@ impl ExportableState for R2State {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let types = fields::types(ty);
-        Ok(fields::make(
-            ty,
-            vec![
-                self.corr.export(&types[0])?,
-                self.var_pop_x.export(&types[1])?,
-                self.var_pop_y.export(&types[2])?,
-            ],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        CorrState::export(&states.field(|state| &state.corr), &mut fields[0])?;
+        StddevState::export(&states.field(|state| &state.var_pop_x), &mut fields[1])?;
+        StddevState::export(&states.field(|state| &state.var_pop_y), &mut fields[2])?;
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()> {
-        import_nested(&mut self.corr, value, 0, ty)?;
-        import_nested(&mut self.var_pop_x, value, 1, ty)?;
-        import_nested(&mut self.var_pop_y, value, 2, ty)
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        CorrState::import(&mut states.field(&fields[0], |state| &mut state.corr), &fields[0])?;
+        StddevState::import(
+            &mut states.field(&fields[1], |state| &mut state.var_pop_x),
+            &fields[1],
+        )?;
+        StddevState::import(
+            &mut states.field(&fields[2], |state| &mut state.var_pop_y),
+            &fields[2],
+        )?;
+        Ok(())
     }
 }
 
@@ -373,19 +382,21 @@ impl ExportableState for SState {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let types = fields::types(ty);
-        Ok(fields::make(
-            ty,
-            vec![Value::ubigint(self.count), self.var_pop.export(&types[1])?],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.count);
+        StddevState::export(&states.field(|state| &state.var_pop), &mut fields[1])?;
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()> {
-        if let Some(field) = fields::get(value, 0) {
-            self.count = fields::u64_of(field)?;
-        }
-        import_nested(&mut self.var_pop, value, 1, ty)
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.count = value);
+        StddevState::import(
+            &mut states.field(&fields[1], |state| &mut state.var_pop),
+            &fields[1],
+        )?;
+        Ok(())
     }
 }
 
@@ -436,19 +447,21 @@ impl ExportableState for SxyState {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let types = fields::types(ty);
-        Ok(fields::make(
-            ty,
-            vec![Value::ubigint(self.count), self.cov_pop.export(&types[1])?],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.count);
+        CovarState::export(&states.field(|state| &state.cov_pop), &mut fields[1])?;
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()> {
-        if let Some(field) = fields::get(value, 0) {
-            self.count = fields::u64_of(field)?;
-        }
-        import_nested(&mut self.cov_pop, value, 1, ty)
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.count = value);
+        CovarState::import(
+            &mut states.field(&fields[1], |state| &mut state.cov_pop),
+            &fields[1],
+        )?;
+        Ok(())
     }
 }
 

@@ -10,11 +10,12 @@ use std::cmp::Ordering;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
+use roastedduck_function::aggregate::{StateExport, StateImport};
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType, SortKeyBuffer, create_sort_keys, decode_sort_key,
 };
 use roastedduck_types::compare::SqlOrd;
-use roastedduck_types::{Interval, LogicalType, NativeType, StringT, Unified, Value, Vector};
+use roastedduck_types::{Interval, NativeType, StringT, Unified, Vector};
 
 /// The SQL order of a fixed-width type (DuckDB's `LessThan`/`GreaterThan` operators).
 pub(crate) trait FixedOrd: NativeType {
@@ -156,30 +157,43 @@ pub(crate) trait StoredKind: Send + Sync + 'static {
     /// Writes `value` into row `row` of a flat `result`.
     fn write(value: &Self::Owned, result: &mut Vector, row: usize) -> Result<()>;
 
-    /// The stored value as a value of `ty`, the type of the values stored (DuckDB 2.0.1's
-    /// state export of a `StateTypedValue`, `StateString` or `StateSortKey` field).
-    fn export(value: &Self::Owned, ty: &LogicalType) -> Result<Value>;
+    /// Writes `values` into the rows of a flat `result` from row `offset`.
+    fn write_slice(values: &[Self::Owned], result: &mut Vector, offset: usize) -> Result<()> {
+        for (row, value) in (offset..).zip(values) {
+            Self::write(value, result, row)?;
+        }
+        Ok(())
+    }
 
-    /// The stored form of a non-NULL value of `ty` (the import of such a field).
-    fn import(value: &Value, ty: &LogicalType) -> Result<Self::Owned>;
-}
+    /// Exports a stored value of each state into `result`, a vector of the stored type; NULL
+    /// where there is none (DuckDB 2.0.1's `StateTypedValue`, `StateString` and
+    /// `StateSortKey` fields).
+    fn export<S>(
+        states: &StateExport<'_, S>,
+        result: &mut Vector,
+        value: impl Fn(&S) -> Option<&Self::Owned>,
+    ) -> Result<()> {
+        for (row, state) in states.iter() {
+            match value(state) {
+                Some(value) => Self::write(value, result, row)?,
+                None => result.set_null(row),
+            }
+        }
+        Ok(())
+    }
 
-/// A stored native value as a value of `ty` (a `StateTypedValue` field: the physical value
-/// with the aggregate's logical type). Goes through a vector, so that the value has the
-/// canonical payload of `ty` (TIMETZ, ENUM, UUID, ...).
-#[allow(clippy::unnecessary_wraps, reason = "the signature of StoredKind::export")]
-pub(crate) fn export_native<T: NativeType>(value: T, ty: &LogicalType) -> Result<Value> {
-    let mut vector = Vector::flat(ty.clone(), 1);
-    vector.values_mut::<T>()[0] = value;
-    Ok(vector.get_value(0))
-}
-
-/// The native value of a non-NULL `value` whose physical type stores `T`.
-pub(crate) fn import_native<T: NativeType>(value: &Value) -> Result<T> {
-    Vector::constant(value)?
-        .unified::<T>()
-        .get(0)
-        .ok_or_else(|| roastedduck_common::Error::internal("aggregate state field is NULL"))
+    /// Imports such a field from `values`: hands each state its stored value, `None` for NULL.
+    fn import<S>(
+        states: &mut StateImport<'_, S>,
+        values: &Vector,
+        set: impl Fn(&mut S, Option<Self::Owned>),
+    ) -> Result<()> {
+        let input = Self::prepare(values, states.count())?;
+        for (row, state) in states.iter_mut() {
+            set(state, Self::get(&input, row).map(Self::to_owned));
+        }
+        Ok(())
+    }
 }
 
 /// Fixed-width values, stored by value.
@@ -231,12 +245,18 @@ impl<T: FixedOrd> StoredKind for Fixed<T> {
         Ok(())
     }
 
-    fn export(value: &T, ty: &LogicalType) -> Result<Value> {
-        export_native(*value, ty)
+    fn write_slice(values: &[T], result: &mut Vector, offset: usize) -> Result<()> {
+        result.values_mut::<T>()[offset..offset + values.len()].copy_from_slice(values);
+        Ok(())
     }
 
-    fn import(value: &Value, _: &LogicalType) -> Result<T> {
-        import_native(value)
+    fn export<S>(
+        states: &StateExport<'_, S>,
+        result: &mut Vector,
+        value: impl Fn(&S) -> Option<&T>,
+    ) -> Result<()> {
+        states.write_optional(result, |state| value(state).copied());
+        Ok(())
     }
 }
 
@@ -293,17 +313,6 @@ impl StoredKind for Bytes {
         let string = result.add_string(value);
         result.values_mut::<StringT>()[row] = string;
         Ok(())
-    }
-
-    fn export(value: &Vec<u8>, ty: &LogicalType) -> Result<Value> {
-        Ok(Value::bytes(ty.clone(), value))
-    }
-
-    fn import(value: &Value, _: &LogicalType) -> Result<Vec<u8>> {
-        value
-            .as_bytes()
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| roastedduck_common::Error::internal("aggregate state string field is not a string"))
     }
 }
 
@@ -362,20 +371,6 @@ impl<const DESC: bool> StoredKind for SortKey<DESC> {
 
     fn write(value: &Vec<u8>, result: &mut Vector, row: usize) -> Result<()> {
         decode_sort_key(value, std::slice::from_mut(result), row, &[Self::MODIFIERS]).map(|_| ())
-    }
-
-    // `StateSortKey`: exported decoded (`CreateSortKeyHelpers::DecodeSortKey`), imported
-    // encoded again (`CreateSortKey`).
-    fn export(value: &Vec<u8>, ty: &LogicalType) -> Result<Value> {
-        let mut vector = Vector::flat(ty.clone(), 1);
-        Self::write(value, &mut vector, 0)?;
-        Ok(vector.get_value(0))
-    }
-
-    fn import(value: &Value, _: &LogicalType) -> Result<Vec<u8>> {
-        let vector = Vector::constant(value)?;
-        let keys = create_sort_keys(&[&vector], &[Self::MODIFIERS], 1)?;
-        Ok(keys.key(0).to_vec())
     }
 }
 

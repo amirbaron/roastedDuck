@@ -417,7 +417,6 @@ impl PlanReader<'_> {
                 // remove constant order keys, so deriving it again is unsafe.
                 aggregate.function = roastedduck_function::aggregate::export::set_state_export(
                     &aggregate.function,
-                    &target.without_alias(),
                     target.clone(),
                 );
                 result.return_type = target;

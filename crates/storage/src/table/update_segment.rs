@@ -321,6 +321,29 @@ fn conflict_on_update() -> Error {
     Error::new(ErrorKind::Transaction, "Conflict on update!")
 }
 
+/// Merges two lists of values sorted by tuple (`MergeUpdateLoopInternal`): `values` wins for
+/// a tuple in both, and `value` gives the value of the tuples only `others` has, in order.
+fn merge_sorted<T: Copy>(
+    values: Vec<(u16, T)>,
+    others: &[(u16, T)],
+    mut value: impl FnMut((u16, T)) -> T,
+) -> Vec<(u16, T)> {
+    if others.is_empty() {
+        return values;
+    }
+    let mut merged = Vec::with_capacity((values.len() + others.len()).min(STANDARD_VECTOR_SIZE));
+    let mut values = values.into_iter().peekable();
+    for &other in others {
+        while let Some(pair) = values.next_if(|pair| pair.0 < other.0) {
+            merged.push(pair);
+        }
+        let pair = values.next_if(|pair| pair.0 == other.0);
+        merged.push(pair.unwrap_or_else(|| (other.0, value(other))));
+    }
+    merged.extend(values);
+    merged
+}
+
 /// Applies `node` to the flat vector `result` at rows `tuples` (`MergeUpdateInfo`).
 fn merge_into<T: UpdateType>(node: &UpdateNode, result: &mut Vector) {
     let Some(values) = T::values(&node.values) else {
@@ -797,30 +820,26 @@ impl UpdateSegment {
             let (tuples, values) = pairs.into_iter().unzip();
             UpdateNode { tuples, values: T::wrap(values) }
         };
-        let mut base = existing
+        let base = existing
             .map(|updates| read(&updates.base))
             .transpose()?
             .unwrap_or_default();
         let undo = if tx.transaction_id == 0 {
             None
         } else {
-            let mut old = own_node.map(read).transpose()?.unwrap_or_default();
-            for &(tuple, _) in &new_values {
-                if let Err(index) = old.binary_search_by_key(&tuple, |pair| pair.0) {
-                    let value = base
-                        .binary_search_by_key(&tuple, |pair| pair.0)
-                        .map_or_else(|_| original(tuple), |pos| base[pos].1);
-                    old.insert(index, (tuple, value));
-                }
-            }
+            // What the transaction saved first stays; the current value of the other tuples
+            // comes from the base node or the segment.
+            let saved = own_node.map(read).transpose()?.unwrap_or_default();
+            let mut current = base.iter().peekable();
+            let old = merge_sorted(saved, &new_values, |(tuple, _)| {
+                while current.next_if(|pair| pair.0 < tuple).is_some() {}
+                current
+                    .next_if(|pair| pair.0 == tuple)
+                    .map_or_else(|| original(tuple), |pair| pair.1)
+            });
             Some(StoredNode::store(undo_pin, pack(old)))
         };
-        for (tuple, value) in new_values {
-            match base.binary_search_by_key(&tuple, |pair| pair.0) {
-                Ok(index) => base[index].1 = value,
-                Err(index) => base.insert(index, (tuple, value)),
-            }
-        }
+        let base = merge_sorted(new_values, &base, |(_, value)| value);
         let base = StoredNode::store(base_pin, pack(base));
         let mut chain = slot.take().map_or_else(Vec::new, |updates| updates.chain);
         let mut created = None;
@@ -951,6 +970,24 @@ impl UpdateSegment {
 mod tests {
     use super::*;
     use crate::transaction::TRANSACTION_ID_START;
+
+    #[test]
+    fn sorted_values_merge_with_the_first_list_winning() {
+        let mut asked = Vec::new();
+        let merged = merge_sorted(
+            vec![(1, 'a'), (4, 'b'), (9, 'c')],
+            &[(0, 'x'), (4, 'y'), (5, 'z')],
+            |pair| {
+                asked.push(pair.0);
+                pair.1
+            },
+        );
+        assert_eq!(merged, [(0, 'x'), (1, 'a'), (4, 'b'), (5, 'z'), (9, 'c')]);
+        assert_eq!(asked, [0, 5]);
+        assert_eq!(merge_sorted(vec![(1, 'a')], &[], |pair| pair.1), [(1, 'a')]);
+        assert_eq!(merge_sorted(Vec::new(), &[(7, 'x')], |pair| pair.1), [(7, 'x')]);
+    }
+
     use roastedduck_types::Value;
 
     const T1: u64 = TRANSACTION_ID_START + 1;

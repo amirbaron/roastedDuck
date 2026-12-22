@@ -4,12 +4,15 @@
 //! precision 10; distinct statistics keep precision 6.
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling};
 use roastedduck_row::hash::hash_vector;
-use roastedduck_types::{LogicalType, Value, Vector};
+use roastedduck_types::{LogicalType, Vector};
+
+use crate::aggregate::nested::list::{append_list, list_parts};
 
 /// DuckDB 2.0.1's `HyperLogLogP<P>`: `M = 2^P` one-byte registers (`M` is passed along
 /// because array lengths cannot be computed from a const parameter yet).
@@ -194,55 +197,70 @@ impl Aggregate for ApproxCountDistinct {
         ])))
     }
 
-    fn export_state(&self, state: &ApproxCountDistinctHll, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        let registers = state.registers().iter().map(|&register| Value::utinyint(register)).collect();
-        Ok(Value::from_children(
-            ty.clone(),
-            vec![
-                Value::utinyint(ApproxCountDistinctHll::PRECISION as u8),
-                Value::list(LogicalType::UTINYINT, registers),
-            ],
-        ))
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |_| ApproxCountDistinctHll::PRECISION as u8);
+        for (row, state) in states.iter() {
+            let registers = state.registers();
+            append_list(
+                &mut fields[1],
+                row,
+                |child, offset| {
+                    child.values_mut::<u8>()[offset..offset + registers.len()].copy_from_slice(registers);
+                    Ok(())
+                },
+                registers.len(),
+            )?;
+        }
+        Ok(())
     }
 
     // `ApproxCountDistinctImportState`.
-    fn import_state(
+    fn import_states(
         &self,
-        state: &mut ApproxCountDistinctHll,
+        states: &mut StateImport<'_, Self::State>,
         _: AggregateInput<'_>,
-        value: &Value,
-        _: &LogicalType,
+        values: &Vector,
     ) -> Result<()> {
         let invalid = |message: String| Error::invalid_input(format!("Invalid approx_count_distinct state - {message}"));
-        *state = ApproxCountDistinctHll::default();
-        let children = value.children().unwrap_or_default();
-        let (Some(precision), Some(registers)) = (children.first(), children.get(1)) else {
-            return Err(invalid("the state fields cannot be NULL".to_owned()));
-        };
-        if precision.is_null() || registers.is_null() {
-            return Err(invalid("the state fields cannot be NULL".to_owned()));
-        }
-        let precision = precision.as_u8().unwrap_or_default();
-        if u32::from(precision) != ApproxCountDistinctHll::PRECISION {
-            return Err(invalid(format!(
-                "expected precision {}, got {precision}",
-                ApproxCountDistinctHll::PRECISION
-            )));
-        }
-        let registers = registers.children().unwrap_or_default();
-        if registers.len() != 1024 {
-            return Err(invalid(format!("expected 1024 registers, got {}", registers.len())));
-        }
+        let fields = states.fields(values)?;
+        let precisions = fields[0].unified::<u8>();
+        let (entries, elements, _) = list_parts(&fields[1])?;
+        let elements = elements.unified::<u8>();
         let limit = 64 - ApproxCountDistinctHll::PRECISION + 1;
-        for (index, register) in registers.iter().enumerate() {
-            let Some(register) = register.as_u8().filter(|_| !register.is_null()) else {
-                return Err(invalid("the registers cannot be NULL".to_owned()));
+        for (row, state) in states.iter_mut() {
+            let (Some(precision), Some(entry)) = (precisions.get(row), entries.get(row)) else {
+                return Err(invalid("the state fields cannot be NULL".to_owned()));
             };
-            // A register holds the position of the first set bit of a hash, at most Q + 1.
-            if u32::from(register) > limit {
-                return Err(invalid(format!("register value {register} exceeds {limit}")));
+            if u32::from(precision) != ApproxCountDistinctHll::PRECISION {
+                return Err(invalid(format!(
+                    "expected precision {}, got {precision}",
+                    ApproxCountDistinctHll::PRECISION
+                )));
             }
-            state.set_register(index, register);
+            let registers = entry.range();
+            if registers.len() != state.registers().len() {
+                return Err(invalid(format!(
+                    "expected {} registers, got {}",
+                    state.registers().len(),
+                    registers.len()
+                )));
+            }
+            for (index, element) in registers.enumerate() {
+                let Some(register) = elements.get(element) else {
+                    return Err(invalid("the registers cannot be NULL".to_owned()));
+                };
+                // A register holds the position of the first set bit of a hash, at most Q + 1.
+                if u32::from(register) > limit {
+                    return Err(invalid(format!("register value {register} exceeds {limit}")));
+                }
+                state.set_register(index, register);
+            }
         }
         Ok(())
     }

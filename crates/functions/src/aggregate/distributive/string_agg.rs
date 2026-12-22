@@ -2,14 +2,15 @@
 
 use std::sync::Arc;
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::Result;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_serde::Serializer;
 use roastedduck_types::{LogicalType, LogicalTypeId, StringT, Value, Vector};
 
+use crate::aggregate::stored::{Bytes, StoredKind};
 use crate::signature::any_params;
 
 /// The separator, or `None` when it is NULL (the result is then NULL); `explicit` when the
@@ -144,21 +145,22 @@ impl Aggregate for StringAgg {
         Some(layout)
     }
 
-    fn export_state(&self, state: &Self::State, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        Ok(match state {
-            Some(value) => Value::bytes(ty.clone(), value),
-            None => Value::null(ty.clone()),
-        })
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        Bytes::export(states, result, |state| state.as_ref())
     }
 
-    fn import_state(&self, state: &mut Self::State, _: AggregateInput<'_>, value: &Value, _: &LogicalType) -> Result<()> {
-        *state = Some(
-            value
-                .as_bytes()
-                .ok_or_else(|| Error::internal("string_agg state is not a string"))?
-                .to_vec(),
-        );
-        Ok(())
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        Bytes::import(states, values, |state, value| *state = value)
     }
 }
 

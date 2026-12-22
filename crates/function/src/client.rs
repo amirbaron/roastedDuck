@@ -470,6 +470,18 @@ pub trait TempCatalog: Send + Sync + std::fmt::Debug {
 
 impl Default for FunctionClient {
     fn default() -> Self {
+        Self::with_connection_id(NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl FunctionClient {
+    /// The state with which a database opens files of its own, outside any connection
+    /// (DuckDB's `DatabaseFileOpener`).
+    pub fn database_opener() -> Self {
+        Self::with_connection_id(u64::MAX)
+    }
+
+    fn with_connection_id(connection_id: u64) -> Self {
         Self {
             interrupt_flag: Mutex::default(),
             query_deadline: Mutex::default(),
@@ -481,7 +493,7 @@ impl Default for FunctionClient {
             connection_cache: ObjectCache::default(),
             http_stats: Mutex::default(),
             database: Mutex::new("memory".into()),
-            connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
+            connection_id,
             settings: Mutex::default(),
             connections: Mutex::default(),
             logger: Mutex::default(),
@@ -495,9 +507,7 @@ impl Default for FunctionClient {
             internal_depth: AtomicU64::new(0),
         }
     }
-}
 
-impl FunctionClient {
     /// Query cancellation shared with extension I/O.
     pub fn set_interrupt_flag(&self, flag: Arc<AtomicBool>) {
         *self.interrupt_flag.lock().unwrap_or_else(PoisonError::into_inner) = Some(flag);

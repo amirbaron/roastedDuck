@@ -702,7 +702,7 @@ impl Connection {
             self.verify_statement(&mut statement, true)?;
             self.begin_query(query, &statement)?;
             let started = self.in_query_scope(|connection| {
-                connection.begin_query_logging(query);
+                connection.begin_query_logging(query)?;
                 connection.start_statement(statement, mode)
             });
             return Ok(Submitted {
@@ -743,7 +743,7 @@ impl Connection {
         };
         let mut query = query.into();
         let started = self.in_query_scope(|connection| {
-            connection.begin_query_logging(&first_query);
+            connection.begin_query_logging(&first_query)?;
             connection.start_expansion(steps, true, &mut query)
         });
         Ok(Submitted {

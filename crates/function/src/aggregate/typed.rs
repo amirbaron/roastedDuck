@@ -7,12 +7,12 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{LogicalType, Value, Vector};
+use roastedduck_types::Vector;
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateLayout, StatePtr, StateTypeInput, read_imported, state_mut,
-    write_exported,
+    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateTypeInput,
+    WindowAggregate, state_mut,
 };
 
 /// The states an update writes to: input row `i` belongs to the state returned by
@@ -145,6 +145,11 @@ pub trait Aggregate: Send + Sync + 'static {
         row: usize,
     ) -> Result<()>;
 
+    /// The function's own windowed evaluation, if it has one (DuckDB's `window` callbacks).
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        None
+    }
+
     /// DuckDB 2.0.1's specialized `RepeatedCombine` (`combine_aggr` with multiplicities):
     /// merges `source` into `target` `count` times; `None` makes the caller combine by
     /// doubling (`GenericRepeatedCombine`).
@@ -164,18 +169,22 @@ pub trait Aggregate: Send + Sync + 'static {
         None
     }
 
-    /// The state as a value of the state type `ty`.
-    fn export_state(&self, _state: &Self::State, _input: AggregateInput<'_>, _ty: &LogicalType) -> Result<Value> {
+    /// Writes the states as values of the state type into `result`.
+    fn export_states(
+        &self,
+        _states: &StateExport<'_, Self::State>,
+        _input: AggregateInput<'_>,
+        _result: &mut Vector,
+    ) -> Result<()> {
         Err(no_state_export())
     }
 
-    /// Loads a non-NULL value of the state type `ty` into an initialised state.
-    fn import_state(
+    /// Loads values of the state type into initialised states.
+    fn import_states(
         &self,
-        _state: &mut Self::State,
+        _states: &mut StateImport<'_, Self::State>,
         _input: AggregateInput<'_>,
-        _value: &Value,
-        _ty: &LogicalType,
+        _values: &Vector,
     ) -> Result<()> {
         Err(no_state_export())
     }
@@ -318,6 +327,10 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
         }
     }
 
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        self.0.window()
+    }
+
     unsafe fn combine_repeated(
         &self,
         source: StatePtr,
@@ -338,15 +351,12 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
         &self,
         states: &[StatePtr],
         input: AggregateInput<'_>,
-        ty: &LogicalType,
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
-        write_exported(result, offset, states.len(), |i| {
-            // SAFETY: per the trait contract each state is initialised and exclusive.
-            let state = unsafe { state_mut::<A::State>(states[i]) };
-            self.0.export_state(state, input, ty)
-        })
+        // SAFETY: per the trait contract the states are initialised and exclusive.
+        let states = unsafe { StateExport::new(states, offset) };
+        self.0.export_states(&states, input, result)
     }
 
     unsafe fn import_states(
@@ -354,12 +364,9 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
         values: &Vector,
         states: &[StatePtr],
         input: AggregateInput<'_>,
-        ty: &LogicalType,
     ) -> Result<()> {
-        read_imported(values, states.len(), |row, value| {
-            // SAFETY: per the trait contract each state is initialised and exclusive.
-            let state = unsafe { state_mut::<A::State>(states[row]) };
-            self.0.import_state(state, input, value, ty)
-        })
+        // SAFETY: per the trait contract the states are initialised, distinct and exclusive.
+        let mut states = unsafe { StateImport::new(states, values) };
+        self.0.import_states(&mut states, input, values)
     }
 }

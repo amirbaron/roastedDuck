@@ -48,6 +48,7 @@ pub use file_buffer::{FileBuffer, FileBufferType};
 pub use manager::{
     parse_memory_limit_or_percentage, system_available_memory,
     AllocatedData, BufferManager, BufferManagerConfig, DEFAULT_INITIAL_COLUMN_SEGMENT_SIZE, MemoryInformation, PrefetchRun,
+    TemporaryFileAccess,
     default_memory_limit,
 };
 pub use memory::MemoryReservation;

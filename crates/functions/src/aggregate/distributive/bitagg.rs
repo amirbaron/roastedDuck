@@ -6,13 +6,13 @@ use std::ops::{BitAnd, BitOr, BitXor};
 
 use roastedduck_common::Result;
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, StateTypeInput, States, Typed, Unary, UnaryAggregate,
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed, Unary,
+    UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::{LogicalType, NativeType, StringT, Value, Vector};
+use roastedduck_types::{LogicalType, NativeType, StringT, Vector};
 
-use crate::aggregate::stored::{export_native, import_native};
-
+use crate::aggregate::stored::{Bytes, StoredKind};
 use crate::bitstring::{BitwiseOp, bitwise_in_place};
 
 /// An integer type the bitwise aggregates accept.
@@ -77,15 +77,13 @@ impl<T: Bits, const OP: u8> UnaryAggregate for BitAgg<T, OP> {
         Some(input.return_type.clone())
     }
 
-    fn export_state(state: &Option<T>, ty: &LogicalType) -> Result<Value> {
-        match state {
-            Some(value) => export_native(*value, ty),
-            None => Ok(Value::null(ty.clone())),
-        }
+    fn export_states(states: &StateExport<'_, Option<T>>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| *state);
+        Ok(())
     }
 
-    fn import_state(state: &mut Option<T>, value: &Value, _: &LogicalType) -> Result<()> {
-        *state = Some(import_native(value)?);
+    fn import_states(states: &mut StateImport<'_, Option<T>>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| *state = Some(value));
         Ok(())
     }
 }
@@ -164,6 +162,29 @@ impl Aggregate for BitStringAgg {
             result.set_null(row);
         }
         Ok(())
+    }
+
+    // 2.0.1: `BitStringBitwiseOperation` has the same optional state over `string_t`.
+    fn state_type(&self, _: &StateTypeInput<'_>) -> Option<StateLayout> {
+        Some(StateLayout::new(LogicalType::BIT))
+    }
+
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        Bytes::export(states, result, Option::as_ref)
+    }
+
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        Bytes::import(states, values, |state, value| *state = value)
     }
 }
 

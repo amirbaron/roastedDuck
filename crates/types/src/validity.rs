@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Per-row NULL bitmap; a set bit means "valid". `None` means every row is valid.
@@ -25,6 +26,30 @@ impl ValidityMask {
             // Rows past the materialised words were never invalidated.
             Some(words) => words.get(row / 64).is_none_or(|word| word >> (row % 64) & 1 == 1),
         }
+    }
+
+    /// The number of valid rows in `rows`.
+    pub fn count_valid(&self, rows: Range<usize>) -> usize {
+        let Range { start, end } = rows;
+        if start >= end {
+            return 0;
+        }
+        let Some(words) = &self.words else {
+            return end - start;
+        };
+        let (first, last) = (start / 64, (end - 1) / 64);
+        let mut count = 0;
+        for index in first..=last {
+            let mut word = words.get(index).copied().unwrap_or(u64::MAX);
+            if index == first {
+                word &= u64::MAX << (start % 64);
+            }
+            if index == last {
+                word &= u64::MAX >> (63 - (end - 1) % 64);
+            }
+            count += word.count_ones() as usize;
+        }
+        count
     }
 
     /// A mask with the first `count` rows NULL.
@@ -94,5 +119,24 @@ impl ValidityMask {
             words.resize(capacity.div_ceil(64), u64::MAX);
         }
         words
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ValidityMask;
+
+    #[test]
+    fn count_valid_matches_row_checks() {
+        // Two words of rows; rows past them are valid.
+        let mask = ValidityMask::from_words(vec![0xF0F0_1234_5678_9ABD, 0x8000_0000_0000_0001]);
+        for start in 0..200 {
+            for end in start..200 {
+                let expected = (start..end).filter(|&row| mask.is_valid(row)).count();
+                assert_eq!(mask.count_valid(start..end), expected, "{start}..{end}");
+            }
+        }
+        assert_eq!(ValidityMask::all_valid().count_valid(3..70), 67);
+        assert_eq!(mask.count_valid(9..9), 0);
     }
 }

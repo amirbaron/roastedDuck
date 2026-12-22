@@ -429,8 +429,13 @@ impl StatisticsPropagator<'_> {
         let is_delim_join = op.operator_type() == LogicalOperatorType::LogicalDelimJoin;
         let mut probe_compress_bindings = HashSet::new();
         let mut referenced_bindings = HashSet::new();
+        // The residual predicate reads uncompressed values, and counts as a condition.
+        if let Some(predicate) = &join.predicate {
+            referenced_bindings_of(predicate, &mut referenced_bindings);
+        }
         for condition in &join.conditions {
             if join.conditions.len() == 1
+                && join.predicate.is_none()
                 && !is_delim_join
                 && let (Some(left), Some(right)) =
                     (column_binding(&condition.left), column_binding(&condition.right))

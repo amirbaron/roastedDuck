@@ -505,26 +505,36 @@ fn verify_can_access(path: &[u8], directory: bool) -> roastedduck_common::Result
     let Some(client) = opener() else {
         return Ok(());
     };
-    verify_access_settings(path, directory)?;
-    let registered = crate::registered_files::lookup(path);
-    let name = registered
-        .as_ref()
-        .map_or_else(|| file_system_name(path), |fs| fs.name());
-    if client
-        .object_cache()
-        .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
-        .is_some_and(|disabled| disabled.contains(name))
-    {
-        return Err(roastedduck_common::Error::new(
-            roastedduck_common::ErrorKind::Permission,
-            format!("File system {name} has been disabled by configuration"),
-        ));
+    let access = verify_access_settings(path, directory);
+    // `DBConfig::CanAccessFile` compares the path with the allowed ones through its file
+    // system, so a disabled one is reported first, but not for a remote parent segment.
+    if access.is_ok() || !has_remote_parent(path) {
+        verify_file_system_enabled(path)?;
     }
+    access?;
+    let registered = crate::registered_files::lookup(path);
     if registered.is_some() {
         Ok(())
     } else {
         verify_file_system_loaded(&client, path)
     }
+}
+
+/// The check of `VirtualFileSystem::FindFileSystem` that the file system of `path` is not
+/// disabled.
+pub fn verify_file_system_enabled(path: &[u8]) -> roastedduck_common::Result<()> {
+    let Some(disabled) = opener()
+        .and_then(|client| client.object_cache())
+        .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
+    else {
+        return Ok(());
+    };
+    let registered = crate::registered_files::lookup(path);
+    disabled.verify_enabled(
+        registered
+            .as_ref()
+            .map_or_else(|| file_system_name(path), |fs| fs.name()),
+    )
 }
 
 /// Path prefixes of the file systems extensions register, with the extension
@@ -733,13 +743,87 @@ pub fn verify_can_access_directory(path: impl AsRef<[u8]>) -> roastedduck_common
     verify_can_access(path.as_ref(), true)
 }
 
-/// Whether `disabled_filesystems` lists the local file system
-/// (`VirtualFileSystem::SubSystemIsDisabled("LocalFileSystem")`).
-pub fn local_file_system_disabled() -> bool {
-    opener()
-        .and_then(|client| client.object_cache())
-        .and_then(|cache| cache.get::<DisabledFileSystems>(DISABLED_FILE_SYSTEMS_KEY))
-        .is_some_and(|disabled| disabled.contains("LocalFileSystem"))
+/// `FileSystem::DirectoryExists` on the file system of the thread's opener.
+fn directory_exists(path: &[u8]) -> roastedduck_common::Result<bool> {
+    verify_can_access_directory(path)?;
+    match crate::registered_files::lookup(path) {
+        Some(fs) => fs.is_dir(path),
+        None => Ok(local_reader_path(path)?.is_dir()),
+    }
+}
+
+/// `FileSystem::CreateDirectory` on the file system of the thread's opener; a directory that
+/// exists is no error.
+fn create_directory(path: &[u8]) -> roastedduck_common::Result<()> {
+    verify_can_access_directory(path)?;
+    if let Some(fs) = crate::registered_files::lookup(path) {
+        return fs.mkdir(path);
+    }
+    let directory = local_reader_path(path)?;
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o755);
+    }
+    match builder.create(&directory) {
+        Err(error) if !(error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir()) => {
+            Err(roastedduck_common::Error::new_bytes(
+                roastedduck_common::ErrorKind::Io,
+                roastedduck_common::byte_format!(
+                    "Failed to create directory \"{path}\": {}",
+                    roastedduck_common::os_error_text(&error)
+                ),
+            )
+            .with_extra_info("errno", error.raw_os_error().unwrap_or_default().to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `FileSystem::CreateDirectoriesRecursive` on the file system of the thread's opener: the
+/// directory and its missing parents.
+pub fn create_directories(path: &[u8]) -> roastedduck_common::Result<()> {
+    // `Path::FromString`: what precedes the segments (a url's scheme and host, the root) stays.
+    let separator_after = |start: usize| {
+        path[start..]
+            .iter()
+            .position(|byte| *byte == b'/')
+            .map_or(path.len(), |position| start + position + 1)
+    };
+    let base = match path.windows(3).position(|part| part == b"://") {
+        _ if file_url_offset_bytes(path) > 0 => file_url_offset_bytes(path) + 1,
+        Some(scheme) => separator_after(scheme + 3),
+        None => usize::from(path.starts_with(b"/")),
+    };
+    let (base, rest) = path.split_at(base);
+    let mut segments: Vec<&[u8]> = Vec::new();
+    for segment in rest.split(|byte| *byte == b'/') {
+        match segment {
+            b"" | b"." => {}
+            b".." if segments.last().is_some_and(|last| *last != b"..") => {
+                segments.pop();
+            }
+            b".." if !base.is_empty() => {}
+            segment => segments.push(segment),
+        }
+    }
+    let mut missing = Vec::new();
+    for count in (0..=segments.len()).rev() {
+        let mut directory = roastedduck_common::ByteString::from(base);
+        directory.push_bytes(roastedduck_common::ByteString::join(&segments[..count], b"/"));
+        if directory.is_empty() {
+            directory.push(b'.');
+        }
+        if directory_exists(&directory)? {
+            break;
+        }
+        missing.push(directory);
+    }
+    missing
+        .iter()
+        .rev()
+        .try_for_each(|directory| create_directory(directory))
 }
 
 /// `HTTPUtil::Request`'s central check, for a request that does not go through a file system:
@@ -770,5 +854,24 @@ mod tests {
         assert_eq!(expand_path("file://localhost/a/b.csv"), "/a/b.csv");
         assert_eq!(expand_path("file://host/a/b.csv"), "file://host/a/b.csv");
         assert_eq!(expand_path("data/b.csv"), "data/b.csv");
+    }
+
+    #[test]
+    fn directories_are_created_with_their_parents() {
+        let root = std::env::temp_dir().join(format!("roastedduck_directories_{}", std::process::id()));
+        let path = |suffix: &str| format!("{}/{suffix}", root.display()).into_bytes();
+        create_directories(&path("a/../b/./c")).unwrap();
+        create_directories(&path("b/c")).unwrap();
+        create_directories(&[b"file://".as_slice(), &path("d/e")].concat()).unwrap();
+        assert!(root.join("b/c").is_dir() && root.join("d/e").is_dir() && !root.join("a").exists());
+        std::fs::write(root.join("file"), "").unwrap();
+        assert_eq!(
+            create_directories(&path("file/x")).unwrap_err().to_string(),
+            format!(
+                "IO Error: Failed to create directory \"{}/file\": File exists",
+                root.display()
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_crypto::ENCRYPTED_BUFFER_HEADER_SIZE;
@@ -87,8 +87,14 @@ const IN_MEMORY_WARNING: &str = "\nDatabase is launched in in-memory mode and no
                                  \n\nLaunch the database with a persistent storage back-end\
                                  \nOr set SET temp_directory='/path/to/tmp.tmp'";
 
+/// Whether temporary files may be created, as the database's file system decides.
+pub type TemporaryFileAccess = Box<dyn Fn() -> Result<()> + Send + Sync>;
+
 /// The temporary directory: configured lazily and created on first use.
 struct TemporaryDirectory {
+    /// Checked before the directory or a file in it is created; everything is allowed
+    /// without it.
+    access: Arc<OnceLock<TemporaryFileAccess>>,
     path: RwLock<PathBuf>,
     size_on_disk: Arc<AtomicU64>,
     handle: Mutex<Option<Arc<TemporaryDirectoryHandle>>>,
@@ -216,15 +222,24 @@ impl ManagerShared {
         if let Some(handle) = &*handle {
             return Ok(Arc::clone(handle));
         }
+        self.verify_temporary_file_access()?;
         let max_swap = *lock(&self.temporary_directory.max_swap_space);
         let created = Arc::new(TemporaryDirectoryHandle::new(
             path,
+            Arc::clone(&self.temporary_directory.access),
             Arc::clone(&self.temporary_directory.size_on_disk),
             max_swap,
             Arc::clone(&self.encryption),
         )?);
         *handle = Some(Arc::clone(&created));
         Ok(created)
+    }
+
+    fn verify_temporary_file_access(&self) -> Result<()> {
+        self.temporary_directory
+            .access
+            .get()
+            .map_or(Ok(()), |access| access())
     }
 
     fn temporary_handle(&self) -> Option<Arc<TemporaryDirectoryHandle>> {
@@ -272,6 +287,7 @@ impl ManagerShared {
         };
         let write_error =
             |err: std::io::Error| io_error(format!("Could not write file \"{}\": {err}", path.display()));
+        self.verify_temporary_file_access()?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -521,6 +537,7 @@ impl BufferManager {
             shared: Arc::new(ManagerShared {
                 pool,
                 temporary_directory: TemporaryDirectory {
+                    access: Arc::default(),
                     path: RwLock::new(path),
                     size_on_disk: Arc::new(AtomicU64::new(0)),
                     handle: Mutex::new(None),
@@ -533,6 +550,11 @@ impl BufferManager {
                 enable_fsst_vectors: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// Sets the check made before a temporary file is created, once.
+    pub fn set_temporary_file_access(&self, access: TemporaryFileAccess) {
+        let _ = self.shared.temporary_directory.access.set(access);
     }
 
     /// `initial_column_segment_size`: the bytes of the first transient segment of a
@@ -1287,6 +1309,7 @@ impl AllocatedData {
     }
 
     /// Start of the memory (uninitialised unless allocated zeroed), 16-byte aligned.
+    #[inline]
     pub fn as_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }

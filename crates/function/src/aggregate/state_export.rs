@@ -2,9 +2,11 @@
 //! `aggregate_state_serialization.cpp`): an exportable aggregate describes its state as a
 //! logical type (`get_state_type`) and converts states to and from values of that type.
 //!
-//! In C++ the conversion walks byte offsets of the state structs (`AggregateStateField`).
-//! The Rust states have their own layout, so each aggregate converts its state to the value
-//! C++ exports field by field ([`ExportableState`]); the logical contract is the same:
+//! In C++ the conversion walks byte offsets of the state structs (`AggregateStateField`),
+//! one field of all states at a time. The Rust states have their own layout, so each
+//! aggregate names its fields with accessors ([`StateExport::write`], [`StateImport::read`]),
+//! which copy one field of all states to or from its vector; the logical contract is the
+//! same:
 //!
 //! - an `OptionalStateType<T>` field is NULL while the state has not seen a value, and a
 //!   NULL in the input leaves it unset;
@@ -12,11 +14,13 @@
 //!   initialised value (`DeserializeField` skips invalid rows);
 //! - a NULL state row imports as the empty (initialised) state.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, NativeType, Value, Vector, VectorKind};
 
+use super::{StatePtr, state_mut};
 use crate::FunctionData;
 
 /// The runtime types of a bound aggregate (DuckDB's `StateLayoutTypeInfo` and
@@ -57,126 +61,230 @@ pub(crate) fn no_state_export() -> Error {
     Error::internal("aggregate state export called on an aggregate without a state type")
 }
 
-/// A state that converts to and from the value DuckDB 2.0.1 exports for it.
-pub trait ExportableState {
+/// A state that converts to and from the values DuckDB 2.0.1 exports for it.
+pub trait ExportableState: Sized {
     /// The logical type of the exported state (`get_state_type`).
     fn state_type(input: &StateTypeInput<'_>) -> LogicalType;
 
-    /// The state as a value of `ty` (`SerializeStates`); NULL for an unset optional state.
-    fn export(&self, ty: &LogicalType) -> Result<Value>;
+    /// Writes the states as values of the state type into `result` (`SerializeField`); an
+    /// unset optional state is NULL.
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()>;
 
-    /// Loads a non-NULL value of `ty` into an initialised state (`DeserializeStates`);
-    /// NULL fields keep the state's initial values.
-    fn import(&mut self, value: &Value, ty: &LogicalType) -> Result<()>;
+    /// Loads values of the state type into initialised states (`DeserializeField`); NULL
+    /// fields keep the state's initial values.
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()>;
 }
 
-/// A primitive value of a state field (DuckDB's `PrimitiveToLogicalType` types and the
-/// `StateTypedValue` payloads): converts between the stored native value and a `Value`
-/// of the field's logical type.
-pub trait StateScalar: Copy {
+/// A primitive field of a state.
+pub trait StateScalar: NativeType {
     /// The logical type of a field holding `Self` (`PrimitiveToLogicalType<T>`).
-    fn primitive_type() -> LogicalType;
-    /// A value of type `ty` (whose physical type stores `Self`).
-    fn to_value(self, ty: &LogicalType) -> Value;
-    /// The stored value of a non-NULL `value`.
-    fn from_value(value: &Value) -> Result<Self>;
+    const LOGICAL_TYPE: LogicalType;
 }
 
 macro_rules! state_scalar {
-    ($($ty:ty => $make:ident, $get:ident, $logical:expr;)*) => {$(
+    ($($ty:ty => $logical:expr;)*) => {$(
         impl StateScalar for $ty {
-            fn primitive_type() -> LogicalType {
-                $logical
-            }
-            fn to_value(self, ty: &LogicalType) -> Value {
-                Value::$make(self).reinterpret(ty.clone())
-            }
-            fn from_value(value: &Value) -> Result<Self> {
-                value.$get().ok_or_else(|| {
-                    Error::internal(format!(
-                        "aggregate state field of type {} holds another type",
-                        value.logical_type()
-                    ))
-                })
-            }
+            const LOGICAL_TYPE: LogicalType = $logical;
         }
     )*};
 }
 
 state_scalar! {
-    bool => boolean, as_bool, LogicalType::BOOLEAN;
-    i8 => tinyint, as_i8, LogicalType::TINYINT;
-    i16 => smallint, as_i16, LogicalType::SMALLINT;
-    i32 => integer, as_i32, LogicalType::INTEGER;
-    i64 => bigint, as_i64, LogicalType::BIGINT;
-    i128 => hugeint, as_i128, LogicalType::HUGEINT;
-    u8 => utinyint, as_u8, LogicalType::UTINYINT;
-    u16 => usmallint, as_u16, LogicalType::USMALLINT;
-    u32 => uinteger, as_u32, LogicalType::UINTEGER;
-    u64 => ubigint, as_u64, LogicalType::UBIGINT;
-    u128 => uhugeint, as_u128, LogicalType::UHUGEINT;
-    f32 => float, as_f32, LogicalType::FLOAT;
-    f64 => double, as_f64, LogicalType::DOUBLE;
-    roastedduck_types::Interval => interval, as_interval, LogicalType::INTERVAL;
+    bool => LogicalType::BOOLEAN;
+    i8 => LogicalType::TINYINT;
+    i16 => LogicalType::SMALLINT;
+    i32 => LogicalType::INTEGER;
+    i64 => LogicalType::BIGINT;
+    i128 => LogicalType::HUGEINT;
+    u8 => LogicalType::UTINYINT;
+    u16 => LogicalType::USMALLINT;
+    u32 => LogicalType::UINTEGER;
+    u64 => LogicalType::UBIGINT;
+    u128 => LogicalType::UHUGEINT;
+    f32 => LogicalType::FLOAT;
+    f64 => LogicalType::DOUBLE;
+    roastedduck_types::Interval => LogicalType::INTERVAL;
 }
 
-/// Helpers to read fields of an exported state.
-pub mod fields {
-    use roastedduck_common::{Error, Result};
-    use roastedduck_types::{LogicalType, Value};
+/// States to export: `states[i]` goes to row `offset + i` of the result, a flat vector whose
+/// rows are valid.
+#[derive(Debug)]
+pub struct StateExport<'a, S> {
+    states: Vec<&'a S>,
+    offset: usize,
+}
 
-    /// The child values of a STRUCT state value.
-    pub fn children(value: &Value) -> Result<&[Value]> {
-        value
-            .children()
-            .ok_or_else(|| Error::internal("aggregate state value is not a STRUCT"))
+impl<'a, S> StateExport<'a, S> {
+    /// # Safety
+    /// Every pointer must reference an initialised `S` that nothing writes to while the
+    /// returned value is alive.
+    pub(crate) unsafe fn new(states: &'a [StatePtr], offset: usize) -> Self {
+        Self {
+            states: states
+                .iter()
+                // SAFETY: guaranteed by the caller.
+                .map(|state| unsafe { &*state.as_ptr().cast::<S>() })
+                .collect(),
+            offset,
+        }
     }
 
-    /// The non-NULL field `index` of a STRUCT state value, cast to `ty` when its type
-    /// differs.
-    pub fn get(value: &Value, index: usize) -> Option<&Value> {
-        value.children()?.get(index).filter(|field| !field.is_null())
+    /// The states with their result rows.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &'a S)> + '_ {
+        (self.offset..).zip(self.states.iter().copied())
     }
 
-    /// The child types of a STRUCT state type.
-    pub fn types(ty: &LogicalType) -> Vec<LogicalType> {
-        ty.struct_children()
-            .unwrap_or_default()
+    /// A field that is itself a state (a nested STRUCT field).
+    pub fn field<F>(&self, field: impl Fn(&'a S) -> &'a F) -> StateExport<'a, F> {
+        StateExport {
+            states: self.states.iter().map(|&state| field(state)).collect(),
+            offset: self.offset,
+        }
+    }
+
+    /// Writes a primitive field into `result` (`StoreOp`).
+    pub fn write<T: NativeType>(&self, result: &mut Vector, value: impl Fn(&S) -> T) {
+        let slots = &mut result.values_mut::<T>()[self.offset..];
+        for (slot, state) in slots.iter_mut().zip(&self.states) {
+            *slot = value(state);
+        }
+    }
+
+    /// Writes an optional primitive field into `result`: NULL where it is `None`.
+    pub fn write_optional<T: NativeType>(&self, result: &mut Vector, value: impl Fn(&S) -> Option<T>) {
+        let mut nulls = Vec::new();
+        let slots = &mut result.values_mut::<T>()[self.offset..];
+        for (row, (slot, state)) in slots.iter_mut().zip(&self.states).enumerate() {
+            match value(state) {
+                Some(value) => *slot = value,
+                None => nulls.push(self.offset + row),
+            }
+        }
+        super::set_nulls(result, &nulls);
+    }
+
+    /// Makes the rows of the states that are not set NULL (`OPTIONAL_VALUE` of a STRUCT).
+    pub fn null_unless(&self, result: &mut Vector, is_set: impl Fn(&S) -> bool) {
+        for (row, state) in self.iter() {
+            if !is_set(state) {
+                result.set_null(row);
+            }
+        }
+    }
+
+    /// Writes one `Value` per state, for states without a vectorized export.
+    pub fn write_values(&self, result: &mut Vector, value: impl Fn(&S) -> Result<Value>) -> Result<()> {
+        for (row, state) in self.iter() {
+            result.set_value(row, &value(state)?)?;
+        }
+        Ok(())
+    }
+}
+
+/// States to import, each with the row its value is in; the states of NULL rows are left out
+/// and stay empty.
+#[derive(Debug)]
+pub struct StateImport<'a, S> {
+    states: Vec<(usize, &'a mut S)>,
+    /// The number of rows of the imported vectors.
+    count: usize,
+}
+
+impl<'a, S> StateImport<'a, S> {
+    /// The states of the non-NULL rows of `values`, whose row `i` belongs to `states[i]`.
+    ///
+    /// # Safety
+    /// Every pointer must reference a distinct initialised `S` that nothing else accesses
+    /// while the returned value is alive.
+    pub(crate) unsafe fn new(states: &'a [StatePtr], values: &Vector) -> Self {
+        let rows = states
             .iter()
-            .map(|(_, child)| child.clone())
-            .collect()
+            .enumerate()
+            // SAFETY: guaranteed by the caller.
+            .map(|(row, &state)| (row, unsafe { state_mut(state) }));
+        Self {
+            states: non_null_rows(rows, values),
+            count: states.len(),
+        }
     }
 
-    /// A STRUCT value with the field names of `ty` and the given children.
-    pub fn make(ty: &LogicalType, children: Vec<Value>) -> Value {
-        Value::from_children(ty.clone(), children)
+    /// The states with their rows.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut S)> {
+        self.states.iter_mut().map(|(row, state)| (*row, &mut **state))
     }
 
-    /// `value` as `u64` (UBIGINT fields).
-    pub fn u64_of(value: &Value) -> Result<u64> {
-        value
-            .as_u64()
-            .ok_or_else(|| Error::internal("aggregate state field is not a UBIGINT"))
+    /// The number of rows of the imported vectors.
+    pub fn count(&self) -> usize {
+        self.count
     }
 
-    /// `value` as `i64` (BIGINT fields).
-    pub fn i64_of(value: &Value) -> Result<i64> {
-        value
-            .as_i64()
-            .ok_or_else(|| Error::internal("aggregate state field is not a BIGINT"))
+    /// The field vectors of a STRUCT vector, by row.
+    pub fn fields<'v>(&self, values: &'v Vector) -> Result<Cow<'v, [Vector]>> {
+        let missing = || Error::internal("aggregate state is not a STRUCT");
+        if values.kind() == VectorKind::Flat {
+            return values.struct_children().map(Cow::Borrowed).ok_or_else(missing);
+        }
+        let flat = values.flattened(self.count);
+        flat.struct_children()
+            .map(|fields| Cow::Owned(fields.to_vec()))
+            .ok_or_else(missing)
     }
 
-    /// `value` as `f64` (DOUBLE fields).
-    pub fn f64_of(value: &Value) -> Result<f64> {
-        value
-            .as_f64()
-            .ok_or_else(|| Error::internal("aggregate state field is not a DOUBLE"))
+    /// A field that is itself a state, imported from the non-NULL rows of `values`.
+    pub fn field<F>(&mut self, values: &Vector, field: impl Fn(&mut S) -> &mut F) -> StateImport<'_, F> {
+        let count = self.count;
+        StateImport {
+            states: non_null_rows(self.iter_mut().map(|(row, state)| (row, field(state))), values),
+            count,
+        }
     }
 
-    /// `value` as `i128` (HUGEINT fields).
-    pub fn i128_of(value: &Value) -> Result<i128> {
-        value
-            .as_i128()
-            .ok_or_else(|| Error::internal("aggregate state field is not a HUGEINT"))
+    /// Reads a primitive field from the non-NULL rows of `values` (`LoadOp`).
+    pub fn read<T: NativeType>(&mut self, values: &Vector, set: impl Fn(&mut S, T)) {
+        let values = values.unified::<T>();
+        for (row, state) in &mut self.states {
+            if let Some(value) = values.get(*row) {
+                set(state, value);
+            }
+        }
     }
+
+    /// Reads one `Value` per state, for states without a vectorized import.
+    pub fn read_values(
+        &mut self,
+        values: &Vector,
+        load: impl Fn(&mut S, &Value) -> Result<()>,
+    ) -> Result<()> {
+        for (row, state) in self.iter_mut() {
+            load(state, &values.get_value(row))?;
+        }
+        Ok(())
+    }
+}
+
+/// The states whose row of `values` is not NULL.
+fn non_null_rows<S>(states: impl Iterator<Item = (usize, S)>, values: &Vector) -> Vec<(usize, S)> {
+    let (validity, sel) = (values.validity(), values.sel());
+    if validity.is_all_valid() {
+        return states.collect();
+    }
+    states
+        .filter(|(row, _)| validity.is_valid(sel.slot(*row)))
+        .collect()
+}
+
+/// The field vectors of a STRUCT result.
+pub fn struct_fields_mut(result: &mut Vector) -> Result<&mut [Vector]> {
+    result
+        .struct_children_mut()
+        .ok_or_else(|| Error::internal("aggregate state result is not a STRUCT"))
+}
+
+/// The child types of a STRUCT state type.
+pub fn field_types(ty: &LogicalType) -> Vec<LogicalType> {
+    ty.struct_children()
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, child)| child.clone())
+        .collect()
 }

@@ -26,8 +26,6 @@ pub const AGGREGATE_STATE_ALIAS: &str = "AGGREGATE_STATE";
 /// finalizing writes the states as values of the state type (`ExportAggregateFinalize`).
 struct ExportOps {
     inner: Arc<dyn AggregateOps>,
-    /// The state's logical type, without the alias.
-    state_type: LogicalType,
 }
 
 impl AggregateOps for ExportOps {
@@ -65,6 +63,11 @@ impl AggregateOps for ExportOps {
     unsafe fn initialize(&self, state: StatePtr) {
         // SAFETY: forwarded under the caller's contract.
         unsafe { self.inner.initialize(state) }
+    }
+
+    unsafe fn initialize_all(&self, states: &[StatePtr]) {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner.initialize_all(states) }
     }
 
     unsafe fn update(
@@ -114,6 +117,16 @@ impl AggregateOps for ExportOps {
         unsafe { self.inner.combine(source, target, input) }
     }
 
+    unsafe fn combine_destructive(
+        &self,
+        source: &[StatePtr],
+        target: &[StatePtr],
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
+        // SAFETY: forwarded under the caller's contract.
+        unsafe { self.inner.combine_destructive(source, target, input) }
+    }
+
     unsafe fn finalize(
         &self,
         states: &[StatePtr],
@@ -123,10 +136,7 @@ impl AggregateOps for ExportOps {
     ) -> Result<()> {
         // `ExportAggregateFinalize`: `AggregateStateSerialization::SerializeStates`.
         // SAFETY: forwarded under the caller's contract.
-        unsafe {
-            self.inner
-                .export_states(states, input, &self.state_type, result, offset)
-        }
+        unsafe { self.inner.export_states(states, input, result, offset) }
     }
 
     unsafe fn destroy(&self, states: &[StatePtr]) {
@@ -153,12 +163,11 @@ impl AggregateOps for ExportOps {
         &self,
         states: &[StatePtr],
         input: AggregateInput<'_>,
-        ty: &LogicalType,
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner.export_states(states, input, ty, result, offset) }
+        unsafe { self.inner.export_states(states, input, result, offset) }
     }
 
     unsafe fn import_states(
@@ -166,10 +175,9 @@ impl AggregateOps for ExportOps {
         values: &Vector,
         states: &[StatePtr],
         input: AggregateInput<'_>,
-        ty: &LogicalType,
     ) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner.import_states(values, states, input, ty) }
+        unsafe { self.inner.import_states(values, states, input) }
     }
 }
 
@@ -295,7 +303,7 @@ pub fn export_aggregate(
 ) -> Result<AggregateFunction> {
     let layout = exportable_layout(function, bind_data)?;
     let state_type = aggregate_state_type(&function.name, &function.signature_arguments(), &layout)?;
-    Ok(set_state_export(function, &layout.ty, state_type))
+    Ok(set_state_export(function, state_type))
 }
 
 /// The checks of `ExportAggregateFunction::Bind` and the aggregate's state layout.
@@ -316,20 +324,19 @@ pub fn exportable_layout(
     };
     function.ops.state_type(&input).ok_or_else(|| {
         Error::not_implemented(format!(
-            "Aggregate function {} does not have a state type callback defined - cannot export state",
+            "Aggregate function \"{}\" does not have a state type callback defined - cannot export state",
             function.name
         ))
     })
 }
 
-/// `ExportAggregateFunction::SetStateExport`: the function finalizes into its state
-/// (exported as values of `layout_type`), returns `state_type`, has no statistics and
-/// special NULL handling (an empty input still exports a state).
-pub fn set_state_export(function: &AggregateFunction, layout_type: &LogicalType, state_type: LogicalType) -> AggregateFunction {
+/// `ExportAggregateFunction::SetStateExport`: the function finalizes into its state,
+/// returns `state_type`, has no statistics and special NULL handling (an empty input still
+/// exports a state).
+pub fn set_state_export(function: &AggregateFunction, state_type: LogicalType) -> AggregateFunction {
     let mut export = function.clone();
     export.ops = Arc::new(ExportOps {
         inner: Arc::clone(&function.ops),
-        state_type: layout_type.clone(),
     });
     export.return_type = state_type;
     export.statistics = None;

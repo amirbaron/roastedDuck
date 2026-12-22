@@ -18,6 +18,7 @@ use roastedduck_common::tree_renderer::{
 };
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_execution::{PhysicalOperator, PhysicalRef, operator_key};
+use roastedduck_function::file_system::verify_file_system_enabled;
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_optimizer::OptimizerType;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
@@ -150,6 +151,7 @@ impl ProfilerConfig {
         self.enable_profiler = true;
         self.emit_output = true;
         if parameter != "no_output" && !self.save_location.is_empty() {
+            verify_file_system_enabled(self.save_location.as_bytes())?;
             let file_type = extract_extension(&self.save_location);
             if file_type != parameter && file_type != "txt" {
                 return Err(Error::parser(format!(
@@ -188,6 +190,7 @@ impl ProfilerConfig {
     pub fn set_save_location(&mut self, value: &Value) -> Result<()> {
         let parameter = value.to_varchar()?;
         if !parameter.is_empty() && self.print_format != ProfilerPrintFormat::NoOutput {
+            verify_file_system_enabled(parameter.as_bytes())?;
             let file_type = extract_extension(&parameter);
             if file_type != "txt" && ProfilerPrintFormat::from_print_format(file_type).is_err() {
                 return Err(Error::parser(format!("Invalid output file type: {file_type}")));
@@ -1256,13 +1259,7 @@ impl QueryProfiler {
                         .map_err(|error| Error::new(ErrorKind::Io, error.to_string()))?;
                 }
             } else {
-                // `WriteToFile`: the file is created anew.
-                std::fs::write(&save_location, tree).map_err(|error| {
-                    Error::new(
-                        ErrorKind::Io,
-                        format!("Cannot open file \"{save_location}\": {error}"),
-                    )
-                })?;
+                write_to_file(&save_location, &tree)?;
             }
         }
         Ok(())
@@ -1414,6 +1411,37 @@ impl QueryProfiler {
         }
         out
     }
+}
+
+/// `QueryProfiler::WriteToFile`: the file is created anew through the client's file system.
+fn write_to_file(path: &str, tree: &[u8]) -> Result<()> {
+    use roastedduck_function::logging::FileSystemLogger;
+    use roastedduck_function::registered_files::{ExistingFile, Output, callback_error};
+    use std::io::Write as _;
+    let mut file = Output::open(path.as_bytes(), ExistingFile::Truncate)?;
+    // A registered file system logs its own files.
+    let logger = match &file {
+        Output::Local(_) => FileSystemLogger::open(path),
+        Output::Registered(_) => None,
+    };
+    file.write_all(tree)
+        .and_then(|()| file.close())
+        .map_err(|error| {
+            callback_error(&error).unwrap_or_else(|| {
+                Error::new(
+                    ErrorKind::Io,
+                    format!(
+                        "Could not write file \"{path}\": {}",
+                        roastedduck_common::os_error_text(&error)
+                    ),
+                )
+            })
+        })?;
+    if let Some(logger) = logger {
+        logger.write(tree.len() as u64, 0);
+        logger.close();
+    }
+    Ok(())
 }
 
 /// The root of the profile as the operator it is (the result collector, or the operator a

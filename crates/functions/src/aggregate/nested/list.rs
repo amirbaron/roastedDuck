@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, StateLayout, StateTypeInput, States, Typed,
+    Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{ListEntry, LogicalType, Value, Vector};
+use roastedduck_types::{ListEntry, LogicalType, Unified, Vector};
 
 use crate::aggregate::collect::RowCollection;
 use crate::signature::template;
@@ -77,30 +77,65 @@ impl Aggregate for List {
         Some(StateLayout::new(input.return_type.clone()))
     }
 
-    fn export_state(&self, state: &RowCollection, _: AggregateInput<'_>, ty: &LogicalType) -> Result<Value> {
-        if state.is_empty() {
-            return Ok(Value::null(ty.clone()));
-        }
-        let mut vector = Vector::flat(ty.clone(), 1);
-        append_list(
-            &mut vector,
-            0,
-            |child, offset| state.write_to(child, offset),
-            state.len(),
-        )?;
-        Ok(vector.get_value(0))
+    fn export_states(
+        &self,
+        states: &StateExport<'_, Self::State>,
+        _: AggregateInput<'_>,
+        result: &mut Vector,
+    ) -> Result<()> {
+        export_collections(states, result)
     }
 
-    fn import_state(&self, state: &mut RowCollection, input: AggregateInput<'_>, value: &Value, ty: &LogicalType) -> Result<()> {
-        let elements = value.children().unwrap_or_default();
-        let child_type = ty.child_type().cloned().unwrap_or_default();
-        let mut vector = Vector::flat(child_type, elements.len().max(1));
-        for (row, element) in elements.iter().enumerate() {
-            vector.set_value(row, element)?;
-        }
-        let grown = vector.allocation_size(elements.len()) + state.push_all(&Arc::new(vector), elements.len());
-        input.charge(grown)
+    fn import_states(
+        &self,
+        states: &mut StateImport<'_, Self::State>,
+        input: AggregateInput<'_>,
+        values: &Vector,
+    ) -> Result<()> {
+        import_collections(states, input, values)
     }
+}
+
+/// Exports collected rows as lists, NULL where there are none (`AggregateFieldKind::LIST`).
+pub(crate) fn export_collections(states: &StateExport<'_, RowCollection>, result: &mut Vector) -> Result<()> {
+    for (row, state) in states.iter() {
+        if state.is_empty() {
+            result.set_null(row);
+        } else {
+            append_list(
+                result,
+                row,
+                |child, offset| state.write_to(child, offset),
+                state.len(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Imports lists as collected rows of their shared element vector.
+pub(crate) fn import_collections(
+    states: &mut StateImport<'_, RowCollection>,
+    input: AggregateInput<'_>,
+    values: &Vector,
+) -> Result<()> {
+    let (entries, elements, size) = list_parts(values)?;
+    let elements = Arc::new(elements.clone());
+    let mut grown = elements.allocation_size(size);
+    for (row, state) in states.iter_mut() {
+        for element in entries.values[entries.slot(row)].range() {
+            grown += state.push(&elements, element);
+        }
+    }
+    input.charge(grown)
+}
+
+/// The entries of a LIST vector, its element vector and the number of elements.
+pub(crate) fn list_parts(list: &Vector) -> Result<(Unified<'_, ListEntry>, &Vector, usize)> {
+    let (elements, size) = list
+        .list_child()
+        .ok_or_else(|| Error::internal("aggregate state is not a list"))?;
+    Ok((list.unified::<ListEntry>(), elements, size))
 }
 
 /// Makes row `row` of the LIST vector `result` a new list of `len` elements, written by

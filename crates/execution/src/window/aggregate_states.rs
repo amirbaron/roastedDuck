@@ -79,10 +79,8 @@ impl WindowAggregateStates {
     /// Allocates and initialises `count` states.
     pub(crate) fn new(ops: Arc<dyn AggregateOps>, count: usize) -> Result<Self> {
         let memory = StateMemory::new(ops.as_ref(), count)?;
-        for &state in &memory.states {
-            // SAFETY: the memory is reserved for this state and not yet initialised.
-            unsafe { ops.initialize(state) };
-        }
+        // SAFETY: the memory is reserved for these states and not yet initialised.
+        unsafe { ops.initialize_all(&memory.states) };
         Ok(Self { ops, memory })
     }
 
@@ -146,10 +144,8 @@ impl ScratchStates {
         if count > self.memory.states.len() {
             return Err(Error::internal("too many window result states"));
         }
-        for &state in &self.memory.states[..count] {
-            // SAFETY: the memory is reserved for this state and not initialised.
-            unsafe { self.ops.initialize(state) };
-        }
+        // SAFETY: the memory is reserved for these states and not initialised.
+        unsafe { self.ops.initialize_all(&self.memory.states[..count]) };
         self.live = count;
         Ok(())
     }

@@ -454,7 +454,7 @@ impl Connection {
         };
         self.begin_query(&query, &prepared.data.unbound_statement)?;
         let started = self.in_query_scope(|connection| {
-            connection.begin_query_logging(&query);
+            connection.begin_query_logging(&query)?;
             connection.start_prepared(&prepared.data, values, mode)
         });
         self.activate(Submitted {

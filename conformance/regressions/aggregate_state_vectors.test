@@ -1,0 +1,337 @@
+# name: conformance/regressions/aggregate_state_vectors.test
+# description: Exported aggregate states, and finalize, combine and combine_aggr on whole vectors of them.
+# group: [regressions]
+
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE t AS
+SELECT id, g, v, (v / 10)::DECIMAL(9, 2) AS d9, (v / 10)::DECIMAL(18, 3) AS d18, 'value ' || v AS s,
+    CASE WHEN v % 4 <> 0 THEN [v, NULL, v + 1] END AS l, CASE WHEN v % 4 <> 0 THEN {'a': v, 'b': 's' || v} END AS st
+FROM (SELECT i AS id, i // 3 AS g, CASE WHEN i % 5 <> 0 AND i // 3 % 7 <> 3 THEN i END AS v FROM range(15000) t(i));
+
+# The state layouts, of a group with values, one without values, and an empty input.
+query IIIII
+SELECT g, sum(v::INTEGER) EXPORT_STATE, avg(d9) EXPORT_STATE, stddev(v) EXPORT_STATE, count(v) EXPORT_STATE
+FROM t WHERE g IN (0, 3) GROUP BY g ORDER BY g
+----
+0	3	{'count': 2, 'value': 30}	{'count': 2, 'mean': 1.5, 'dsquared': 0.5}	2
+3	NULL	{'count': 0, 'value': 0}	{'count': 0, 'mean': 0.0, 'dsquared': 0.0}	0
+
+query IIIII
+SELECT g, min(s) EXPORT_STATE, arg_min(s, v) EXPORT_STATE, list(l) EXPORT_STATE, first(st) EXPORT_STATE
+FROM t WHERE g IN (0, 3) GROUP BY g ORDER BY g
+----
+0	value 1	{'arg': value 1, 'by': 1}	[NULL, [1, NULL, 2], [2, NULL, 3]]	{'value': NULL}
+3	NULL	NULL	[NULL, NULL, NULL]	{'value': NULL}
+
+query IIIII
+SELECT sum(v::INTEGER) EXPORT_STATE, avg(d9) EXPORT_STATE, min(s) EXPORT_STATE, list(l) EXPORT_STATE,
+    bool_and(v > 0) EXPORT_STATE
+FROM t WHERE false
+----
+NULL	{'count': 0, 'value': 0}	NULL	NULL	NULL
+
+# States of many groups finalize to the aggregate, and combine to the aggregate of the union.
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, sum(v::INTEGER) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, sum(v::INTEGER) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(sum(v::INTEGER) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, sum(v::HUGEINT) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, sum(v::HUGEINT) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(sum(v::HUGEINT) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, sum(d9) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, sum(d9) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(sum(d9) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, avg(v::BIGINT) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, avg(v::BIGINT) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(avg(v::BIGINT) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, avg(d18) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, avg(d18) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(avg(d18) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, count(v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, count(v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(count(v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, count(*) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, count(*) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(count(*) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, min(v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, min(v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(min(v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, max(d18) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, max(d18) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(max(d18) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, min(s) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, min(s) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(min(s) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, max(s) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, max(s) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(max(s) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, first(s ORDER BY id) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, first(s ORDER BY id) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(first(s ORDER BY id) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, last(v ORDER BY id) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, last(v ORDER BY id) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(last(v ORDER BY id) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, any_value(v ORDER BY id) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, any_value(v ORDER BY id) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(any_value(v ORDER BY id) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, bit_and(v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, bit_and(v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(bit_and(v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, bit_or(v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, bit_or(v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(bit_or(v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, bit_xor(v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, bit_xor(v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(bit_xor(v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, bit_or(v::INTEGER::BIT) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, bit_or(v::INTEGER::BIT) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(bit_or(v::INTEGER::BIT) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, bool_and(v % 3 = 0) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, bool_and(v % 3 = 0) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(bool_and(v % 3 = 0) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, bool_or(v % 3 = 0) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, bool_or(v % 3 = 0) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(bool_or(v % 3 = 0) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, product(v % 3) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, product(v % 3) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(product(v % 3) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, arg_min(s, v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, arg_min(s, v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(arg_min(s, v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, arg_max(l, v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, arg_max(l, v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(arg_max(l, v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, arg_max_null(s, v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, arg_max_null(s, v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(arg_max_null(s, v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, string_agg(s, '|' ORDER BY id) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, string_agg(s, '|' ORDER BY id) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(string_agg(s, '|' ORDER BY id) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, list(l ORDER BY id) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, list(l ORDER BY id) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(list(l ORDER BY id) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, list(s ORDER BY id DESC) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, list(s ORDER BY id DESC) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(list(s ORDER BY id DESC) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, quantile_disc(v, 0.3) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, quantile_disc(v, 0.3) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(quantile_disc(v, 0.3) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, median(d9) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, median(d9) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(median(d9) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, mad(v) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, mad(v) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(mad(v) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, approx_count_distinct(s) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, approx_count_distinct(s) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(approx_count_distinct(s) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, regr_count(v, id) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, regr_count(v, id) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(regr_count(v, id) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, min(st) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, min(st) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(min(st) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+query III
+SELECT count(*), bool_and(direct IS NOT DISTINCT FROM single), bool_and(direct IS NOT DISTINCT FROM merged)
+FROM (SELECT g // 2 AS h, max(l) AS direct FROM t GROUP BY h)
+JOIN (SELECT h, finalize(combine_aggr(s ORDER BY g)) AS merged FROM (SELECT g, g // 2 AS h, max(l) EXPORT_STATE AS s FROM t GROUP BY g) GROUP BY h) USING (h)
+JOIN (SELECT g // 2 AS h, finalize(max(l) EXPORT_STATE) AS single FROM t GROUP BY h) USING (h)
+----
+2500	true	true
+
+# Selected and constant state vectors.
+query III
+SELECT count(*), sum(finalize(s)), sum(finalize(combine(s, c)))
+FROM (SELECT g, sum(v) EXPORT_STATE AS s FROM t GROUP BY g), (SELECT sum(v) EXPORT_STATE AS c FROM t WHERE g = 1)
+WHERE g % 3 = 1
+----
+1667	25725000	25736669
+
+# NULL multiplicities are skipped, zero adds nothing.
+query III
+SELECT finalize(combine_aggr(s, m)), finalize(combine_aggr(a, m)), finalize(combine_aggr(c, m))
+FROM (SELECT sum(v) EXPORT_STATE AS s, avg(v) EXPORT_STATE AS a, count(v) EXPORT_STATE AS c,
+    CASE WHEN g % 5 <> 0 THEN g % 4 END AS m FROM t GROUP BY g)
+----
+96379501	7499.766632946852	12851
+
+query III
+SELECT g, combine(s, n) IS NULL, finalize(combine(s, n))
+FROM (SELECT g, sum(v) EXPORT_STATE AS s FROM t WHERE g IN (1, 3) GROUP BY g),
+    (SELECT sum(v) EXPORT_STATE AS n FROM t WHERE false)
+ORDER BY g
+----
+1	false	7
+3	true	NULL
+
+statement error
+SELECT entropy(v) EXPORT_STATE FROM t
+----
+Not implemented Error: Aggregate function "entropy" does not have a state type callback defined - cannot export state

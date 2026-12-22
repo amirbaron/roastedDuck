@@ -308,15 +308,19 @@ impl AttachedDatabase {
 
     /// The checkpoint of a commit that did not log its changes, which holds the
     /// database's checkpoint lock (`checkpoint`) and its WAL lock (`wal`) until the
-    /// checkpoint ends (`DuckTransactionManager::CommitTransaction`).
+    /// checkpoint ends (`DuckTransactionManager::CommitTransaction`). It fails if the
+    /// database or the instance was invalidated in the meantime.
     pub fn checkpoint_after_commit(
         &self,
         transactions: &roastedduck_catalog::TransactionManager,
         checkpoint: roastedduck_storage::checkpoint_lock::ExclusiveCheckpointGuard,
         wal: &mut roastedduck_storage::wal::WalGuard<'_>,
     ) -> Result<()> {
-        if self.instance_validity.invalidated().is_some() || self.validity.invalidated().is_some() {
-            return Ok(());
+        // DuckDB's checkpoint does nothing here and reports success, but nothing stored the
+        // changes, so the commit has to fail.
+        self.check_valid()?;
+        if let Some(message) = self.instance_validity.invalidated() {
+            return Err(crate::database::invalidated_database_error(&message));
         }
         let DatabaseStorage::File(storage) = &self.storage else {
             return Ok(());
@@ -1599,4 +1603,44 @@ fn is_reserved_name(name: impl AsRef<[u8]>) -> bool {
     ["system", "temp", "main"]
         .iter()
         .any(|reserved| reserved.as_bytes().eq_ignore_ascii_case(name.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A commit that did not write its WAL records is not reported as done when another
+    /// commit's failure invalidated the instance before its checkpoint.
+    #[test]
+    fn a_commit_without_wal_records_fails_in_an_invalidated_instance() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("invalidated-commit-{}.db", std::process::id()));
+        let database = crate::Database::open(path.as_os_str().as_encoded_bytes(), &crate::Config::default())?;
+        database.connect()?.query("CREATE TABLE t(i INTEGER)")?;
+        let instance = database.instance();
+        let attached = instance
+            .databases
+            .get(instance.default_database_name())
+            .expect("the initial database");
+        let wal = attached
+            .storage
+            .file()
+            .and_then(|storage| storage.wal())
+            .expect("a WAL");
+        let commit = || {
+            let checkpoint = attached.catalog.locks().checkpoint.exclusive();
+            attached.checkpoint_after_commit(&instance.transactions, checkpoint, &mut wal.lock())
+        };
+        commit()?;
+        attached.instance_validity.invalidate(b"a failed commit");
+        let error = commit().expect_err("the changes are not stored");
+        assert_eq!(error.kind(), ErrorKind::Fatal);
+        assert!(error.to_string().contains("a failed commit"), "{error}");
+        drop(database);
+        for suffix in ["", ".wal"] {
+            let mut file = path.clone().into_os_string();
+            file.push(suffix);
+            let _ = std::fs::remove_file(file);
+        }
+        Ok(())
+    }
 }

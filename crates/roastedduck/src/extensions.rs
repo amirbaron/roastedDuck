@@ -1150,6 +1150,7 @@ fn try_initial_load(
             ),
         ));
     }
+    roastedduck_function::file_system::verify_can_access_file(&filename)?;
     if !native_path(&filename)?.is_file() {
         let message = if installed_in_repositories.is_empty() {
             let (mut message, exact_match) = create_suggestions(extension);

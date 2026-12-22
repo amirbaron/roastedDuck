@@ -1,0 +1,48 @@
+# name: conformance/regressions/disabled_local_file_system.test
+# description: Profiles, log files, temporary files, LOAD and file name completion are refused while LocalFileSystem is disabled.
+# group: [regressions]
+
+require autocomplete
+
+statement ok
+SET temp_directory = '{TEST_DIR}/dlfs_temp';
+
+statement ok
+SET disabled_filesystems = 'LocalFileSystem';
+
+statement error
+CALL enable_logging('QueryLog', storage='file', storage_path='{TEST_DIR}/dlfs.csv');
+----
+Can not enable file logging with the LocalFileSystem disabled
+
+statement error
+LOAD '{TEST_DIR}/dlfs.duckdb_extension';
+----
+File system LocalFileSystem has been disabled by configuration
+
+statement error
+SELECT * FROM sql_auto_complete('FROM ''{TEST_DIR}/dl');
+----
+File system LocalFileSystem has been disabled by configuration
+
+statement ok
+SET enable_profiling = 'json';
+
+statement error
+SET profiling_output = '{TEST_DIR}/dlfs_profile.json';
+----
+File system LocalFileSystem has been disabled by configuration
+
+statement ok
+PRAGMA disable_profiling;
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET memory_limit = '20MB';
+
+statement error
+CREATE TEMP TABLE t AS SELECT i, hash(i)::VARCHAR || 'x' || i AS s FROM range(1000000) r(i);
+----
+File system LocalFileSystem has been disabled by configuration

@@ -4,13 +4,14 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    AggregateInput, ExportableState, StateScalar, StateTypeInput, Unary, UnaryAggregate,
+    AggregateInput, ExportableState, StateExport, StateImport, StateScalar, StateTypeInput, Unary,
+    UnaryAggregate,
 };
 use roastedduck_function::cast::numeric::i128_to_f64;
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, TimeTz, Value};
+use roastedduck_types::{Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, TimeTz, Vector};
 
 use crate::aggregate::distributive::sum::{
     RepeatedValue, hugeint_add, hugeint_multiply, kahan_add, kahan_finalize, repeated_overflow,
@@ -72,26 +73,21 @@ impl<T: StateScalar + Default> ExportableState for AvgState<T> {
     fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
         LogicalType::struct_type(vec![
             ("count".into(), LogicalType::UBIGINT),
-            ("value".into(), T::primitive_type()),
+            ("value".into(), T::LOGICAL_TYPE),
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        let types = fields::types(ty);
-        let value = self.value;
-        Ok(fields::make(
-            ty,
-            vec![Value::ubigint(self.count), value.to_value(&types[1])],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.count);
+        states.write(&mut fields[1], |state| state.value);
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
-        if let Some(count) = fields::get(value, 0) {
-            self.count = fields::u64_of(count)?;
-        }
-        if let Some(sum) = fields::get(value, 1) {
-            self.value = T::from_value(sum)?;
-        }
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.count = value);
+        states.read(&fields[1], |state, value| state.value = value);
         Ok(())
     }
 }
@@ -387,27 +383,19 @@ impl ExportableState for KahanAvgState {
         ])
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        Ok(fields::make(
-            ty,
-            vec![
-                Value::ubigint(self.count),
-                Value::double(self.value),
-                Value::double(self.error),
-            ],
-        ))
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.count);
+        states.write(&mut fields[1], |state| state.value);
+        states.write(&mut fields[2], |state| state.error);
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
-        if let Some(field) = fields::get(value, 0) {
-            self.count = fields::u64_of(field)?;
-        }
-        if let Some(field) = fields::get(value, 1) {
-            self.value = fields::f64_of(field)?;
-        }
-        if let Some(field) = fields::get(value, 2) {
-            self.error = fields::f64_of(field)?;
-        }
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.count = value);
+        states.read(&fields[1], |state, value| state.value = value);
+        states.read(&fields[2], |state, value| state.error = value);
         Ok(())
     }
 }
@@ -472,25 +460,21 @@ impl UnaryAggregate for IntervalAverage {
         ]))
     }
 
-    fn export_state(state: &AvgState<Interval>, ty: &LogicalType) -> Result<Value> {
-        Ok(fields::make(
-            ty,
-            vec![Value::bigint(state.count as i64), Value::interval(state.value)],
-        ))
+    fn export_states(states: &StateExport<'_, Self::State>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.count as i64);
+        states.write(&mut fields[1], |state| state.value);
+        Ok(())
     }
 
     fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
         Some(repeated_average(source, target, count))
     }
 
-
-    fn import_state(state: &mut AvgState<Interval>, value: &Value, _: &LogicalType) -> Result<()> {
-        if let Some(count) = fields::get(value, 0) {
-            state.count = fields::i64_of(count)? as u64;
-        }
-        if let Some(sum) = fields::get(value, 1) {
-            state.value = Interval::from_value(sum)?;
-        }
+    fn import_states(states: &mut StateImport<'_, Self::State>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, count: i64| state.count = count as u64);
+        states.read(&fields[1], |state, value| state.value = value);
         Ok(())
     }
 }
@@ -547,17 +531,20 @@ impl<const UNITS_PER_DAY: i64> UnaryAggregate for DiscreteAverage<UNITS_PER_DAY>
         Some(hugeint_avg_state_type())
     }
 
-    fn export_state(state: &AvgState<i128>, ty: &LogicalType) -> Result<Value> {
-        state.export(ty)
+    fn export_states(states: &StateExport<'_, Self::State>, result: &mut Vector) -> Result<()> {
+        AvgState::export(states, result)
     }
 
     fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
         Some(repeated_average(source, target, count))
     }
 
-    fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
-        state.import(value, ty)?;
-        validate_time_average(state, i128::from(UNITS_PER_DAY))
+    fn import_states(states: &mut StateImport<'_, Self::State>, values: &Vector) -> Result<()> {
+        AvgState::import(states, values)?;
+        for (_, state) in states.iter_mut() {
+            validate_time_average(state, i128::from(UNITS_PER_DAY))?;
+        }
+        Ok(())
     }
 }
 
@@ -671,19 +658,23 @@ impl UnaryAggregate for TimestampAverage {
         Some(hugeint_avg_state_type())
     }
 
-    fn export_state(state: &AvgState<i128>, ty: &LogicalType) -> Result<Value> {
-        state.export(ty)
+    fn export_states(states: &StateExport<'_, Self::State>, result: &mut Vector) -> Result<()> {
+        AvgState::export(states, result)
     }
 
-    fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
-        state.import(value, ty)?;
-        let sum = state.value;
-        if state.count == Self::INFINITE_COUNT && !(Self::POSITIVE_INFINITY..=Self::BOTH_INFINITIES).contains(&sum) {
-            return Err(Error::invalid_input(format!(
-                "Invalid avg state - with a count of {} the value must be 1 (infinity), 2 (-infinity) or 3 (both), \
-                 not {sum}",
-                { state.count }
-            )));
+    fn import_states(states: &mut StateImport<'_, Self::State>, values: &Vector) -> Result<()> {
+        AvgState::import(states, values)?;
+        for (_, state) in states.iter_mut() {
+            let sum = state.value;
+            if state.count == Self::INFINITE_COUNT
+                && !(Self::POSITIVE_INFINITY..=Self::BOTH_INFINITIES).contains(&sum)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Invalid avg state - with a count of {} the value must be 1 (infinity), 2 (-infinity) or 3 \
+                     (both), not {sum}",
+                    { state.count }
+                )));
+            }
         }
         Ok(())
     }
@@ -720,16 +711,16 @@ impl UnaryAggregate for TimeTzAverage {
         MicrosAverage::state_type(input)
     }
 
-    fn export_state(state: &AvgState<i128>, ty: &LogicalType) -> Result<Value> {
-        MicrosAverage::export_state(state, ty)
+    fn export_states(states: &StateExport<'_, Self::State>, result: &mut Vector) -> Result<()> {
+        MicrosAverage::export_states(states, result)
     }
 
     fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
         Some(repeated_average(source, target, count))
     }
 
-    fn import_state(state: &mut AvgState<i128>, value: &Value, ty: &LogicalType) -> Result<()> {
-        MicrosAverage::import_state(state, value, ty)
+    fn import_states(states: &mut StateImport<'_, Self::State>, values: &Vector) -> Result<()> {
+        MicrosAverage::import_states(states, values)
     }
 }
 

@@ -1,9 +1,9 @@
 //! `bool_and` and `bool_or` (DuckDB's `bool.cpp`).
 
 use roastedduck_common::Result;
-use roastedduck_function::aggregate::{StateScalar, StateTypeInput, Unary, UnaryAggregate};
+use roastedduck_function::aggregate::{StateExport, StateImport, StateTypeInput, Unary, UnaryAggregate};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, Vector};
 
 /// Whether any value was seen, and the running AND/OR.
 #[derive(Clone, Copy, Debug)]
@@ -62,17 +62,16 @@ impl<const AND: bool> UnaryAggregate for BoolAgg<AND> {
         Some(LogicalType::BOOLEAN)
     }
 
-    fn export_state(state: &BoolState<AND>, _: &LogicalType) -> Result<Value> {
-        Ok(if state.empty {
-            Value::null(LogicalType::BOOLEAN)
-        } else {
-            Value::boolean(state.value)
-        })
+    fn export_states(states: &StateExport<'_, BoolState<AND>>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| (!state.empty).then_some(state.value));
+        Ok(())
     }
 
-    fn import_state(state: &mut BoolState<AND>, value: &Value, _: &LogicalType) -> Result<()> {
-        state.empty = false;
-        state.value = bool::from_value(value)?;
+    fn import_states(states: &mut StateImport<'_, BoolState<AND>>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| {
+            state.empty = false;
+            state.value = value;
+        });
         Ok(())
     }
 }

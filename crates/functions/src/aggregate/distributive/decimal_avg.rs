@@ -6,10 +6,10 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::state_export::fields;
-use roastedduck_function::aggregate::{StateTypeInput, Unary, UnaryAggregate};
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
+use roastedduck_function::aggregate::{StateExport, StateImport, StateTypeInput, Unary, UnaryAggregate};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Vector};
 
 /// `DecimalAvgState`: the running sum at the input's scale and the count (0: empty).
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,17 +91,17 @@ impl<T: DecimalStorage> UnaryAggregate for DecimalAvg<T> {
         ]))
     }
 
-    fn export_state(state: &DecimalAvgState, ty: &LogicalType) -> Result<Value> {
-        Ok(fields::make(ty, vec![Value::hugeint(state.sum), Value::ubigint(state.count)]))
+    fn export_states(states: &StateExport<'_, DecimalAvgState>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.sum);
+        states.write(&mut fields[1], |state| state.count);
+        Ok(())
     }
 
-    fn import_state(state: &mut DecimalAvgState, value: &Value, _: &LogicalType) -> Result<()> {
-        if let Some(sum) = fields::get(value, 0) {
-            state.sum = fields::i128_of(sum)?;
-        }
-        if let Some(count) = fields::get(value, 1) {
-            state.count = fields::u64_of(count)?;
-        }
+    fn import_states(states: &mut StateImport<'_, DecimalAvgState>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.sum = value);
+        states.read(&fields[1], |state, value| state.count = value);
         Ok(())
     }
 }

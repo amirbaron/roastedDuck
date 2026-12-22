@@ -5,12 +5,12 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::state_export::fields;
+use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    ExportableState, StateScalar, StateTypeInput, Unary, UnaryAggregate,
+    ExportableState, StateExport, StateImport, StateScalar, StateTypeInput, Unary, UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Value};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Vector};
 
 /// `Overflow in HUGEINT addition: a + b` (DuckDB's `Hugeint::Add`).
 pub(crate) fn hugeint_add(left: i128, right: i128) -> Result<i128> {
@@ -125,21 +125,19 @@ pub(crate) fn repeated_sum<T: RepeatedValue>(source: &SumState<T>, target: &mut 
 /// or DOUBLE), NULL before the first value.
 impl<T: StateScalar + Default> ExportableState for SumState<T> {
     fn state_type(_: &StateTypeInput<'_>) -> LogicalType {
-        T::primitive_type()
+        T::LOGICAL_TYPE
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        Ok(if self.is_set {
-            let value = self.value;
-            value.to_value(ty)
-        } else {
-            Value::null(ty.clone())
-        })
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        states.write_optional(result, |state| state.is_set.then_some(state.value));
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
-        self.is_set = true;
-        self.value = T::from_value(value)?;
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        states.read(values, |state, value| {
+            state.is_set = true;
+            state.value = value;
+        });
         Ok(())
     }
 }
@@ -345,21 +343,20 @@ impl ExportableState for KahanState {
         kahan_state_type()
     }
 
-    fn export(&self, ty: &LogicalType) -> Result<Value> {
-        Ok(if self.is_set {
-            fields::make(ty, vec![Value::double(self.value), Value::double(self.error)])
-        } else {
-            Value::null(ty.clone())
-        })
+    fn export(states: &StateExport<'_, Self>, result: &mut Vector) -> Result<()> {
+        let fields = struct_fields_mut(result)?;
+        states.write(&mut fields[0], |state| state.value);
+        states.write(&mut fields[1], |state| state.error);
+        states.null_unless(result, |state| state.is_set);
+        Ok(())
     }
 
-    fn import(&mut self, value: &Value, _: &LogicalType) -> Result<()> {
-        self.is_set = true;
-        if let Some(field) = fields::get(value, 0) {
-            self.value = fields::f64_of(field)?;
-        }
-        if let Some(field) = fields::get(value, 1) {
-            self.error = fields::f64_of(field)?;
+    fn import(states: &mut StateImport<'_, Self>, values: &Vector) -> Result<()> {
+        let fields = states.fields(values)?;
+        states.read(&fields[0], |state, value| state.value = value);
+        states.read(&fields[1], |state, value| state.error = value);
+        for (_, state) in states.iter_mut() {
+            state.is_set = true;
         }
         Ok(())
     }
@@ -477,12 +474,12 @@ impl<S: UnaryAggregate<Output = i128>> UnaryAggregate for DecimalSum<S> {
         S::state_type(input)
     }
 
-    fn export_state(state: &S::State, ty: &LogicalType) -> Result<Value> {
-        S::export_state(state, ty)
+    fn export_states(states: &StateExport<'_, S::State>, result: &mut Vector) -> Result<()> {
+        S::export_states(states, result)
     }
 
-    fn import_state(state: &mut S::State, value: &Value, ty: &LogicalType) -> Result<()> {
-        S::import_state(state, value, ty)
+    fn import_states(states: &mut StateImport<'_, S::State>, values: &Vector) -> Result<()> {
+        S::import_states(states, values)
     }
 }
 

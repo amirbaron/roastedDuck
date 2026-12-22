@@ -216,6 +216,17 @@ impl Seek for Cursor {
         Ok(self.position)
     }
 }
+/// What [`Output::open`] does with a file that exists already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingFile {
+    /// `FILE_FLAGS_FILE_CREATE_NEW`: it is emptied.
+    Truncate,
+    /// `FILE_FLAGS_FILE_CREATE`: its start is overwritten.
+    Overwrite,
+    /// `FILE_FLAGS_APPEND`: it is written at its end.
+    Append,
+}
+
 /// A local or callback-backed output stream; buffering stays with native writers.
 #[derive(Debug)]
 pub enum Output {
@@ -238,6 +249,44 @@ impl Output {
         std::fs::File::create(crate::file_system::native_path(path)?)
             .map(Self::Local)
             .map_err(|e| Error::new(roastedduck_common::ErrorKind::Io, e.to_string()))
+    }
+
+    /// `FileSystem::OpenFile` for writing on the file system of the thread's opener: the
+    /// file access settings apply to `path` when it is opened.
+    pub fn open(path: &[u8], existing: ExistingFile) -> Result<Self> {
+        crate::file_system::verify_can_access_file(path)?;
+        crate::file_system::verify_can_write(path)?;
+        crate::debug_fs::delay()?;
+        if let Some(fs) = lookup(path) {
+            let flags = OpenFlags {
+                read: false,
+                write: true,
+                create: true,
+                truncate: existing == ExistingFile::Truncate || !fs.is_file(path)?,
+            };
+            let mut cursor = Cursor::new(fs.open_with_flags(path, flags)?);
+            if existing == ExistingFile::Append {
+                cursor.position = cursor.handle.size()?;
+            }
+            return Ok(Self::Registered(cursor));
+        }
+        let append = existing == ExistingFile::Append;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .append(append)
+            .create(true)
+            .truncate(existing == ExistingFile::Truncate)
+            .open(crate::file_system::local_reader_path(path)?)
+            .map(Self::Local)
+            .map_err(|error| {
+                Error::new_bytes(
+                    roastedduck_common::ErrorKind::Io,
+                    roastedduck_common::byte_format!(
+                        "Cannot open file \"{path}\": {}",
+                        roastedduck_common::os_error_text(&error)
+                    ),
+                )
+            })
     }
 }
 impl Write for Output {

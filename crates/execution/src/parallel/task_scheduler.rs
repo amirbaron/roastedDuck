@@ -100,14 +100,30 @@ fn drop_queued(queued: QueuedTask) {
 struct Queue {
     tasks: VecDeque<QueuedTask>,
     next_producer: u64,
+    /// Workers waiting for a task, including those woken but not running yet.
+    idle: usize,
+    /// Workers woken for a task that are not running yet.
+    waking: usize,
+}
+
+impl Queue {
+    /// How many workers to wake so that one comes for every queued task. A worker on its way
+    /// takes any task, so it counts for one queued since: waking takes a system call, and the
+    /// thread running a small query is done with several tasks before a worker runs.
+    fn workers_to_wake(&mut self) -> usize {
+        let missing = self.tasks.len().saturating_sub(self.waking);
+        let count = missing.min(self.idle - self.waking);
+        self.waking += count;
+        count
+    }
 }
 
 /// The state shared by the scheduler, its workers and the producer tokens.
 #[derive(Default)]
 struct Shared {
     queue: Mutex<Queue>,
-    /// Wakes background workers: once per queued task (DuckDB's semaphore `signal(n)`),
-    /// and all of them when workers must stop.
+    /// Wakes background workers: one per queued task ([`Queue::workers_to_wake`]), and all
+    /// of them when workers must stop.
     work: Condvar,
     /// Wakes the query threads waiting in [`ProducerToken::wait`]: when tasks are queued
     /// and when a query may be complete.
@@ -323,7 +339,10 @@ fn execute_forever(shared: &Shared, marker: &AtomicBool) {
             return;
         }
         let Some(mut queued) = queue.tasks.pop_front() else {
+            queue.idle += 1;
             queue = shared.work.wait(queue).unwrap_or_else(PoisonError::into_inner);
+            queue.idle -= 1;
+            queue.waking = queue.waking.saturating_sub(1);
             continue;
         };
         drop(queue);
@@ -370,16 +389,15 @@ impl ProducerToken {
         if tasks.is_empty() {
             return;
         }
-        let count = tasks.len();
         let mut queue = self.shared.lock();
         queue.tasks.extend(tasks.into_iter().map(|task| QueuedTask {
             producer: self.id,
             stack: self.stack,
             task,
         }));
+        let wake = queue.workers_to_wake();
         drop(queue);
-        // One worker per task rather than all of them (`semaphore.signal(n)`).
-        for _ in 0..count {
+        for _ in 0..wake {
             self.shared.work.notify_one();
         }
         self.shared.done.notify_all();
@@ -490,6 +508,15 @@ mod tests {
         }
     }
 
+    struct Meeting(Arc<std::sync::Barrier>);
+
+    impl Task for Meeting {
+        fn execute(&mut self, _: TaskExecutionMode) -> TaskExecutionResult {
+            self.0.wait();
+            TaskExecutionResult::Finished
+        }
+    }
+
     /// A task that counts its runs and wakes the query thread, as an executor's tasks
     /// do when they finish (`ProducerToken::notify`).
     struct NotifyingCounter(Arc<AtomicUsize>, Arc<Shared>);
@@ -524,6 +551,45 @@ mod tests {
         }
         producer.wait(|| count.load(Ordering::SeqCst) == 100);
         assert_eq!(count.load(Ordering::SeqCst), 100);
+    }
+
+    #[test]
+    fn one_worker_is_woken_per_queued_task() {
+        let task = || QueuedTask {
+            producer: 1,
+            stack: 0,
+            task: Box::new(Counter(Arc::default(), 0)),
+        };
+        let mut queue = Queue {
+            idle: 3,
+            ..Queue::default()
+        };
+        assert_eq!(queue.workers_to_wake(), 0);
+        queue.tasks.extend([task(), task()]);
+        assert_eq!(queue.workers_to_wake(), 2);
+        // The query's thread took both tasks and queued another one: two workers are coming.
+        queue.tasks.clear();
+        queue.tasks.push_back(task());
+        assert_eq!(queue.workers_to_wake(), 0);
+        // Only one more worker is idle.
+        queue.tasks.extend([task(), task(), task()]);
+        assert_eq!(queue.workers_to_wake(), 1);
+        assert_eq!(queue.workers_to_wake(), 0);
+    }
+
+    /// Tasks that can only finish while all of them run: a wake-up lost for one hangs them.
+    #[test]
+    fn every_queued_task_gets_an_idle_worker() {
+        let scheduler = TaskScheduler::new(5);
+        let producer = scheduler.create_producer(0);
+        for round in 0..2000 {
+            let tasks = 1 + round % 4;
+            let barrier = Arc::new(std::sync::Barrier::new(tasks + 1));
+            for _ in 0..tasks {
+                producer.schedule_tasks(vec![Box::new(Meeting(Arc::clone(&barrier)))]);
+            }
+            barrier.wait();
+        }
     }
 
     #[test]
