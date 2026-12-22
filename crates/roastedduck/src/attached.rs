@@ -19,6 +19,8 @@ pub(crate) use roastedduck_storage::transaction::ValidChecker;
 pub(crate) enum DatabaseStorage {
     /// A first-party PostgreSQL catalog owns its remote sessions and metadata.
     Postgres(Arc<crate::postgres::catalog::PgCatalog>),
+    /// The catalog of a Quack server.
+    Quack(Arc<crate::quack::catalog::QuackCatalog>),
     /// A database file.
     File(Arc<StorageManager>),
     /// An in-memory database (`StorageManager::InMemory`).
@@ -30,7 +32,7 @@ impl DatabaseStorage {
     pub fn file(&self) -> Option<&Arc<StorageManager>> {
         match self {
             Self::File(storage) => Some(storage),
-            Self::InMemory(_) | Self::Postgres(_) => None,
+            Self::InMemory(_) | Self::Postgres(_) | Self::Quack(_) => None,
         }
     }
 
@@ -39,7 +41,7 @@ impl DatabaseStorage {
         match self {
             Self::File(storage) => storage.set_compression_config(config),
             Self::InMemory(storage) => storage.set_compression_config(config),
-            Self::Postgres(_) => {}
+            Self::Postgres(_) | Self::Quack(_) => {}
         }
     }
 
@@ -56,7 +58,7 @@ impl DatabaseStorage {
         match self {
             Self::File(storage) => storage.io().set_variant_shredding_config(config),
             Self::InMemory(storage) => storage.io().set_variant_shredding_config(config),
-            Self::Postgres(_) => {}
+            Self::Postgres(_) | Self::Quack(_) => {}
         }
     }
 
@@ -65,7 +67,7 @@ impl DatabaseStorage {
         match self {
             Self::File(storage) => storage.io().vacuum_rebuild_index_threshold(),
             Self::InMemory(storage) => storage.io().vacuum_rebuild_index_threshold(),
-            Self::Postgres(_) => 0,
+            Self::Postgres(_) | Self::Quack(_) => 0,
         }
     }
 
@@ -83,7 +85,7 @@ impl DatabaseStorage {
             Self::InMemory(storage) => storage
                 .io()
                 .set_vacuum_rebuild_index_threshold(threshold, vacuum_lock),
-            Self::Postgres(_) => {}
+            Self::Postgres(_) | Self::Quack(_) => {}
         }
     }
 
@@ -92,7 +94,7 @@ impl DatabaseStorage {
         match self {
             Self::File(storage) => storage.set_checkpoint_config(config),
             Self::InMemory(storage) => storage.set_checkpoint_config(config),
-            Self::Postgres(_) => {}
+            Self::Postgres(_) | Self::Quack(_) => {}
         }
     }
 }
@@ -151,6 +153,14 @@ pub(crate) struct AttachmentResource {
 }
 
 impl AttachedDatabase {
+    /// The catalog of the Quack server that the database is.
+    pub(crate) fn quack(&self) -> Option<&Arc<crate::quack::catalog::QuackCatalog>> {
+        match &self.storage {
+            DatabaseStorage::Quack(catalog) => Some(catalog),
+            _ => None,
+        }
+    }
+
     /// Records the external resource behind the attachment.
     pub(crate) fn set_external_resource(&self, resource: AttachmentResource) {
         *self
@@ -286,6 +296,7 @@ impl AttachedDatabase {
             DatabaseStorage::Postgres(_) => Err(Error::not_implemented(
                 "CHECKPOINT is not supported for Postgres catalogs",
             )),
+            DatabaseStorage::Quack(_) => Err(Error::not_implemented("Checkpoint not implemented yet")),
             DatabaseStorage::File(storage) => crate::storage::create_checkpoint(
                 &self.catalog,
                 &self.log_manager,
@@ -588,14 +599,21 @@ impl AttachOptions {
     /// The options of an `ATTACH` statement (`AttachOptions::AttachOptions` and
     /// `StorageOptions::Initialize`).
     pub fn from_info(info: &AttachInfo, default_access: AccessMode) -> Result<Self> {
-        let postgres = info.options.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case(b"type")
-                && value.as_str().is_some_and(|v| {
-                    v.eq_ignore_ascii_case("postgres") || v.eq_ignore_ascii_case("postgres_scanner")
-                })
-        }) || extension_prefix(info.path.as_bytes()).is_some_and(|v| {
-            v.eq_ignore_ascii_case(b"postgres") || v.eq_ignore_ascii_case(b"postgres_scanner")
-        });
+        // The storages of other systems check the options that are theirs.
+        let is_extension = |ty: &[u8]| {
+            [&b"postgres"[..], b"postgres_scanner", b"quack"]
+                .iter()
+                .any(|name| ty.eq_ignore_ascii_case(name))
+        };
+        let given_type = info
+            .options
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(b"type"));
+        let has_own_options = match given_type {
+            Some((_, value)) => value.as_bytes(),
+            None => extension_prefix(info.path.as_bytes()),
+        }
+        .is_some_and(is_extension);
         let mut options = Self {
             access: default_access,
             ..Self::default()
@@ -671,9 +689,11 @@ impl AttachOptions {
                         b"BUFFERED_IO" => FileIoMode::Buffered,
                         b"DIRECT_IO" => FileIoMode::Direct,
                         b"MMAP" => FileIoMode::Mmap,
-                        _ => return Err(Error::binder(byte_format!(
-                            "Unrecognized IO_MODE \"{mode}\". Valid values are 'BUFFERED_IO', 'MMAP', or 'DIRECT_IO'."
-                        ))),
+                        _ => {
+                            return Err(Error::binder(byte_format!(
+                                "Unrecognized IO_MODE \"{mode}\". Valid values are 'BUFFERED_IO', 'MMAP', or 'DIRECT_IO'."
+                            )));
+                        }
                     };
                     options.kept.push((name.to_ascii_lowercase(), value.clone()));
                 }
@@ -733,7 +753,7 @@ impl AttachOptions {
                         roastedduck_crypto::EncryptionVersion::from_name(&value.to_varchar()?)?;
                     options.kept.push((name.to_ascii_lowercase(), value.clone()));
                 }
-                _ if postgres => options.kept.push((name.to_ascii_lowercase(), value.clone())),
+                _ if has_own_options => options.kept.push((name.to_ascii_lowercase(), value.clone())),
                 other => {
                     return Err(Error::binder(byte_format!(
                         "Unrecognized option for attach \"{other}\""
@@ -1095,27 +1115,17 @@ impl DatabaseManager {
         Some(databases.remove(position))
     }
 
-    /// Opens the database at `path` (`""` or `:memory:` for an in-memory one) as `name`
-    /// and registers it (`DatabaseManager::AttachDatabase`). Returns `None` when
-    /// `IF NOT EXISTS` found the name taken.
-    pub fn attach_postgres(
+    /// The name for a database of another system, or `None` when `IF NOT EXISTS` finds it taken.
+    fn new_remote_name(
         &self,
         info: &AttachInfo,
         path: &[u8],
         options: &AttachOptions,
-        config: crate::postgres::AttachConfig,
-        instance: &Arc<crate::database::DatabaseInstance>,
-        client: &Arc<roastedduck_function::FunctionClient>,
-    ) -> Result<Option<Arc<AttachedDatabase>>> {
-        let buffer_manager = &instance.env.buffer_manager;
-        let instance_validity = &instance.validity;
-        let name = info.name.as_bytes();
-        let on_conflict = info.on_conflict;
-        let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        let name = if name.is_empty() {
+    ) -> Result<Option<ByteString>> {
+        let name = if info.name.is_empty() {
             database_name(path)
         } else {
-            ByteString::from(name)
+            info.name.clone()
         };
         if is_reserved_name(&name) {
             return Err(Error::binder(byte_format!(
@@ -1123,7 +1133,7 @@ impl DatabaseManager {
             )));
         }
         if let Some(existing) = self.get(&name) {
-            if on_conflict == OnCreateConflict::ErrorOnConflict {
+            if info.on_conflict == OnCreateConflict::ErrorOnConflict {
                 return Err(Error::binder(byte_format!(
                     "Failed to attach database: database with name \"{name}\" already exists"
                 )));
@@ -1138,10 +1148,112 @@ impl DatabaseManager {
                     "Database \"{name}\" is already attached with a different access mode"
                 )));
             }
-            if on_conflict == OnCreateConflict::IgnoreOnConflict {
+            if info.on_conflict == OnCreateConflict::IgnoreOnConflict {
                 return Ok(None);
             }
         }
+        Ok(Some(name))
+    }
+
+    /// Registers the database of another system, in place of one of the same name.
+    fn add_remote(
+        &self,
+        catalog: Arc<Catalog>,
+        path: ByteString,
+        storage: DatabaseStorage,
+        options: &AttachOptions,
+        instance: &crate::database::DatabaseInstance,
+    ) -> Result<Arc<AttachedDatabase>> {
+        catalog.set_attach_info(roastedduck_catalog::AttachedInfo {
+            path: path.clone(),
+            read_only: options.read_only(),
+            hidden: options.hidden,
+            options: options
+                .kept
+                .iter()
+                .map(|(name, value)| Ok((name.clone(), value.to_varchar_bytes()?)))
+                .collect::<Result<_>>()?,
+            ..Default::default()
+        });
+        if let Some((schema, table)) = &options.default_table {
+            catalog.set_default_table(schema, table);
+        }
+        catalog.finalize_registration();
+        let database = Arc::new(AttachedDatabase {
+            path,
+            catalog,
+            storage,
+            read_only: options.read_only(),
+            is_initial: std::sync::atomic::AtomicBool::new(false),
+            validity: ValidChecker::default(),
+            instance_validity: instance.validity.clone(),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            closed: std::sync::atomic::AtomicBool::new(false),
+            close_lock: Arc::default(),
+            loading: Mutex::new(false),
+            loaded: std::sync::Condvar::new(),
+            log_manager: self.log_manager.clone(),
+            external_resource: Mutex::default(),
+        });
+        let previous = {
+            let mut databases = self.write();
+            let index = databases
+                .iter()
+                .position(|d| d.name().eq_ignore_ascii_case(&database.name()));
+            let previous = index.map(|index| databases.remove(index));
+            databases.push(database.clone());
+            previous
+        };
+        // Taking leave of another system may take a while.
+        if let Some(previous) = previous {
+            let _ = previous.close(true, CloseAction::TryCheckpoint);
+        }
+        Ok(database)
+    }
+
+    /// Opens a Quack server as a database. `connect` creates its catalog, which takes a few
+    /// requests: other databases can be attached in the meantime.
+    pub fn attach_quack(
+        &self,
+        info: &AttachInfo,
+        path: &[u8],
+        options: &AttachOptions,
+        instance: &crate::database::DatabaseInstance,
+        connect: impl FnOnce(&Arc<Catalog>) -> Result<Arc<crate::quack::catalog::QuackCatalog>>,
+    ) -> Result<Option<Arc<AttachedDatabase>>> {
+        let Some(name) = self.new_remote_name(info, path, options)? else {
+            return Ok(None);
+        };
+        let catalog = Arc::new(Catalog::unregistered_remote(&name, self.oid_allocator.clone())?);
+        let quack = connect(&catalog)?;
+        catalog.set_backend(quack.clone())?;
+        let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        // The name may be taken by now.
+        if self.new_remote_name(info, path, options)?.is_none() {
+            return Ok(None);
+        }
+        let uri = quack.uri().into();
+        self.add_remote(catalog, uri, DatabaseStorage::Quack(quack), options, instance)
+            .map(Some)
+    }
+
+    /// Opens the PostgreSQL database at `path` and registers it
+    /// (`DatabaseManager::AttachDatabase`). Returns `None` when `IF NOT EXISTS` found the name
+    /// taken.
+    pub fn attach_postgres(
+        &self,
+        info: &AttachInfo,
+        path: &[u8],
+        options: &AttachOptions,
+        config: crate::postgres::AttachConfig,
+        instance: &Arc<crate::database::DatabaseInstance>,
+        client: &Arc<roastedduck_function::FunctionClient>,
+    ) -> Result<Option<Arc<AttachedDatabase>>> {
+        let buffer_manager = &instance.env.buffer_manager;
+        let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(name) = self.new_remote_name(info, path, options)? else {
+            return Ok(None);
+        };
         let catalog = Arc::new(Catalog::unregistered_remote(&name, self.oid_allocator.clone())?);
         let dsn = std::str::from_utf8(path)
             .map_err(|_| Error::invalid_input("Invalid Postgres connection string"))?;
@@ -1169,47 +1281,8 @@ impl DatabaseManager {
             &String::from_utf8_lossy(name.as_bytes()),
         )?;
         catalog.set_backend(postgres.clone())?;
-        catalog.set_attach_info(roastedduck_catalog::AttachedInfo {
-            path: path.into(),
-            read_only: options.read_only(),
-            hidden: options.hidden,
-            options: options
-                .kept
-                .iter()
-                .map(|(name, value)| Ok((name.clone(), value.to_varchar_bytes()?)))
-                .collect::<Result<_>>()?,
-            ..Default::default()
-        });
-        if let Some((schema, table)) = &options.default_table {
-            catalog.set_default_table(schema, table);
-        }
-        catalog.finalize_registration();
-        let database = Arc::new(AttachedDatabase {
-            path: path.into(),
-            catalog,
-            storage: DatabaseStorage::Postgres(postgres),
-            read_only: options.read_only(),
-            is_initial: std::sync::atomic::AtomicBool::new(false),
-            validity: ValidChecker::default(),
-            instance_validity: instance_validity.clone(),
-            closing: std::sync::atomic::AtomicBool::new(false),
-            closed: std::sync::atomic::AtomicBool::new(false),
-            close_lock: Arc::default(),
-            loading: Mutex::new(false),
-            loaded: std::sync::Condvar::new(),
-            log_manager: self.log_manager.clone(),
-            external_resource: Mutex::default(),
-        });
-        let mut databases = self.write();
-        if let Some(index) = databases
-            .iter()
-            .position(|d| d.name().eq_ignore_ascii_case(&name))
-        {
-            let previous = databases.remove(index);
-            let _ = previous.close(true, CloseAction::TryCheckpoint);
-        }
-        databases.push(database.clone());
-        drop(databases);
+        let storage = DatabaseStorage::Postgres(postgres);
+        let database = self.add_remote(catalog, path.into(), storage, options, instance)?;
         if register_storage {
             instance.secrets.register_postgres_storage(
                 crate::postgres::secret_storage::PostgresSecretStorage::new(
@@ -1236,13 +1309,7 @@ impl DatabaseManager {
         database: &crate::Database,
     ) -> Result<Option<Arc<AttachedDatabase>>> {
         loop {
-            match self.attach_once(
-                name,
-                path,
-                options,
-                on_conflict,
-                database,
-            )? {
+            match self.attach_once(name, path, options, on_conflict, database)? {
                 AttachStep::Done(database) => return Ok(database),
                 AttachStep::Loading(existing) => existing.wait_loaded(),
             }
@@ -1362,7 +1429,9 @@ impl DatabaseManager {
                 .iter()
                 .chain(detached.iter())
                 .find(|database| {
-                    canonical_path(&database.path) == canonical_path(&path)
+                    // The path of a remote database is not a file.
+                    database.catalog.backend().is_none()
+                        && canonical_path(&database.path) == canonical_path(&path)
                         && !(database.read_only && options.read_only())
                         && !(on_conflict == OnCreateConflict::ReplaceOnConflict
                             && database.name().eq_ignore_ascii_case(name.as_bytes()))

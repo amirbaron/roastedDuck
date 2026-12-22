@@ -70,6 +70,9 @@ pub struct PlannerConfig {
     /// Whether the `deliminator` optimizer is enabled: the delim-join CTE rewrite then also
     /// removes the joins with the generated CTEs (DuckDB 2.0.1's `cte_deliminator_enabled`).
     pub cte_deliminator: bool,
+    /// Whether statements on an attached server run there as a whole (off when the
+    /// `remote_pushdown` optimizer is disabled).
+    pub remote_pushdown: bool,
     /// `old_implicit_casting`: any type casts implicitly to VARCHAR, and types combine
     /// even without a common type.
     pub old_implicit_casting: bool,
@@ -147,6 +150,7 @@ impl Default for PlannerConfig {
             enable_optimizer: true,
             delim_join_as_cte: true,
             cte_deliminator: true,
+            remote_pushdown: true,
             old_implicit_casting: false,
             legacy_disable_null_type: false,
             ignore_unknown_crs: false,

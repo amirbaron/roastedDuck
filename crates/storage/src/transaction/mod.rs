@@ -322,6 +322,11 @@ impl Transaction {
         self.participants.get_or_create(name, create)
     }
 
+    /// Whether the transaction has a part in the catalog `name` of another system.
+    pub fn has_participant(&self, name: &[u8]) -> bool {
+        self.participants.contains(name)
+    }
+
     pub fn rollback_participants(&self) -> Result<()> {
         self.participants.rollback()
     }

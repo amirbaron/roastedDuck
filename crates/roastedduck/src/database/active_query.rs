@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use roastedduck_ast::{SqlStatement, SqlStatementKind, StatementType};
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_execution::operators::buffered_data::BufferedData;
-use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType};
-use roastedduck_execution::{ExecutionStep, QueryExecution, QueryProfiler};
+use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType, SinkOrder};
+use roastedduck_execution::{ExecutionStep, PhysicalRef, QueryExecution, QueryProfiler};
 use roastedduck_planner::StatementReturnType;
 use roastedduck_types::{DataChunk, LogicalType};
 
@@ -68,6 +68,9 @@ pub(crate) enum RunMode {
     /// Run to completion, materializing the result as `memory_type` says
     /// (`Connection::Query`).
     Materialize(QueryResultMemoryType),
+    /// Run to completion, handing the rows to the connection's [`ResultCollector`]; its own
+    /// result is empty.
+    Collect,
     /// Initialize the executor and return; the caller runs the tasks (`PendingQuery`).
     /// If the statement streams as `stream` asks, the result is handed out while the query
     /// runs; otherwise it is materialized as `memory_type` says.
@@ -85,6 +88,7 @@ impl RunMode {
     pub(crate) fn memory_type(self) -> QueryResultMemoryType {
         match self {
             Self::Materialize(memory_type) | Self::Pending { memory_type, .. } => memory_type,
+            Self::Collect => QueryResultMemoryType::InMemory,
         }
     }
 
@@ -92,6 +96,14 @@ impl RunMode {
     pub(crate) fn streams(self) -> bool {
         matches!(self, Self::Pending { stream, .. } if stream != Streaming::Off)
     }
+}
+
+/// Takes the rows of a query in place of its result (DuckDB's
+/// `ClientConfig::get_result_collector`), see [`Connection::query_into`].
+pub(crate) trait ResultCollector: std::fmt::Debug + Send + Sync {
+    /// The root of the query that runs `plan`, whose columns are called `names`: a sink of its
+    /// rows that keeps them as `order` says.
+    fn collect(&self, plan: PhysicalRef, names: &[ByteString], order: SinkOrder) -> Result<PhysicalRef>;
 }
 
 /// The steps of a statement that expands into several which are still to run (the rest of
@@ -697,6 +709,9 @@ impl Connection {
         mode: RunMode,
     ) -> Result<Submitted> {
         self.initial_cleanup()?;
+        let statement = self
+            .route_statement(statement)
+            .map_err(|error| self.process_error(error, query))?;
         let written_type = statement.statement_type();
         let expandable = match &statement.kind {
             SqlStatementKind::Pragma(_) | SqlStatementKind::Multi(_) => true,

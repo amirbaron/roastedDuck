@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use openssl::ssl::{HandshakeError, SslConnector, SslMethod, SslStream, SslVerifyMode};
+use openssl::ssl::{HandshakeError, Ssl, SslConnector, SslMethod, SslStream, SslVerifyMode};
 #[cfg(target_vendor = "apple")]
 use openssl::x509::X509StoreContextRef;
 use openssl::x509::X509VerifyResult;
@@ -75,6 +75,28 @@ impl TlsConnector {
             context: OnceLock::new(),
         }
     }
+
+    /// A TLS session, before its handshake, with the server `domain`.
+    pub(super) fn session(&self, domain: &str) -> Result<Ssl, Error> {
+        if self.context.get().is_none() {
+            let _ = self.context.set(self.build()?);
+        }
+        let context = self
+            .context
+            .get()
+            .ok_or(Error::Tls("TLS context initialization failed"))?;
+        let mut config = context.connector.configure().map_err(error)?;
+        config.set_verify_hostname(self.verify);
+        let ssl = config.into_ssl(domain).map_err(error)?;
+        #[cfg(target_vendor = "apple")]
+        let ssl = {
+            let mut ssl = ssl;
+            ssl.set_ex_data(context.hostname, domain.to_owned());
+            ssl
+        };
+        Ok(ssl)
+    }
+
     fn build(&self) -> Result<Context, Error> {
         let mut builder = SslConnector::builder(SslMethod::tls_client()).map_err(error)?;
         // The vendored OpenSSL build path must not become a release trust path.
@@ -166,27 +188,12 @@ impl<In: Transport> Connector<In> for TlsConnector {
         if !details.needs_tls() || transport.is_tls() {
             return Ok(Some(Either::A(transport)));
         }
-        if self.context.get().is_none() {
-            let _ = self.context.set(self.build()?);
-        }
-        let context = self
-            .context
-            .get()
-            .ok_or(Error::Tls("TLS context initialization failed"))?;
         let authority = details
             .uri
             .authority()
             .ok_or_else(|| Error::BadUri("TLS URL has no authority".into()))?;
         let domain = authority.host().trim_start_matches('[').trim_end_matches(']');
-        let mut config = context.connector.configure().map_err(error)?;
-        config.set_verify_hostname(self.verify);
-        let ssl = config.into_ssl(domain).map_err(error)?;
-        #[cfg(target_vendor = "apple")]
-        let ssl = {
-            let mut ssl = ssl;
-            ssl.set_ex_data(context.hostname, domain.to_owned());
-            ssl
-        };
+        let ssl = self.session(domain)?;
         let mut inner = TransportAdapter::new(transport.boxed(), Arc::clone(&details.current_time));
         let mut timeout = details.timeout;
         if let (Duration::Exact(after), Instant::Exact(start), Instant::Exact(now)) =

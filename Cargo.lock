@@ -2080,6 +2080,7 @@ dependencies = [
  "roastedduck-parser",
  "roastedduck-planner",
  "roastedduck-postgres",
+ "roastedduck-quack",
  "roastedduck-row",
  "roastedduck-serde",
  "roastedduck-snowball",
@@ -2501,6 +2502,17 @@ dependencies = [
  "roastedduck-function",
  "roastedduck-parser",
  "roastedduck-planner",
+ "roastedduck-types",
+]
+
+[[package]]
+name = "roastedduck-quack"
+version = "2.0.1"
+dependencies = [
+ "openssl",
+ "roastedduck-common",
+ "roastedduck-serde",
+ "roastedduck-storage",
  "roastedduck-types",
 ]
 

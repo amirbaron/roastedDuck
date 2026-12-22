@@ -59,6 +59,54 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
+    const ALL: [Self; 45] = [
+        Self::Invalid,
+        Self::OutOfRange,
+        Self::Conversion,
+        Self::UnknownType,
+        Self::Decimal,
+        Self::MismatchType,
+        Self::DivideByZero,
+        Self::ObjectSize,
+        Self::InvalidType,
+        Self::Serialization,
+        Self::Transaction,
+        Self::NotImplemented,
+        Self::Expression,
+        Self::Catalog,
+        Self::Parser,
+        Self::Planner,
+        Self::Scheduler,
+        Self::Executor,
+        Self::Constraint,
+        Self::Index,
+        Self::Stat,
+        Self::Connection,
+        Self::Syntax,
+        Self::Settings,
+        Self::Binder,
+        Self::Network,
+        Self::Optimizer,
+        Self::NullPointer,
+        Self::Io,
+        Self::Interrupt,
+        Self::Fatal,
+        Self::Internal,
+        Self::InvalidInput,
+        Self::OutOfMemory,
+        Self::Permission,
+        Self::ParameterNotResolved,
+        Self::ParameterNotAllowed,
+        Self::Dependency,
+        Self::Http,
+        Self::MissingExtension,
+        Self::Autoload,
+        Self::Sequence,
+        Self::InvalidConfiguration,
+        Self::DataCorruption,
+        Self::ResourceInUse,
+    ];
+
     /// Whether evaluating an expression raised the error, so that `TRY` turns it into NULL
     /// (DuckDB's `Exception::IsExecutionError`).
     pub const fn is_execution_error(self) -> bool {
@@ -117,6 +165,12 @@ impl ErrorKind {
             Self::DataCorruption => "Data Corruption",
             Self::ResourceInUse => "Resource In Use",
         }
+    }
+
+    /// The category with this [`Self::display_name`] (`Exception::StringToExceptionType`), for an
+    /// error that another process sent as text.
+    pub fn from_display_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.display_name() == name)
     }
 }
 

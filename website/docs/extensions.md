@@ -17,6 +17,7 @@
 | postgres_scanner | `LOAD postgres;` | `ATTACH ... (TYPE postgres)`, `postgres_scan`, `postgres_query`, `postgres_execute`, writes and DDL, pooling, RDS IAM and OAuth tokens |
 | fts | `LOAD fts;` | Full-text indexes and BM25 ranking |
 | vss | `LOAD vss;` | In-memory HNSW vector indexes |
+| quack | `LOAD quack;` | DuckDB's client/server protocol: `quack_serve`, `ATTACH 'quack:...'` and `CONNECT` |
 
 All of them are compiled into normal builds. No extra package, downloaded
 extension binary, extension repository or writable extension cache is needed, and
@@ -137,6 +138,57 @@ The client speaks the PostgreSQL wire protocol in Rust, with TLS (including
 `verify-full` and CRLs), SCRAM and channel binding; libpq is not used. Connection
 strings, `PG*` environment variables, service and password files, `postgres`
 secrets and the `pg_*` settings follow the pinned extension.
+
+## Quack
+
+Quack lets several processes work with one database. One of them serves it over HTTP, and the
+others attach it. roastedDuck and DuckDB 2.0.1 can be mixed freely as client and server.
+
+Start a server. It listens until `quack_stop`, or until its database closes:
+
+```sql
+CALL quack_serve('quack:localhost', token = 'a long secret');
+CREATE TABLE orders AS SELECT 1 AS id, 'open' AS status;
+```
+
+Attach it in another process:
+
+```sql
+CREATE SECRET (TYPE quack, TOKEN 'a long secret');
+ATTACH 'quack:localhost' AS shop;
+SELECT * FROM shop.orders;
+INSERT INTO shop.orders VALUES (2, 'paid');
+```
+
+Tables, views, schemas and transactions of the server work like those of an attached file. A
+statement that only reads the server's tables runs there as a whole, so only its result travels.
+
+- `CONNECT shop;` sends every following statement to the server, until `DISCONNECT;`.
+- `FROM quack_query('quack:localhost', 'SELECT ...', token := '...')` runs one query without
+  `ATTACH`.
+- In the shell, `-serve` starts a server, and `-connect quack:localhost` works with one.
+
+Without a `token`, `quack_serve` makes one up and returns it. Whoever has the token can do
+everything that the serving process can, also with its files. `quack_authentication_function` and
+`quack_authorization_function` name functions that decide for each client and statement.
+
+A server only takes connections from its own machine, over plain HTTP. For others, set
+`allow_other_hostname = true`. It then uses HTTPS, with your `ssl_cert_file` and `ssl_key_file`:
+
+```sql
+CALL quack_serve('quack:0.0.0.0', allow_other_hostname = true, token = 'a long secret',
+    ssl_cert_file = 'server.pem', ssl_key_file = 'private_key.pem');
+```
+
+`CALL quack_generate_keys(directory = '.');` makes these two files and returns the certificate's
+fingerprint. No authority vouches for the certificate, so clients name the fingerprint:
+`ATTACH 'quack:db.example' AS shop (SSL_FINGERPRINT '...')`.
+
+If the connection breaks while a statement runs, the statement fails, but may have run at the server.
+It is not sent a second time.
+
+Of two statements that run at the same time over one attached server, the second can end the first.
+Attach the server once more for the second.
 
 ## Time zones and collations
 

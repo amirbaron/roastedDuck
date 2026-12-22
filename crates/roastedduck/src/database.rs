@@ -4,7 +4,7 @@ use roastedduck_ast::{SetScope, SqlStatement, TransactionType};
 use roastedduck_catalog::{Catalog, Transaction, TransactionManager};
 use roastedduck_common::profiling::{self, metric};
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
-use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType};
+use roastedduck_execution::operators::{PhysicalResultCollector, QueryResultMemoryType, SinkOrder};
 use roastedduck_execution::{
     PhysicalRef, PlanContext, QueryExecution, ScalarEvaluator, create_physical_plan_with,
 };
@@ -23,6 +23,7 @@ use crate::{Config, MaterializedResult};
 
 mod active_query;
 mod appender;
+mod connect;
 mod prepared_statement;
 mod registration;
 mod statement_preprocessor;
@@ -32,7 +33,7 @@ pub use active_query::{
     ClientHandle, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
     StreamQueryResult, Streaming,
 };
-pub(crate) use active_query::{PlanExecution, RunMode, StatementRun};
+pub(crate) use active_query::{PlanExecution, ResultCollector, RunMode, StatementRun};
 pub use appender::{Appender, ColumnDescription, TableDescription};
 pub use prepared_statement::PreparedStatement;
 
@@ -56,6 +57,8 @@ pub(crate) struct DatabaseInstance {
     pub(crate) system_catalog: Arc<Catalog>,
     /// The database opened at start-up and every attached one.
     pub(crate) databases: DatabaseManager,
+    /// The servers `quack_serve` started.
+    pub(crate) quack_servers: crate::quack::Servers,
     /// The name of the database opened at start-up (the default database), which
     /// `ALTER DATABASE ... SET ALIAS TO` renames.
     default_database: std::sync::RwLock<Option<roastedduck_common::ByteString>>,
@@ -363,6 +366,7 @@ enum StaticExtension {
     Fts,
     Excel,
     Vss,
+    Quack,
     Parquet,
     Json,
     Tpch,
@@ -396,6 +400,7 @@ impl StaticExtension {
             "avro" => Some(Self::Avro),
             "excel" => Some(Self::Excel),
             crate::vss::EXTENSION_NAME => Some(Self::Vss),
+            crate::quack::EXTENSION_NAME => Some(Self::Quack),
             "parquet" => Some(Self::Parquet),
             "json" => Some(Self::Json),
             roastedduck_tpch::EXTENSION_NAME => Some(Self::Tpch),
@@ -418,6 +423,7 @@ impl StaticExtension {
             Self::Avro => "avro",
             Self::Excel => "excel",
             Self::Vss => crate::vss::EXTENSION_NAME,
+            Self::Quack => crate::quack::EXTENSION_NAME,
             Self::Parquet => "parquet",
             Self::Json => "json",
             Self::Tpch => roastedduck_tpch::EXTENSION_NAME,
@@ -452,7 +458,8 @@ impl StaticExtension {
             | Self::Autocomplete
             | Self::Icu
             | Self::LegacyParser
-            | Self::Excel => {
+            | Self::Excel
+            | Self::Quack => {
                 return Vec::new();
             }
         };
@@ -473,6 +480,7 @@ impl StaticExtension {
             | Self::Fts
             | Self::Excel
             | Self::Vss
+            | Self::Quack
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
@@ -495,6 +503,7 @@ impl StaticExtension {
             | Self::Fts
             | Self::Excel
             | Self::Vss
+            | Self::Quack
             | Self::Parquet
             | Self::Json
             | Self::Autocomplete
@@ -537,6 +546,7 @@ impl StaticExtension {
                 system.register_scalar_functions(crate::fts::stem_function())?;
             }
             Self::Vss => crate::vss::register_catalog(system)?,
+            Self::Quack => crate::quack::register(system)?,
             Self::Excel => crate::excel::register(system)?,
             Self::Parquet => {
                 system.register_logical_type(roastedduck_parquet::variant::parquet_variant_type())?;
@@ -1102,6 +1112,15 @@ impl DatabaseInstance {
                 self.optimizer_rules
                     .register(Arc::new(crate::postgres::catalog::scan::Rule))?;
             }
+            if extension == StaticExtension::Quack {
+                self.secrets.register_quack_type();
+                self.log_manager.register_type(crate::quack::log_type());
+                self.optimizer_rules
+                    .register(Arc::new(crate::quack::optimizer::Rule))?;
+                for option in crate::quack::settings::options()? {
+                    self.add_extension_option(option)?;
+                }
+            }
             if extension == StaticExtension::Vss {
                 self.index_types
                     .register(Arc::new(roastedduck_storage::index::hnsw::HnswIndexType))?;
@@ -1283,6 +1302,11 @@ impl DatabaseInstance {
     /// The current value of global boolean option `name` (`DBConfig::options`): as last
     /// set globally, else as configured at start-up, else `false`.
     pub(crate) fn global_flag(&self, name: &str) -> bool {
+        self.global_flag_or(name, false)
+    }
+
+    /// [`Self::global_flag`] of an option with another default.
+    fn global_flag_or(&self, name: &str, default: bool) -> bool {
         let flag = |value: &Value| {
             value
                 .default_cast_as(&LogicalType::BOOLEAN)
@@ -1292,14 +1316,35 @@ impl DatabaseInstance {
         };
         let globals = self.global_settings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((_, value)) = globals.values.iter().find(|(option, _)| *option == name) {
-            return value.as_ref().is_some_and(flag);
+            return value.as_ref().map_or(default, flag);
         }
         drop(globals);
         self.config
             .options
             .iter()
             .find(|(option, _)| option.eq_ignore_ascii_case(name))
-            .is_some_and(|(_, value)| flag(value))
+            .map_or(default, |(_, value)| flag(value))
+    }
+
+    /// `HTTPUtil::Request`'s check that the file access settings of the database allow a request to
+    /// `url`. For requests that may belong to no query.
+    pub(crate) fn verify_can_request(self: &Arc<Self>, url: &str) -> Result<()> {
+        if self.global_flag_or("enable_external_access", true) {
+            return Ok(());
+        }
+        let _opener = roastedduck_function::file_system::activate_opener(self.file_opener()?);
+        roastedduck_function::file_system::verify_can_request(url)
+    }
+
+    /// The global value of the extension option `name`, if it is not NULL
+    /// (`DBConfig::TryGetCurrentSetting`).
+    pub(crate) fn extension_global(&self, name: &str) -> Option<Value> {
+        self.extension_globals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .filter(|value| !value.is_null())
+            .cloned()
     }
 
     /// Every extension option with its global value.
@@ -2098,7 +2143,9 @@ impl DatabaseInstance {
             .checkpoint_wal_size
             .load(std::sync::atomic::Ordering::Relaxed);
         let storage = match &database.storage {
-            crate::attached::DatabaseStorage::Postgres(_) => return Ok(()),
+            crate::attached::DatabaseStorage::Postgres(_) | crate::attached::DatabaseStorage::Quack(_) => {
+                return Ok(());
+            }
             crate::attached::DatabaseStorage::File(storage) => storage,
             crate::attached::DatabaseStorage::InMemory(storage) => {
                 storage.add_wal_size(estimated_size);
@@ -2258,7 +2305,23 @@ pub(crate) struct QueryScope {
 /// A database instance (DuckDB's `DuckDB`). Cheap to clone; clones share the instance.
 #[derive(Clone, Debug)]
 pub struct Database {
+    /// Dropped before the instance.
+    _open: Option<Arc<OpenHandle>>,
     instance: Arc<DatabaseInstance>,
+}
+
+/// What the handles of the user share, but not those the database makes for itself. The
+/// sessions of a quack server keep the instance alive, so they have to end when the last
+/// handle goes, not when the instance does.
+#[derive(Debug)]
+struct OpenHandle(std::sync::Weak<DatabaseInstance>);
+
+impl Drop for OpenHandle {
+    fn drop(&mut self) {
+        if let Some(instance) = self.0.upgrade() {
+            instance.quack_servers.close();
+        }
+    }
 }
 
 /// DuckDB's default casts plus those of the statically loaded json extension.
@@ -2382,6 +2445,7 @@ impl Database {
             transactions: Arc::clone(&transactions),
             system_catalog: Arc::new(system_catalog),
             databases: DatabaseManager::new(Arc::clone(&log_manager), oid_allocator),
+            quack_servers: crate::quack::Servers::default(),
             default_database: std::sync::RwLock::default(),
             casts: std::sync::RwLock::new(Arc::new(json_casts())),
             client_casts: std::sync::atomic::AtomicBool::new(false),
@@ -2460,8 +2524,10 @@ impl Database {
                 instance.add_unrecognized_option(name, value.clone());
             }
         }
+        let instance = Arc::new(instance);
         let database = Self {
-            instance: Arc::new(instance),
+            _open: Some(Arc::new(OpenHandle(Arc::downgrade(&instance)))),
+            instance,
         };
         database
             .instance
@@ -2969,7 +3035,10 @@ impl Database {
             explicit_commit: None,
             verification_running: false,
             expansion_wrote: false,
+            remote: None,
+            outside_local_transaction: false,
             active_query: None,
+            result_collector: None,
             next_query_id: 0,
             statement_stack: 0,
             client: Arc::default(),
@@ -3276,8 +3345,20 @@ impl Database {
 
     /// The database of an instance still open.
     pub(crate) fn from_instance(instance: &std::sync::Weak<DatabaseInstance>) -> Option<Self> {
-        instance.upgrade().map(|instance| Self { instance })
+        instance.upgrade().map(|instance| Self {
+            _open: None,
+            instance,
+        })
     }
+}
+
+/// What a database is attached for.
+#[derive(Clone, Copy, Debug)]
+enum AttachPurpose {
+    /// `ATTACH`
+    Statement,
+    /// `CONNECT`, which makes up a name for the database.
+    Connect,
 }
 
 /// The legacy parser can claim the entire input. Otherwise the PEG parser
@@ -3291,7 +3372,14 @@ enum ParseSource<'a> {
 impl ParseSource<'_> {
     fn next(&mut self, connection: &Connection) -> Result<Option<SqlStatement>> {
         match self {
-            Self::Peg(cursor) => cursor.next_statement(&connection.settings.parser_options()),
+            Self::Peg(cursor) => {
+                let options = connection.settings.parser_options();
+                if connection.is_connected() {
+                    cursor.next_passthrough_statement(&options)
+                } else {
+                    cursor.next_statement(&options)
+                }
+            }
             Self::Override(statements) => Ok(statements.next()),
         }
     }
@@ -3327,6 +3415,11 @@ pub struct Connection {
     /// Whether a step of the running query, a statement that expands into several, may have
     /// written (`ActiveQueryContext::ExpandsIntoSeveral` and `Wrote`).
     expansion_wrote: bool,
+    /// The database that runs the statements, after `CONNECT` (`connected_to_database`).
+    remote: Option<connect::ConnectedDatabase>,
+    /// Whether the running statement runs there, and not in the transaction of this
+    /// connection, which its failure then leaves alone.
+    outside_local_transaction: bool,
     /// When the running query runs out of time (`max_execution_time`, DuckDB's
     /// `ClientContext::query_deadline`).
     query_deadline: Option<std::time::Instant>,
@@ -3382,6 +3475,9 @@ pub struct Connection {
     bound_casts: Mutex<Option<(Arc<CastFunctionSet>, Arc<CastFunctionSet>)>>,
     /// The query a pending or streaming result belongs to (DuckDB's `active_query`).
     active_query: Option<active_query::ActiveQuery>,
+    /// Takes the rows of the next statement that returns any
+    /// (`ClientConfig::get_result_collector`).
+    result_collector: Option<Arc<dyn ResultCollector>>,
     /// The id of the last query made active.
     next_query_id: u64,
     /// The stack the statement being started needs, the most any of its steps measured
@@ -3441,6 +3537,10 @@ impl Drop for Connection {
     fn drop(&mut self) {
         // `ClientContext::Destroy`: a query still running is ended first.
         self.cleanup_active_query();
+        if self.is_connected() {
+            // What `CONNECT` attached for itself, nobody else can detach.
+            let _ = self.run_disconnect();
+        }
         // Without an open transaction (which rolls back when its context drops), the
         // databases it used are let go of now (`MetaTransaction::Finalize`).
         if !self.transactions.has_current() {
@@ -3749,7 +3849,8 @@ impl Connection {
         use crate::settings::ParserOverride;
         let query = roastedduck_parser::normalize_sql_string(sql)?;
         let mode = self.settings.parser_override();
-        if mode != ParserOverride::Default
+        if !self.is_connected()
+            && mode != ParserOverride::Default
             && self.database.instance().has_parser_extension()
             && self.legacy_parser_enabled()
         {
@@ -3796,6 +3897,9 @@ impl Connection {
     /// `ClientContext::ApplyInvalidationPolicy`: an error the connection reports before a
     /// statement runs (parsing) invalidates the explicit transaction as the policy says.
     fn apply_invalidation_policy(&mut self, error: &Error) {
+        if self.is_connected() {
+            return;
+        }
         self.transactions
             .apply_invalidation_policy(invalidates_transaction(error.kind()));
         self.transactions
@@ -3836,6 +3940,23 @@ impl Connection {
         self.query_bytes_with(sql.as_bytes(), memory_type)
     }
 
+    /// Runs every statement in `sql` as [`Connection::query`] does, but hands the rows of the
+    /// first one that returns any to `collector` as they are made; its result then has none.
+    ///
+    /// The collector takes only what runs in the executor. The result of a statement that the
+    /// connection runs itself (`EXPLAIN`) is returned here, as are the changed rows of a
+    /// query without a result.
+    pub(crate) fn query_into(
+        &mut self,
+        sql: &[u8],
+        collector: Arc<dyn ResultCollector>,
+    ) -> Result<MaterializedResult> {
+        self.result_collector = Some(collector);
+        let result = self.query_bytes_with(sql, QueryResultMemoryType::InMemory);
+        self.result_collector = None;
+        result
+    }
+
     fn query_bytes_with(&mut self, sql: &[u8], memory_type: QueryResultMemoryType) -> Result<MaterializedResult> {
         self.sync_global_settings();
         let mut statements = self.iterate_statements(sql)
@@ -3846,10 +3967,13 @@ impl Connection {
         {
             let query = statement.query.clone();
             let next = self.execute_statement_with(&query, statement, memory_type)?;
-            let has_rows = result
-                .as_ref()
-                .is_some_and(|result| result.return_type() == roastedduck_planner::StatementReturnType::QueryResult);
-            if !has_rows {
+            let has_rows = |result: &MaterializedResult| {
+                result.return_type() == roastedduck_planner::StatementReturnType::QueryResult
+            };
+            if has_rows(&next) {
+                self.result_collector = None;
+            }
+            if !result.as_ref().is_some_and(has_rows) {
                 result = Some(next);
             }
         }
@@ -4024,6 +4148,8 @@ impl Connection {
         invalidate_transaction: bool,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
+        let invalidate_transaction =
+            invalidate_transaction && !std::mem::take(&mut self.outside_local_transaction);
         // `EndQueryInternal`: the query's deadline ends with it.
         self.query_deadline = None;
         self.function_client.set_query_deadline(None);
@@ -4877,6 +5003,10 @@ impl Connection {
                         && !optimizer
                             .disabled
                             .contains(&roastedduck_optimizer::OptimizerType::Deliminator),
+                    remote_pushdown: optimizer.enabled
+                        && !optimizer
+                            .disabled
+                            .contains(&roastedduck_optimizer::OptimizerType::RemotePushdown),
                     ..self.settings.planner.clone()
                 }
             },
@@ -5412,79 +5542,10 @@ impl Connection {
         }
     }
 
-    /// Resolve a session target. The bundled local catalogs do not provide
-    /// remote statement dispatch. A temporary attachment is detached again
-    /// on that capability error, including its owned resource if present.
-    fn run_connect(&mut self, target: &roastedduck_ast::ConnectInfo) -> Result<()> {
-        use roastedduck_ast::{AttachInfo, DetachInfo, OnCreateConflict, OnEntryNotFound};
-        if target.target_is_local {
-            return Err(Error::not_implemented("CONNECT LOCAL is not yet implemented"));
-        }
-        if target.external_resource.is_none() && target.name.is_empty() {
-            return Err(Error::not_implemented(
-                "CONNECT with no target is not yet implemented",
-            ));
-        }
-        if !target.name_is_string_literal && target.external_resource.is_none() {
-            let database = self
-                .database
-                .instance
-                .databases
-                .get(&target.name)
-                .ok_or_else(|| {
-                    Error::invalid_input(roastedduck_common::byte_format!(
-                        "Database {} is not attached",
-                        roastedduck_types::identifier::write_quoted_bytes(&target.name, b'"')
-                    ))
-                })?;
-            return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Database {} does not support CONNECT",
-                roastedduck_types::identifier::write_quoted_bytes(&database.name(), b'"')
-            )));
-        }
-        let name = roastedduck_common::byte_format!("__connect_{}", roastedduck_parser::build::random_uuid());
-        let mut info = AttachInfo {
-            name: name.clone(),
-            path: target.name.clone(),
-            options: target
-                .options
-                .iter()
-                .map(|(key, value)| (roastedduck_common::ByteString::from(key.as_str()), value.clone()))
-                .collect(),
-            on_conflict: OnCreateConflict::ErrorOnConflict,
-            parsed_options: roastedduck_common::CaseInsensitiveMap::default(),
-            parsed_path: None,
-            external_resource: target.external_resource.clone(),
-        };
-        info.options.insert("hidden".into(), Value::boolean(true));
-        self.run_attach(&info)?;
-        let path = self
-            .database
-            .instance
-            .databases
-            .get(&name)
-            .map(|attached| attached.path.clone())
-            // An in-memory database has no path, only the name it was attached by.
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| target.name.clone());
-        self.detach(&DetachInfo {
-            name,
-            if_not_found: OnEntryNotFound::ReturnNull,
-        })?;
-        if target.external_resource.is_some() {
-            return Err(Error::invalid_input(
-                "CONNECT TO EXTERNAL RESOURCE: the provisioned resource does not support CONNECT",
-            ));
-        }
-        Err(Error::invalid_input(roastedduck_common::byte_format!(
-            "CONNECT '{path}': the attached database does not support CONNECT"
-        )))
-    }
-
     /// `PhysicalAttach::GetDataInternal`. `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`
     /// provisions a resource the attachment owns: DETACH tears it down. `ATTACH TO EXTERNAL
     /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
-    fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo) -> Result<()> {
+    fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo, purpose: AttachPurpose) -> Result<()> {
         let Some(external) = info.external_resource.as_deref() else {
             if let Some(attached) = self.attach_database(info)? {
                 self.warn_if_ducklake_metadata(info, &attached)?;
@@ -5495,8 +5556,11 @@ impl Connection {
         let instance = &self.database.instance;
         let (launched, owner, borrowed) = if external.reference_name.is_empty() {
             // The scoped resource is anonymous; its log entries are labelled with the
-            // database it backs.
-            let resource_name = String::from_utf8_lossy(info.name.as_bytes()).into_owned();
+            // database it backs, unless that has no name anybody gave it.
+            let resource_name = match purpose {
+                AttachPurpose::Statement => String::from_utf8_lossy(info.name.as_bytes()).into_owned(),
+                AttachPurpose::Connect => String::new(),
+            };
             let params: Vec<(roastedduck_common::ByteString, Value)> = external
                 .params
                 .iter()
@@ -5701,6 +5765,17 @@ impl Connection {
                 }
                 return Ok(attached);
             }
+            if db_type.eq_ignore_ascii_case(b"quack") {
+                let transaction = self.transactions.current();
+                let context = self.client_context(transaction);
+                let attached = crate::quack::attach(&context, info, path, &options)?;
+                if let Some(attached) = &attached
+                    && !self.transactions.is_auto_commit()
+                {
+                    self.transaction_attaches.push(Arc::clone(attached));
+                }
+                return Ok(attached);
+            }
             return Err(Error::binder(roastedduck_common::byte_format!(
                 "Unrecognized storage type \"{db_type}\""
             )));
@@ -5829,6 +5904,8 @@ impl Connection {
     ) -> Result<()> {
         let instance = self.database.instance();
         let transaction = self.transactions.current();
+        // The catalog of another system reads its schemas for the statement of a client.
+        let _context = self.client_context(Arc::clone(&transaction));
         let mut resolved = Vec::with_capacity(entries.len());
         let mut set_paths = Vec::with_capacity(entries.len());
         // `GetDefault().catalog`: the catalog of the first entry set before.
@@ -5899,10 +5976,15 @@ impl Connection {
                     catalog.clone()
                 };
                 let database = instance.databases.get(&lookup_catalog).ok_or_else(not_found)?;
-                let key = database
+                let path = database
                     .catalog
-                    .canonical_schema_key(&transaction, &schema)
-                    .ok_or_else(not_found)?;
+                    .lookup_schema_path(&self.function_client, &transaction, &schema)
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::Catalog => not_found(),
+                        _ => error,
+                    })?;
+                let names: Vec<_> = path.iter().map(|schema| schema.name().clone()).collect();
+                let key = roastedduck_ast::SchemaKey::from_path(&names);
                 let database_name: roastedduck_common::ByteString = (&*database.name()).into();
                 let set_catalog = if catalog.is_empty() {
                     set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &database_name)
@@ -6187,7 +6269,13 @@ impl Connection {
                 },
                 memory_type,
             },
-            RunMode::Materialize(memory_type) => RunMode::Materialize(memory_type),
+            RunMode::Materialize(_)
+                if self.result_collector.is_some()
+                    && properties.return_type == roastedduck_planner::StatementReturnType::QueryResult =>
+            {
+                RunMode::Collect
+            }
+            RunMode::Materialize(_) | RunMode::Collect => mode,
         };
         Ok(self
             .start_plan(plan, names, types, mode)?
@@ -6451,12 +6539,11 @@ impl Connection {
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Disconnect => {
-                return Err(Error::invalid_input(
-                    "DISCONNECT: no active CONNECT (already on LOCAL)",
-                ));
+                self.run_disconnect()?;
+                return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Attach(info) => {
-                self.run_attach(info)?;
+                self.run_attach(info, AttachPurpose::Statement)?;
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::ExternalResource(data) => {
@@ -6990,7 +7077,13 @@ impl Connection {
         } = physical?;
         let env = Arc::clone(&self.database.instance().env);
         let streaming = mode.streams();
-        let root: PhysicalRef = if streaming {
+        let collector = (mode == RunMode::Collect)
+            .then(|| self.result_collector.take())
+            .flatten();
+        let root: PhysicalRef = if let Some(collector) = &collector {
+            let order = SinkOrder::of(physical.as_ref(), env.threads(), preserve_insertion_order);
+            collector.collect(physical, &names, order)?
+        } else if streaming {
             Arc::new(PhysicalResultCollector::streaming(
                 physical,
                 env.threads(),
@@ -7052,9 +7145,19 @@ impl Connection {
         let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
             .with_context(execution_client);
         match mode {
-            RunMode::Materialize(_) => self.finish_execution(run).map(StatementRun::Done),
+            RunMode::Collect if collector.is_some() => Self::finish_collected(run).map(StatementRun::Done),
+            RunMode::Materialize(_) | RunMode::Collect => self.finish_execution(run).map(StatementRun::Done),
             RunMode::Pending { .. } => Ok(StatementRun::Executing(Box::new(run))),
         }
+    }
+
+    /// Runs a plan whose rows go to a [`ResultCollector`]; its result has none.
+    fn finish_collected(run: PlanExecution) -> Result<MaterializedResult> {
+        roastedduck_common::stack::grow_to(run.stack(), || {
+            let (execution, names, types, return_type) = run.into_parts();
+            drop(execution.finish()?);
+            Ok(MaterializedResult::new(names, types, Vec::new()).with_return_type(return_type))
+        })
     }
 
     /// Finishes an exhausted streaming executor, on the stack the plan needs.

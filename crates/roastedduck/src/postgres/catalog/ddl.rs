@@ -2,7 +2,6 @@
 use super::{PgCatalog, identifier, text_parameter, utf8};
 use roastedduck_ast::{CreateIndexInfo, CreateInfo, CreateInfoKind, IndexConstraintType};
 use roastedduck_catalog::IndexEntry;
-use roastedduck_catalog::backend::CatalogBackend;
 use roastedduck_catalog::{CatalogEntry, CatalogType, EntryKind, Transaction};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_function::FunctionClient;
@@ -31,7 +30,7 @@ impl PgCatalog {
         name: &str,
     ) -> Result<Option<Arc<CatalogEntry>>> {
         let Some(schema_entry) =
-            self.lookup(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
+            self.entry(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
         else {
             return Ok(None);
         };
@@ -85,12 +84,12 @@ impl PgCatalog {
         let schema = info.schema.leaf();
         if info.on_conflict == roastedduck_ast::OnCreateConflict::IgnoreOnConflict
             && let Some(existing) =
-                self.lookup(client, transaction, CatalogType::Index, &schema, &index.name)?
+                self.entry(client, transaction, CatalogType::Index, &schema, &index.name)?
         {
             return Ok(existing);
         }
         let table = self
-            .lookup(client, transaction, CatalogType::Table, &schema, &index.table)?
+            .entry(client, transaction, CatalogType::Table, &schema, &index.table)?
             .ok_or_else(|| Error::catalog("Postgres index table does not exist"))?;
         let mut index = index.as_ref().clone();
         for expression in &mut index.parsed_expressions {

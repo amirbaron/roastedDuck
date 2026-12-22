@@ -329,10 +329,7 @@ impl<'a> StatementCursor<'a> {
                 Matched::Statement(None) => continue,
                 Matched::Deep(_) => return Err(Error::internal("a deep statement was not transformed")),
                 Matched::Statement(Some(mut statement)) => {
-                    // Comments before a statement and its terminators belong to it.
-                    statement.query = self.query.as_bytes()[start..end].into();
-                    statement.location = 0;
-                    statement.length = statement.query.len() as u64;
+                    self.set_text(&mut statement, start..end);
                     if let SqlStatementKind::Create(info) = &mut statement.kind {
                         statement.query.clone_into(&mut info.sql);
                     }
@@ -342,6 +339,52 @@ impl<'a> StatementCursor<'a> {
             }
         }
         Ok(None)
+    }
+
+    /// Skips tokens; returns whether there were any.
+    fn skip_while(&mut self, skips: impl Fn(&MatcherToken) -> bool) -> Result<bool> {
+        let start = self.tokens.position();
+        while self.tokens.current().is_some_and(&skips) {
+            self.tokens.set_position(self.tokens.position() + 1)?;
+        }
+        Ok(self.tokens.position() > start)
+    }
+
+    /// Comments before a statement and its terminators belong to it.
+    fn set_text(&self, statement: &mut SqlStatement, extent: std::ops::Range<usize>) {
+        statement.query = self.query.as_bytes()[extent].into();
+        statement.location = 0;
+        statement.length = statement.query.len() as u64;
+    }
+
+    /// The next statement for a connected database (DuckDB's `PassthroughDialect`): the text
+    /// up to the next semicolon, whatever it says. Only `DISCONNECT` is understood here, so
+    /// that the client can always get back.
+    pub fn next_passthrough_statement(&mut self, options: &ParserOptions) -> Result<Option<SqlStatement>> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        if self.skip_while(|token| token.ty == TokenType::Terminator)? {
+            self.offset = self.tokens.consumed_end_offset();
+        }
+        let Some(first) = self.tokens.current().filter(|_| !self.tokens.at_end()) else {
+            self.exhausted = true;
+            return Ok(None);
+        };
+        if first.ty == TokenType::Keyword && first.text.eq_ignore_ascii_case("disconnect") {
+            return self.next_statement(options);
+        }
+        self.skip_while(|token| !matches!(token.ty, TokenType::Terminator | TokenType::EndOfInput))?;
+        self.skip_while(|token| token.ty == TokenType::Terminator)?;
+        let end = if self.tokens.at_end() {
+            self.query.len()
+        } else {
+            self.tokens.consumed_end_offset()
+        };
+        let start = std::mem::replace(&mut self.offset, end);
+        let mut statement = SqlStatement::new(SqlStatementKind::Passthrough);
+        self.set_text(&mut statement, start..end);
+        Ok(Some(statement))
     }
 }
 

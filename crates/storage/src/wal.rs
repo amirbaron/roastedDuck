@@ -35,7 +35,7 @@ use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::checkpoint::pointers::PersistentCollectionData;
 use crate::checkpoint::stream::{ReadStream, StreamDeserializer};
-use crate::checkpoint::vector_serde::serialize_chunk;
+use crate::checkpoint::vector_serde::{VectorCompression, serialize_chunk};
 use crate::data_table::{DataTable, DataTableInfo};
 use crate::encryption::FileEncryption;
 use crate::metadata::MetaBlockPointer;
@@ -255,7 +255,7 @@ impl WalBatch<'_> {
     /// `INSERT_TUPLE` of `chunk` (`WriteInsert`).
     pub fn insert(&mut self, chunk: &DataChunk) -> Result<()> {
         self.entry(WalType::InsertTuple, |s| {
-            s.write_object_property(101, "chunk", |s| serialize_chunk(s, chunk))
+            s.write_object_property(101, "chunk", |s| serialize_chunk(s, chunk, VectorCompression::Flat))
         })
     }
 
@@ -275,7 +275,7 @@ impl WalBatch<'_> {
         ids.values_mut::<i64>()[..row_ids.len()].copy_from_slice(row_ids);
         let chunk = DataChunk::new(vec![ids], row_ids.len());
         self.entry(WalType::DeleteTuple, |s| {
-            s.write_object_property(101, "chunk", |s| serialize_chunk(s, &chunk))
+            s.write_object_property(101, "chunk", |s| serialize_chunk(s, &chunk, VectorCompression::Flat))
         })
     }
 
@@ -287,7 +287,7 @@ impl WalBatch<'_> {
                 s.write_u64(column_path[index]);
                 Ok(())
             })?;
-            s.write_object_property(102, "chunk", |s| serialize_chunk(s, chunk))
+            s.write_object_property(102, "chunk", |s| serialize_chunk(s, chunk, VectorCompression::Flat))
         })
     }
 

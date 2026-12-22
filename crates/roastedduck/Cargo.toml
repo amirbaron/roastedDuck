@@ -21,6 +21,7 @@ snap = "1"
 crc32fast = "1"
 roastedduck-zstd = { path = "../zstd" }
 roastedduck-postgres = { path = "../postgres" }
+roastedduck-quack = { path = "../quack" }
 roastedduck-aws = { path = "../aws" }
 flate2 = "1"
 quick-xml = { version = "0.43", default-features = false }

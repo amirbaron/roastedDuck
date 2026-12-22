@@ -267,8 +267,12 @@ impl HttpLogger {
         Ok(())
     }
 
+    /// That of the client whose query the thread works on.
     pub fn current() -> Option<Self> {
-        let client = roastedduck_function::file_system::opener()?;
+        Self::of(&*roastedduck_function::file_system::opener()?)
+    }
+
+    pub fn of(client: &roastedduck_function::FunctionClient) -> Option<Self> {
         Some(Self {
             redact: client
                 .settings()

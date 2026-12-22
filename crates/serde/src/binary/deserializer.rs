@@ -3,6 +3,10 @@ use roastedduck_common::{Error, ErrorKind, Result};
 use super::leb128::{decode_signed, decode_unsigned};
 use crate::{DeserializeObject, Deserializer, FieldId, MESSAGE_TERMINATOR_FIELD_ID, StorageVersion};
 
+/// How deep objects from a peer may nest. DuckDB's parser accepts types of 1,000 levels
+/// (`max_expression_depth`), and the MAPs among them take five objects per level.
+const MAX_PEER_DEPTH: usize = 6000;
+
 /// Reads DuckDB's binary format from a byte slice.
 #[derive(Debug)]
 pub struct BinaryDeserializer<'a> {
@@ -12,6 +16,9 @@ pub struct BinaryDeserializer<'a> {
     buffered_field: Option<FieldId>,
     /// The storage version of the database being read (`Deserializer::storage_version`).
     storage_version: Option<StorageVersion>,
+    /// The objects around the current position.
+    depth: usize,
+    is_from_peer: bool,
 }
 
 impl<'a> BinaryDeserializer<'a> {
@@ -22,7 +29,17 @@ impl<'a> BinaryDeserializer<'a> {
             position: 0,
             buffered_field: None,
             storage_version: None,
+            depth: 0,
+            is_from_peer: false,
         }
+    }
+
+    /// Reads what a peer sent. Objects may only nest so deep that whatever is done with them, such
+    /// as to drop them, fits on a stack.
+    pub const fn from_peer(data: &'a [u8]) -> Self {
+        let mut deserializer = Self::new(data);
+        deserializer.is_from_peer = true;
+        deserializer
     }
 
     /// Reads entries of a database stored at `version` (DuckDB's `deserializer.Set<Catalog &>`,
@@ -113,6 +130,17 @@ impl<'a> BinaryDeserializer<'a> {
         decode_signed(bytes, bits).ok_or_else(corrupt_varint)
     }
 
+    /// The bytes of a `ReadDataPtr` of `len` bytes, which the stored length must match.
+    fn data_property(&mut self, len: usize) -> Result<&'a [u8]> {
+        let stored = self.read_unsigned(64)?;
+        if stored != len as u64 {
+            return Err(Error::serialization(format!(
+                "Tried to read blob of {len} size, but only {stored} elements are available"
+            )));
+        }
+        self.read_bytes(len)
+    }
+
     fn read_fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         let mut array = [0u8; N];
         array.copy_from_slice(self.read_bytes(N)?);
@@ -130,6 +158,10 @@ fn corrupt_varint() -> Error {
 impl Deserializer for BinaryDeserializer<'_> {
     fn deserialize_enum_from_string(&self) -> bool {
         false
+    }
+
+    fn is_from_peer(&self) -> bool {
+        self.is_from_peer
     }
 
     fn storage_version(&self) -> Option<StorageVersion> {
@@ -155,10 +187,17 @@ impl Deserializer for BinaryDeserializer<'_> {
     }
 
     fn on_object_begin(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.is_from_peer && self.depth > MAX_PEER_DEPTH {
+            return Err(Error::serialization(format!(
+                "Failed to deserialize: objects are nested more than {MAX_PEER_DEPTH} levels deep"
+            )));
+        }
         Ok(())
     }
 
     fn on_object_end(&mut self) -> Result<()> {
+        self.depth = self.depth.saturating_sub(1);
         let field = self.next_field()?;
         if field != MESSAGE_TERMINATOR_FIELD_ID {
             return Err(Error::serialization(format!(
@@ -252,12 +291,11 @@ impl Deserializer for BinaryDeserializer<'_> {
     }
 
     fn read_data(&mut self, len: usize) -> Result<Vec<u8>> {
-        let stored = self.read_unsigned(64)?;
-        if stored != len as u64 {
-            return Err(Error::serialization(format!(
-                "Tried to read blob of {len} size, but only {stored} elements are available"
-            )));
-        }
-        self.read_bytes(len).map(<[u8]>::to_vec)
+        self.data_property(len).map(<[u8]>::to_vec)
+    }
+
+    fn read_data_into(&mut self, buffer: &mut [u8]) -> Result<()> {
+        buffer.copy_from_slice(self.data_property(buffer.len())?);
+        Ok(())
     }
 }

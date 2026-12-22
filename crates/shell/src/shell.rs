@@ -98,11 +98,28 @@ impl PromptContext for ConnectionPromptContext<'_> {
     fn setting(&mut self, name: &[u8]) -> Result<roastedduck_common::ByteString> {
         let conn = &mut *self.0;
         let human = |bytes: u64| bytes_to_human_readable(bytes, 1000);
+        // The connected database knows what is current there.
+        if conn.is_connected()
+            && let Some(query) = match name {
+                b"current_database" => Some("SELECT current_database()"),
+                b"current_schema" => Some("SELECT current_schema()"),
+                b"current_database_and_schema" => Some(
+                    "SELECT CASE WHEN current_schema() = 'main' THEN current_database() ELSE \
+                     current_database() || '.' || current_schema() END",
+                ),
+                _ => None,
+            }
+        {
+            return Ok(self.execute_sql(query.as_bytes()));
+        }
         let status = conn.database().memory_status();
         Ok(match name {
-            // A local catalog has no connection prefix. Remote display names
-            // depend on the live CONNECT catalog supplied by Quack.
-            b"connect_name_prefix" | b"connect_display_prefix" => ByteString::new(),
+            b"connect_name_prefix" | b"connect_display_prefix" => conn
+                .connected_to(name == b"connect_name_prefix")
+                .map_or_else(ByteString::new, |mut prefix| {
+                    prefix.push(b' ');
+                    prefix
+                }),
             b"memory_limit" => human(status.memory_limit).into(),
             b"memory_usage" => human(status.memory_usage).into(),
             b"swap_usage" => human(status.swap_usage).into(),

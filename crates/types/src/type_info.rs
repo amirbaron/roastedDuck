@@ -261,6 +261,33 @@ mod tests {
     }
 
     #[test]
+    fn types_of_a_peer_nest_only_so_deep() {
+        let nested = |depth, wrap: fn(LogicalType) -> LogicalType| {
+            let ty = (0..depth).fold(LogicalType::INTEGER, |ty, _| wrap(ty));
+            let bytes = BinarySerializer::serialize(&ty, SerializationOptions::default()).unwrap();
+            (ty, bytes)
+        };
+        let read = |bytes: &[u8]| -> Result<LogicalType> {
+            (&mut BinaryDeserializer::from_peer(bytes) as &mut dyn Deserializer).read_object()
+        };
+        // As deep as DuckDB's parser goes, in the type with the most objects per level.
+        let (ty, bytes) = nested(1000, |ty| LogicalType::map(LogicalType::VARCHAR, ty));
+        assert_eq!(read(&bytes).unwrap(), ty);
+        let (ty, bytes) = nested(2900, LogicalType::list);
+        assert_eq!(read(&bytes).unwrap(), ty);
+        // Only the bytes are deep here: to drop such a type overflows the stack.
+        let inner = [0x64, 0x00, 13, 0xFF, 0xFF];
+        let (_, single) = nested(1, LogicalType::list);
+        let start = single.windows(5).position(|bytes| bytes == inner).unwrap();
+        let (before, after) = (&single[..start], &single[start + 5..]);
+        for depth in [3001, 1_000_000] {
+            let bytes = [&before.repeat(depth), &inner[..], &after.repeat(depth)].concat();
+            let error = read(&bytes).unwrap_err();
+            assert!(error.raw_message().contains("levels deep"), "{error}");
+        }
+    }
+
+    #[test]
     fn rejects_inconsistent_logical_type_payloads() {
         for (id, width, scale, expected) in [
             (LogicalTypeId::Integer, 10, 2, "does not match the type"),

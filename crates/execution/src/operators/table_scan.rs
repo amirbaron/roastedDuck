@@ -7,7 +7,8 @@ use roastedduck_storage::table_filter::DynamicTableFilterSet;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
 use crate::operator::{
-    ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
+    ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType, PhysicalOperator,
+    PhysicalRef, SinkState,
 };
 use crate::{ExecutionContext, Source, SourceResult};
 
@@ -145,6 +146,17 @@ impl PhysicalOperator for PhysicalTableScan {
     fn parallel_source(&self) -> bool {
         self.function.parallel_scan.is_some()
     }
+    fn source_order(&self) -> OrderPreservationType {
+        let unordered = self
+            .function
+            .is_unordered
+            .is_some_and(|is_unordered| is_unordered(self.bind_data.as_deref()));
+        if unordered {
+            OrderPreservationType::NoOrder
+        } else {
+            OrderPreservationType::InsertionOrder
+        }
+    }
     fn supports_partitioning(&self, partition_info: &OperatorPartitionInfo) -> bool {
         self.function.parallel_scan.as_ref().is_some_and(|parallel| {
             !partition_info.requires_partition_columns() || parallel.partition_data.is_some()
@@ -262,6 +274,25 @@ impl PhysicalTableScan {
             return Ok(None);
         }
         (pushdown.with_files)(bind_data, &keep).map(Some)
+    }
+
+    /// Waits until the function has rows for the thread: by descheduling its task, for which
+    /// this returns whether it must, or here if the caller cannot be descheduled.
+    fn wait_for_rows(ctx: &ExecutionContext, wait: impl FnOnce(Box<dyn FnOnce() + Send>) -> bool) -> bool {
+        /// How often a thread that waits here looks whether its query was cancelled.
+        const WAIT_TIME: std::time::Duration = std::time::Duration::from_millis(50);
+        if ctx.interrupt_state.can_block() {
+            let task = ctx.interrupt_state.clone();
+            return wait(Box::new(move || task.callback()));
+        }
+        let (wake, woken) = std::sync::mpsc::channel();
+        if wait(Box::new(move || {
+            // Without a receiver the wait is over already.
+            let _ = wake.send(());
+        })) {
+            let _ = woken.recv_timeout(WAIT_TIME);
+        }
+        false
     }
 
     /// The output columns of a chunk the function produced: the scanned columns (with
@@ -419,7 +450,7 @@ impl Source for PhysicalTableScan {
 
     fn get_data(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &mut DataChunk,
         global: &TableScanGlobal,
         local: &mut Self::Local,
@@ -437,6 +468,13 @@ impl Source for PhysicalTableScan {
             )? {
                 chunk.set_columns(Vec::new(), 0);
                 return Ok(SourceResult::Finished);
+            }
+            if output.is_empty()
+                && let Some(wait) = &self.function.scan_wait
+                && Self::wait_for_rows(ctx, |wake| wait(shared, local, wake))
+            {
+                chunk.set_columns(Vec::new(), 0);
+                return Ok(SourceResult::Blocked);
             }
             let (projected, count) = self.project(output)?;
             chunk.set_columns(projected, count);

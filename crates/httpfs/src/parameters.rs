@@ -108,14 +108,25 @@ impl Route {
     /// How long an idle connection is kept, as curl does.
     const MOST_IDLE: Duration = Duration::from_secs(118);
 
+    /// What makes the TLS sessions of these connections.
+    pub(crate) fn tls(&self) -> Result<openssl_tls::TlsConnector> {
+        if !self.ca.is_empty() {
+            roastedduck_function::file_system::verify_can_access_file(&self.ca)?;
+        }
+        let native_roots = !self.httplib || self.ca.is_empty();
+        Ok(openssl_tls::TlsConnector::new(
+            self.ca.clone(),
+            self.verify,
+            native_roots,
+        ))
+    }
+
     pub(crate) fn agent(&self) -> Result<ureq::Agent> {
         self.agent_with_resolver(proxy::RequestResolver)
     }
 
     pub(crate) fn agent_with_resolver(&self, resolver: impl Resolver) -> Result<ureq::Agent> {
-        if !self.ca.is_empty() {
-            roastedduck_function::file_system::verify_can_access_file(&self.ca)?;
-        }
+        let tls = self.tls()?;
         let idle = if self.keep { transport::MOST_AUTOMATIC } else { 0 };
         let mut config = ureq::Agent::config_builder()
             .http_status_as_error(false)
@@ -137,15 +148,11 @@ impl Route {
             }
             config = config.proxy(Some(builder.build().map_err(io_error)?));
         }
-        let connector = ()
-            .chain(proxy::ProxyConnector)
-            .chain(TcpConnector::default())
-            .chain(openssl_tls::TlsConnector::new(
-                self.ca.clone(),
-                self.verify,
-                !self.httplib || self.ca.is_empty(),
-            ))
-            .chain(transport::NewConnection);
+        let connector =
+            ().chain(proxy::ProxyConnector)
+                .chain(TcpConnector::default())
+                .chain(tls)
+                .chain(transport::NewConnection);
         Ok(ureq::Agent::with_parts(config.build(), connector, resolver))
     }
 }

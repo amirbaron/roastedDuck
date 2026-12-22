@@ -86,7 +86,8 @@ impl<'a> Transformer<'a> {
                     }
                     kind @ (roastedduck_ast::SqlStatementKind::Insert(_)
                     | roastedduck_ast::SqlStatementKind::Update(_)
-                    | roastedduck_ast::SqlStatementKind::Delete(_)) => build::dml_query_node(kind)
+                    | roastedduck_ast::SqlStatementKind::Delete(_)) => kind
+                        .into_dml_node()
                         .ok_or_else(|| Error::internal("expected a DML query node"))?,
                     _ => {
                         return Err(Error::parser(

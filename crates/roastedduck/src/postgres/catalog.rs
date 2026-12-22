@@ -281,7 +281,7 @@ impl PgCatalog {
         created: Option<&roastedduck_ast::ColumnList>,
     ) -> Result<Option<Arc<CatalogEntry>>> {
         let Some(schema_entry) =
-            self.lookup(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
+            self.entry(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
         else {
             return Ok(None);
         };
@@ -451,9 +451,14 @@ impl CatalogBackend for PgCatalog {
         client: &Arc<FunctionClient>,
         transaction: &Transaction,
         kind: CatalogType,
-        schema: &[u8],
+        schema: &roastedduck_ast::SchemaKey,
     ) -> Result<Vec<Arc<CatalogEntry>>> {
-        let schema = std::str::from_utf8(schema)
+        // Postgres schemas do not nest.
+        if schema.is_nested() || kind == CatalogType::Schema && !schema.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema = schema.leaf();
+        let schema = std::str::from_utf8(&schema)
             .map_err(|_| Error::invalid_input("Invalid UTF-8 in Postgres schema"))?;
         let names = self.listing(client, transaction, kind, schema)?;
         let mut entries = Vec::with_capacity(names.len());
@@ -482,7 +487,7 @@ impl CatalogBackend for PgCatalog {
             return Err(Error::binder("Only altering tables is supported for now"));
         };
         let schema = info.schema.leaf();
-        let entry = self.lookup(client, transaction, CatalogType::Table, &schema, &info.name)?;
+        let entry = self.entry(client, transaction, CatalogType::Table, &schema, &info.name)?;
         let column_name = |name: &ByteString| -> Result<String> {
             let actual = entry
                 .as_ref()
@@ -644,7 +649,7 @@ impl CatalogBackend for PgCatalog {
         } else {
             schema_name.as_bytes()
         };
-        let existing = self.lookup(client, transaction, kind, schema, &name)?;
+        let existing = self.entry(client, transaction, kind, schema, &name)?;
         if existing.is_some() && info.on_conflict == C::IgnoreOnConflict {
             return Ok(None);
         }
@@ -754,7 +759,7 @@ impl CatalogBackend for PgCatalog {
             )?;
             return Ok(Some(entry));
         }
-        self.lookup(client, transaction, kind, schema, &name)
+        self.entry(client, transaction, kind, schema, &name)
     }
 
     fn catalog_type(&self) -> &'static str {
@@ -768,13 +773,28 @@ impl CatalogBackend for PgCatalog {
         client: &Arc<FunctionClient>,
         transaction: &Transaction,
         kind: CatalogType,
+        schema: &roastedduck_ast::SchemaKey,
+        name: &[u8],
+    ) -> Result<Option<Arc<CatalogEntry>>> {
+        // Postgres schemas do not nest.
+        if schema.is_nested() || kind == CatalogType::Schema && !schema.is_empty() {
+            return Ok(None);
+        }
+        self.entry(client, transaction, kind, &schema.leaf(), name)
+    }
+}
+impl PgCatalog {
+    fn entry(
+        &self,
+        client: &Arc<FunctionClient>,
+        transaction: &Transaction,
+        kind: CatalogType,
         schema: &[u8],
         name: &[u8],
     ) -> Result<Option<Arc<CatalogEntry>>> {
         self.lookup_impl(client, transaction, kind, schema, name, true)
     }
-}
-impl PgCatalog {
+
     fn lookup_impl(
         &self,
         client: &Arc<FunctionClient>,
@@ -807,8 +827,7 @@ impl PgCatalog {
         let schema_entry = if kind == CatalogType::Schema {
             None
         } else {
-            let Some(entry) =
-                self.lookup(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
+            let Some(entry) = self.entry(client, transaction, CatalogType::Schema, b"", schema.as_bytes())?
             else {
                 return Ok(None);
             };

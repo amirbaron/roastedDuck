@@ -531,6 +531,8 @@ pub struct FunctionClient {
     /// lookups, constant folding).
     transaction_context: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
     active_transaction: Mutex<Option<Weak<dyn Any + Send + Sync>>>,
+    /// Whether the active transaction goes on after the statement (`BEGIN`).
+    is_transaction_explicit: AtomicBool,
     /// The database's task scheduler (`TaskScheduler::GetScheduler(context)`).
     scheduler: Mutex<Option<Arc<dyn FunctionScheduler>>>,
     /// How many internal connections deep this connection runs (DuckDB 2.0.1's
@@ -627,6 +629,7 @@ impl FunctionClient {
             temp_catalog: Mutex::default(),
             transaction_context: Mutex::default(),
             active_transaction: Mutex::default(),
+            is_transaction_explicit: AtomicBool::new(false),
             scheduler: Mutex::default(),
             internal_depth: AtomicU64::new(0),
         }
@@ -849,12 +852,24 @@ impl FunctionClient {
     }
 
     /// The engine transaction, independent of short-lived planner contexts.
-    pub fn set_active_transaction(&self, transaction: Option<Weak<dyn Any + Send + Sync>>) {
+    pub fn set_active_transaction(
+        &self,
+        transaction: Option<Weak<dyn Any + Send + Sync>>,
+        is_explicit: bool,
+    ) {
+        self.is_transaction_explicit.store(is_explicit, Ordering::Release);
         *self
             .active_transaction
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = transaction;
     }
+
+    /// Whether the active transaction does not end with the running statement
+    /// (`!TransactionContext::IsAutoCommit()`).
+    pub fn is_transaction_explicit(&self) -> bool {
+        self.is_transaction_explicit.load(Ordering::Acquire)
+    }
+
     pub fn active_transaction(&self) -> Option<Arc<dyn Any + Send + Sync>> {
         self.active_transaction
             .lock()

@@ -10,7 +10,9 @@ mod plan_subquery;
 
 use std::sync::{Arc, Mutex};
 
-use roastedduck_ast::{CommonTableExpressionInfo, CteMaterialize, QueryNode, QueryNodeKind, SampleOptions};
+use roastedduck_ast::{
+    CommonTableExpressionInfo, CteMaterialize, QueryNode, QueryNodeKind, SampleOptions, SqlStatementKind,
+};
 use roastedduck_common::Result;
 use roastedduck_types::LogicalType;
 
@@ -303,69 +305,19 @@ fn bind_node_kind(scope: &mut BindScope<'_>, node: &mut QueryNode) -> Result<Bou
 /// `MergeQueryNode` or `CopyQueryNode`: the body of a data-modifying CTE, bound as its
 /// statement (whose own `WITH` clause is the node's CTE map, bound around it already).
 fn bind_dml_node(scope: &mut BindScope<'_>, node: &QueryNode) -> Result<BoundStatement> {
-    let cte_map = roastedduck_ast::CommonTableExpressionMap::default();
-    match node.kind.clone() {
-        QueryNodeKind::Insert(insert) => {
-            let insert = *insert;
-            let (catalog, schema, table) = insert.qualified_name.clone().into_parts_or(
-                roastedduck_common::ByteString::new(),
-                roastedduck_ast::SchemaKey::default(),
-                roastedduck_common::ByteString::new(),
-            );
-            let mut statement = roastedduck_ast::InsertStatement {
-                select_statement: insert.select_statement,
-                columns: insert.columns,
-                catalog,
-                schema,
-                table,
-                table_ref: insert.table_ref,
-                returning_list: insert.returning_list,
-                on_conflict_info: insert.on_conflict_info,
-                cte_map,
-                default_values: insert.default_values,
-                column_order: insert.column_order,
-            };
-            super::statement::modify::bind_insert(scope, &mut statement)
-        }
-        QueryNodeKind::Update(update) => {
-            let mut statement = roastedduck_ast::UpdateStatement {
-                table: update.table,
-                from_table: update.from_table,
-                set_info: update.set_info,
-                returning_list: update.returning_list,
-                cte_map,
-                prioritize_table_when_binding: update.prioritize_table_when_binding,
-            };
-            super::statement::modify::bind_update(scope, &mut statement)
-        }
-        QueryNodeKind::Delete(delete) => {
-            let mut statement = roastedduck_ast::DeleteStatement {
-                table: delete.table,
-                condition: delete.condition,
-                using_clauses: delete.using_clauses,
-                returning_list: delete.returning_list,
-                cte_map,
-            };
-            super::statement::modify::bind_delete(scope, &mut statement)
-        }
-        QueryNodeKind::Merge(merge) => {
-            let merge = *merge;
-            let mut statement = roastedduck_ast::MergeIntoStatement {
-                target: merge.target,
-                source: merge.source,
-                join_condition: merge.join_condition,
-                using_columns: merge.using_columns,
-                actions: merge.actions.into_iter().collect(),
-                returning_list: merge.returning_list,
-                cte_map,
-            };
-            super::statement::merge_into::bind_merge_into(scope, &mut statement)
-        }
-        QueryNodeKind::Copy(copy) => {
-            let mut info = copy.info;
-            super::statement::copy::bind_copy(scope, &mut info)
-        }
-        _ => Err(roastedduck_common::Error::internal("not a data-modifying query node")),
+    use super::statement::{copy, merge_into, modify};
+    if let QueryNodeKind::Copy(copy) = &node.kind {
+        return copy::bind_copy(scope, &mut copy.info.clone());
+    }
+    let node = build::query_node(node.kind.clone());
+    match node.into_dml_statement() {
+        Some(SqlStatementKind::Insert(mut insert)) => modify::bind_insert(scope, &mut insert),
+        Some(SqlStatementKind::Update(mut update)) => modify::bind_update(scope, &mut update),
+        Some(SqlStatementKind::Delete(mut delete)) => modify::bind_delete(scope, &mut delete),
+        Some(SqlStatementKind::MergeInto(mut merge)) => merge_into::bind_merge_into(scope, &mut merge),
+        _ => Err(roastedduck_common::Error::internal(
+            "not a data-modifying query node",
+        )),
     }
 }
 

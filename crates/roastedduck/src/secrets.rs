@@ -696,6 +696,7 @@ struct ManagerState {
     aws_registered: bool,
     azure_registered: bool,
     postgres_registered: bool,
+    quack_registered: bool,
     remote: BTreeMap<String, Arc<crate::postgres::secret_storage::PostgresSecretStorage>>,
 }
 
@@ -730,6 +731,7 @@ impl Default for SecretManager {
                 aws_registered: false,
                 azure_registered: false,
                 postgres_registered: false,
+                quack_registered: false,
                 remote: BTreeMap::new(),
             }),
         }
@@ -785,7 +787,7 @@ fn unknown_parameter(name: &ByteString, secret_type: &str, provider: &str, was_d
 }
 
 /// `SecretManager::ThrowProviderNotFoundError`.
-fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
+pub(crate) fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
     let extension = find_extension(format!("{secret_type}/{provider}"), EXTENSION_SECRET_PROVIDERS);
     let provider = roastedduck_ast::keyword::write_quoted(provider, '"');
     let secret_type = roastedduck_ast::keyword::write_quoted(secret_type, '"');
@@ -848,6 +850,11 @@ impl SecretManager {
     pub fn register_postgres_type(&self) {
         self.lock().postgres_registered = true;
     }
+
+    pub fn register_quack_type(&self) {
+        self.lock().quack_registered = true;
+    }
+
     pub(crate) fn register_postgres_storage(
         &self,
         storage: Arc<crate::postgres::secret_storage::PostgresSecretStorage>,
@@ -872,6 +879,13 @@ impl SecretManager {
                     extension: "postgres_scanner",
                 },
             ]);
+        }
+        if self.lock().quack_registered {
+            types.push(SecretType {
+                name: crate::quack::secret::TYPE,
+                default_provider: crate::quack::secret::PROVIDER,
+                extension: crate::quack::EXTENSION_NAME,
+            });
         }
         if self.lock().azure_registered {
             types.push(SecretType {
@@ -1108,6 +1122,10 @@ impl SecretManager {
         }
         if state.azure_registered && input.secret_type == "azure" {
             return Self::register_created(state, azure::create(input)?, input, transaction);
+        }
+        if state.quack_registered && input.secret_type == crate::quack::secret::TYPE {
+            let secret = crate::quack::secret::create(input)?;
+            return Self::register_created(state, secret, input, transaction);
         }
         if state.httpfs_registered && input.secret_type == "huggingface" {
             return Self::register_created(state, huggingface::create(input)?, input, transaction);

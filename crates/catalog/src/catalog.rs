@@ -213,11 +213,7 @@ impl Catalog {
         schema: &SchemaKey,
     ) -> Result<Vec<Arc<CatalogEntry>>> {
         if let Some(backend) = self.backend.get() {
-            // A provider's schemas do not nest: a path names none of them.
-            if schema.is_nested() {
-                return Ok(Vec::new());
-            }
-            return backend.scan(client, transaction, kind, &schema.leaf());
+            return backend.scan(client, transaction, kind, schema);
         }
         if kind == CatalogType::Schema {
             return Ok(self.schemas.scan(transaction));
@@ -239,11 +235,16 @@ impl Catalog {
         transaction: &Transaction,
     ) -> Result<Vec<(SchemaKey, Arc<CatalogEntry>)>> {
         if let Some(backend) = self.backend.get() {
-            return Ok(backend
-                .scan(client, transaction, CatalogType::Schema, b"")?
-                .into_iter()
-                .map(|schema| (SchemaKey::new(schema.name()), schema))
-                .collect());
+            let mut schemas = Vec::new();
+            // The schemas still to visit, the next one last.
+            let mut pending = vec![(SchemaKey::default(), None)];
+            while let Some((key, schema)) = pending.pop() {
+                let nested = backend.scan(client, transaction, CatalogType::Schema, &key)?;
+                let nested = nested.into_iter().rev();
+                pending.extend(nested.map(|schema| (key.child(schema.name()), Some(schema))));
+                schemas.extend(schema.map(|schema| (key, schema)));
+            }
+            return Ok(schemas);
         }
         Ok(self.schema_tree(transaction))
     }
@@ -258,11 +259,7 @@ impl Catalog {
         name: &[u8],
     ) -> Result<Option<Arc<CatalogEntry>>> {
         if let Some(backend) = self.backend.get() {
-            // A provider's schemas do not nest: a path names none of them.
-            if schema.is_nested() {
-                return Ok(None);
-            }
-            backend.lookup(client, transaction, kind, &schema.leaf(), name)
+            backend.lookup(client, transaction, kind, schema, name)
         } else {
             Ok(self.get_entry(transaction, kind, schema, name))
         }
@@ -275,13 +272,37 @@ impl Catalog {
         key: &SchemaKey,
     ) -> Result<Option<Arc<CatalogEntry>>> {
         if let Some(backend) = self.backend.get() {
-            if key.is_nested() {
-                return Ok(None);
-            }
-            backend.lookup(client, transaction, CatalogType::Schema, b"", &key.leaf())
+            let parent = key.parent().unwrap_or_default();
+            backend.lookup(client, transaction, CatalogType::Schema, &parent, &key.leaf())
         } else {
             Ok(self.schema(transaction, key))
         }
+    }
+
+    /// The schemas along the path of `key`, outermost first (`Catalog::GetSchema` with a schema
+    /// path): the first missing one is the error.
+    pub fn lookup_schema_path(
+        &self,
+        client: &Arc<roastedduck_function::FunctionClient>,
+        transaction: &Transaction,
+        key: &SchemaKey,
+    ) -> Result<Vec<Arc<CatalogEntry>>> {
+        let path = key.path();
+        let missing = |index: usize| {
+            Error::catalog(roastedduck_common::byte_format!(
+                "Schema with name {} does not exist!",
+                path[index]
+            ))
+        };
+        if self.backend.get().is_none() {
+            return self.schema_path_entries(transaction, key).map_err(missing);
+        }
+        (1..=path.len())
+            .map(|length| {
+                self.lookup_schema(client, transaction, &SchemaKey::from_path(&path[..length]))?
+                    .ok_or_else(|| missing(length - 1))
+            })
+            .collect()
     }
 
     /// Defers default entry allocation while keeping definition validation at startup.
@@ -1970,7 +1991,10 @@ impl Catalog {
                         .iter()
                         .enumerate()
                         .find(|(index, name)| {
-                            view.aliases.get(*index).unwrap_or(name).eq_ignore_ascii_case(column)
+                            view.aliases
+                                .get(*index)
+                                .unwrap_or(name)
+                                .eq_ignore_ascii_case(column)
                         })
                         .map(|(_, name)| name.clone())
                         .ok_or_else(|| {
@@ -2114,7 +2138,11 @@ impl Catalog {
         // (`DuckSchemaEntry::CreateSchema`).
         let blocking: Vec<&Arc<CatalogEntry>> = children
             .iter()
-            .chain(dependents.iter().filter(|entry| entry.catalog_type() != CatalogType::Index))
+            .chain(
+                dependents
+                    .iter()
+                    .filter(|entry| entry.catalog_type() != CatalogType::Index),
+            )
             .collect();
         if !blocking.is_empty() && !cascade {
             let mut message = roastedduck_common::byte_format!(

@@ -18,6 +18,12 @@ pub trait Deserializer {
         Ok(())
     }
 
+    /// Whether a peer sent the data, so that text has to be checked. The files of a database were
+    /// checked when they were written.
+    fn is_from_peer(&self) -> bool {
+        false
+    }
+
     /// The storage version of the database being read, when reading a catalog (DuckDB's
     /// `deserializer.TryGet<Catalog>()` and its storage manager's version).
     fn storage_version(&self) -> Option<crate::StorageVersion> {
@@ -81,6 +87,11 @@ pub trait Deserializer {
     fn read_string_bytes(&mut self) -> Result<Vec<u8>>;
     /// Reads raw bytes of a known length (DuckDB's `ReadDataPtr`).
     fn read_data(&mut self, len: usize) -> Result<Vec<u8>>;
+    /// Reads raw bytes that fill `buffer`, for a caller that has the memory they go to.
+    fn read_data_into(&mut self, buffer: &mut [u8]) -> Result<()> {
+        buffer.copy_from_slice(&self.read_data(buffer.len())?);
+        Ok(())
+    }
 
     /// Reads a string that must be valid UTF-8.
     fn read_string(&mut self) -> Result<String> {

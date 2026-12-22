@@ -445,6 +445,11 @@ pub struct TableFunction {
     pub get_partition_info: Option<TableFunctionPartitionInfo>,
     /// A scan by several threads at once; used instead of `scan` when set.
     pub parallel_scan: Option<ParallelTableScan>,
+    /// For a `parallel_scan` whose rows come from a peer: how a thread waits for them.
+    pub scan_wait: Option<TableFunctionScanWait>,
+    /// Whether the rows of a scan with this bind data come in no particular order (DuckDB's
+    /// `order_preservation_type` as a bind sets it); otherwise they keep their order.
+    pub is_unordered: Option<fn(Option<&dyn FunctionData>) -> bool>,
     /// Filter pushdown into the scanned files (`pushdown_complex_filter`).
     pub file_filter_pushdown: Option<FileFilterPushdown>,
     /// The (virtual) columns that identify a row, for late materialization
@@ -460,12 +465,21 @@ pub struct TableFunction {
     /// Whether the planner can round-trip this scan and expose it through
     /// json_serialize_plan. A legacy wire reader does not imply support.
     pub verify_serialization: bool,
+    /// Whether the bind already runs what the scan returns (`quack_query`): a prepared
+    /// statement then binds the call once and hands the result to its first execution.
+    pub bind_runs_query: bool,
     /// Writes the bind data, so that a serialized plan can bind the function again
     /// (DuckDB's `serialize` callback); without it a plan holds the call's arguments.
     pub serialize: Option<TableFunctionSerialize>,
     /// Restores the specific file list and options retained by a serialized scan.
     pub deserialize: Option<TableFunctionDeserialize>,
 }
+
+/// See [`TableFunction::scan_wait`] (a scan's `AsyncResultType::BLOCKED`). Called after the
+/// thread's scan had no rows to give: returns `true` if it left the callback to be called
+/// once the thread has something to do, `false` if there already is.
+pub type TableFunctionScanWait =
+    Arc<dyn Fn(&ParallelScanGlobal, &ParallelScanLocal, Box<dyn FnOnce() + Send>) -> bool + Send + Sync>;
 
 pub type TableFunctionDeserialize =
     fn(&mut dyn roastedduck_serde::Deserializer, &dyn std::any::Any) -> Result<TableFunctionBindOutput>;
@@ -510,12 +524,15 @@ impl TableFunction {
             get_partition_stats: None,
             get_partition_info: None,
             parallel_scan: None,
+            scan_wait: None,
+            is_unordered: None,
             file_filter_pushdown: None,
             get_row_id_columns: None,
             projected_output: false,
             catalog_name: Arc::from(b"".as_slice()),
             schema_name: Arc::from(b"".as_slice()),
             verify_serialization: true,
+            bind_runs_query: false,
             serialize: None,
             deserialize: None,
         }

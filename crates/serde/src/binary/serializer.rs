@@ -12,12 +12,15 @@ pub struct BinarySerializer {
 
 impl BinarySerializer {
     /// A serializer with the given options; enums are always written as numbers.
-    pub fn new(mut options: SerializationOptions) -> Self {
+    pub fn new(options: SerializationOptions) -> Self {
+        Self::append_to(Vec::new(), options)
+    }
+
+    /// Like [`Self::new`], writing behind the bytes `buffer` holds, so that a caller can keep
+    /// room for a header or reuse an allocation.
+    pub fn append_to(buffer: Vec<u8>, mut options: SerializationOptions) -> Self {
         options.serialize_enum_as_string = false;
-        Self {
-            options,
-            buffer: Vec::new(),
-        }
+        Self { options, buffer }
     }
 
     /// Serializes `value` as a top-level object (DuckDB's `BinarySerializer::Serialize`).
@@ -40,9 +43,19 @@ impl BinarySerializer {
         self.on_object_end();
     }
 
+    /// Writes an object that was serialized before, with its end.
+    pub fn append_object(&mut self, bytes: &[u8]) {
+        self.buffer.extend_from_slice(bytes);
+    }
+
     /// The bytes written so far.
     pub fn bytes(&self) -> &[u8] {
         &self.buffer
+    }
+
+    /// The bytes the buffer has room for.
+    pub fn capacity(&self) -> usize {
+        self.buffer.capacity()
     }
 
     /// The bytes written.

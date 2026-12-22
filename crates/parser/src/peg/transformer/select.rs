@@ -1936,7 +1936,7 @@ impl PegTransformer {
                     "A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement",
                 ));
             }
-            kind => build::dml_query_node(kind).ok_or_else(|| {
+            kind => kind.into_dml_node().ok_or_else(|| {
                 Error::parser("A CTE body must be a SELECT, INSERT, UPDATE, DELETE, or COPY TO statement")
             })?,
         };

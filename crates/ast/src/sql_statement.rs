@@ -173,6 +173,9 @@ pub enum SqlStatementKind {
     /// A named catalog, a connection string, LOCAL or an external resource.
     Connect(Box<ConnectStatement>),
     Disconnect,
+    /// A statement for the connected database, which alone understands it
+    /// (`PassthroughStatement`): there is only its text.
+    Passthrough,
     /// `DETACH ...`
     Detach(DetachInfo),
     /// `UPDATE EXTENSIONS ...`
@@ -210,6 +213,7 @@ impl SqlStatementKind {
             Self::Attach(_) => StatementType::AttachStatement,
             Self::Connect(_) => StatementType::ConnectStatement,
             Self::Disconnect => StatementType::DisconnectStatement,
+            Self::Passthrough => StatementType::PassthroughStatement,
             Self::Detach(_) => StatementType::DetachStatement,
             Self::UpdateExtensions(_) => StatementType::UpdateExtensionsStatement,
             Self::ExternalResource(_) => StatementType::ExternalResourceStatement,

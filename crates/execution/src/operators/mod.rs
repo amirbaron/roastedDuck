@@ -2,7 +2,7 @@
 
 mod alter;
 mod batch_insert;
-mod batch_memory_manager;
+pub mod batch_memory_manager;
 pub mod buffered_data;
 mod buffered_modify;
 mod column_data_scan;
@@ -35,6 +35,7 @@ mod pivot;
 mod projection;
 mod secure_view;
 mod radix_sink;
+mod remote_insert;
 mod remote_modify;
 mod result_collector;
 mod sample;
@@ -99,8 +100,10 @@ pub use perfect_hash_aggregate::{
 pub use pivot::PhysicalPivot;
 pub use projection::PhysicalProjection;
 pub use secure_view::PhysicalSecureView;
+pub use remote_insert::{RemoteInsertInput, RemoteInsertPlan};
 pub use remote_modify::{PhysicalRemoteModify, RemoteModifyTarget};
 pub use result_collector::{
+    SinkOrder,
     CollectedResult, CollectedRows, CollectorKind, PhysicalResultCollector, QueryResultMemoryType,
 };
 pub use sample::{BlockingSample, PhysicalReservoirSample, PhysicalStreamingSample};

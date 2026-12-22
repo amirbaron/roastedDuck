@@ -346,34 +346,13 @@ pub fn bind_create_schema(scope: &BindScope<'_>, info: &mut CreateInfo) -> Resul
     if found.name().eq_ignore_ascii_case(b"system") {
         return Err(Error::binder("Cannot create entry in system catalog"));
     }
-    let schema = if schema.is_nested() {
-        // `Catalog::GetSchema` with a schema path: the first missing schema is the error.
-        match found.schema_path_entries(&scope.context.transaction, &schema) {
-            Ok(entries) => {
-                let names: Vec<ByteString> = entries.iter().map(|entry| entry.name().clone()).collect();
-                SchemaKey::from_path(&names)
-            }
-            Err(missing) => {
-                let missing = schema.path().swap_remove(missing);
-                return Err(Error::catalog(roastedduck_common::byte_format!(
-                    "Schema with name {missing} does not exist!"
-                )));
-            }
-        }
-    } else {
-        let Some(schema_entry) = found.lookup_schema(
-            &scope.context.function_client,
-            &scope.context.transaction,
-            &schema,
-        )?
-        else {
-            return Err(Error::catalog(roastedduck_common::byte_format!(
-                "Schema with name {} does not exist!",
-                schema.leaf()
-            )));
-        };
-        SchemaKey::new(schema_entry.name())
-    };
+    let entries = found.lookup_schema_path(
+        &scope.context.function_client,
+        &scope.context.transaction,
+        &schema,
+    )?;
+    let names: Vec<ByteString> = entries.iter().map(|entry| entry.name().clone()).collect();
+    let schema = SchemaKey::from_path(&names);
     info.catalog = found.name().as_ref().into();
     info.schema = schema;
     Ok(())
@@ -401,7 +380,7 @@ fn bind_create_view_info(scope: &mut BindScope<'_>, info: &mut CreateInfo) -> Re
     // the qualifier goes, so the view keeps working when its database is attached under
     // another alias (2.0.1 `BindCreateViewInfo`, before the deferred-binding check).
     if !info.catalog.is_empty() {
-        super::strip_catalog::strip_catalog_name(&mut view.query.node, info.catalog.as_bytes());
+        crate::remote_pushdown::strip_catalog::strip_query(&mut view.query.node, &info.catalog);
     }
     // `WITH (DEFER_BINDING)`: the query is bound when the view is read
     // (`CreateViewBindingMode::SKIP_BINDING`).
@@ -738,6 +717,19 @@ fn bind_table_definition(
         }
     }
     Ok(())
+}
+
+/// Binds the types and constraints of a table that `catalog` only describes, because it is
+/// stored somewhere else (`Binder::BindCreateTableInfo` with `AlterBindMode::SKIP_BINDING`).
+/// Its defaults stay unbound until something uses them.
+pub fn bind_remote_table(
+    context: &Arc<crate::ClientContext>,
+    catalog: &[u8],
+    schema: &SchemaKey,
+    table: &mut roastedduck_ast::CreateTableInfo,
+) -> Result<()> {
+    let mut binder = super::super::Binder::new(Arc::clone(context))?;
+    bind_table_definition(&mut BindScope::root(&mut binder), catalog, schema, table, false)
 }
 
 /// The dependencies table `name` (of `schema` in `catalog`, defined as `table`) stores

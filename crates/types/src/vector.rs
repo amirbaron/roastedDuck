@@ -32,6 +32,11 @@ pub trait ShreddedVariant: std::fmt::Debug + Send + Sync {
     fn retained_buffer_bytes(&self) -> usize;
     fn slice(&self, sel: &SelectionVector) -> Vector;
     fn extract(&self, path: &[crate::variant::VariantPathComponent], count: usize) -> Result<Vector>;
+    /// The two components as DuckDB stores them: the values that are not shredded, and the
+    /// typed tree. `None` if the implementation holds the values in another form.
+    fn components(&self) -> Option<(&Vector, &Vector)> {
+        None
+    }
     /// Direct access when every non-null row uses one primitive type.
     fn primitive(&self) -> Option<&Vector>;
 }
@@ -499,6 +504,14 @@ impl Vector {
         Self {
             ty,
             repr: Repr::Sequence { start, increment, count, slots: Arc::default() },
+        }
+    }
+
+    /// The first value and the increment of a sequence vector.
+    pub fn sequence_parts(&self) -> Option<(i64, i64)> {
+        match self.repr {
+            Repr::Sequence { start, increment, .. } => Some((start, increment)),
+            _ => None,
         }
     }
 

@@ -57,7 +57,7 @@ pub(crate) fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         K::Select(select) => select.to_sql_bytes(),
         K::Insert(insert) => insert.to_sql_bytes(),
         K::Update(_) | K::Delete(_) | K::MergeInto(_) => {
-            roastedduck_parser::build::dml_query_node(statement.kind.clone())?.to_sql_bytes()
+            statement.kind.clone().into_dml_node()?.to_sql_bytes()
         }
         K::Set(set) => set_to_sql(set),
         K::Create(info) => {
@@ -78,6 +78,7 @@ pub(crate) fn statement_to_sql(statement: &SqlStatement) -> Option<ByteString> {
         K::Export(export) => export.to_sql_bytes(),
         K::Connect(statement) => statement.to_sql_bytes(),
         K::Disconnect => "DISCONNECT".into(),
+        K::Passthrough => statement.query.clone(),
         K::Attach(attach) => attach.file_sql()?,
         K::Detach(detach) => detach.to_sql_bytes(),
         K::ExternalResource(statement) => statement.to_sql_bytes(),

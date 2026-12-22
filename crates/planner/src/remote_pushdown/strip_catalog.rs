@@ -1,7 +1,8 @@
-//! `RemotePushdownOptimizer::StripCatalogName` (DuckDB 2.0.1 `remote_pushdown_optimizer.cpp`),
-//! as `Binder::BindCreateViewInfo` uses it: a view's references to its own catalog resolve
-//! through the view's search path anyway, so the qualifier is dropped and the view keeps
-//! working when its database is attached under another alias.
+//! Drops the name of a catalog from the names in a tree
+//! (`RemotePushdownOptimizer::StripCatalogName`): a server knows nothing of the name it is
+//! attached under. `Binder::BindCreateViewInfo` uses it as well: a view's references to its
+//! own catalog resolve through the view's search path anyway, so without the qualifier the
+//! view keeps working when its database is attached under another alias.
 //!
 //! The walk is C++'s, not the generic one of [`roastedduck_ast::visit`]: it leaves `AT`
 //! clauses, PIVOT and SHOW refs, INSERT's table ref and the CTE payload aggregates as they
@@ -9,14 +10,68 @@
 
 use roastedduck_ast::visit::{VisitorMut, walk_expression};
 use roastedduck_ast::{
-    CommonTableExpressionMap, ParsedExpression, ParsedExpressionKind, QualifiedName, QueryNode,
-    QueryNodeKind, ResultModifier, TableRef, TableRefKind, UpdateSetInfo,
+    AlterInfo, CommonTableExpressionMap, CreateInfo, CreateInfoKind, DropInfo, MacroFunctionKind,
+    ParsedExpression, ParsedExpressionKind, QualifiedName, QueryNode, QueryNodeKind, ResultModifier,
+    SchemaKey, TableRef, TableRefKind, UpdateSetInfo,
 };
 use roastedduck_common::ByteString;
 
-/// Drops the catalog `catalog` from the names in a view's query.
-pub(crate) fn strip_catalog_name(node: &mut QueryNode, catalog: &[u8]) {
+/// Drops the catalog `catalog` from the names in a query.
+pub(crate) fn strip_query(node: &mut QueryNode, catalog: &[u8]) {
     StripCatalog { catalog }.visit_query_node(node);
+}
+
+/// Drops it from the name of a new entry and from its definition.
+pub(super) fn strip_create(info: &mut CreateInfo, catalog: &[u8]) {
+    let mut strip = StripCatalog { catalog };
+    if matches!(info.kind, CreateInfoKind::Schema(_)) {
+        // Only the first part of the path of a new schema is a catalog.
+        if strip.is_catalog(&info.catalog) {
+            info.catalog.clear();
+        }
+        return;
+    }
+    strip.strip_parts(&mut info.catalog, &mut info.schema);
+    match &mut info.kind {
+        CreateInfoKind::Table(table) => {
+            if let Some(query) = &mut table.query {
+                strip.visit_query_node(&mut query.node);
+            }
+        }
+        CreateInfoKind::View(view) => strip.visit_query_node(&mut view.query.node),
+        CreateInfoKind::Type(ty) => {
+            if let Some(query) = &mut ty.query {
+                strip.visit_query_node(&mut query.node);
+            }
+        }
+        CreateInfoKind::Index(index) => strip.strip_all(&mut index.parsed_expressions),
+        CreateInfoKind::Macro(function) | CreateInfoKind::TableMacro(function) => {
+            for overload in &mut function.macros {
+                for (_, default) in overload.default_parameters.iter_mut() {
+                    strip.visit_expression(default);
+                }
+                match &mut overload.kind {
+                    MacroFunctionKind::Scalar(body) => strip.visit_expression(&mut body.expression),
+                    MacroFunctionKind::Table(body) => strip.visit_query_node(&mut body.query_node),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Drops it from the name of a dropped entry.
+pub(super) fn strip_drop(info: &mut DropInfo, catalog: &[u8]) {
+    let strip = StripCatalog { catalog };
+    if !info.qualified_name.path.is_empty() {
+        strip.strip_name(&mut info.qualified_name);
+    }
+    strip.strip_parts(&mut info.catalog, &mut info.schema);
+}
+
+/// Drops it from the name of an altered entry.
+pub(super) fn strip_alter(info: &mut AlterInfo, catalog: &[u8]) {
+    StripCatalog { catalog }.strip_parts(&mut info.catalog, &mut info.schema);
 }
 
 struct StripCatalog<'a> {
@@ -36,6 +91,15 @@ impl StripCatalog<'_> {
             name.strip_catalog();
         } else if name.catalog().is_empty() && self.is_catalog(name.schema()) {
             *name = QualifiedName::new(name.name().clone());
+        }
+    }
+
+    /// [`Self::strip_name`] of a name in parts.
+    fn strip_parts(&self, catalog: &mut ByteString, schema: &mut SchemaKey) {
+        if self.is_catalog(catalog) {
+            catalog.clear();
+        } else if catalog.is_empty() && !schema.is_nested() && self.is_catalog(&schema.leaf()) {
+            *schema = SchemaKey::default();
         }
     }
 

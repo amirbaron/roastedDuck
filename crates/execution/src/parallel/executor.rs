@@ -26,7 +26,7 @@ use super::pipeline_executor::{
     PARTIAL_CHUNK_COUNT, PipelineExecuteResult, PipelineExecutor, PipelineStates,
 };
 use super::task_scheduler::{ProducerToken, Task, TaskExecutionMode, TaskExecutionResult};
-use crate::operator::{OperatorPartitionInfo, PhysicalRef, SinkFinalize, SinkState};
+use crate::operator::{FinalizeTaskResult, OperatorPartitionInfo, PhysicalRef, SinkFinalize, SinkState};
 use crate::{CardinalityEstimates, ClientEnv, ExecutionContext, QueryClient, QueryProfiler};
 
 /// Settings of one query run.
@@ -1168,13 +1168,18 @@ impl ExecutorShared {
         }
     }
 
-    fn execute_finalize_task(&self, pipeline: &Pipeline, task: usize, thread_index: usize) -> Result<()> {
+    fn poll_finalize_task(
+        &self,
+        ctx: &ExecutionContext,
+        pipeline: &Pipeline,
+        task: usize,
+    ) -> Result<FinalizeTaskResult> {
         let sink = pipeline
             .sink
             .as_sink()
             .ok_or_else(|| Error::internal("Sink of pipeline does not have IsSink set"))?;
         let state = self.finalized_sink_state(pipeline)?;
-        sink.execute_finalize_task(&self.context(thread_index), state.as_ref(), task)
+        sink.poll_finalize_task(ctx, state.as_ref(), task)
     }
 
     /// The root sink's finalized state once the query completed.
@@ -1246,6 +1251,14 @@ pub(crate) struct ExecutorTask {
     task_id: u64,
 }
 
+/// The context of a task whose operators can block: their interrupt state reschedules it
+/// (`SetTaskForInterrupts`).
+fn task_context(executor: &Arc<ExecutorShared>, thread_index: usize, task_id: u64) -> ExecutionContext {
+    let mut context = executor.context(thread_index);
+    context.interrupt_state = InterruptState::task(Arc::downgrade(executor), task_id);
+    context
+}
+
 impl ExecutorTask {
     pub fn new(executor: &Arc<ExecutorShared>, event: Arc<Event>, kind: TaskKind) -> Self {
         let thread_index = executor.executor_tasks.fetch_add(1, Ordering::AcqRel);
@@ -1267,9 +1280,7 @@ impl ExecutorTask {
             TaskKind::Pipeline { pipeline, executor } => {
                 if executor.is_none() {
                     let states = self.executor.pipeline_states(pipeline)?;
-                    // `SetTaskForInterrupts`: a blocked sink reschedules this task.
-                    let mut ctx = self.executor.context(self.thread_index);
-                    ctx.interrupt_state = InterruptState::task(Arc::downgrade(&self.executor), self.task_id);
+                    let ctx = task_context(&self.executor, self.thread_index, self.task_id);
                     let mut runner = PipelineExecutor::new(ctx, Arc::clone(pipeline), states)?;
                     for consumer in &pipeline.direct_consumers {
                         let states = self.executor.pipeline_states(consumer)?;
@@ -1316,8 +1327,15 @@ impl ExecutorTask {
                     .finalize_sink(&pipeline, &self.event, finalizes_again)?;
             }
             TaskKind::SinkFinalizeStage { pipeline, task } => {
-                self.executor
-                    .execute_finalize_task(pipeline, *task, self.thread_index)?;
+                if self.executor.poll_finalize_task(
+                    &task_context(&self.executor, self.thread_index, self.task_id),
+                    pipeline,
+                    *task,
+                )?
+                    == FinalizeTaskResult::Blocked
+                {
+                    return Ok(TaskExecutionResult::Blocked);
+                }
             }
         }
         self.event.finish_task();

@@ -2,10 +2,10 @@
 
 use roastedduck_ast::{
     CaseCheck, CaseExpression, ColumnRefExpression, CommonTableExpressionMap, ComparisonExpression,
-    ConjunctionExpression, DeleteQueryNode, ExpressionType, FunctionArgument, FunctionExpression,
-    InsertQueryNode, MergeQueryNode, OperatorExpression, OrderModifier, ParsedExpression,
-    ParsedExpressionKind, PositionalReferenceExpression, QualifiedName, QueryNode, QueryNodeKind, SelectNode,
-    SelectStatement, SqlStatementKind, StarExpression, SubqueryRef, TableRef, TableRefKind, UpdateQueryNode,
+    ConjunctionExpression, ExpressionType, FunctionArgument, FunctionExpression, OperatorExpression,
+    OrderModifier, ParsedExpression, ParsedExpressionKind, PositionalReferenceExpression, QualifiedName,
+    QueryNode, QueryNodeKind, SelectNode, SelectStatement, StarExpression, SubqueryRef, TableRef,
+    TableRefKind,
 };
 use roastedduck_common::{CaseInsensitiveMap, OrderedMap};
 use roastedduck_types::{LogicalType, Value};
@@ -291,64 +291,4 @@ pub fn random_uuid() -> String {
 /// Converts name bytes into a SQL value at DuckDB's checked VARCHAR boundary.
 pub fn varchar_constant_bytes(text: &[u8]) -> roastedduck_common::Result<ParsedExpression> {
     Ok(constant(Value::try_varchar(text)?))
-}
-
-/// The query node of a data-modifying statement (`InsertStatement::node` and the like, which
-/// 2.0 statements hold): its `WITH` clause becomes the node's CTE map. `None` for other
-/// statements.
-pub fn dml_query_node(kind: SqlStatementKind) -> Option<QueryNode> {
-    let (cte_map, kind) = match kind {
-        SqlStatementKind::Insert(insert) => {
-            let insert = *insert;
-            let qualified_name = QualifiedName::from_parts(insert.catalog, &insert.schema, insert.table);
-            let node = InsertQueryNode {
-                select_statement: insert.select_statement,
-                columns: insert.columns,
-                returning_list: insert.returning_list,
-                on_conflict_info: insert.on_conflict_info,
-                table_ref: insert.table_ref,
-                default_values: insert.default_values,
-                column_order: insert.column_order,
-                qualified_name,
-            };
-            (insert.cte_map, QueryNodeKind::Insert(Box::new(node)))
-        }
-        SqlStatementKind::Update(update) => {
-            let update = *update;
-            let node = UpdateQueryNode {
-                table: update.table,
-                from_table: update.from_table,
-                returning_list: update.returning_list,
-                set_info: update.set_info,
-                prioritize_table_when_binding: update.prioritize_table_when_binding,
-            };
-            (update.cte_map, QueryNodeKind::Update(node))
-        }
-        SqlStatementKind::Delete(delete) => {
-            let delete = *delete;
-            let node = DeleteQueryNode {
-                condition: delete.condition,
-                table: delete.table,
-                using_clauses: delete.using_clauses,
-                returning_list: delete.returning_list,
-            };
-            (delete.cte_map, QueryNodeKind::Delete(node))
-        }
-        SqlStatementKind::MergeInto(merge) => {
-            let merge = *merge;
-            let node = MergeQueryNode {
-                target: merge.target,
-                source: merge.source,
-                join_condition: merge.join_condition,
-                using_columns: merge.using_columns,
-                actions: merge.actions.into_iter().collect(),
-                returning_list: merge.returning_list,
-            };
-            (merge.cte_map, QueryNodeKind::Merge(Box::new(node)))
-        }
-        _ => return None,
-    };
-    let mut node = query_node(kind);
-    node.cte_map = cte_map;
-    Some(node)
 }

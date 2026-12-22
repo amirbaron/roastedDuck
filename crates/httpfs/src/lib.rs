@@ -6,6 +6,7 @@ use roastedduck_common::{Error, ErrorKind, Result};
 
 pub mod azure;
 mod body;
+mod connection;
 mod download;
 mod extension;
 mod failure;
@@ -32,6 +33,7 @@ mod transport;
 mod http_metadata_tests;
 
 pub use body::BodyReader;
+pub use connection::ConnectionParameters;
 pub use extension::{
     ExtensionResponse, certificate_verification_disabled, extension_get, extension_headers,
 };

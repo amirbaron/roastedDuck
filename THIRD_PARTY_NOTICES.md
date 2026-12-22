@@ -15,6 +15,7 @@ does not replace those terms or grant rights to third-party trademarks.
 | DuckDB httpfs URL, option, secret and error semantics | Pinned `duckdb-httpfs` source; [retained MIT notice](crates/httpfs/src/LICENSE). HTTP, S3 and HuggingFace transport is implemented in Rust. |
 | DuckDB AWS secret and credential-chain semantics | Pinned `duckdb-aws` source; [retained MIT notice](crates/aws/src/LICENSE). Credential providers are implemented in Rust; the AWS SDK for C++ is not linked into the product. |
 | DuckDB PostgreSQL scanner semantics | Pinned `duckdb-postgres` source; [retained MIT notice](crates/roastedduck/src/postgres/LICENSE). The wire protocol client is Rust; libpq is not linked into the product. |
+| DuckDB Quack protocol, server and client semantics | Pinned `duckdb-quack` source; [retained MIT notice](crates/roastedduck/src/quack/LICENSE). Messages, HTTP server and client are implemented in Rust. |
 | Azure identity compatibility semantics | Azure SDK for C++ 1.13.2 source contracts, reimplemented in Rust; [retained Microsoft MIT notice](crates/httpfs/src/azure/LICENSE-SDK). The C++ SDK is not linked into the product. |
 | Excel number formats | Rust port of the formatter in the pinned `duckdb-excel` source, which derives it from Apache OpenOffice; modified. [Apache 2.0](crates/roastedduck/src/excel/number_format/LICENSE-APACHE) |
 | ICU collation, calendar and time zone algorithms and data | Ported from DuckDB 2.0.1's `extension/icu`, which derives them from ICU, CLDR and the IANA time zone database; [ICU license](crates/icu/LICENSE-ICU) |

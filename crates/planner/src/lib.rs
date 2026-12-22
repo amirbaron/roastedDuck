@@ -42,20 +42,22 @@ pub mod expression_nullability;
 mod function_arguments;
 pub mod function_binder;
 mod function_serialization;
-pub mod logical_plan_verifier;
 mod generated;
+mod kept_binds;
+pub mod logical_plan_verifier;
 pub mod operator;
 pub mod parsed_equality;
 pub mod plan_serialization;
 pub mod planner;
 pub mod prepared;
+pub mod remote_pushdown;
 pub mod sql_export;
 pub mod subquery;
 
 pub use binder::expression::bind_logical_type;
 pub use binder::statement::{
-    BoundPragmaInfo, bind_index_expressions, bind_view, load_types, rebind_table_dependencies,
-    verify_parameters, verify_parameters_with_variables,
+    BoundPragmaInfo, bind_index_expressions, bind_remote_table, bind_view, load_types,
+    rebind_table_dependencies, verify_parameters, verify_parameters_with_variables,
 };
 pub use binder::tableref::{JoinSide, create_join, extract_join_conditions};
 pub use binder::tableref::{SHOW_TABLES_EXPANDED, deduplicate_columns};
@@ -63,8 +65,8 @@ pub use binder::{Binder, BindingMode, BoundStatement};
 pub use column_binding::{ColumnBinding, generate_column_bindings};
 pub use column_binding_resolver::ColumnBindingResolver;
 pub use context::{
-    ClientContext, DatabaseState, DefaultNullOrder, ExpressionEvaluator, OrderVerification, PlannerConfig, ReplacementScan,
-    ReplacementScanInput,
+    ClientContext, DatabaseState, DefaultNullOrder, ExpressionEvaluator, OrderVerification, PlannerConfig,
+    ReplacementScan, ReplacementScanInput,
 };
 pub use expression::{Expression, ExpressionKind};
 pub use generated::enums::{

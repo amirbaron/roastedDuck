@@ -1095,7 +1095,8 @@ pub(crate) struct LogManager {
     warnings_as_errors: std::sync::atomic::AtomicBool,
 }
 
-fn now_micros() -> i64 {
+/// The microseconds since 1970.
+pub(crate) fn now_micros() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| {
         i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX)
     })
@@ -1374,7 +1375,7 @@ impl LogManager {
     }
 
     /// The global logger's `ShouldLog` (it follows the live configuration).
-    fn global_should_log(&self, log_type: &str, level: LogLevel) -> bool {
+    pub(crate) fn global_should_log(&self, log_type: &str, level: LogLevel) -> bool {
         let state = self.lock();
         state.config.enabled && state.config.should_log(log_type, level)
     }

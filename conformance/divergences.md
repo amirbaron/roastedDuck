@@ -413,6 +413,60 @@ Where roastedDuck differs from the httpfs extension of DuckDB 2.0.1:
 - **`EXPLAIN` shows `sum_no_overflow`** for a Parquet file whose statistics rule an overflow out.
   DuckDB only uses the faster sum for tables.
 
+## Quack
+
+Where roastedDuck differs from the quack extension of DuckDB 2.0.1. The first group was seen
+with both engines; `scripts/quack-interop.py` names the ones it meets.
+
+- `duckdb_columns()` and `SHOW ALL TABLES` list the columns of a server's views. DuckDB lists
+  the views, but not their columns.
+- `COPY FROM DATABASE q TO memory` copies a server's tables. DuckDB has no plan for more than
+  one scan of a server in a statement that writes, and fails.
+- `quack_stop` ends the server's connections too. In DuckDB, a client that is connected can go
+  on with a server that was stopped.
+- `quack_connection_id` returns the connection for every row. DuckDB sets the first row only, and
+  the others hold what was in memory.
+- A prepared statement that reads from `quack_serve` and the like does its work each time it
+  runs. In DuckDB it does so once, and returns no rows after that.
+- The options in `duckdb_databases()` come in the order of the statement. DuckDB's order is that
+  of a hash table.
+- A statement goes to the server once. If the connection breaks before the answer, it fails, and
+  may have run. DuckDB sends it again if the connection was in use before, so that an `INSERT` adds
+  its rows twice, and a `COMMIT` that worked is reported as failed. To need no second try, a client
+  opens a new connection shortly before the server would close an idle one.
+- Messages that make no difference when they arrive twice, such as those for a new connection, for
+  rows, or with numbered batches, go again up to three times in two seconds if the server closes the
+  connection without an answer, or answers 429 or 503. DuckDB fails at once after a 429 or 503.
+- `PREPARE` and `EXPLAIN` of an `INSERT` that the server runs as a whole insert its rows, in both
+  engines. The first `EXECUTE` returns the result of that. Each further one inserts the rows again,
+  but not in DuckDB.
+- `enable_external_access = false` also stops clients that pin a certificate. DuckDB checks the
+  setting for the others only.
+- The server refuses types that are nested more than about 2,000 levels deep. DuckDB's parser stops at
+  1,000 (`max_expression_depth`), and its clients and servers crash now and then from about 600 on.
+- Text from the other side that is not valid UTF-8 is an error. DuckDB finds it only when it stores
+  the text.
+
+These follow from the source of the extension:
+
+- `extra_http_headers` of a secret are sent with a pinned certificate too. DuckDB's client for
+  that case ignores them.
+- An interrupt ends every wait for the network, and the query at the server with it. DuckDB
+  looks for one between the messages. If a `COMMIT` failed or was interrupted, a `ROLLBACK`
+  follows, so that the server does not keep the transaction.
+- A client reads large batches ahead only as far as they fit into
+  `quack_server_stream_buffer_bytes`, 256 MiB. DuckDB reads as many as it has threads for, four
+  per core, of 32 MiB each.
+- The server refuses rows of an `INSERT` whose types are not those of the statement, and requests
+  that claim to be larger than what a client without a connection may send.
+- Closing a connection that ran `CONNECT` with an address detaches the database it made for that.
+
+As in DuckDB, two statements that run at the same time over one attached server share a session
+there. The second waits until the first has its first rows, and then ends what is left of it. If the
+first was not done, it fails with `Result has been closed`, or with `No active data stream` if it was
+sending rows. DuckDB can also end it earlier, with `superseded by a new query`. Attach the server twice
+to run both.
+
 ## Rows that `ORDER BY ... LIMIT` loses in DuckDB
 
 For `ORDER BY column LIMIT n`, both engines read the row groups in the order of their minimum or
