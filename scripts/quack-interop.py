@@ -55,7 +55,8 @@ c ATTACH '{server}' AS q (TOKEN 'secret', CLIENT_ID 'interop');
 c SELECT database_name, path, type, readonly FROM duckdb_databases() WHERE database_name = 'q';
 c SELECT schema_name FROM duckdb_schemas() WHERE database_name = 'q' ORDER BY ALL;
 c SELECT table_name, estimated_size, column_count, sql FROM duckdb_tables() WHERE database_name = 'q' ORDER BY ALL;
-c SELECT table_name, column_name, data_type, is_nullable, column_default FROM duckdb_columns() WHERE database_name = 'q' AND table_name IN ('child', 'parent', 'v') ORDER BY table_name, column_index;
+c SELECT table_name, column_name, data_type, is_nullable, column_default FROM duckdb_columns() WHERE database_name = 'q' AND table_name IN ('child', 'parent') ORDER BY table_name, column_index;
+c SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'q' AND table_name = 'v' ORDER BY column_index;
 c SELECT view_name, sql FROM duckdb_views() WHERE database_name = 'q' AND NOT internal ORDER BY ALL;
 c SELECT table_name, constraint_type, constraint_text FROM duckdb_constraints() WHERE database_name = 'q' ORDER BY ALL;
 c SHOW TABLES FROM q;
@@ -156,7 +157,7 @@ c EXECUTE raw;
 
 == what the server is sent
 c EXPLAIN SELECT id FROM q.parent WHERE id = 1;
-c EXPLAIN INSERT INTO q.parent SELECT i, s FROM local;
+c EXPLAIN INSERT INTO q.parent SELECT i::INTEGER, s FROM local;
 c SELECT * FROM q.query('SELECT current_database() IS NOT NULL AS known');
 c SELECT * FROM quack_query_by_name('q', 'SELECT 1 AS one');
 c SELECT * FROM quack_query_by_name('nobody', 'SELECT 1 AS one');
@@ -185,11 +186,11 @@ c DISCONNECT;
 c SELECT length(quack_connection_id('q'));
 c SELECT quack_connection_id('memory');
 c CALL quack_clear_cache();
-c SELECT * FROM quack_uri_parser('quack:example.com:1234');
-s SELECT * EXCLUDE (listen_uri, listen_url, port) FROM quack_server_list();
+c SELECT quack_uri_parser('quack:example.com:1234', true);
+s SELECT * EXCLUDE (listen_uri, listen_url, port) FROM quack_server_list() ORDER BY ALL;
 s SELECT client_id, state FROM quack_active_connections() ORDER BY ALL;
 c SELECT * FROM quack_query('{server}', 'SELECT user, client_id FROM whoami()', token := 'secret', client_id := 'tester');
-b SELECT name, value, description, input_type, scope, aliases FROM duckdb_settings() WHERE name LIKE 'quack%' ORDER BY name;
+b SELECT name, CASE WHEN name IN ('quack_default_client_id', 'quack_loaded_at_us') THEN 'its own' ELSE value END, description, input_type, scope, aliases FROM duckdb_settings() WHERE name LIKE 'quack%' ORDER BY name;
 b SELECT function_name, function_type, parameters, parameter_types, return_type, varargs, description FROM duckdb_functions() WHERE function_name LIKE '%quack%' OR function_name = 'whoami' ORDER BY ALL;
 b SELECT extension_name, loaded, installed, description, aliases FROM duckdb_extensions() WHERE extension_name = 'quack';
 b SET quack_default_heartbeat_timeout = 0;
@@ -237,6 +238,16 @@ s SELECT * FROM quack_stop('{server}');
 s SELECT * FROM quack_stop('{server}');
 c ATTACH '{server}' AS q (TOKEN 'secret');
 """
+
+# What roastedDuck prints as a client where DuckDB does less. conformance/divergences.md has the
+# reasons.
+ON_PURPOSE = {
+    # DuckDB lists views of a server but not their columns.
+    "c SELECT column_name, data_type FROM duckdb_columns() WHERE database_name = 'q' AND table_name = 'v' "
+    'ORDER BY column_index;': 'column_name|data_type\nid|INTEGER\nname|VARCHAR\n',
+    # DuckDB has no plan for more than one scan of a server in a statement that writes.
+    'c COPY FROM DATABASE q TO memory;': '',
+}
 
 SETUP = """
 SET memory_limit = '2GB';
@@ -378,10 +389,15 @@ def main():
                 expected = results
                 print(f'{title}: {len(results)} results to compare with')
                 continue
-            different = [(e, r) for e, r in zip(expected, results, strict=True) if e != r]
+            different = []
+            for (statement, wanted), (_, got) in zip(expected, results, strict=True):
+                if client is rust:
+                    wanted = ON_PURPOSE.get(statement.partition(': ')[2], wanted)
+                if got != wanted:
+                    different.append((statement, wanted, got))
             failures += len(different)
             print(f'{title}: {len(results) - len(different)} of {len(results)} the same')
-            for (statement, wanted), (_, got) in different:
+            for statement, wanted, got in different:
                 print(f'\n  {statement}')
                 for line in list(difflib.unified_diff(wanted.split('\n'), got.split('\n'), n=0))[2:]:
                     print('    ' + (line if len(line) < 300 else line[:300] + '...'))

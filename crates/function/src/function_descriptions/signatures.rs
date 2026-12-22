@@ -1,6 +1,6 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
 //! pragma overload, recorded from the catalog of DuckDB 2.0.1 with ICU, JSON and Parquet loaded
-//! (`FunctionSignature`), and `getenv` of its shell.
+//! (`FunctionSignature`), `getenv` of its shell and the table functions of its quack extension.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can
@@ -4930,6 +4930,22 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("prefix", "scalar", "VARCHAR\u{1}VARCHAR", "string,search_string"),
     ("printf", "scalar", "VARCHAR", "format"),
     ("product", "aggregate", "DOUBLE", "arg/"),
+    (
+        "quack_cancel",
+        "table",
+        "VARCHAR\u{1}VARCHAR",
+        "catalog/,connection_id/",
+    ),
+    ("quack_query", "table", "VARCHAR\u{1}VARCHAR", "uri,query"),
+    (
+        "quack_query_by_name",
+        "table",
+        "VARCHAR\u{1}VARCHAR",
+        "catalog,query",
+    ),
+    ("quack_serve", "table", "", ""),
+    ("quack_serve", "table", "VARCHAR", "listen_uri"),
+    ("quack_stop", "table", "VARCHAR", "listen_uri"),
     ("quantile", "aggregate", "ANY", "x/"),
     ("quantile", "aggregate", "ANY\u{1}DOUBLE", "x/,quantile"),
     ("quantile", "aggregate", "ANY\u{1}DOUBLE[]", "x/,quantile"),
@@ -5425,6 +5441,12 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ),
     ("rtrim", "scalar", "VARCHAR", "string"),
     ("rtrim", "scalar", "VARCHAR\u{1}VARCHAR", "string,characters"),
+    (
+        "scan_data_from_quack_client",
+        "table",
+        "VARCHAR\u{1}ANY",
+        "stream_id,prototype",
+    ),
     ("second", "scalar", "DATE", "ts"),
     ("second", "scalar", "INTERVAL", "ts"),
     ("second", "scalar", "TIME", "ts"),

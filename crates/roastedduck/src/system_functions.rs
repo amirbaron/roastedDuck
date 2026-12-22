@@ -296,9 +296,11 @@ fn table_rows(
             .constraints
             .iter()
             .any(|constraint| matches!(constraint, roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key));
-        let (estimated_size, index_count) = table.storage.as_ref().map_or((0, 0), |storage| {
-            (storage.total_rows(), storage.info().indexes().len())
-        });
+        let (estimated_size, index_count) = match (&table.storage, &table.backend) {
+            (Some(storage), _) => (Some(storage.total_rows() as u64), storage.info().indexes().len()),
+            (None, Some(backend)) => (backend.cardinality(), 0),
+            (None, None) => (Some(0), 0),
+        };
         let checks = table
             .constraints
             .iter()
@@ -320,7 +322,10 @@ fn table_rows(
                 Value::boolean(entry.internal),
                 Value::boolean(entry.temporary),
                 Value::boolean(has_primary_key),
-                Value::bigint(i64::try_from(estimated_size).unwrap_or(i64::MAX)),
+                estimated_size.map_or_else(
+                    || Value::null(LogicalType::BIGINT),
+                    |size| Value::bigint(i64::try_from(size).unwrap_or(i64::MAX)),
+                ),
                 count(table.columns.len()),
                 count(index_count),
                 count(checks),

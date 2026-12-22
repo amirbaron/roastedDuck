@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -119,6 +119,78 @@ struct Answer {
     body: Vec<u8>,
 }
 
+impl Answer {
+    /// Whether the server, or a proxy before it, has no room for the message now and did not
+    /// look at it.
+    const fn is_refusal(&self) -> bool {
+        matches!(self.status, 429 | 503)
+    }
+
+    fn reason(&self) -> &str {
+        self.head.first_line.splitn(3, ' ').nth(2).unwrap_or_default()
+    }
+}
+
+/// What can go wrong with a request.
+#[derive(Clone, Copy)]
+enum Problem {
+    UnknownHost,
+    UnknownProxy,
+    Connect,
+    Handshake,
+    Certificate,
+    Timeout,
+    Send,
+    Receive,
+    /// The server closed the connection without an answer.
+    NoAnswer,
+    PartialAnswer,
+    /// The answer is not HTTP.
+    BadAnswer,
+}
+
+impl Problem {
+    fn of(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::TimedOut => Self::Timeout,
+            io::ErrorKind::WriteZero | io::ErrorKind::BrokenPipe => Self::Send,
+            io::ErrorKind::UnexpectedEof => Self::PartialAnswer,
+            io::ErrorKind::InvalidData => Self::BadAnswer,
+            _ => Self::Receive,
+        }
+    }
+
+    /// The words of curl, which DuckDB's httpfs uses.
+    const fn httpfs(self) -> &'static str {
+        match self {
+            Self::UnknownHost => "Could not resolve hostname",
+            Self::UnknownProxy => "Could not resolve proxy name",
+            Self::Connect => "Could not connect to server",
+            Self::Handshake => "SSL connect error",
+            Self::Certificate => "SSL peer certificate or SSH remote key was not OK",
+            Self::Timeout => "Timeout was reached",
+            Self::Send => "Failed sending data to the peer",
+            Self::Receive => "Failure when receiving data from the peer",
+            Self::NoAnswer => "Server returned nothing (no headers, no data)",
+            Self::PartialAnswer => "Transferred a partial file",
+            Self::BadAnswer => "Weird server reply",
+        }
+    }
+
+    /// The words of httplib, which DuckDB uses for a pinned certificate.
+    const fn pinned(self) -> &'static str {
+        match self {
+            Self::UnknownHost | Self::UnknownProxy | Self::Connect => "Could not establish connection",
+            Self::Handshake => "SSL connection failed",
+            Self::Certificate => "SSL server verification failed",
+            Self::Send => "Failed to write connection",
+            Self::Timeout | Self::Receive | Self::NoAnswer | Self::PartialAnswer | Self::BadAnswer => {
+                "Failed to read connection"
+            }
+        }
+    }
+}
+
 /// Why a request has no answer.
 enum Failure {
     /// The server closed the connection before the first byte of an answer. It does so with a
@@ -197,9 +269,9 @@ impl HttpClient {
 
     /// Sends a message and returns the answer.
     ///
-    /// A message is sent again only if the server closed the connection without a word. After
-    /// anything else, such as a timeout or half an answer, it may have acted on the message;
-    /// DuckDB sends it again even then.
+    /// A message is sent again only if the server closed the connection without a word or had no
+    /// room for it. After anything else, such as a timeout or half an answer, it may have acted
+    /// on the message; DuckDB sends it again even then.
     pub fn post(&mut self, message: &[u8], limits: Limits<'_>) -> Result<Vec<u8>> {
         let deadline = Instant::now().checked_add(limits.timeout);
         let patience = || {
@@ -223,6 +295,7 @@ impl HttpClient {
             let answer = self.try_post(message, limits.timeout, &patience);
             self.observe(started, answer.as_ref(), limits);
             match answer {
+                Ok(answer) if answer.is_refusal() && attempt < retries.count => {}
                 Ok(answer) => return self.check_status(answer),
                 Err(Failure::Unanswered(_)) if attempt < retries.count => {}
                 Err(Failure::Unanswered(error) | Failure::Other(error)) => return Err(error),
@@ -255,13 +328,10 @@ impl HttpClient {
         let Some(observer) = limits.observer else {
             return;
         };
-        let head = answer.map(|answer| {
-            let mut words = answer.head.first_line.splitn(3, ' ');
-            AnswerHead {
-                status: answer.status,
-                reason: words.nth(2).unwrap_or_default().to_owned(),
-                headers: answer.head.headers.clone(),
-            }
+        let head = answer.map(|answer| AnswerHead {
+            status: answer.status,
+            reason: answer.reason().to_owned(),
+            headers: answer.head.headers.clone(),
         });
         observer(Observed {
             started: started.0,
@@ -276,14 +346,15 @@ impl HttpClient {
         if answer.status == 200 {
             return Ok(answer.body);
         }
-        Err(Error::new(
-            ErrorKind::Io,
-            format!(
-                "Failed to send message: HTTP {} for HTTP POST to '{}'",
-                answer.status,
-                self.url()
-            ),
-        ))
+        let (status, url) = (answer.status, self.url());
+        Err(self.failed(if self.is_pinned() {
+            format!("HTTP {status} for HTTP POST to '{url}'")
+        } else if matches!(status, 408 | 418 | 429 | 500..600) && !matches!(status, 501 | 505 | 511) {
+            // The statuses after which httpfs tries again (`HTTPUtil::IsRetryableStatus`).
+            format!("HTTP Error: Request returned HTTP {status} for HTTP POST to '{url}'")
+        } else {
+            answer.reason().to_owned()
+        }))
     }
 
     /// Waits before another try.
@@ -295,7 +366,7 @@ impl HttpClient {
                 return Ok(());
             }
             std::thread::sleep(left.min(WAIT_SLICE));
-            patience().map_err(|error| self.transport_error(&error, false))?;
+            patience().map_err(|error| self.transport_error(&error, Problem::NoAnswer))?;
         }
     }
 
@@ -303,34 +374,49 @@ impl HttpClient {
         format!("{}/quack", self.endpoint.uri.http())
     }
 
-    fn failed(&self, reason: impl fmt::Display) -> Error {
-        Error::new(
-            ErrorKind::Io,
-            format!(
-                "Failed to send message: {reason} error for HTTP POST to '{}'",
-                self.url()
-            ),
-        )
+    /// Whether the client trusts one certificate only, for which DuckDB has another HTTP client
+    /// with other messages (`PinnedHttpsQuackClient`).
+    fn is_pinned(&self) -> bool {
+        self.endpoint.uri.ssl() && self.endpoint.uri.fingerprint().is_some()
     }
 
-    fn transport_error(&self, error: &io::Error, connecting: bool) -> Error {
+    fn failed(&self, reason: impl fmt::Display) -> Error {
+        Error::new(ErrorKind::Io, format!("Failed to send message: {reason}"))
+    }
+
+    fn problem(&self, problem: Problem) -> Error {
+        let (kind, reason) = if self.is_pinned() {
+            ("", problem.pinned())
+        } else {
+            ("IO Error: ", problem.httpfs())
+        };
+        self.failed(format!("{kind}{reason} error for HTTP POST to '{}'", self.url()))
+    }
+
+    /// `otherwise` is the problem unless the query was cancelled or the time is over.
+    fn transport_error(&self, error: &io::Error, otherwise: Problem) -> Error {
         match error.kind() {
             io::ErrorKind::Interrupted => Error::new(ErrorKind::Interrupt, "Interrupted!"),
-            _ if connecting => self.failed("Could not establish connection"),
-            io::ErrorKind::TimedOut => self.failed("Timeout"),
-            io::ErrorKind::WriteZero | io::ErrorKind::BrokenPipe => self.failed("Failed to write connection"),
-            _ => self.failed("Failed to read connection"),
+            io::ErrorKind::TimedOut => self.problem(Problem::Timeout),
+            _ => self.problem(otherwise),
         }
     }
 
     fn connect(&self, timeout: Duration, patience: Patience<'_>) -> Result<Channel, Failure> {
         let uri = &self.endpoint.uri;
-        let connecting = |error: io::Error| self.transport_error(&error, true);
+        let connecting = |error: io::Error| self.transport_error(&error, Problem::Connect);
         let proxy = self.endpoint.proxy.as_ref();
         let (host, port) = proxy.map_or((uri.host(), uri.port()), |proxy| {
             (proxy.host.as_str(), proxy.port)
         });
-        let tcp = connect_tcp(host, port, timeout.min(CONNECT_TIMEOUT)).map_err(connecting)?;
+        let addresses = (host, port).to_socket_addrs().map_err(|_| {
+            self.problem(if proxy.is_some() {
+                Problem::UnknownProxy
+            } else {
+                Problem::UnknownHost
+            })
+        })?;
+        let tcp = connect_tcp(addresses, timeout.min(CONNECT_TIMEOUT)).map_err(connecting)?;
         let options = tcp
             .set_nodelay(true)
             .and_then(|()| tcp.set_read_timeout(Some(WAIT_SLICE)))
@@ -373,19 +459,15 @@ impl HttpClient {
 
     fn handshake_error(&self, result: X509VerifyResult) -> Error {
         if result == X509VerifyResult::OK {
-            return self.failed("SSL connection");
+            return self.problem(Problem::Handshake);
         }
-        if self.endpoint.uri.fingerprint().is_some() {
-            return Error::new(
-                ErrorKind::Io,
-                format!(
-                    "Failed to send message: the certificate presented by {} does not match the pinned \
-                     ssl_fingerprint",
-                    self.endpoint.uri.http()
-                ),
-            );
+        if self.is_pinned() {
+            return self.failed(format!(
+                "the certificate presented by {} does not match the pinned ssl_fingerprint",
+                self.endpoint.uri.http()
+            ));
         }
-        self.failed("SSL server verification failed")
+        self.problem(Problem::Certificate)
     }
 
     /// Sends one request and reads its answer.
@@ -395,7 +477,8 @@ impl HttpClient {
         message: &[u8],
         patience: Patience<'_>,
     ) -> Result<Answer, Failure> {
-        let broken = |error: io::Error| self.transport_error(&error, false);
+        let broken = |error: io::Error| self.transport_error(&error, Problem::of(&error));
+        let unanswered = || Failure::Unanswered(self.problem(Problem::NoAnswer));
         let head = self.request_head(message.len());
         let sent = channel.send(&head, message, patience);
         match sent {
@@ -404,13 +487,8 @@ impl HttpClient {
             _ => {}
         }
         match channel.fill(patience) {
-            Ok(0) => {
-                let error = sent.err().unwrap_or_else(|| io::ErrorKind::UnexpectedEof.into());
-                return Err(Failure::Unanswered(broken(error)));
-            }
-            Err(error) if is_closed(&error) => {
-                return Err(Failure::Unanswered(broken(sent.err().unwrap_or(error))));
-            }
+            Ok(0) => return Err(unanswered()),
+            Err(error) if is_closed(&error) => return Err(unanswered()),
             Err(error) => return Err(broken(error).into()),
             Ok(_) => {}
         }
@@ -479,9 +557,9 @@ fn status_code(head: &Head) -> io::Result<u16> {
 }
 
 /// Connects to the first address of the host that answers.
-fn connect_tcp(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+fn connect_tcp(addresses: impl Iterator<Item = SocketAddr>, timeout: Duration) -> io::Result<TcpStream> {
     let mut result = Err(io::ErrorKind::NotFound.into());
-    for address in (host, port).to_socket_addrs()? {
+    for address in addresses {
         result = TcpStream::connect_timeout(&address, timeout);
         if result.is_ok() {
             break;

@@ -114,6 +114,11 @@ pub trait RemoteServer: Send + Sync {
 #[doc(hidden)]
 pub trait TableBackend: std::fmt::Debug + Send + Sync {
     fn scan(&self, client: &Arc<FunctionClient>, transaction: &Transaction) -> Result<BackendScan>;
+    /// The size `duckdb_tables()` shows (`TableStorageInfo::cardinality`); `None` if the
+    /// provider does not say.
+    fn cardinality(&self) -> Option<u64> {
+        Some(0)
+    }
     fn validate_insert(&self, returning: bool) -> Result<()> {
         if returning {
             Err(roastedduck_common::Error::not_implemented(

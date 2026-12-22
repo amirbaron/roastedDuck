@@ -702,7 +702,7 @@ impl TableBackend for QuackTable {
     fn scan(&self, _: &Arc<FunctionClient>, _: &Transaction) -> Result<BackendScan> {
         let (function, bind_data) = scan::table_scan(
             Arc::clone(&self.connection),
-            self.name.clone(),
+            self.remote_name.clone(),
             self.types.clone(),
         );
         Ok(BackendScan {
@@ -710,6 +710,11 @@ impl TableBackend for QuackTable {
             bind_data: Some(bind_data),
             virtual_columns: scan::virtual_columns(),
         })
+    }
+
+    /// The table is stored on the server.
+    fn cardinality(&self) -> Option<u64> {
+        None
     }
 
     fn insert_plan(&self) -> Option<Box<dyn Any + Send + Sync>> {
