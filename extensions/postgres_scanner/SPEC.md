@@ -48,7 +48,8 @@ No new C/C++ dependencies, binary adapters, default-off gates or public plugin A
 
 ## Status
 
-The port from 1.5.6 to 2.0.1 is in progress. `docs/v2.0-extensions.md` says when it is done.
+The port to 2.0.1 is done. `docs/v2.0-extensions.md` says what was checked and how fast it is, and
+`conformance/divergences.md` lists the differences.
 
 ## Version, snapshot and CRL checkpoint (November 15)
 

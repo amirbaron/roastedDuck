@@ -14,7 +14,7 @@
 | aws | `LOAD aws;` | `PROVIDER credential_chain` for S3 secrets: environment, profiles, processes, SSO, STS assume-role, web identity, container and instance metadata; `load_aws_credentials` |
 | azure | `LOAD azure;` | `az://`, `azure://`, `abfs://` and `abfss://` reads, writes and globbing; connection strings, SAS, SharedKey and the Azure identity providers |
 | icu | `LOAD icu;` | Collations such as `COLLATE de`, time zones, calendars and ICU date functions |
-| postgres_scanner | `LOAD postgres;` | `ATTACH ... (TYPE postgres)`, `postgres_scan`, `postgres_query`, `postgres_execute`, writes and DDL, pooling, RDS IAM and OAuth tokens |
+| postgres_scanner | `LOAD postgres;` | `ATTACH ... (TYPE postgres)`, `postgres_query`, `postgres_execute`, queries that run at the server, writes and DDL, pooling, RDS IAM and OAuth tokens |
 | fts | `LOAD fts;` | Full-text indexes and BM25 ranking |
 | vss | `LOAD vss;` | In-memory HNSW vector indexes |
 | quack | `LOAD quack;` | DuckDB's client/server protocol: `quack_serve`, `ATTACH 'quack:...'` and `CONNECT` |
@@ -133,6 +133,28 @@ ATTACH 'host=localhost dbname=app user=reader' AS pg (TYPE postgres, READ_ONLY);
 SELECT * FROM pg.public.orders WHERE created_at > now() - INTERVAL 1 DAY;
 SELECT * FROM postgres_query('pg', 'SELECT version()');
 ```
+
+A query on tables of one server runs there as a whole if it means the same in PostgreSQL's SQL,
+so only its result travels. Other queries read the tables with the filters they have, and
+run here. `EXPLAIN` shows which it is. `SET pg_enable_remote_pushdown = false` before `ATTACH`
+keeps the work here.
+
+```sql
+-- runs at the server
+SELECT status, count(*), avg(total) FROM pg.public.orders GROUP BY status ORDER BY status;
+
+-- several statements over one connection, such as with a temporary table
+SET VARIABLE conn = postgres_pin_connection('pg');
+CALL postgres_execute('pg', 'CREATE TEMP TABLE picked AS SELECT 1 AS id', connection = getvariable('conn'));
+FROM postgres_query('pg', 'SELECT * FROM picked WHERE id = $1', connection = getvariable('conn'), params := row(1));
+SELECT postgres_close_pinned_connection('pg', getvariable('conn'));
+```
+
+`FROM postgres_configure_pool(...)` shows and changes the connection pool of an attached database.
+`CONNECT pg;` sends every following statement to the server, until `DISCONNECT;`.
+
+DuckDB 2.0 removed `postgres_scan`, `postgres_scan_pushdown`, `postgres_attach` and
+`pg_clear_cache`. Use `ATTACH` and `postgres_clear_cache` instead.
 
 The client speaks the PostgreSQL wire protocol in Rust, with TLS (including
 `verify-full` and CRLs), SCRAM and channel binding; libpq is not used. Connection

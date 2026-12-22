@@ -58,10 +58,9 @@ for the per-extension test results. The differences that remain:
 - **Autoloading needs no install.** With `autoload_known_extensions` on, a bundled
   extension loads even when `autoinstall_extension_repository` points at a missing
   repository. Four httpfs autoloading tests expect that install to fail.
-- **PostgreSQL connection errors** are worded by roastedDuck's client, for example
-  `error connecting to server: Connection refused`, rather than libpq's
-  `Unable to connect to Postgres at "<dsn>": connection to server at ...`. A failed
-  `ATTACH` makes one connection attempt where DuckDB makes two.
+- **PostgreSQL connections:** a failed `ATTACH` makes one connection attempt where
+  DuckDB makes two. Passwords in a connection string are shown as `redacted`, by
+  `duckdb_databases()` and in errors.
 - **Debug verification pragmas:** `PRAGMA enable_verification` runs the regular
   SELECT verifiers; `verify_external`, `verify_fetch_row`, `verify_serializer` and
   `verify_parallelism` are accepted and do nothing.
