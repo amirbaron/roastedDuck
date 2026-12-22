@@ -9,6 +9,7 @@ use roastedduck_planner::{
     BoundLimitNode, ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator,
     LogicalOperatorType,
 };
+use roastedduck_function::NullHandling;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
 use roastedduck_types::compare::CompareOp;
@@ -497,14 +498,7 @@ impl StatisticsPropagator<'_> {
         }
         let filter_columns: Vec<usize> = get.table_filters.filters.keys().copied().collect();
         for filter_column in filter_columns {
-            let Some(column_index) = get
-                .column_ids
-                .iter()
-                .position(|column| column.index == filter_column as u64)
-            else {
-                continue;
-            };
-            let stats_binding = ColumnBinding::new(get.table_index, column_index as u64);
+            let stats_binding = ColumnBinding::new(get.table_index, filter_column as u64);
             let Some(mut stats) = self.statistics_map.remove(&stats_binding) else {
                 continue;
             };
@@ -518,8 +512,13 @@ impl StatisticsPropagator<'_> {
                     self.removed_expressions = true;
                 }
                 FilterPropagateResult::FilterTrueOrNull => {
-                    let keep = is_constant_or_null_filter(&filter) && !can_replace_constant_or_null(&filter);
-                    let replacement = if keep { filter } else { TableFilter::IsNotNull };
+                    update_filter_statistics_table_filter(&mut stats, &filter);
+                    // Only a filter that is NULL exactly for the NULLs of the column.
+                    let replacement = if is_null_only_for_null_column(&filter) {
+                        TableFilter::IsNotNull
+                    } else {
+                        filter
+                    };
                     get.table_filters.filters.insert(filter_column, replacement);
                 }
                 FilterPropagateResult::FilterFalseOrNull | FilterPropagateResult::FilterAlwaysFalse => {
@@ -565,6 +564,17 @@ impl StatisticsPropagator<'_> {
                 return Ok(FilterPropagateResult::FilterAlwaysFalse);
             }
         }
+        if let TableFilter::And(children) = filter {
+            let before = children.len();
+            let result = drop_redundant_conjuncts(children, stats);
+            self.removed_expressions |= before != children.len();
+            if result != FilterPropagateResult::NoPruningPossible {
+                return Ok(result);
+            }
+            if children.len() == 1 {
+                *filter = children.remove(0);
+            }
+        }
         // Filters on one scan column may have been grouped into an
         // implicit AND before the conjunction simplifier could see them.
         if !filter.can_throw()
@@ -587,18 +597,25 @@ impl StatisticsPropagator<'_> {
         if let TableFilter::Expression(expression_filter) = filter
             && let Some(table_filter) = expression_filter.as_any().downcast_ref::<ExpressionTableFilter>()
         {
-            // Try the same no-match proof against the full column before
-            // narrowing any bounds from this predicate. Its own inferred
-            // bounds cannot justify removing the filter.
-            if !table_filter.expression.contains_barrier()
-                && table_filter.expression.is_consistent()
-                && super::check_scan_filter(
+            // What the statistics of the full column say about the predicate, before it
+            // narrows them: its own bounds cannot justify removing the filter.
+            let checked = if table_filter.expression.contains_barrier()
+                || !table_filter.expression.is_consistent()
+            {
+                FilterPropagateResult::NoPruningPossible
+            } else {
+                match super::check_scan_filter(
                     &table_filter.expression,
                     std::slice::from_ref(stats),
                     super::DivisionSettings::from_client(self.optimizer.context()),
-                ) == FilterPropagateResult::FilterAlwaysFalse
-            {
-                return Ok(FilterPropagateResult::FilterAlwaysFalse);
+                ) {
+                    // Functions that check statistics themselves, such as `&&`.
+                    FilterPropagateResult::NoPruningPossible => expression_filter.check_statistics(stats),
+                    result => result,
+                }
+            };
+            if checked == FilterPropagateResult::FilterAlwaysFalse {
+                return Ok(checked);
             }
             // Run the predicate on the column binding, with the column's statistics.
             let mut reference = None;
@@ -615,8 +632,14 @@ impl StatisticsPropagator<'_> {
                 column
             });
             self.statistics_map.insert(stats_binding, stats.clone());
+            // Propagation can replace a decided comparison, which narrows the column, too.
+            let comparison = matches!(
+                condition.kind,
+                ExpressionKind::Comparison(_) | ExpressionKind::Between(_)
+            )
+            .then(|| condition.clone());
             let result = self.handle_filter(&mut condition)?;
-            self.update_filter_statistics(&condition);
+            self.update_filter_statistics(comparison.as_ref().unwrap_or(&condition));
             if let Some(updated) = self.statistics_map.remove(&stats_binding) {
                 *stats = updated;
             }
@@ -626,11 +649,13 @@ impl StatisticsPropagator<'_> {
             *filter = TableFilter::Expression(Arc::new(ExpressionTableFilter {
                 expression: condition,
             }));
-            if result != FilterPropagateResult::NoPruningPossible {
-                return Ok(result);
-            }
+            return Ok(if result == FilterPropagateResult::NoPruningPossible {
+                checked
+            } else {
+                result
+            });
         }
-        Ok(filter.check_statistics(stats))
+        Ok(column_filter_result(filter, stats))
     }
 
     /// DuckDB's `PropagateStatistics(LogicalProjection)`.
@@ -707,7 +732,7 @@ impl StatisticsPropagator<'_> {
             };
         }
         // Whole-table count/min/max may be answered by the row group statistics.
-        self.try_execute_aggregates(node);
+        self.try_execute_aggregates(node)?;
         Ok(self.node_stats.take())
     }
 
@@ -1249,6 +1274,7 @@ fn handle_join_always_matches(node: &mut LogicalOperator) -> Result<bool> {
             let mut limit = LogicalOperator::new(LogicalKind::Limit {
                 limit: BoundLimitNode::ConstantValue(1),
                 offset: BoundLimitNode::Unset,
+                unpruned_offset: None,
             })
             .with_children(vec![right]);
             limit.estimated_cardinality = Some(1);
@@ -1335,6 +1361,116 @@ fn can_replace_constant_or_null(filter: &TableFilter) -> bool {
         matches!(child.kind, ExpressionKind::Reference(_))
             || child.as_constant().is_some_and(|v| !v.is_null())
     })
+}
+
+/// What the statistics of a whole column say about a filter on it. Unlike the zone maps of
+/// row groups, they also prove comparisons of strings.
+fn column_filter_result(filter: &TableFilter, stats: &BaseStatistics) -> FilterPropagateResult {
+    match filter.check_statistics(stats) {
+        FilterPropagateResult::NoPruningPossible => match filter {
+            TableFilter::ConstantComparison { op, constant } if stats.string().is_some() => {
+                StatisticsPropagator::propagate_comparison(
+                    stats,
+                    &BaseStatistics::from_constant(constant),
+                    comparison_type(*op),
+                )
+            }
+            _ => FilterPropagateResult::NoPruningPossible,
+        },
+        result => result,
+    }
+}
+
+/// Drops the conjuncts of a table filter that hold for every row by the statistics of the
+/// column, and those that also are NULL for its NULLs if another conjunct rejects those (in
+/// 2.0.1 such a conjunct becomes a `constant_or_null`, which the conjunction then loses).
+/// The result is `NoPruningPossible` unless it holds for all that is left.
+fn drop_redundant_conjuncts(conjuncts: &mut Vec<TableFilter>, stats: &BaseStatistics) -> FilterPropagateResult {
+    conjuncts.retain(|conjunct| {
+        conjunct.has_dynamic_filter()
+            || column_filter_result(conjunct, stats) != FilterPropagateResult::FilterAlwaysTrue
+    });
+    if conjuncts.is_empty() {
+        return FilterPropagateResult::FilterAlwaysTrue;
+    }
+    let only_rejects_null = |conjunct: &TableFilter| {
+        !conjunct.has_dynamic_filter()
+            && column_filter_result(conjunct, stats) == FilterPropagateResult::FilterTrueOrNull
+            && is_null_only_for_null_column(conjunct)
+    };
+    if conjuncts.iter().all(only_rejects_null) {
+        return FilterPropagateResult::FilterTrueOrNull;
+    }
+    if conjuncts
+        .iter()
+        .any(|conjunct| !only_rejects_null(conjunct) && roastedduck_planner::operator::table_filter_rejects_null(conjunct))
+    {
+        conjuncts.retain(|conjunct| !only_rejects_null(conjunct));
+    }
+    FilterPropagateResult::NoPruningPossible
+}
+
+/// Whether a filter is NULL exactly when its column is, so that a filter the statistics
+/// prove to be true or NULL can become `IS NOT NULL` (DuckDB's `IsNullOnlyForNullColumn`).
+fn is_null_only_for_null_column(filter: &TableFilter) -> bool {
+    match filter {
+        TableFilter::ConstantComparison { .. } | TableFilter::In(_) => true,
+        TableFilter::And(children) | TableFilter::Or(children) => {
+            children.iter().all(is_null_only_for_null_column)
+        }
+        _ => expression_filter(filter).is_some_and(expression_is_null_only_for_null_column),
+    }
+}
+
+/// [`is_null_only_for_null_column`] of an expression over the column.
+fn expression_is_null_only_for_null_column(expression: &Expression) -> bool {
+    /// Whether all arguments are the column or constants, and one is the column.
+    fn column_or_constants<'e>(arguments: impl IntoIterator<Item = &'e Expression>) -> bool {
+        let mut has_column = false;
+        for argument in arguments {
+            if matches!(argument.kind, ExpressionKind::Reference(_)) {
+                has_column = true;
+            } else if argument.as_constant().is_none_or(Value::is_null) {
+                // CASE or COALESCE can be NULL independently of the column.
+                return false;
+            }
+        }
+        has_column
+    }
+    match &expression.kind {
+        ExpressionKind::Reference(_) => true,
+        ExpressionKind::Function(_) if is_constant_or_null(expression, true) => {
+            column_or_constants(expression.children().into_iter().skip(1))
+        }
+        ExpressionKind::Function(function) => {
+            function.function.null_handling == NullHandling::Default
+                && column_or_constants(&function.children)
+        }
+        ExpressionKind::Comparison(comparison) => {
+            !is_compare_distinct(expression.expression_type)
+                && column_or_constants([&comparison.left, &comparison.right])
+        }
+        ExpressionKind::Between(between) => {
+            column_or_constants([&between.input, &between.lower, &between.upper])
+        }
+        ExpressionKind::Cast(cast) => !cast.try_cast && column_or_constants([&cast.child]),
+        ExpressionKind::Operator(operator) => match expression.expression_type {
+            ExpressionType::OperatorNot => operator
+                .children
+                .iter()
+                .all(expression_is_null_only_for_null_column),
+            ExpressionType::CompareIn => {
+                matches!(operator.children.first(), Some(key) if matches!(key.kind, ExpressionKind::Reference(_)))
+                    && column_or_constants(&operator.children)
+            }
+            _ => false,
+        },
+        ExpressionKind::Conjunction(conjunction) => conjunction
+            .children
+            .iter()
+            .all(expression_is_null_only_for_null_column),
+        _ => false,
+    }
 }
 
 /// The predicate of an expression table filter.

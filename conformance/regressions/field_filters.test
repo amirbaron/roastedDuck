@@ -1,0 +1,254 @@
+# name: conformance/regressions/field_filters.test
+# description: Filters on the fields of nested columns enter the scan as filters on the extracted fields.
+# group: [regressions]
+
+require skip_reload
+
+require parquet
+
+statement ok
+CREATE TABLE t AS SELECT CASE WHEN i % 7 = 0 THEN NULL ELSE {'a': CASE WHEN i % 11 = 0 THEN NULL ELSE i END, 'b': 'x' || (i % 1000), 'c': {'d': i // 100, 'e': [i, i+1]}, 'f': i::VARCHAR} END s, i k FROM range(300000) r(i)
+
+query II
+SELECT count(*), sum(s.a) FROM t WHERE s.a > 250000
+----
+38961	10714264289
+
+query II
+SELECT count(*), min(s.a) FROM t WHERE s.a IS NULL
+----
+66234	NULL
+
+query II
+SELECT count(*), min(s.b) FROM t WHERE s.a IS NOT NULL AND s.b = 'x77'
+----
+233	x77
+
+query II
+SELECT count(*), sum(s.a) FROM t WHERE s.a IN (5, 6, 7, 299999, 150001)
+----
+3	150012
+
+query II
+SELECT count(*), sum(s.a) FROM t WHERE s.a IN (5, 6, 8)
+----
+3	19
+
+query II
+SELECT count(*), sum(s.a) FROM t WHERE s.a < 100 OR s.a > 299900
+----
+154	23099972
+
+query II
+SELECT count(*), sum(s.a) FROM t WHERE s.a < 100 OR s.c.d = 2000
+----
+163	15607686
+
+query II
+SELECT count(*), sum(s.a) FROM t WHERE s.b LIKE 'x99%'
+----
+2828	385990245
+
+query II
+SELECT count(*), sum(s.c.d) FROM t WHERE s.c.d BETWEEN 5 AND 10 AND s.a % 3 = 0
+----
+155	1163
+
+query II
+SELECT count(*), sum(s.c.e[1]) FROM t WHERE s.c.d = 2500
+----
+86	21504243
+
+query I
+SELECT count(*) FROM t WHERE s.f::INT > 299000
+----
+856
+
+query I
+SELECT s.f FROM t WHERE s.f::INT > 299990 ORDER BY 1
+----
+299991
+299993
+299994
+299995
+299996
+299997
+299998
+
+query I
+SELECT sum(s.f::INT) FROM t WHERE s.f > '9999'
+----
+899950
+
+query I
+SELECT s.a FROM t WHERE s.a > 100 ORDER BY s.a DESC LIMIT 4
+----
+299998
+299997
+299996
+299995
+
+query I
+SELECT s FROM t WHERE s.a > 299995 ORDER BY k
+----
+{'a': 299996, 'b': x996, 'c': {'d': 2999, 'e': [299996, 299997]}, 'f': 299996}
+{'a': 299997, 'b': x997, 'c': {'d': 2999, 'e': [299997, 299998]}, 'f': 299997}
+{'a': 299998, 'b': x998, 'c': {'d': 2999, 'e': [299998, 299999]}, 'f': 299998}
+
+query II
+SELECT s.a, k FROM t WHERE s IS NOT NULL AND s.a < 9 ORDER BY k
+----
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+8	8
+
+query I
+SELECT count(*) FROM t a JOIN (SELECT 5 x UNION ALL SELECT 123456) b ON a.s.a = b.x
+----
+2
+
+query I
+SELECT sum(a.s.a) FROM t a JOIN (SELECT 5 x UNION ALL SELECT 123456) b ON a.s.a = b.x WHERE a.s.c.d < 10
+----
+5
+
+query I
+SELECT k FROM t WHERE s.a > 1 AND s.a < 0
+----
+
+query I
+SELECT count(*) FROM t WHERE random() >= 0 AND s.a > 299000
+----
+778
+
+query I
+SELECT count(*) FROM t WHERE s.f::DOUBLE = 12345.0 AND s.a > 4
+----
+1
+
+query I
+SELECT DISTINCT s.b FROM t WHERE s.a = 1234
+----
+x234
+
+query II
+SELECT s.a, count(*) FROM t WHERE s.a < 5 GROUP BY s.a ORDER BY 1
+----
+1	1
+2	1
+3	1
+4	1
+
+query I
+SELECT count(*) FROM (SELECT s.a FROM t WHERE s.b = 'x5' UNION ALL SELECT s.a FROM t WHERE s.a = 10)
+----
+258
+
+query II
+SELECT k, row_number() OVER (ORDER BY s.a) FROM t WHERE s.a BETWEEN 10 AND 14 ORDER BY 1
+----
+10	1
+12	2
+13	3
+
+statement ok
+DELETE FROM t WHERE s.a < 150000
+
+query II
+SELECT count(*), min(s.a) FROM t WHERE s.a > 10
+----
+116883	150000
+
+statement ok
+UPDATE t SET s = {'a': 3, 'b': 'q', 'c': {'d': 1, 'e': [1]}, 'f': '3'} WHERE s.a = 200000
+
+query II
+SELECT count(*), min(s.a) FROM t WHERE s.a < 10
+----
+1	3
+
+statement ok
+CREATE TABLE v AS SELECT {'a': i, 'n': 'y' || i, 'o': {'p': i * 2}}::VARIANT v, i k FROM range(200000) r(i)
+
+query II
+SELECT count(*), sum(v.a::INT) FROM v WHERE v.a::INT > 150000
+----
+49999	8749825000
+
+query I
+SELECT count(*) FROM v WHERE v.n::VARCHAR = 'y5'
+----
+1
+
+query I
+SELECT sum(v.o.p::INT) FROM v WHERE v.o.p::INT < 100 AND v.a::INT > 3
+----
+2438
+
+query I
+SELECT v.a FROM v WHERE v.a::INT = 5
+----
+5
+
+statement ok
+CREATE TABLE f AS SELECT i AS x, {'a': i, 'b': i % 10, 'c': i::VARCHAR} AS s, i * 2 AS y FROM range(5000) t(i)
+
+query II
+SELECT x, y FROM f WHERE s.a + s.b = 12
+----
+6	12
+11	22
+
+query I
+SELECT count(*) FROM f WHERE s.a + s.b = 12
+----
+2
+
+query I
+SELECT s.c FROM f WHERE s.a + s.b = 12
+----
+6
+11
+
+query I
+SELECT y FROM f WHERE s.a + x = 24
+----
+24
+
+query II
+SELECT s.b, y FROM f WHERE s.a + x = 24 AND s.c = '12'
+----
+2	24
+
+query II
+SELECT y, s.a FROM f WHERE s.a + s.b = 12 AND x > 5
+----
+12	6
+22	11
+
+query II
+SELECT sum(y), max(s.c) FROM f WHERE s.a + s.b < 100 AND s.b IN (1, 2) AND x > 5
+----
+1854	92
+
+statement ok
+COPY (SELECT {'a': i, 'b': {'c': i::VARCHAR, 'd': i % 7}} AS s, i::BIGINT AS payload FROM range(20480) t(i)) TO '{TEST_DIR}/fields.parquet' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)
+
+query II
+EXPLAIN ANALYZE SELECT sum(payload) FROM read_parquet('{TEST_DIR}/fields.parquet') WHERE s.a = 5000
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 1 / 10.*
+
+query II
+EXPLAIN ANALYZE SELECT sum(payload) FROM read_parquet('{TEST_DIR}/fields.parquet') WHERE s.a > 15000
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 3 / 10.*
+
+query II
+SELECT sum(payload), max(s.b.d) FROM read_parquet('{TEST_DIR}/fields.parquet') WHERE s.b.c = '77' AND s.a = 77
+----
+77	0

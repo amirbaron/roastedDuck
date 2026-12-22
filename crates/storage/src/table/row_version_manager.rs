@@ -149,6 +149,25 @@ impl RowVersionManager {
         }
     }
 
+    /// Whether any row is (possibly uncommitted) deleted (`HasDeletes`).
+    pub fn has_deletes(&self) -> bool {
+        self.lock()
+            .vectors
+            .iter()
+            .flatten()
+            .any(ChunkVectorInfo::any_deleted)
+    }
+
+    /// Whether a transaction that has not committed inserted or deleted a row
+    /// (`HasUncommittedChanges`).
+    pub fn has_uncommitted_changes(&self) -> bool {
+        self.lock()
+            .vectors
+            .iter()
+            .flatten()
+            .any(ChunkVectorInfo::has_uncommitted_changes)
+    }
+
     /// The metadata blocks the deletes are stored in (`GetStoragePointers`).
     pub fn storage_pointers(&self) -> Vec<MetaBlockPointer> {
         self.lock().storage_pointers.clone()

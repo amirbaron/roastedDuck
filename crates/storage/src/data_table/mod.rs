@@ -730,16 +730,16 @@ impl DataTable {
         self: &Arc<Self>,
         transaction: &Transaction,
         order: Option<&RowGroupOrderOptions>,
-    ) -> ParallelTableScanState {
+    ) -> Result<ParallelTableScanState> {
         let state = ParallelTableScanState::default();
         let order = order.map(|options| (options, transaction.data()));
-        self.row_groups.initialize_parallel_scan(&state.scan_state, order);
+        self.row_groups.initialize_parallel_scan(&state.scan_state, order)?;
         if let Some(local) = transaction.local_storage().storage(self) {
             local
                 .collection()
-                .initialize_parallel_scan(&state.local_state, order);
+                .initialize_parallel_scan(&state.local_state, order)?;
         }
-        state
+        Ok(state)
     }
 
     /// Prepares a parallel scan of only the transaction's local rows (the local phase of
@@ -747,14 +747,14 @@ impl DataTable {
     pub fn initialize_local_parallel_scan(
         self: &Arc<Self>,
         transaction: &Transaction,
-    ) -> ParallelTableScanState {
+    ) -> Result<ParallelTableScanState> {
         let state = ParallelTableScanState::default();
         if let Some(local) = transaction.local_storage().storage(self) {
             local
                 .collection()
-                .initialize_parallel_scan(&state.local_state, None);
+                .initialize_parallel_scan(&state.local_state, None)?;
         }
-        state
+        Ok(state)
     }
 
     /// Hands the next morsel (row group) to `state`; returns `false` when there is none
@@ -1042,12 +1042,12 @@ impl DataTable {
     }
 
     /// Publishes the appended rows to the transaction (`FinalizeLocalAppend`).
-    pub fn finalize_local_append(&self, mut state: LocalAppendState) {
+    pub fn finalize_local_append(&self, mut state: LocalAppendState) -> Result<()> {
         let transaction = state.append.transaction;
         state
             .storage
             .collection()
-            .finalize_append(transaction, &mut state.append);
+            .finalize_append(transaction, &mut state.append)
     }
 
     /// Appends `chunk` in one go (`DataTable::LocalAppend` with its own state).
@@ -1059,8 +1059,7 @@ impl DataTable {
     ) -> Result<()> {
         let mut state = self.initialize_local_append(transaction, constraints)?;
         let result = self.local_append(&mut state, chunk);
-        self.finalize_local_append(state);
-        result
+        result.and(self.finalize_local_append(state))
     }
 
     /// Replays committed rows without rechecking global constraints. An index
@@ -1071,8 +1070,7 @@ impl DataTable {
         state
             .storage
             .set_index_append_mode(crate::index::IndexAppendMode::InsertDuplicates);
-        self.finalize_local_append(state);
-        result
+        result.and(self.finalize_local_append(state))
     }
 
     /// Adds the row groups a `ROW_GROUP_DATA` WAL entry logged to the end of the table and

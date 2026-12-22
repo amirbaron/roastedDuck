@@ -15,7 +15,7 @@ use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_serde::{SerializeObject, Serializer};
 use roastedduck_types::compare::{CompareOp, SqlOrd};
 
-use roastedduck_types::{NativeType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector};
 
 use crate::TableFilterType;
 use crate::generated::{nodes, table_filter as properties};
@@ -100,6 +100,9 @@ pub trait ExpressionFilter: Send + Sync + fmt::Debug {
 #[derive(Debug, Default)]
 pub struct DynamicFilterData {
     filter: Mutex<Option<(CompareOp, Value)>>,
+    /// The filter this one follows, on the column before an integer cast to that filter's
+    /// type, with the column's type.
+    source: Option<(Arc<DynamicFilterData>, LogicalType)>,
 }
 
 impl DynamicFilterData {
@@ -112,8 +115,21 @@ impl DynamicFilterData {
         *self.filter.lock().unwrap_or_else(PoisonError::into_inner) = Some((op, constant));
     }
 
+    /// The filter `source` on `CAST(column AS <source's type>)` as one on the column itself,
+    /// of type `ty`. Both are integers of at most 64 bits and the cast must keep every value.
+    pub fn before_cast(source: Arc<Self>, ty: LogicalType) -> Self {
+        Self {
+            filter: Mutex::default(),
+            source: Some((source, ty)),
+        }
+    }
+
     /// The current comparison, if any.
     pub fn get(&self) -> Option<(CompareOp, Value)> {
+        if let Some((source, ty)) = &self.source {
+            let (op, constant) = source.get()?;
+            return comparison_before_cast(op, constant.as_i128()?, ty);
+        }
         self.filter.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
@@ -121,6 +137,37 @@ impl DynamicFilterData {
     pub fn reset(&self) {
         *self.filter.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
+
+/// `x <op> constant` for the values `x` of the integer type `ty`; `None` if all of them pass
+/// or `ty` is no integer of at most 64 bits.
+fn comparison_before_cast(op: CompareOp, constant: i128, ty: &LogicalType) -> Option<(CompareOp, Value)> {
+    let (min, max): (i128, i128) = match ty.id() {
+        LogicalTypeId::TinyInt => (i8::MIN.into(), i8::MAX.into()),
+        LogicalTypeId::SmallInt => (i16::MIN.into(), i16::MAX.into()),
+        LogicalTypeId::Integer => (i32::MIN.into(), i32::MAX.into()),
+        LogicalTypeId::BigInt => (i64::MIN.into(), i64::MAX.into()),
+        LogicalTypeId::UTinyInt => (0, u8::MAX.into()),
+        LogicalTypeId::USmallInt => (0, u16::MAX.into()),
+        LogicalTypeId::UInteger => (0, u32::MAX.into()),
+        LogicalTypeId::UBigInt => (0, u64::MAX.into()),
+        _ => return None,
+    };
+    let (op, constant) = match op {
+        CompareOp::LessThan | CompareOp::LessThanOrEqual if constant > max => return None,
+        CompareOp::GreaterThan | CompareOp::GreaterThanOrEqual if constant < min => return None,
+        // Nothing passes.
+        CompareOp::LessThan | CompareOp::LessThanOrEqual if constant < min => (CompareOp::LessThan, min),
+        CompareOp::GreaterThan | CompareOp::GreaterThanOrEqual if constant > max => (CompareOp::GreaterThan, max),
+        CompareOp::Equal | CompareOp::NotEqual => return None,
+        _ => (op, constant),
+    };
+    let value = if ty.id() == LogicalTypeId::UBigInt {
+        Value::ubigint(u64::try_from(constant).ok()?)
+    } else {
+        Value::from_i64_as(ty, i64::try_from(constant).ok()?)
+    };
+    Some((op, value))
 }
 
 /// The selectivity a [`SelectivityOptionalFilter`] measured in one scan (DuckDB's
@@ -404,7 +451,9 @@ impl TableFilter {
     /// What the statistics of a set of values say about this filter
     /// (`TableFilter::CheckStatistics`).
     pub fn check_statistics(&self, stats: &BaseStatistics) -> FilterPropagateResult {
-        use FilterPropagateResult::{FilterAlwaysFalse, FilterAlwaysTrue, NoPruningPossible};
+        use FilterPropagateResult::{
+            FilterAlwaysFalse, FilterAlwaysTrue, FilterFalseOrNull, FilterTrueOrNull, NoPruningPossible,
+        };
         match self {
             Self::ConstantComparison { op, constant } => {
                 if !stats.can_have_no_null() {
@@ -412,7 +461,7 @@ impl TableFilter {
                 }
                 let result = check_constants(stats, *op, std::slice::from_ref(constant));
                 if result == FilterAlwaysTrue && stats.can_have_null() {
-                    NoPruningPossible
+                    FilterTrueOrNull
                 } else {
                     result
                 }
@@ -421,7 +470,15 @@ impl TableFilter {
                 if !stats.can_have_no_null() {
                     return FilterAlwaysFalse;
                 }
-                check_constants(stats, CompareOp::Equal, values)
+                let mut result = check_constants(stats, CompareOp::Equal, values);
+                if result == NoPruningPossible && covers_range(stats, values) {
+                    result = FilterAlwaysTrue;
+                }
+                if result == FilterAlwaysTrue && stats.can_have_null() {
+                    FilterTrueOrNull
+                } else {
+                    result
+                }
             }
             Self::IsNull => {
                 if !stats.can_have_null() {
@@ -442,21 +499,24 @@ impl TableFilter {
                 }
             }
             Self::Or(children) => {
+                let mut result = FilterAlwaysFalse;
                 for child in children {
                     match child.check_statistics(stats) {
                         NoPruningPossible => return NoPruningPossible,
                         FilterAlwaysTrue => return FilterAlwaysTrue,
-                        _ => {}
+                        FilterTrueOrNull => result = FilterTrueOrNull,
+                        FilterFalseOrNull if result == FilterAlwaysFalse => result = FilterFalseOrNull,
+                        FilterFalseOrNull | FilterAlwaysFalse => {}
                     }
                 }
-                FilterAlwaysFalse
+                result
             }
             Self::And(children) => {
                 let mut result = FilterAlwaysTrue;
                 for child in children {
                     let child_result = child.check_statistics(stats);
-                    if child_result == FilterAlwaysFalse {
-                        return FilterAlwaysFalse;
+                    if child_result.matches_nothing() {
+                        return child_result;
                     }
                     if child_result != result {
                         result = NoPruningPossible;
@@ -558,6 +618,30 @@ impl TableFilter {
             Self::ConstantComparison { .. } | Self::In(_) => true,
             Self::And(children) => !children.is_empty() && children.iter().all(Self::is_static_value_filter),
             _ => false,
+        }
+    }
+
+    /// Whether rows whose column is `value` can pass (DuckDB's
+    /// `EvaluateTableFilterAgainstConstant`), so that a file whose value cannot is skipped:
+    /// the filters that only prune count as well.
+    pub fn passes_constant(&self, value: &Value) -> Result<bool> {
+        match self {
+            Self::Optional(None) => Ok(true),
+            Self::Optional(Some(child)) => child.passes_constant(value),
+            Self::SelectivityOptional(optional) => optional.child.passes_constant(value),
+            Self::And(children) => {
+                for child in children {
+                    if !child.passes_constant(value)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                let mut sel = vec![0];
+                self.select(&Vector::constant(value)?, 1, &mut sel)?;
+                Ok(!sel.is_empty())
+            }
         }
     }
 
@@ -675,7 +759,8 @@ impl TableFilter {
                 if child_name.is_empty() {
                     child_filter.to_explain_string(format!("struct_extract_at({column_name}, {})", child_index + 1))
                 } else {
-                    child_filter.to_explain_string(format!("{column_name}.{child_name}"))
+                    let key = Value::bytes(LogicalType::VARCHAR, child_name.as_bytes()).to_sql_string();
+                    child_filter.to_explain_string(format!("struct_extract({column_name}, {key})"))
                 }
             }
             // `FormatOptionalFilterString`.
@@ -760,6 +845,35 @@ impl TableFilter {
             Self::Expression(expression) => expression.to_sql(column_name),
         }
     }
+}
+
+/// Whether the constants of an `IN` list contain every integer between the column's bounds
+/// (DuckDB's `NumericStats::ConstantsCoverRange`).
+fn covers_range(stats: &BaseStatistics, constants: &[Value]) -> bool {
+    let ty = stats.logical_type();
+    // `i128` cannot hold every UHUGEINT.
+    if !ty.is_integral() || ty.physical_type() == PhysicalType::UInt128 {
+        return false;
+    }
+    let bounds = (stats.numeric_min(), stats.numeric_max());
+    let (Some(min), Some(max)) = (
+        bounds.0.as_ref().and_then(Value::as_i128),
+        bounds.1.as_ref().and_then(Value::as_i128),
+    ) else {
+        return false;
+    };
+    let Some(span) = max.checked_sub(min).and_then(|span| usize::try_from(span).ok()) else {
+        return false;
+    };
+    if span >= constants.len() || constants.iter().any(|constant| constant.logical_type() != ty) {
+        return false;
+    }
+    let covered: std::collections::BTreeSet<i128> = constants
+        .iter()
+        .filter_map(Value::as_i128)
+        .filter(|value| (min..=max).contains(value))
+        .collect();
+    covered.len() == span + 1
 }
 
 fn check_constants(stats: &BaseStatistics, op: CompareOp, constants: &[Value]) -> FilterPropagateResult {

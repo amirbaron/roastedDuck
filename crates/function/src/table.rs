@@ -308,6 +308,17 @@ pub type TableFunctionStaticExplain = Arc<
         + Sync,
 >;
 
+/// The attributes of a scan that finished with the given state (DuckDB's
+/// `table_function_dynamic_to_string_t`).
+pub type TableFunctionDynamicToString = Arc<
+    dyn Fn(
+            Option<&dyn FunctionData>,
+            &TableScanState,
+        ) -> Vec<(roastedduck_common::ByteString, roastedduck_common::ByteString)>
+        + Send
+        + Sync,
+>;
+
 /// Per-scan state of a [`TableFunctionScan`] (cursor position and similar).
 #[derive(Debug, Default)]
 pub struct TableScanState {
@@ -408,6 +419,8 @@ pub struct TableFunction {
     /// Static plan attributes from actual bound table/index metadata.
     #[doc(hidden)]
     pub static_explain: Option<TableFunctionStaticExplain>,
+    /// What `EXPLAIN ANALYZE` shows about a finished `scan` (`dynamic_to_string`).
+    pub dynamic_to_string: Option<TableFunctionDynamicToString>,
     /// The estimated row count of a call (`cardinality`).
     pub cardinality: Option<TableFunctionCardinality>,
     /// Whether the function has DuckDB's empty virtual column (`COLUMN_IDENTIFIER_EMPTY`,
@@ -486,6 +499,7 @@ impl TableFunction {
             in_out_function: None,
             in_out_explain: None,
             static_explain: None,
+            dynamic_to_string: None,
             cardinality: None,
             empty_column: false,
             pushdown_filters: None,

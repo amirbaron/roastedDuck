@@ -3816,8 +3816,8 @@ impl Connection {
             .unwrap_or(roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction)
     }
 
-    /// Runs every statement in `sql` and returns the result of the last one (DuckDB's
-    /// `ClientContext::Query`).
+    /// Runs every statement in `sql` and returns the first result with rows of a query, or
+    /// that of the last statement if there is none (DuckDB's `ClientContext::Query`).
     pub fn query(&mut self, sql: impl AsRef<[u8]>) -> Result<MaterializedResult> {
         self.query_bytes_with(sql.as_ref(), QueryResultMemoryType::InMemory)
     }
@@ -3837,14 +3837,20 @@ impl Connection {
         self.sync_global_settings();
         let mut statements = self.iterate_statements(sql)
             .map_err(|error| self.process_error(error, sql).rethrown())?;
-        let mut result = MaterializedResult::default();
+        let mut result: Option<MaterializedResult> = None;
         while let Some(statement) = statements.next_statement(self)
             .map_err(|error| self.process_error(error, sql).rethrown())?
         {
             let query = statement.query.clone();
-            result = self.execute_statement_with(&query, statement, memory_type)?;
+            let next = self.execute_statement_with(&query, statement, memory_type)?;
+            let has_rows = result
+                .as_ref()
+                .is_some_and(|result| result.return_type() == roastedduck_planner::StatementReturnType::QueryResult);
+            if !has_rows {
+                result = Some(next);
+            }
         }
-        Ok(result)
+        Ok(result.unwrap_or_default())
     }
 
     /// Runs parsed statements and returns the result of the last one; errors are put in

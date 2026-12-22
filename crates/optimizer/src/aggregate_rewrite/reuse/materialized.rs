@@ -176,12 +176,11 @@ fn matches_sources(core: &Graph<'_>, producer: &Graph<'_>) -> bool {
         };
         let filters = &get.table_filters.filters;
         filters.len() == other.table_filters.filters.len()
-            && filters.iter().all(|(idx, f)| {
-                other
-                    .table_filters
-                    .filters
-                    .get(idx)
-                    .is_some_and(|g| same_filter(f, g))
+            && filters.iter().all(|(&position, filter)| {
+                let column = get.column_ids.get(position);
+                other.table_filters.filters.iter().any(|(&position, candidate)| {
+                    other.column_ids.get(position) == column && same_filter(filter, candidate)
+                })
             })
     })
 }

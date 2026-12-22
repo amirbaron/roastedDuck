@@ -8,11 +8,12 @@
 //! repetition is a literal, and `\Q...\E` quotes. Parse errors are reported with RE2's
 //! messages for the common cases.
 
-use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use regex::bytes::{CaptureLocations, Regex, RegexBuilder};
+use regex_syntax::ParserBuilder;
 use regex_syntax::ast::ErrorKind as AstErrorKind;
+use regex_syntax::hir::Hir;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::Value;
 
@@ -392,31 +393,44 @@ fn starts_repetition(rest: &[char]) -> bool {
     }
 }
 
+/// `pattern` in the syntax of the `regex` crate, or RE2's error for it.
+fn regex_source(pattern: &[u8], options: RegexOptions) -> Result<String> {
+    let text = String::from_utf8_lossy(pattern);
+    if options.literal {
+        return Ok(regex::escape(&text));
+    }
+    if let Some(message) = stacked_repetition(&text) {
+        return Err(Error::invalid_input(message));
+    }
+    let translated = translate(&text);
+    if let Some(message) = re2_error(&text, &translated) {
+        return Err(Error::invalid_input(message));
+    }
+    Ok(translated)
+}
+
 /// Compiles `pattern` like `RE2(pattern, options)`; `full` anchors it at both ends (for
 /// `FullMatch`).
 pub(crate) fn compile(pattern: &[u8], options: RegexOptions, full: bool) -> Result<Regex> {
-    let text = String::from_utf8_lossy(pattern);
-    let source: Cow<'_, str> = if options.literal {
-        Cow::Owned(regex::escape(&text))
-    } else {
-        if let Some(message) = stacked_repetition(&text) {
-            return Err(Error::invalid_input(message));
-        }
-        let translated = translate(&text);
-        if let Some(message) = re2_error(&text, &translated) {
-            return Err(Error::invalid_input(message));
-        }
-        Cow::Owned(translated)
-    };
-    let source = if full {
-        format!("^(?:{source})$")
-    } else {
-        source.into_owned()
-    };
+    let mut source = regex_source(pattern, options)?;
+    if full {
+        source = format!("^(?:{source})$");
+    }
     RegexBuilder::new(&source)
         .case_insensitive(!options.case_sensitive)
         .dot_matches_new_line(options.dot_nl)
         .build()
+        .map_err(|error| Error::invalid_input(error.to_string()))
+}
+
+/// The syntax tree of a pattern that `compile` accepts.
+pub(super) fn parse(pattern: &[u8], options: RegexOptions) -> Result<Hir> {
+    ParserBuilder::new()
+        .utf8(false)
+        .case_insensitive(!options.case_sensitive)
+        .dot_matches_new_line(options.dot_nl)
+        .build()
+        .parse(&regex_source(pattern, options)?)
         .map_err(|error| Error::invalid_input(error.to_string()))
 }
 

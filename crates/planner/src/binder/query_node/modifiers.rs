@@ -496,7 +496,11 @@ pub fn visit_query_node(modifiers: Vec<BoundResultModifier>, mut root: LogicalOp
                 .with_children(vec![root]);
             }
             BoundResultModifier::Limit { limit, offset } => {
-                root = LogicalOperator::new(LogicalKind::Limit { limit, offset }).with_children(vec![root]);
+                root = LogicalOperator::new(LogicalKind::Limit {
+                    limit,
+                    offset,
+                    unpruned_offset: None,
+                }).with_children(vec![root]);
             }
         }
     }

@@ -2016,7 +2016,7 @@ impl<'a> FlattenDependentJoins<'a> {
         propagate_null_values: bool,
         state: Vec<ColumnBinding>,
     ) -> Result<UnnestingState> {
-        let LogicalKind::Limit { limit, offset } = &plan.kind else {
+        let LogicalKind::Limit { limit, offset, .. } = &plan.kind else {
             return Err(Error::internal("expected a limit"));
         };
         match limit {

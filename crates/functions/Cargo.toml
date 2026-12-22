@@ -19,6 +19,7 @@ unicode-normalization = "0.1"
 md-5 = "0.10"
 memchr = "2"
 regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "nfa-thompson"] }
 regex-syntax = "0.8"
 
 [dev-dependencies]

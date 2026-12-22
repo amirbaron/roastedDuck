@@ -880,6 +880,7 @@ fn bind_base_table(
                     "Contents of view were altered - view bound correlated columns",
                 ));
             }
+            view.columns.update(&bound.types, &bound.names);
             let index = bound.plan.root_index()?;
             let mut bound = bound;
             if view.security_type == roastedduck_ast::ViewSecurityType::SecureView {

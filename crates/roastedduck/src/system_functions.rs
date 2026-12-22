@@ -1,8 +1,7 @@
 //! Catalog table functions (DuckDB's `function/table/system`): `duckdb_databases()`,
 //! `duckdb_schemas()`, `duckdb_tables()`, `duckdb_views()`, `duckdb_indexes()`,
 //! `duckdb_sequences()` and `duckdb_columns()`, plus `current_database()` and
-//! `current_schema()`. Their rows are collected from the binder's client context when the
-//! call is bound.
+//! `current_schema()`. Most collect their rows when the scan starts ([`crate::catalog_scan`]).
 
 #![allow(
     clippy::unnecessary_wraps,
@@ -17,147 +16,20 @@ use roastedduck_ast::{
     LogicalDependencyList, OnCreateConflict, TableColumnType,
 };
 use roastedduck_catalog::{Catalog, CatalogEntry, EntryKind, SchemaEntry, TableEntry};
-use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result};
 use roastedduck_common::profiling::LiveValue;
 use roastedduck_function::cast::ValueCast;
 use roastedduck_function::{
     FunctionData, FunctionState, PragmaFunction, PragmaFunctionSet, ScalarFunction, ScalarFunctionSet,
-    Stability, TableFunction, TableFunctionBindInput, TableFunctionBindOutput, TableFunctionSet,
+    Stability, TableFunction, TableFunctionBindOutput, TableFunctionSet,
 };
 use roastedduck_planner::{ClientContext, bind_view};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
 
-/// The output columns of a catalog function: names and types.
-pub(crate) type Columns = &'static [(&'static str, fn() -> LogicalType)];
-
-/// The rows of a call, computed at bind time.
-#[derive(Debug)]
-struct Rows {
-    types: Vec<LogicalType>,
-    rows: Vec<Vec<Value>>,
-}
-
-impl FunctionData for Rows {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// The binder's client context of a table function call.
-fn client_context<'a>(input: &TableFunctionBindInput<'a>) -> Result<&'a ClientContext> {
-    input
-        .binder
-        .and_then(|binder| binder.downcast_ref::<ClientContext>())
-        .ok_or_else(|| Error::internal("catalog function bound without a client context"))
-}
-
-/// A table function without arguments whose `columns` are filled by `rows`.
-fn rows_function(
-    name: &'static str,
-    columns: Columns,
-    rows: fn(&ClientContext) -> Result<Vec<Vec<Value>>>,
-) -> TableFunctionSet {
-    let mut set = TableFunctionSet::new(name);
-    set.add(
-        TableFunction::new(name, Vec::new())
-            .with_bind(move |input| {
-                let context = client_context(input)?;
-                let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty()).collect();
-                let rows = rows(context)?;
-                Ok(TableFunctionBindOutput {
-                    return_types: types.clone(),
-                    names: columns.iter().map(|(name, _)| (*name).into()).collect(),
-                    bind_data: Some(Arc::new(Rows { types, rows })),
-                })
-            })
-            .with_scan(rows_scan),
-    );
-    set
-}
-
-/// The rows of a call that DuckDB computes when its scan starts (an `Init` callback): they are
-/// computed at bind time, but an error computing them is the scan's, raised once the statement
-/// bound (so a binder error comes first, and the error has no query location).
-#[derive(Debug)]
-struct InitRows {
-    rows: Rows,
-    error: Option<Error>,
-}
-
-impl FunctionData for InitRows {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
-
-/// A table function without arguments whose `columns` are filled by `rows` when the scan
-/// starts ([`InitRows`]).
-pub(crate) fn init_rows_function(
-    name: &'static str,
-    columns: Columns,
-    rows: impl Fn(&ClientContext) -> Result<Vec<Vec<Value>>> + Send + Sync + 'static,
-) -> TableFunctionSet {
-    let mut set = TableFunctionSet::new(name);
-    set.add(
-        TableFunction::new(name, Vec::new())
-            .with_bind(move |input| {
-                let context = client_context(input)?;
-                let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty()).collect();
-                let (rows, error) = match rows(context) {
-                    Ok(rows) => (rows, None),
-                    Err(error) => (Vec::new(), Some(error)),
-                };
-                Ok(TableFunctionBindOutput {
-                    return_types: types.clone(),
-                    names: columns.iter().map(|(name, _)| (*name).into()).collect(),
-                    bind_data: Some(Arc::new(InitRows {
-                        rows: Rows { types, rows },
-                        error,
-                    })),
-                })
-            })
-            .with_scan(|bind_data, column_ids, state, chunk| {
-                let data = bind_data
-                    .and_then(|data| data.as_any().downcast_ref::<InitRows>())
-                    .ok_or_else(|| Error::internal("catalog function without rows"))?;
-                if let Some(error) = &data.error {
-                    return Err(error.clone());
-                }
-                rows_scan(Some(&data.rows), column_ids, state, chunk)
-            }),
-    );
-    set
-}
-
-/// The scan of a function whose rows are computed at bind time ([`Rows`]).
-fn rows_scan(
-    bind_data: Option<&dyn roastedduck_function::FunctionData>,
-    _: &[u64],
-    state: &mut roastedduck_function::TableScanState,
-    chunk: &mut DataChunk,
-) -> Result<bool> {
-    let data = bind_data
-        .and_then(|data| data.as_any().downcast_ref::<Rows>())
-        .ok_or_else(|| Error::internal("catalog function without rows"))?;
-    let start = usize::try_from(state.position)
-        .unwrap_or(usize::MAX)
-        .min(data.rows.len());
-    let end = (start + STANDARD_VECTOR_SIZE).min(data.rows.len());
-    let mut columns: Vec<Vector> = data
-        .types
-        .iter()
-        .map(|ty| Vector::flat(ty.clone(), (end - start).max(1)))
-        .collect();
-    for (row_index, row) in data.rows[start..end].iter().enumerate() {
-        for (column, value) in columns.iter_mut().zip(row) {
-            column.set_value(row_index, value)?;
-        }
-    }
-    *chunk = DataChunk::new(columns, end - start);
-    state.position = end as u64;
-    state.progress = Some((state.position, data.rows.len() as u64));
-    Ok(end < data.rows.len())
-}
+use crate::catalog_scan::{
+    Columns, IdentityFilters, Rows, ScanCounts, bind_rows, client_context, entry_rows_function,
+    for_each_table_or_view, oid_value, rows_function, scan_bound_rows, scan_rows, schemas, visible_catalogs,
+};
 
 fn varchar() -> LogicalType {
     LogicalType::VARCHAR
@@ -204,10 +76,6 @@ fn comment_text(comment: &Value) -> Result<Value> {
     text(comment.to_varchar_bytes()?)
 }
 
-fn oid(value: u64) -> Value {
-    Value::bigint(i64::try_from(value).unwrap_or(i64::MAX))
-}
-
 fn count(value: usize) -> Value {
     Value::bigint(i64::try_from(value).unwrap_or(i64::MAX))
 }
@@ -223,33 +91,6 @@ fn text_map<K: AsRef<[u8]>, V: AsRef<[u8]>>(entries: &[(K, V)]) -> Result<Value>
         values.push((text(key.as_ref())?, text(value.as_ref())?));
     }
     Ok(Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, values))
-}
-
-/// The visible catalogs, sorted by name, without hidden ones.
-fn visible_catalogs(context: &ClientContext) -> Vec<&Arc<Catalog>> {
-    let mut catalogs: Vec<&Arc<Catalog>> = context
-        .catalogs
-        .iter()
-        .filter(|catalog| !catalog.attach_info().is_some_and(|info| info.hidden))
-        .collect();
-    catalogs.sort_by_key(|catalog| catalog.name().to_ascii_lowercase());
-    catalogs
-}
-
-/// Every `(catalog, schema key, schema entry)` visible to the transaction: each schema
-/// followed by the schemas nested in it (`Catalog::ScanSchemas`). The key names the schema
-/// to the catalog; the entry's name is the schema's own (the `schema_name` columns).
-/// A schema of [`schemas`]: its catalog, its schema key and its entry.
-type SchemaRow<'a> = (&'a Arc<Catalog>, roastedduck_ast::SchemaKey, Arc<CatalogEntry>);
-
-fn schemas(context: &ClientContext) -> Result<Vec<SchemaRow<'_>>> {
-    let mut result = Vec::new();
-    for catalog in visible_catalogs(context) {
-        for (key, schema) in catalog.scan_schemas(&context.function_client, &context.transaction)? {
-            result.push((catalog, key, schema));
-        }
-    }
-    Ok(result)
 }
 
 fn schema_contents(schema: &CatalogEntry) -> Option<&SchemaEntry> {
@@ -286,7 +127,7 @@ fn database_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             catalog.name().to_ascii_lowercase().into(),
             vec![
                 text(&*catalog.name())?,
-                oid(catalog.oid()),
+                oid_value(catalog.oid()),
                 path,
                 null_text(),
                 info.map_or_else(|| Ok(empty_map()), |info| text_map(&info.tags))?,
@@ -336,9 +177,9 @@ fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             catalog_name.to_ascii_lowercase().into(),
             schema.name().to_ascii_lowercase(),
             vec![
-                oid(schema.oid),
+                oid_value(schema.oid),
                 text(&*catalog_name)?,
-                oid(catalog.oid()),
+                oid_value(catalog.oid()),
                 text(schema.name())?,
                 null_text(),
                 empty_map(),
@@ -349,7 +190,7 @@ fn schema_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     .map_or_else(|| Ok(null_text()), |parent| text(parent.name()))?,
                 parent
                     .as_ref()
-                    .map_or_else(|| Value::null(LogicalType::BIGINT), |parent| oid(parent.oid)),
+                    .map_or_else(|| Value::null(LogicalType::BIGINT), |parent| oid_value(parent.oid)),
             ],
         ));
     }
@@ -440,56 +281,54 @@ const TABLE_COLUMNS: Columns = &[
 ];
 
 /// `duckdb_tables()`.
-fn table_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+fn table_rows(
+    context: &ClientContext,
+    filters: &IdentityFilters,
+    counts: &mut ScanCounts,
+) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema_key, schema) in schemas(context)? {
-        for entry in catalog.scan_entries(
-            &context.function_client,
-            &context.transaction,
-            roastedduck_catalog::CatalogType::Table,
-            &schema_key,
-        )? {
-            let EntryKind::Table(table) = &entry.kind else {
-                continue;
-            };
-            let has_primary_key = table
-                .constraints
-                .iter()
-                .any(|constraint| matches!(constraint, roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key));
-            let (estimated_size, index_count) = table.storage.as_ref().map_or((0, 0), |storage| {
-                (storage.total_rows(), storage.info().indexes().len())
-            });
-            let checks = table
-                .constraints
-                .iter()
-                .filter(|constraint| matches!(constraint, roastedduck_ast::Constraint::Check(_)))
-                .count();
-            // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
-            // the stack that takes.
-            let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
-                let info = table_create_info("", &schema_key, &entry, table);
-                Ok(vec![
-                    text(&*catalog.name())?,
-                    oid(catalog.oid()),
-                    text(schema.name())?,
-                    oid(schema.oid),
-                    text(entry.name())?,
-                    oid(entry.oid),
-                    comment_text(&entry.comment)?,
-                    empty_map(),
-                    Value::boolean(entry.internal),
-                    Value::boolean(entry.temporary),
-                    Value::boolean(has_primary_key),
-                    Value::bigint(i64::try_from(estimated_size).unwrap_or(i64::MAX)),
-                    count(table.columns.len()),
-                    count(index_count),
-                    count(checks),
-                    info.to_sql().map_or_else(|| Ok(null_text()), text)?,
-                ])
-            })?;
-            rows.push(row);
-        }
-    }
+    for_each_table_or_view(context, filters, counts, |catalog, schema_key, schema, entry| {
+        let EntryKind::Table(table) = &entry.kind else {
+            return Ok(());
+        };
+        let has_primary_key = table
+            .constraints
+            .iter()
+            .any(|constraint| matches!(constraint, roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key));
+        let (estimated_size, index_count) = table.storage.as_ref().map_or((0, 0), |storage| {
+            (storage.total_rows(), storage.info().indexes().len())
+        });
+        let checks = table
+            .constraints
+            .iter()
+            .filter(|constraint| matches!(constraint, roastedduck_ast::Constraint::Check(_)))
+            .count();
+        // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
+        // the stack that takes.
+        let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+            let info = table_create_info("", schema_key, entry, table);
+            Ok(vec![
+                text(&*catalog.name())?,
+                oid_value(catalog.oid()),
+                text(schema.name())?,
+                oid_value(schema.oid),
+                text(entry.name())?,
+                oid_value(entry.oid),
+                comment_text(&entry.comment)?,
+                empty_map(),
+                Value::boolean(entry.internal),
+                Value::boolean(entry.temporary),
+                Value::boolean(has_primary_key),
+                Value::bigint(i64::try_from(estimated_size).unwrap_or(i64::MAX)),
+                count(table.columns.len()),
+                count(index_count),
+                count(checks),
+                info.to_sql().map_or_else(|| Ok(null_text()), text)?,
+            ])
+        })?;
+        rows.push(row);
+        Ok(())
+    })?;
     Ok(rows)
 }
 
@@ -510,54 +349,52 @@ const VIEW_COLUMNS: Columns = &[
 ];
 
 /// `duckdb_views()`.
-fn view_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+fn view_rows(
+    context: &ClientContext,
+    filters: &IdentityFilters,
+    counts: &mut ScanCounts,
+) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema_key, schema) in schemas(context)? {
-        for entry in catalog.scan_entries(
-            &context.function_client,
-            &context.transaction,
-            roastedduck_catalog::CatalogType::Table,
-            &schema_key,
-        )? {
-            let EntryKind::View(view) = &entry.kind else {
-                continue;
-            };
-            let columns = view.columns.get();
-            // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
-            // the stack that takes.
-            let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
-                let info = base_info(
-                    "",
-                    &schema_key,
-                    entry.temporary,
-                    CreateInfoKind::View(Box::new(view.create_info(entry.name().to_owned()))),
-                );
-                Ok(vec![
-                    text(&*catalog.name())?,
-                    oid(catalog.oid()),
-                    text(schema.name())?,
-                    oid(schema.oid),
-                    text(entry.name())?,
-                    oid(entry.oid),
-                    comment_text(&entry.comment)?,
-                    empty_map(),
-                    Value::boolean(entry.internal),
-                    Value::boolean(entry.temporary),
-                    columns
-                        .as_ref()
-                        .map_or_else(|| Value::null(LogicalType::BIGINT), |columns| count(columns.types.len())),
-                    // `ViewCatalogEntry::ToSQL`: empty for a view stored without its statement
-                    if view.sql.is_empty() {
-                        text("")?
-                    } else {
-                        info.to_sql().map_or_else(|| Ok(null_text()), text)?
-                    },
-                    Value::boolean(columns.is_some()),
-                ])
-            })?;
-            rows.push(row);
-        }
-    }
+    for_each_table_or_view(context, filters, counts, |catalog, schema_key, schema, entry| {
+        let EntryKind::View(view) = &entry.kind else {
+            return Ok(());
+        };
+        let columns = view.columns.get();
+        // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
+        // the stack that takes.
+        let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
+            let info = base_info(
+                "",
+                schema_key,
+                entry.temporary,
+                CreateInfoKind::View(Box::new(view.create_info(entry.name().to_owned()))),
+            );
+            Ok(vec![
+                text(&*catalog.name())?,
+                oid_value(catalog.oid()),
+                text(schema.name())?,
+                oid_value(schema.oid),
+                text(entry.name())?,
+                oid_value(entry.oid),
+                comment_text(&entry.comment)?,
+                empty_map(),
+                Value::boolean(entry.internal),
+                Value::boolean(entry.temporary),
+                columns
+                    .as_ref()
+                    .map_or_else(|| Value::null(LogicalType::BIGINT), |columns| count(columns.types.len())),
+                // `ViewCatalogEntry::ToSQL`: empty for a view stored without its statement
+                if view.sql.is_empty() {
+                    text("")?
+                } else {
+                    info.to_sql().map_or_else(|| Ok(null_text()), text)?
+                },
+                Value::boolean(columns.is_some()),
+            ])
+        })?;
+        rows.push(row);
+        Ok(())
+    })?;
     Ok(rows)
 }
 
@@ -600,11 +437,11 @@ fn trigger_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 let row = roastedduck_common::stack::grow_to(entry.stack_size(), || -> Result<Vec<Value>> {
                     Ok(vec![
                         text(&*catalog.name())?,
-                        oid(catalog.oid()),
+                        oid_value(catalog.oid()),
                         text(schema.name())?,
-                        oid(schema.oid),
+                        oid_value(schema.oid),
                         text(entry.name())?,
-                        oid(entry.oid),
+                        oid_value(entry.oid),
                         text(entry.trigger_table().cloned().unwrap_or_default())?,
                         text(trigger.timing.name())?,
                         text(trigger.event_type.name())?,
@@ -668,7 +505,7 @@ fn index_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     &schema_key,
                     &index.info.table,
                 )?
-                .map_or_else(|| Value::null(LogicalType::BIGINT), |table| oid(table.oid));
+                .map_or_else(|| Value::null(LogicalType::BIGINT), |table| oid_value(table.oid));
             let constraint = index.info.constraint_type;
             let expressions = roastedduck_ast::index_expressions_to_sql(&index.info);
             // The entry's `CreateInfo` copies its trees, which are rendered and dropped: on
@@ -682,11 +519,11 @@ fn index_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 );
                 Ok(vec![
                     text(&*catalog.name())?,
-                    oid(catalog.oid()),
+                    oid_value(catalog.oid()),
                     text(schema.name())?,
-                    oid(schema.oid),
+                    oid_value(schema.oid),
                     text(entry.name())?,
-                    oid(entry.oid),
+                    oid_value(entry.oid),
                     text(index.info.table.clone())?,
                     table_oid,
                     comment_text(&entry.comment)?,
@@ -762,11 +599,11 @@ fn sequence_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             });
             rows.push(vec![
                 text(&*catalog.name())?,
-                oid(catalog.oid()),
+                oid_value(catalog.oid()),
                 text(schema.name())?,
-                oid(schema.oid),
+                oid_value(schema.oid),
                 text(entry.name())?,
-                oid(entry.oid),
+                oid_value(entry.oid),
                 comment_text(&entry.comment)?,
                 empty_map(),
                 Value::boolean(entry.temporary),
@@ -855,11 +692,11 @@ fn column_row(
     let default = default.map_or_else(|| Ok(null_text()), text)?;
     Ok(vec![
         text(&*catalog.name())?,
-        oid(catalog.oid()),
+        oid_value(catalog.oid()),
         text(schema.name())?,
-        oid(schema.oid),
+        oid_value(schema.oid),
         text(entry.name())?,
-        oid(entry.oid),
+        oid_value(entry.oid),
         text(name)?,
         Value::integer(i32::try_from(index + 1).unwrap_or(i32::MAX)),
         comment_text(comment)?,
@@ -901,67 +738,65 @@ fn unbound_view_row(catalog: &Catalog, schema: &CatalogEntry, entry: &CatalogEnt
 }
 
 /// `duckdb_columns()`: the columns of every table and view.
-fn column_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
+fn column_rows(
+    context: &ClientContext,
+    filters: &IdentityFilters,
+    counts: &mut ScanCounts,
+) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
-    for (catalog, schema_key, schema) in schemas(context)? {
-        for entry in catalog.scan_entries(
-            &context.function_client,
-            &context.transaction,
-            roastedduck_catalog::CatalogType::Table,
-            &schema_key,
-        )? {
-            match &entry.kind {
-                EntryKind::Table(table) => {
-                    for (index, column) in table.columns.iter().enumerate() {
-                        let nullable = !table.not_null_columns.contains(&index);
-                        let default = column
-                            .generated
-                            .as_ref()
-                            .or(column.default_value.as_ref())
-                            .map(roastedduck_ast::ParsedExpression::to_sql_bytes);
-                        rows.push(column_row(
-                            catalog,
-                            &schema,
-                            &entry,
-                            index,
-                            &column.name,
-                            &column.logical_type,
-                            default,
-                            column.generated.is_some(),
-                            nullable,
-                            &column.comment,
-                        )?);
-                    }
+    for_each_table_or_view(context, filters, counts, |catalog, schema_key, schema, entry| {
+        match &entry.kind {
+            EntryKind::Table(table) => {
+                for (index, column) in table.columns.iter().enumerate() {
+                    let nullable = !table.not_null_columns.contains(&index);
+                    let default = column
+                        .generated
+                        .as_ref()
+                        .or(column.default_value.as_ref())
+                        .map(roastedduck_ast::ParsedExpression::to_sql_bytes);
+                    rows.push(column_row(
+                        catalog,
+                        schema,
+                        entry,
+                        index,
+                        &column.name,
+                        &column.logical_type,
+                        default,
+                        column.generated.is_some(),
+                        nullable,
+                        &column.comment,
+                    )?);
                 }
-                EntryKind::View(view) => {
-                    // `ViewColumnHelper`: a view that cannot be bound has one placeholder column.
-                    let found = (catalog.name(), &schema_key);
-                    let columns = match view.columns.get() {
-                        Some(columns) => Some(columns),
-                        None => bind_view(context, &entry, view, &found.0, found.1).ok(),
-                    };
-                    let Some(columns) = columns else {
-                        rows.push(unbound_view_row(catalog, &schema, &entry)?);
-                        continue;
-                    };
-                    let mut names = columns.names.clone();
-                    roastedduck_planner::deduplicate_columns(&mut names);
-                    for (index, (ty, name)) in columns.types.iter().zip(&names).enumerate() {
-                        let name = view.aliases.get(index).unwrap_or(name);
-                        let comment = view
-                            .column_comments
-                            .get(&columns.names[index])
-                            .cloned()
-                            .unwrap_or_default();
-                        rows.push(column_row(
-                            catalog, &schema, &entry, index, name, ty, None, false, true, &comment,
-                        )?);
-                    }
-                }
-                _ => {}
             }
+            EntryKind::View(view) => {
+                // `ViewColumnHelper`: a view that cannot be bound has one placeholder column.
+                let found = (catalog.name(), schema_key);
+                let columns = match view.columns.get() {
+                    Some(columns) => Some(columns),
+                    None => bind_view(context, entry, view, &found.0, found.1).ok(),
+                };
+                let Some(columns) = columns else {
+                    rows.push(unbound_view_row(catalog, schema, &entry)?);
+                    return Ok(());
+                };
+                let mut names = columns.names.clone();
+                roastedduck_planner::deduplicate_columns(&mut names);
+                for (index, (ty, name)) in columns.types.iter().zip(&names).enumerate() {
+                    let name = view.aliases.get(index).unwrap_or(name);
+                    let comment = view
+                        .column_comments
+                        .get(&columns.names[index])
+                        .cloned()
+                        .unwrap_or_default();
+                    rows.push(column_row(
+                        catalog, schema, entry, index, name, ty, None, false, true, &comment,
+                    )?);
+                }
+            }
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
     Ok(rows)
 }
 
@@ -1109,7 +944,7 @@ pub(crate) fn register_json_macros(system: &Catalog) -> Result<()> {
 /// `duckdb_views()`, which pushes projections down (`DuckDBViewsFun::RegisterFunction`);
 /// its scan fills every column.
 fn views_function() -> TableFunctionSet {
-    let mut set = rows_function("duckdb_views", VIEW_COLUMNS, view_rows);
+    let mut set = entry_rows_function("duckdb_views", VIEW_COLUMNS, view_rows);
     for function in &mut set.functions {
         function.projection_pushdown = true;
     }
@@ -1121,12 +956,12 @@ pub(crate) fn catalog_table_functions() -> Vec<TableFunctionSet> {
     vec![
         rows_function("duckdb_databases", DATABASE_COLUMNS, database_rows),
         rows_function("duckdb_schemas", SCHEMA_COLUMNS, schema_rows),
-        rows_function("duckdb_tables", TABLE_COLUMNS, table_rows),
+        entry_rows_function("duckdb_tables", TABLE_COLUMNS, table_rows),
         views_function(),
         rows_function("duckdb_indexes", INDEX_COLUMNS, index_rows),
         rows_function("duckdb_triggers", TRIGGER_COLUMNS, trigger_rows),
         rows_function("duckdb_sequences", SEQUENCE_COLUMNS, sequence_rows),
-        rows_function("duckdb_columns", COLUMN_COLUMNS, column_rows),
+        entry_rows_function("duckdb_columns", COLUMN_COLUMNS, column_rows),
         rows_function("duckdb_memory", MEMORY_COLUMNS, memory_rows),
         rows_function("duckdb_eviction_queues", EVICTION_QUEUE_COLUMNS, eviction_queue_rows),
         rows_function(
@@ -1284,10 +1119,10 @@ fn coordinate_system_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
         .map(|(crs, crs_oid)| {
             Ok(vec![
                 text(&*system.name())?,
-                oid(system.oid()),
+                oid_value(system.oid()),
                 text(main.name())?,
-                oid(main.oid),
-                oid(*crs_oid),
+                oid_value(main.oid),
+                oid_value(*crs_oid),
                 text(crs.name)?,
                 text(crs.auth_name)?,
                 text(crs.auth_code)?,
@@ -1344,7 +1179,7 @@ fn table_sample_function() -> TableFunctionSet {
                 })),
             })
         })
-        .with_scan(|bind_data, _, state, chunk| scan_rows(bind_data, state, chunk));
+        .with_scan(scan_bound_rows);
     let mut set = TableFunctionSet::new("duckdb_table_sample");
     set.add(function);
     set
@@ -1629,38 +1464,6 @@ pub(crate) fn context_scalar_functions() -> Vec<ScalarFunctionSet> {
     ]
 }
 
-/// Emits pre-computed rows (the scan of every catalog function).
-fn scan_rows(
-    bind_data: Option<&dyn FunctionData>,
-    state: &mut roastedduck_function::TableScanState,
-    chunk: &mut DataChunk,
-) -> Result<bool> {
-    let data = bind_data
-        .and_then(|data| data.as_any().downcast_ref::<Rows>())
-        .ok_or_else(|| Error::internal("catalog function without rows"))?;
-    scan_row_values(data, &mut state.position, chunk)
-}
-
-fn scan_row_values(data: &Rows, position: &mut u64, chunk: &mut DataChunk) -> Result<bool> {
-    let start = usize::try_from(*position)
-        .unwrap_or(usize::MAX)
-        .min(data.rows.len());
-    let end = (start + STANDARD_VECTOR_SIZE).min(data.rows.len());
-    let mut columns: Vec<Vector> = data
-        .types
-        .iter()
-        .map(|ty| Vector::flat(ty.clone(), (end - start).max(1)))
-        .collect();
-    for (row_index, row) in data.rows[start..end].iter().enumerate() {
-        for (column, value) in columns.iter_mut().zip(row) {
-            column.set_value(row_index, value)?;
-        }
-    }
-    *chunk = DataChunk::new(columns, end - start);
-    *position = end as u64;
-    Ok(end < data.rows.len())
-}
-
 /// A table function of one VARCHAR argument whose `columns` are filled by `rows`.
 fn rows_function_with_name(
     name: &'static str,
@@ -1687,7 +1490,7 @@ fn rows_function_with_name(
                     bind_data: Some(Arc::new(Rows { types, rows })),
                 })
             })
-            .with_scan(|bind_data, _, state, chunk| scan_rows(bind_data, state, chunk)),
+            .with_scan(scan_bound_rows),
     );
     set
 }
@@ -2208,6 +2011,16 @@ fn varchar_list() -> LogicalType {
     LogicalType::list(LogicalType::VARCHAR)
 }
 
+const SETTING_COLUMNS: Columns = &[
+    ("name", varchar),
+    ("value", varchar),
+    ("description", varchar),
+    ("input_type", varchar),
+    ("scope", varchar),
+    ("aliases", varchar_list),
+    ("typed_value", LogicalType::variant),
+];
+
 /// `duckdb_settings(debug := ..., deprecated := ..., include_all := ...)`
 /// (`DuckDBSettingsFunction`): every option with its current value, by default those that
 /// are neither debug nor deprecated options.
@@ -2238,61 +2051,47 @@ fn settings_function() -> TableFunctionSet {
                 ));
             }
             let (debug, deprecated) = (debug.unwrap_or(false), deprecated.unwrap_or(false));
-            let mut settings: Vec<_> = context
-                .function_client
-                .settings()
-                .map(|settings| settings.settings())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|setting| include_all || (setting.debug == debug && setting.deprecated == deprecated))
-                .collect();
-            // `DuckDBSettingValue::operator<`: identifiers compare case-insensitively.
-            settings.sort_by(|left, right| {
-                left.name
-                    .to_ascii_uppercase()
-                    .cmp(&right.name.to_ascii_uppercase())
-                    .then_with(|| left.name.cmp(&right.name))
-            });
-            let types = vec![
-                LogicalType::VARCHAR,
-                LogicalType::VARCHAR,
-                LogicalType::VARCHAR,
-                LogicalType::VARCHAR,
-                LogicalType::VARCHAR,
-                varchar_list(),
-                LogicalType::variant(),
-            ];
-            let rows = settings
-                .into_iter()
-                .map(|setting| {
-                    let value = if setting.value.is_null() {
-                        null_text()
-                    } else {
-                        setting.value.default_cast_as(&LogicalType::VARCHAR)?
-                    };
-                    Ok(vec![
-                        text(setting.name)?,
-                        value,
-                        text(setting.description)?,
-                        text(setting.input_type)?,
-                        text(if setting.global { "GLOBAL" } else { "LOCAL" })?,
-                        Value::list(
-                            LogicalType::VARCHAR,
-                            setting.aliases.into_iter().map(text).collect::<Result<_>>()?,
-                        ),
-                        setting.value.default_cast_as(&LogicalType::variant())?,
-                    ])
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok(TableFunctionBindOutput {
-                return_types: types.clone(),
-                names: ["name", "value", "description", "input_type", "scope", "aliases", "typed_value"]
-                    .map(ByteString::from)
-                    .to_vec(),
-                bind_data: Some(Arc::new(Rows { types, rows })),
-            })
+            Ok(bind_rows("duckdb_settings", SETTING_COLUMNS, context, move |context| {
+                let mut settings: Vec<_> = context
+                    .function_client
+                    .settings()
+                    .map(|settings| settings.settings())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|setting| include_all || (setting.debug == debug && setting.deprecated == deprecated))
+                    .collect();
+                // `DuckDBSettingValue::operator<`: identifiers compare case-insensitively.
+                settings.sort_by(|left, right| {
+                    left.name
+                        .to_ascii_uppercase()
+                        .cmp(&right.name.to_ascii_uppercase())
+                        .then_with(|| left.name.cmp(&right.name))
+                });
+                settings
+                    .into_iter()
+                    .map(|setting| {
+                        let value = if setting.value.is_null() {
+                            null_text()
+                        } else {
+                            setting.value.default_cast_as(&LogicalType::VARCHAR)?
+                        };
+                        Ok(vec![
+                            text(setting.name)?,
+                            value,
+                            text(setting.description)?,
+                            text(setting.input_type)?,
+                            text(if setting.global { "GLOBAL" } else { "LOCAL" })?,
+                            Value::list(
+                                LogicalType::VARCHAR,
+                                setting.aliases.into_iter().map(text).collect::<Result<_>>()?,
+                            ),
+                            setting.value.default_cast_as(&LogicalType::variant())?,
+                        ])
+                    })
+                    .collect()
+            }))
         })
-        .with_scan(rows_scan);
+        .with_scan(scan_rows);
     function.named_parameters = vec![
         ("debug".to_owned(), LogicalType::BOOLEAN),
         ("deprecated".to_owned(), LogicalType::BOOLEAN),
@@ -2901,7 +2700,7 @@ fn function_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             row.has_side_effects,
             Value::boolean(internal),
             optional_text(extension_name)?,
-            oid(function_oid),
+            oid_value(function_oid),
             list(description.examples.into_iter().map(Into::into).collect())?,
             row.stability,
             list(description.categories.into_iter().map(Into::into).collect())?,
@@ -3092,7 +2891,7 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
             }
             for signature in signatures {
                 let type_oid = if seen_oids.insert(row.oid) {
-                    oid(row.oid)
+                    oid_value(row.oid)
                 } else {
                     Value::null(LogicalType::BIGINT)
                 };
@@ -3101,9 +2900,9 @@ fn type_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 };
                 rows.push(vec![
                     text(&*catalog.name())?,
-                    oid(catalog.oid()),
+                    oid_value(catalog.oid()),
                     text(schema.name())?,
-                    oid(schema.oid),
+                    oid_value(schema.oid),
                     type_oid,
                     text(&row.name)?,
                     size.clone(),
@@ -3225,7 +3024,7 @@ fn secrets_function() -> TableFunctionSet {
             .as_ref()
             .and_then(|data| data.downcast_ref::<Rows>())
             .ok_or_else(|| Error::internal("secret scan without rows"))?;
-        scan_row_values(rows, &mut state.position, chunk)
+        rows.scan(&mut state.position, chunk)
     });
     let mut set = TableFunctionSet::new("duckdb_secrets");
     set.add(function);
@@ -3268,7 +3067,7 @@ fn which_secret_function() -> TableFunctionSet {
                 bind_data: Some(Arc::new(Rows { types, rows })),
             })
         })
-        .with_scan(|bind_data, _, state, chunk| scan_rows(bind_data, state, chunk));
+        .with_scan(scan_bound_rows);
     let mut set = TableFunctionSet::new("which_secret");
     set.add(function);
     set
@@ -3424,11 +3223,11 @@ fn constraint_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 };
                 rows.push(vec![
                     text(&*catalog.name())?,
-                    oid(catalog.oid()),
+                    oid_value(catalog.oid()),
                     text(schema.name())?,
-                    oid(schema.oid),
+                    oid_value(schema.oid),
                     text(entry.name())?,
-                    oid(entry.oid),
+                    oid_value(entry.oid),
                     Value::bigint(constraint_index),
                     text(constraint_type)?,
                     text(constraint.to_sql())?,
@@ -3532,7 +3331,7 @@ fn storage_info_function() -> TableFunctionSet {
         ("loaded_segments_only".to_owned(), LogicalType::BOOLEAN),
     ];
     let mut set = TableFunctionSet::new("pragma_storage_info");
-    set.add(function.with_scan(|bind_data, _, state, chunk| scan_rows(bind_data, state, chunk)));
+    set.add(function.with_scan(scan_bound_rows));
     set
 }
 
@@ -3687,7 +3486,7 @@ fn metadata_info_functions() -> TableFunctionSet {
                     bind_data: Some(Arc::new(Rows { types, rows })),
                 })
             })
-            .with_scan(|bind_data, _, state, chunk| scan_rows(bind_data, state, chunk)),
+            .with_scan(scan_bound_rows),
     );
     set
 }
@@ -3703,8 +3502,8 @@ pub(crate) fn pragma_table_functions() -> Vec<TableFunctionSet> {
         rows_function("pragma_version", VERSION_COLUMNS, version_rows),
         rows_function("pragma_platform", PLATFORM_COLUMNS, platform_rows),
         rows_function("pragma_user_agent", USER_AGENT_COLUMNS, user_agent_rows),
-        init_rows_function("duckdb_extensions", EXTENSIONS_COLUMNS, extensions_rows),
-        init_rows_function("duckdb_grammar_extensions", GRAMMAR_COLUMNS, grammar_rows),
+        rows_function("duckdb_extensions", EXTENSIONS_COLUMNS, extensions_rows),
+        rows_function("duckdb_grammar_extensions", GRAMMAR_COLUMNS, grammar_rows),
         grammar_function("add_grammar_extension", true),
         grammar_function("remove_grammar_extension", false),
     ]

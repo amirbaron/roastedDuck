@@ -9,6 +9,7 @@
 
 use roastedduck_ast::{OrderByNullType, OrderType as AstOrderType};
 use roastedduck_catalog::EntryKind;
+use roastedduck_common::Result;
 use roastedduck_planner::expression::BoundOrderByNode;
 use roastedduck_planner::operator::LogicalGet;
 use roastedduck_planner::{
@@ -25,23 +26,24 @@ use crate::Optimizer;
 use crate::join_filter_pushdown::{
     PushdownColumn, PushdownOptions, get_pushdown_filter_targets, operator_at_path,
 };
+use crate::partition_stats::{PartitionColumn, partitions};
 
 /// Sets the scan order below every LIMIT over an ORDER BY that allows it
 /// (`RowGroupPruner::Optimize`).
-pub fn optimize(optimizer: &Optimizer, mut op: LogicalOperator) -> LogicalOperator {
-    if !try_optimize(optimizer, &mut op) {
+pub fn optimize(optimizer: &Optimizer, mut op: LogicalOperator) -> Result<LogicalOperator> {
+    if !try_optimize(optimizer, &mut op)? {
         op.children = std::mem::take(&mut op.children)
             .into_iter()
             .map(|child| optimize(optimizer, child))
-            .collect();
+            .collect::<Result<_>>()?;
     }
-    op
+    Ok(op)
 }
 
 /// `RowGroupPruner::TryOptimize`.
-fn try_optimize(optimizer: &Optimizer, op: &mut LogicalOperator) -> bool {
-    let LogicalKind::Limit { limit, offset } = &op.kind else {
-        return false;
+fn try_optimize(optimizer: &Optimizer, op: &mut LogicalOperator) -> Result<bool> {
+    let LogicalKind::Limit { limit, offset, .. } = &op.kind else {
+        return Ok(false);
     };
     // `GetLimitAndOffset`: an unset LIMIT is unbounded; an unset OFFSET is zero.
     let mut row_limit = match limit {
@@ -54,19 +56,19 @@ fn try_optimize(optimizer: &Optimizer, op: &mut LogicalOperator) -> bool {
         _ => None,
     };
     let Some(order_path) = find_logical_order(op) else {
-        return false;
+        return Ok(false);
     };
     let Some(order) = operator_at_path(op, &order_path) else {
-        return false;
+        return Ok(false);
     };
     // Only reorder row groups if no other limit can change the order.
     let mut current: &LogicalOperator = order;
     while let Some(child) = current.children.first() {
         if current.children.len() > 1 {
-            return false;
+            return Ok(false);
         }
         match current.operator_type() {
-            LogicalOperatorType::LogicalLimit => return false,
+            LogicalOperatorType::LogicalLimit => return Ok(false),
             LogicalOperatorType::LogicalFilter
             | LogicalOperatorType::LogicalAggregateAndGroupBy
             | LogicalOperatorType::LogicalDistinct => {
@@ -78,39 +80,51 @@ fn try_optimize(optimizer: &Optimizer, op: &mut LogicalOperator) -> bool {
         current = child;
     }
     let LogicalKind::Order { orders, .. } = &order.kind else {
-        return false;
+        return Ok(false);
     };
     let Some(primary_order) = orders.first().cloned() else {
-        return false;
+        return Ok(false);
     };
     let Some((get_path, column)) = find_logical_get(order, &primary_order) else {
-        return false;
+        return Ok(false);
     };
     let mut path = order_path;
     path.extend(get_path);
     let Some(LogicalKind::Get(get)) = operator_at_path(op, &path).map(|node| &node.kind) else {
-        return false;
+        return Ok(false);
     };
     // `TryGetStorageIndex`: a stored column of a table.
     let Some(physical) = storage_index(get, column) else {
-        return false;
+        return Ok(false);
     };
     if !get.table_filters.filters.is_empty() {
         // With filters the row groups are only ordered, not pruned.
         row_limit = None;
         row_offset = None;
     }
-    let (options, offset_remainder) =
-        create_row_group_reorderer_options(optimizer, row_limit, row_offset, &primary_order, get, physical);
+    let (options, offset_remainder) = create_row_group_reorderer_options(
+        optimizer,
+        row_limit,
+        row_offset,
+        &primary_order,
+        get,
+        column,
+        physical,
+    )?;
     if let Some(remainder) = offset_remainder
-        && let LogicalKind::Limit { offset, .. } = &mut op.kind
+        && let LogicalKind::Limit {
+            offset,
+            unpruned_offset,
+            ..
+        } = &mut op.kind
     {
+        *unpruned_offset = unpruned_offset.or(row_offset);
         *offset = BoundLimitNode::ConstantValue(remainder);
     }
     if let Some(LogicalKind::Get(get)) = operator_at_path(op, &path).map(|node| &mut node.kind) {
         get.row_group_order = Some(options);
     }
-    true
+    Ok(true)
 }
 
 /// The path from the LIMIT to the ORDER BY below it, through projections, if its first
@@ -143,10 +157,7 @@ fn find_logical_get(
     let ExpressionKind::ColumnRef(column) = &primary_order.expression.kind else {
         return None;
     };
-    let columns = vec![PushdownColumn {
-        binding: column.binding,
-        storage_type: None,
-    }];
+    let columns = vec![PushdownColumn::new(column.binding)];
     let options = PushdownOptions {
         allow_casts: false,
         through_limits: false,
@@ -183,7 +194,8 @@ fn storage_index(get: &LogicalGet, position: usize) -> Option<usize> {
     table.logical_to_physical(usize::try_from(column.index).ok()?)
 }
 
-/// The scan order of `primary_order` on physical column `column`, and the OFFSET left after
+/// The scan order of `primary_order` on physical column `column`, the scan's column at
+/// `position`, and the OFFSET left after
 /// pruning the row groups it skips, if any (`CreateRowGroupReordererOptions`).
 fn create_row_group_reorderer_options(
     optimizer: &Optimizer,
@@ -191,8 +203,9 @@ fn create_row_group_reorderer_options(
     row_offset: Option<u64>,
     primary_order: &BoundOrderByNode,
     get: &LogicalGet,
+    position: usize,
     column: usize,
-) -> (RowGroupOrderOptions, Option<u64>) {
+) -> Result<(RowGroupOrderOptions, Option<u64>)> {
     let column_type = if primary_order.expression.return_type.id() == LogicalTypeId::Varchar {
         OrderByColumnType::String
     } else {
@@ -224,7 +237,7 @@ fn create_row_group_reorderer_options(
         leading_null_group_offset: 0,
     };
     if let Some(offset) = row_offset.filter(|&offset| offset > 0)
-        && let Some(partitions) = partition_stats(optimizer, get, column)
+        && let Some(partitions) = row_group_partitions(optimizer, get, position)?
     {
         let result = offset_after_pruning(order_by, column_type, order_type, null_order, offset, partitions);
         if result.pruned_row_group_count > 0 || result.leading_null_group_offset > 0 {
@@ -232,43 +245,33 @@ fn create_row_group_reorderer_options(
             options.row_limit = row_limit.map(|limit| limit + result.offset_remainder);
             options.row_group_offset = result.pruned_row_group_count;
             options.leading_null_group_offset = result.leading_null_group_offset;
-            return (options, Some(result.offset_remainder));
+            return Ok((options, Some(result.offset_remainder)));
         }
     }
-    (options, None)
+    Ok((options, None))
 }
 
-/// The row groups of `get`'s table with the statistics of physical column `column`
-/// (`TableScanGetPartitionStats`); `None` when there are none. Rows the transaction added
-/// have version information, so their counts are approximate.
-fn partition_stats(optimizer: &Optimizer, get: &LogicalGet, column: usize) -> Option<Vec<RowGroupPartition>> {
-    let EntryKind::Table(table) = &get.table.as_ref()?.kind else {
-        return None;
+/// The row groups of `get`'s table with the statistics of its scanned column at
+/// `position`; `None` when there are none.
+fn row_group_partitions(
+    optimizer: &Optimizer,
+    get: &LogicalGet,
+    position: usize,
+) -> Result<Option<Vec<RowGroupPartition>>> {
+    let Some(column) = get
+        .column_ids
+        .get(position)
+        .and_then(|column| PartitionColumn::new(get, column))
+    else {
+        return Ok(None);
     };
-    let storage = table.storage.as_ref()?;
-    let local_rows = optimizer
-        .context()
-        .transaction
-        .local_storage()
-        .added_rows(storage);
-    let mut partitions: Vec<RowGroupPartition> = storage
-        .row_groups()
-        .row_groups()
-        .tree()
-        .nodes()
+    let partitions: Vec<_> = partitions(optimizer, get)?
         .into_iter()
-        .map(|node| RowGroupPartition {
-            count: node.node.count(),
-            exact: node.node.version_info().is_none(),
-            stats: node.node.column_statistics(column).ok(),
+        .map(|partition| RowGroupPartition {
+            count: partition.count,
+            exact: partition.count_is_exact && partition.min_max_is_exact(&column),
+            stats: partition.column_statistics(&column),
         })
         .collect();
-    if local_rows > 0 {
-        partitions.push(RowGroupPartition {
-            count: local_rows,
-            exact: false,
-            stats: None,
-        });
-    }
-    (!partitions.is_empty()).then_some(partitions)
+    Ok((!partitions.is_empty()).then_some(partitions))
 }

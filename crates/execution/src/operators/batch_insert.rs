@@ -399,7 +399,7 @@ impl Sink for PhysicalBatchInsert {
             if local.current_index == partition.batch_index {
                 return Err(Error::internal("NextBatch called with the same batch index?"));
             }
-            collection.finalize();
+            collection.finalize()?;
             let current_index = local.current_index;
             let writer = local.writer(table, &self.transaction)?;
             global.add_collection(
@@ -469,7 +469,7 @@ impl Sink for PhysicalBatchInsert {
         let min_batch_index = ctx.partition_info.min_batch_index;
         global.memory_manager.update_min_batch_index(min_batch_index);
         if let Some(mut collection) = local.collection {
-            collection.finalize();
+            collection.finalize()?;
             if collection.total_rows() > 0 {
                 global.add_collection(local.current_index, min_batch_index, collection, None)?;
             }

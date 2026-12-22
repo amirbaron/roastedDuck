@@ -87,7 +87,7 @@ pub use limit::{
     BATCH_LIMIT_THRESHOLD, BufferedChunks, LimitBounds, LimitGlobal, LimitLocal, LimitPercentGlobal,
     PhysicalLimit, PhysicalLimitPercent, PhysicalStreamingLimit,
 };
-pub use merge_into::{MergeGlobal, MergeIntoOperator, PhysicalMergeInto};
+pub use merge_into::{MergeGlobal, MergeIntoOperator, PhysicalMergeActionSource, PhysicalMergeInto};
 pub use modify::{ModifyResult, SharedAppend};
 pub use order::{OrderGlobalState, OrderLocalState, OrderSourceState, PhysicalOrder};
 pub use partitioned_aggregate::{

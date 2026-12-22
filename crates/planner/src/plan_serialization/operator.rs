@@ -280,11 +280,17 @@ impl PlanReader<'_> {
             T::LogicalLimit => LogicalKind::Limit {
                 limit: d.read_object_property(200, "limit_val", |d| self.limit(d))?,
                 offset: d.read_object_property(201, "offset_val", |d| self.limit(d))?,
+                unpruned_offset: d
+                    .read_property_with_explicit_default(202, "unpruned_offset", OptionalIdx(None))?
+                    .0,
             },
             T::LogicalTopN => LogicalKind::TopN {
                 orders: self.orders(d, 200)?,
                 limit: d.read_property_with_default(201, "limit")?,
                 offset: d.read_property_with_default(202, "offset")?,
+                unpruned_offset: d
+                    .read_property_with_explicit_default(203, "unpruned_offset", OptionalIdx(None))?
+                    .0,
                 dynamic_filter: None,
             },
             T::LogicalDistinct => LogicalKind::Distinct {

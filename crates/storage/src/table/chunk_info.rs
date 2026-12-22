@@ -542,6 +542,23 @@ impl ChunkVectorInfo {
         }
     }
 
+    /// Whether a transaction that has not committed inserted or deleted a row
+    /// (`HasUncommittedChanges`).
+    pub fn has_uncommitted_changes(&self) -> bool {
+        let uncommitted = |id: u64| id >= TRANSACTION_ID_START;
+        let inserted = match &self.inserted {
+            InsertIds::Constant(id) => uncommitted(*id),
+            InsertIds::PerRow(ids) => ids.iter().any(|&id| uncommitted(id)),
+        };
+        inserted
+            || match &self.deleted {
+                DeleteIds::Constant(id) => *id != NOT_DELETED_ID && uncommitted(*id),
+                // Only committed deletes are folded into a mask.
+                DeleteIds::Masked { .. } => false,
+                DeleteIds::PerRow(ids) => ids.iter().any(|&id| id != NOT_DELETED_ID && uncommitted(id)),
+            }
+    }
+
     /// The rows visible to a checkpoint as of `checkpoint_id`, as a deleted-rows mask
     /// (`Write`): `None` if no row is deleted, `Some(None)` if all are, otherwise the mask
     /// words with a set bit per deleted row.

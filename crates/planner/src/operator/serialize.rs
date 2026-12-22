@@ -97,10 +97,14 @@ impl SerializeObject for LogicalOperator {
                 expressions,
             }
             .serialize_fields(serializer),
-            LogicalKind::Limit { limit, offset } => properties::LogicalLimit {
+            LogicalKind::Limit {
+                limit,
+                offset,
+                unpruned_offset,
+            } => properties::LogicalLimit {
                 limit_val: limit,
                 offset_val: offset,
-                unpruned_offset: None,
+                unpruned_offset: *unpruned_offset,
             }
             .serialize_fields(serializer),
             LogicalKind::Order {
@@ -115,12 +119,13 @@ impl SerializeObject for LogicalOperator {
                 orders,
                 limit,
                 offset,
+                unpruned_offset,
                 ..
             } => properties::LogicalTopN {
                 orders,
                 limit: *limit,
                 offset: *offset,
-                unpruned_offset: None,
+                unpruned_offset: *unpruned_offset,
             }
             .serialize_fields(serializer),
             LogicalKind::Distinct {

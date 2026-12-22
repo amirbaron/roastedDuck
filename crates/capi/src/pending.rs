@@ -205,15 +205,8 @@ pub unsafe extern "C" fn duckdb_execute_pending(
         let mut connection = wrapper.context.lock();
         let outcome = match statement {
             Ok(pending) => catch(|| connection.execute_pending(&pending)),
-            Err(error) => {
-                // PendingQueryResult::CheckExecutableInternal rejects a result
-                // whose error was already observed by ExecuteTask/CheckPulse.
-                // Execute without prior task failure still returns its own error.
-                let mut message =
-                    b"Attempting to execute an unsuccessful or closed pending query result\nError: ".to_vec();
-                message.extend_from_slice(&error.error.to_bytes());
-                Err(roastedduck::Error::invalid_input(message))
-            }
+            // The error of the submission, or that a task ran into.
+            Err(error) => Err(error.error),
         };
         (outcome, connection.client_properties())
     };

@@ -121,7 +121,10 @@ fn read_validity_mask(reader: &mut MetadataReader<'_>) -> Result<Vec<u64>> {
 }
 
 /// `RowVersionManager::Deserialize`: the deletes of a row group.
-fn read_deletes(metadata: &MetadataManager, pointer: MetaBlockPointer) -> Result<RowVersionManager> {
+pub(crate) fn read_deletes(
+    metadata: &MetadataManager,
+    pointer: MetaBlockPointer,
+) -> Result<RowVersionManager> {
     const CONSTANT_INFO: u8 = 0;
     const VECTOR_INFO: u8 = 1;
     const EMPTY_INFO: u8 = 2;
@@ -200,10 +203,8 @@ pub fn load_row_groups(
                 per_column_metadata_blocks: pointer.per_column_metadata_blocks.clone(),
             },
             pointer.tuple_count,
+            std::mem::take(&mut pointer.deletes_pointers),
         );
-        if let Some(first) = pointer.deletes_pointers.first() {
-            row_group.set_version_info(Arc::new(read_deletes(metadata, *first)?));
-        }
         collection.append_existing_row_group_at(Arc::new(row_group), pointer.row_start)?;
     }
     collection.set_next_row_id(data.next_row_id)?;

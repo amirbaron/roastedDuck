@@ -151,10 +151,7 @@ fn contribute(
     }
     let mut columns = Vec::new();
     for (index, condition) in join.conditions.iter().enumerate() {
-        let mut key = PushdownColumn {
-            binding: ColumnBinding::default(),
-            storage_type: None,
-        };
+        let mut key = PushdownColumn::new(ColumnBinding::default());
         if condition.comparison == ExpressionType::CompareEqual
             && pushdown_expression(&condition.left, &mut key, false)
         {

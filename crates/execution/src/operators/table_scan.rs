@@ -176,7 +176,7 @@ impl PhysicalOperator for PhysicalTableScan {
                     .then(|| self.explain.projection_name(index))
                     .flatten()
             };
-            let names: Vec<&[u8]> = if self.projection.is_empty() {
+            let names: Vec<&[u8]> = if !self.function.filter_prune {
                 (0..self.explain.column_names.len()).filter_map(name).collect()
             } else {
                 self.projection.iter().filter_map(|&index| name(index)).collect()
@@ -218,6 +218,52 @@ impl std::fmt::Debug for TableScanGlobal {
 }
 
 impl PhysicalTableScan {
+    /// The bind data without the files whose path determines a column value `filters`
+    /// reject, `None` if all of them stay (DuckDB's `MultiFileList::DynamicFilterPushdown`):
+    /// a join on a partition column only opens the partitions its other side has.
+    fn prune_files(
+        &self,
+        bind_data: &dyn FunctionData,
+        filters: &roastedduck_storage::TableFilterSet,
+    ) -> Result<Option<Arc<dyn FunctionData>>> {
+        let Some(pushdown) = &self.function.file_filter_pushdown else {
+            return Ok(None);
+        };
+        let Some(files) = (pushdown.files)(bind_data) else {
+            return Ok(None);
+        };
+        // A column only read for the static filters has no output type; the optimizer
+        // pruned the files by those already.
+        let columns: Vec<_> = filters
+            .filters
+            .iter()
+            .filter_map(|(&position, filter)| {
+                let output = if self.projection.is_empty() {
+                    position
+                } else {
+                    self.projection.iter().position(|&column| column == position)?
+                };
+                let column = usize::try_from(*self.column_ids.get(position)?).ok()?;
+                Some((column, self.types.get(output)?, filter))
+            })
+            .collect();
+        let mut keep = Vec::with_capacity(files.len());
+        'files: for (index, path) in files.iter().enumerate() {
+            for (column, ty, filter) in &columns {
+                if let Some(value) = (pushdown.known_value)(bind_data, path, *column, ty)?
+                    && !filter.passes_constant(&value)?
+                {
+                    continue 'files;
+                }
+            }
+            keep.push(index);
+        }
+        if keep.len() == files.len() {
+            return Ok(None);
+        }
+        (pushdown.with_files)(bind_data, &keep).map(Some)
+    }
+
     /// The output columns of a chunk the function produced: the scanned columns (with
     /// NULLs for virtual columns the function lacks), restricted to `projection`.
     fn project(&self, output: DataChunk) -> Result<(Vec<Vector>, usize)> {
@@ -265,6 +311,8 @@ impl Source for PhysicalTableScan {
         if let (Some(pushdown), Some(data)) = (&self.function.pushdown_filters, &bind_data)
             && let Some(filters) = self.explain.applied_filters(ctx, self)
         {
+            let pruned = self.prune_files(data.as_ref(), &filters)?;
+            let data = pruned.as_ref().unwrap_or(data);
             bind_data = Some(pushdown(data.as_ref(), &self.column_ids, &filters)?);
         }
         let parallel = match &self.function.parallel_scan {
@@ -312,7 +360,15 @@ impl Source for PhysicalTableScan {
                 .as_ref()
                 .map(|dynamic| dynamic(global.bind_data.as_deref(), shared))
                 .unwrap_or_default(),
-            _ => Vec::new(),
+            _ => self
+                .function
+                .dynamic_to_string
+                .as_ref()
+                .map(|dynamic| {
+                    let state = global.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    dynamic(global.bind_data.as_deref(), &state.0)
+                })
+                .unwrap_or_default(),
         }
     }
 

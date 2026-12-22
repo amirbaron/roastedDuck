@@ -661,13 +661,17 @@ pub fn export_bound_aggregate(
 }
 
 /// Whether `expression` is determined by `dependencies` (DuckDB's `IsFunctionallyDependent`).
-fn is_functionally_dependent(expression: &Expression, dependencies: &[Expression]) -> bool {
+pub fn is_functionally_dependent<'a>(
+    expression: &Expression,
+    dependencies: impl IntoIterator<Item = &'a Expression> + Clone,
+) -> bool {
     if expression.is_volatile() {
         return false;
     }
     if expression.is_foldable()
         || dependencies
-            .iter()
+            .clone()
+            .into_iter()
             .any(|dependency| expression.equals(dependency))
     {
         return true;
@@ -676,7 +680,7 @@ fn is_functionally_dependent(expression: &Expression, dependencies: &[Expression
     !children.is_empty()
         && children
             .into_iter()
-            .all(|child| is_functionally_dependent(child, dependencies))
+            .all(|child| is_functionally_dependent(child, dependencies.clone()))
 }
 
 expression_binder_base!(SelectBinder {

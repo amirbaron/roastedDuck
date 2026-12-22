@@ -357,12 +357,12 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
             .unwrap();
         next += count as i32;
     }
-    table.finalize_local_append(state);
+    table.finalize_local_append(state).unwrap();
     manager.commit(&t1).unwrap();
     assert_eq!(table.row_group_count(), 3);
 
     let t2 = manager.begin();
-    let parallel = table.initialize_parallel_scan(&t2, None);
+    let parallel = table.initialize_parallel_scan(&t2, None).unwrap();
     let sums: Vec<i64> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
@@ -391,7 +391,7 @@ fn large_appends_span_row_groups_and_scan_in_parallel() {
 
     // `verify_parallelism`: every morsel is one vector, and the morsels cover every row
     // exactly once.
-    let parallel = table.initialize_parallel_scan(&t2, None);
+    let parallel = table.initialize_parallel_scan(&t2, None).unwrap();
     parallel.set_verify_parallelism(true);
     let mut state = TableScanState::default();
     state.initialize(vec![StorageIndex::new(0)], None);

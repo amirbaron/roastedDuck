@@ -69,6 +69,20 @@ impl ViewColumns {
         *self.bound.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(columns));
     }
 
+    /// Keeps the columns a query that read the view bound it to (`UpdateBinding`): they
+    /// change with the tables and files the view reads.
+    pub fn update(&self, types: &[LogicalType], names: &[ByteString]) {
+        if self
+            .get()
+            .is_none_or(|columns| columns.types != types || columns.names != names)
+        {
+            self.set(ViewColumnInfo {
+                types: types.to_vec(),
+                names: names.to_vec(),
+            });
+        }
+    }
+
     /// Binds view `name` with `bind` and keeps its columns.
     pub fn bind(
         &self,

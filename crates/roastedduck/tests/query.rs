@@ -109,6 +109,19 @@ fn prepared_statements() {
     );
 }
 
+/// Several statements return the first result with rows of a query, or that of the last
+/// statement if there is none (DuckDB's `ClientContext::Query`).
+#[test]
+fn several_statements_return_the_first_query_result() {
+    let mut connection = connect();
+    let sql = "CREATE TABLE t (i INTEGER); INSERT INTO t VALUES (3); SELECT i FROM t; SELECT 4";
+    assert_rows(&mut connection, sql, &[&["3"]]);
+    assert_rows(&mut connection, "SELECT i FROM t WHERE i > 5; SELECT 6", &[]);
+    assert_rows(&mut connection, "SELECT 7; INSERT INTO t VALUES (8)", &[&["7"]]);
+    assert_rows(&mut connection, "SELECT i FROM t ORDER BY i", &[&["3"], &["8"]]);
+    assert_rows(&mut connection, "DELETE FROM t WHERE i = 3; INSERT INTO t VALUES (1), (2)", &[&["2"]]);
+}
+
 #[test]
 fn transactions_and_settings() {
     let mut con = connect();

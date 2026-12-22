@@ -1,0 +1,48 @@
+# name: conformance/regressions/partition_pruning.test
+# description: Joins on partition columns skip the files of other partitions.
+# group: [regressions]
+
+require skip_reload
+
+require parquet
+
+statement ok
+CREATE TABLE p AS SELECT i, i % 10 h, 'k' || (i % 3) g FROM range(1000) r(i)
+
+statement ok
+COPY p TO '{TEST_DIR}/partition_pruning' (FORMAT parquet, PARTITION_BY (h, g), OVERWRITE true)
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEST_DIR}/partition_pruning/*/*/*.parquet', hive_partitioning=1) p JOIN (SELECT 3 h UNION ALL SELECT 77) x USING (h)
+----
+100	49800
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEST_DIR}/partition_pruning/*/*/*.parquet', hive_partitioning=1) p JOIN (SELECT 'k1' g, 4 h) x USING (g, h)
+----
+34	16966
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEST_DIR}/partition_pruning/*/*/*.parquet', hive_partitioning=1) p JOIN (SELECT v::INT h FROM (VALUES (88),(99)) q(v)) x USING (h)
+----
+0	NULL
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEST_DIR}/partition_pruning/*/*/*.parquet', hive_partitioning=1) p LEFT JOIN (SELECT 3 h) x USING (h)
+----
+1000	499500
+
+query II
+SELECT count(*), sum(i) FROM read_parquet('{TEST_DIR}/partition_pruning/*/*/*.parquet', hive_partitioning=1) p JOIN (SELECT NULL::BIGINT h) x USING (h)
+----
+0	NULL
+
+query III
+SELECT h, file_index, count(*) FROM read_parquet('{TEST_DIR}/partition_pruning/*/*/*.parquet', hive_partitioning=1) p JOIN (SELECT 3 h UNION ALL SELECT 5) x USING (h) GROUP BY ALL ORDER BY ALL
+----
+3	0	34
+3	1	33
+3	2	33
+5	3	33
+5	4	33
+5	5	34

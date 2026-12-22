@@ -169,7 +169,7 @@ fn apply_wrappers(root: &mut LogicalOperator, input: &[usize], source: &[usize],
     for depth in (input.len()..source.len()).rev() {
         let op = node_mut(root, &source[..depth]);
         match &op.kind {
-            LogicalKind::Limit { limit, offset } => stats.apply_limit(limit, offset),
+            LogicalKind::Limit { limit, offset, .. } => stats.apply_limit(limit, offset),
             LogicalKind::Filter { .. } => stats.apply_filter(&op.expressions),
             LogicalKind::Distinct { distinct_targets, .. } => stats.apply_distinct(distinct_targets),
             _ => continue,

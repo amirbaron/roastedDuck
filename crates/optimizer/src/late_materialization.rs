@@ -35,6 +35,7 @@ pub fn late_materialize(optimizer: &Optimizer, plan: &mut LogicalOperator) -> Re
         LogicalKind::Limit {
             limit: BoundLimitNode::ConstantValue(limit_val),
             offset,
+            ..
         } => {
             let has_offset = !matches!(offset, BoundLimitNode::Unset);
             if *limit_val > max_row_count {
@@ -378,9 +379,7 @@ fn try_late_materialization(optimizer: &Optimizer, op: &mut LogicalOperator) -> 
     // Filter-only columns are already needed to pick the rows. A pushed-down
     // SYSTEM row sample would also duplicate a scan that can stop early.
     for &key in get.table_filters.filters.keys() {
-        if let Some(index) = get.column_ids.iter().position(|id| id.index == key as u64) {
-            references.insert(ColumnBinding::new(get.table_index, index as u64));
-        }
+        references.insert(ColumnBinding::new(get.table_index, key as u64));
     }
     if references.len() >= get.column_ids.len()
         || get

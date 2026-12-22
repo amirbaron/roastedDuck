@@ -40,6 +40,13 @@ pub enum FilterPropagateResult {
     FilterFalseOrNull,
 }
 
+impl FilterPropagateResult {
+    /// Whether no value passes the filter: it is false or NULL everywhere.
+    pub const fn matches_nothing(self) -> bool {
+        matches!(self, Self::FilterAlwaysFalse | Self::FilterFalseOrNull)
+    }
+}
+
 /// How two statistics are merged (DuckDB's `StatsMergeType`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatsMergeType {

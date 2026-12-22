@@ -500,7 +500,7 @@ fn bind_chain_returning(
     let mut binder = Binder::new(Arc::clone(&scope.context))?;
     let shared = SharedColumnIds::default();
     let virtual_columns: Vec<_> = matches!(statement.node.kind, QueryNodeKind::Delete(_))
-        .then(|| (super::table::VIRTUAL_COLUMN_START, ByteString::from("rowid"), LogicalType::BIGINT))
+        .then(|| (roastedduck_types::VIRTUAL_COLUMN_START, ByteString::from("rowid"), LogicalType::BIGINT))
         .into_iter()
         .collect();
     {
@@ -510,7 +510,7 @@ fn bind_chain_returning(
         }
         // The chain returns `rowid`, if at all, after the table's columns.
         if !virtual_columns.is_empty() {
-            ids.push(ColumnIndex::new(super::table::VIRTUAL_COLUMN_START));
+            ids.push(ColumnIndex::new(roastedduck_types::VIRTUAL_COLUMN_START));
         }
     }
     let names: Vec<ByteString> = definition.columns.iter().map(|column| column.name.clone()).collect();

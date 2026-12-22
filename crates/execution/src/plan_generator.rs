@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::operators::{
-    MergeIntoOperator, PhysicalMergeInto, PhysicalPartitionedAggregate, PhysicalPerfectHashAggregate,
+    MergeIntoOperator, PhysicalMergeActionSource, PhysicalMergeInto, PhysicalPartitionedAggregate, PhysicalPerfectHashAggregate,
     SharedAppend,
 };
 use roastedduck_ast::MergeActionType;
@@ -227,23 +227,46 @@ impl PlanContext {
     }
 }
 
-/// The scan's filters keyed by position in its column list instead of by table column
-/// (DuckDB's `CreateTableFilterSet`).
+/// Lets a function that cannot leave out columns scan all of them in order, as it does
+/// anyway, and returns the columns the plan reads if they differ from that.
+fn scan_all_columns(get: &mut LogicalGet) -> Option<Vec<Expression>> {
+    let count = get.returned_types.len();
+    if get.function.projection_pushdown || get.function.projected_output || !get.projection_ids.is_empty() {
+        return None;
+    }
+    // Such a scan does not take the filters of joins above it.
+    get.dynamic_filters = None;
+    // Virtual columns are not among those of the function.
+    let columns: Vec<usize> = get
+        .column_ids
+        .iter()
+        .map(|column| usize::try_from(column.index).ok().filter(|&index| index < count))
+        .collect::<Option<_>>()?;
+    if columns.iter().copied().eq(0..count) {
+        return None;
+    }
+    let filters = std::mem::take(&mut get.table_filters.filters);
+    get.table_filters.filters = filters
+        .into_iter()
+        .map(|(position, filter)| (columns[position], filter))
+        .collect();
+    get.column_ids = (0..count as u64).map(ColumnIndex::new).collect();
+    Some(
+        columns
+            .into_iter()
+            .map(|column| Expression::reference("", get.returned_types[column].clone(), column as u64))
+            .collect(),
+    )
+}
+
+/// The scan's filters with their expressions ready to run (DuckDB's `CreateTableFilterSet`).
 fn table_filter_set(
     get: &LogicalGet,
     context: Option<&PlanContext>,
-) -> Result<Option<roastedduck_storage::TableFilterSet>> {
-    scan_filter_set(get, &get.table_filters, context)
-}
-
-/// `filter_set` (keyed by column index) keyed by position in the scanned columns.
-fn scan_filter_set(
-    get: &LogicalGet,
-    filter_set: &roastedduck_storage::TableFilterSet,
-    context: Option<&PlanContext>,
-) -> Result<Option<roastedduck_storage::TableFilterSet>> {
+) -> Option<roastedduck_storage::TableFilterSet> {
+    let filter_set = &get.table_filters;
     if filter_set.is_empty() {
-        return Ok(None);
+        return None;
     }
     let mut filters = roastedduck_storage::TableFilterSet::default();
     filters
@@ -252,18 +275,13 @@ fn scan_filter_set(
     let settings = context
         .map(|ctx| roastedduck_optimizer::statistics_propagator::DivisionSettings::from_client(&ctx.client))
         .unwrap_or_default();
-    for (&column, filter) in &filter_set.filters {
-        let position = get
-            .column_ids
-            .iter()
-            .position(|id| id.index == column as u64)
-            .ok_or_else(|| Error::internal("Could not find column index for table filter"))?;
+    for (&position, filter) in &filter_set.filters {
         filters.filters.insert(
             position,
             crate::operators::bind_scan_filters(filter.clone(), settings),
         );
     }
-    Ok(Some(filters))
+    Some(filters)
 }
 
 /// What `EXPLAIN` lists under `Projections` for each scanned column of `get` (the names
@@ -496,7 +514,7 @@ impl PlanGenerator {
             types = vec![LogicalType::BIGINT];
         }
         let projection = get.projection_ids.iter().map(|&id| id as usize).collect();
-        let filters = table_filter_set(get, Some(context))?;
+        let filters = table_filter_set(get, Some(context));
         // `TableScanInitGlobal` binds the ART indexes before it tries an index scan, which
         // it only does for a single filter.
         if filters.as_ref().is_some_and(|filters| filters.filters.len() == 1) {
@@ -524,7 +542,7 @@ impl PlanGenerator {
                     if column.is_row_id_column() {
                         ByteString::from("rowid")
                     } else {
-                        get.column_name(column)
+                        column.name(get.column_name(column))
                     }
                 })
                 .collect(),
@@ -780,7 +798,7 @@ impl PlanGenerator {
     /// `MERGE INTO` (DuckDB's `DuckCatalog::PlanMergeInto` and `PlanMergeIntoAction`):
     /// each action gets its own INSERT, UPDATE or DELETE operator, fed by the merge; the
     /// operators that append share one append.
-    fn plan_merge_into(&self, merge: LogicalMergeInto, child: PhysicalRef) -> Result<PhysicalRef> {
+    fn plan_merge_into(&mut self, merge: LogicalMergeInto, child: PhysicalRef) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &merge.table.kind
             && let Some(backend) = &table.backend
@@ -802,13 +820,14 @@ impl PlanGenerator {
         let append = SharedAppend::default();
         let input_types = child.types().to_vec();
         let row_id = Expression::reference("", LogicalType::BIGINT, merge.row_id_start as u64);
-        // The sub-operators are not part of the pipeline: their child only gives their types.
-        let placeholder =
-            |types: Vec<LogicalType>| -> PhysicalRef { Arc::new(PhysicalDummyScan::new(types)) };
         let mut actions = Vec::with_capacity(merge.actions.len());
         for (condition, bound_actions) in merge.actions {
             let mut planned = Vec::with_capacity(bound_actions.len());
             for action in bound_actions {
+                let action_type = action.action_type;
+                let source = |types: Vec<LogicalType>| -> PhysicalRef {
+                    Arc::new(PhysicalMergeActionSource::new(types, condition, action_type))
+                };
                 let mut operator = MergeIntoOperator {
                     action_type: action.action_type,
                     condition: action.condition,
@@ -839,7 +858,7 @@ impl PlanGenerator {
                             .collect();
                         operator.op = Some(Arc::new(
                             PhysicalUpdate::new(
-                                placeholder(types),
+                                source(types),
                                 Arc::clone(&storage),
                                 Arc::clone(&context.transaction),
                                 action.columns,
@@ -853,7 +872,7 @@ impl PlanGenerator {
                     MergeActionType::MergeDelete => {
                         operator.op = Some(Arc::new(
                             PhysicalDelete::new(
-                                placeholder(input_types.clone()),
+                                source(input_types.clone()),
                                 Arc::clone(&storage),
                                 Arc::clone(&context.transaction),
                                 merge.row_id_start,
@@ -882,10 +901,15 @@ impl PlanGenerator {
                             }
                             expressions = mapped;
                         }
+                        let input = Arc::new(PhysicalProjection::new(
+                            table_types.clone(),
+                            expressions.clone(),
+                            source(input_types.clone()),
+                        ));
                         operator.expressions = expressions;
                         operator.op = Some(Arc::new(
                             PhysicalInsert::new(
-                                placeholder(table_types.clone()),
+                                input,
                                 InsertTarget::Table(Arc::clone(&storage)),
                                 Arc::clone(&context.transaction),
                                 constraints.clone(),
@@ -901,14 +925,19 @@ impl PlanGenerator {
             }
             actions.push((condition, planned));
         }
-        Ok(Arc::new(PhysicalMergeInto::new(
+        let estimate = self.recorded_estimate(&child);
+        let operator = PhysicalMergeInto::new(
             child,
             table_types,
             actions,
             merge.row_id_start,
             merge.source_marker,
             merge.return_chunk,
-        )))
+        );
+        for action in &operator.explain_children()[1..] {
+            self.record_estimate(action, estimate);
+        }
+        Ok(Arc::new(operator))
     }
 
     /// A catalog statement run by [`PhysicalDdl`].
@@ -1902,17 +1931,23 @@ impl PlanGenerator {
                     child,
                 )?)
             }
-            LogicalKind::Get(get)
+            LogicalKind::Get(mut get)
                 if (get.function.scan.is_some() || get.function.parallel_scan.is_some())
                     && (get.projection_ids.is_empty() || get.function.pushdown_filters.is_some()) =>
             {
+                let selected = scan_all_columns(&mut get);
+                let scan_types = if selected.is_some() {
+                    get.returned_types.clone()
+                } else {
+                    types.clone()
+                };
                 let column_ids: Vec<u64> = get.column_ids.iter().map(|column| column.index).collect();
                 let explain = crate::operators::ScanExplainInfo {
                     table: ByteString::new(),
                     column_names: get
                         .column_ids
                         .iter()
-                        .map(|column| get.column_name(column))
+                        .map(|column| column.name(get.column_name(column)))
                         .collect(),
                     projection_names: projection_names(&get)?,
                     virtual_columns: get
@@ -1926,7 +1961,7 @@ impl PlanGenerator {
                     file_filters: get.file_filters.explain_params(),
                 };
                 // Filters pushed into the scan are applied by the function itself.
-                let filters = table_filter_set(&get, self.context.as_ref())?;
+                let filters = table_filter_set(&get, self.context.as_ref());
                 let mut bind_data = get.bind_data;
                 if let (Some(filters), Some(pushdown), Some(data)) =
                     (&filters, &get.function.pushdown_filters, &bind_data)
@@ -1938,14 +1973,18 @@ impl PlanGenerator {
                     )?);
                 }
                 let projection = get.projection_ids.iter().map(|&id| id as usize).collect();
-                Arc::new(
-                    PhysicalTableScan::new(types, get.function, bind_data, column_ids)
+                let scan: PhysicalRef = Arc::new(
+                    PhysicalTableScan::new(scan_types, get.function, bind_data, column_ids)
                         .with_column_indexes(get.column_ids)
                         .with_projection(projection)
                         .with_filters(filters)
                         .with_dynamic_filters(get.dynamic_filters)
                         .with_explain_info(explain),
-                )
+                );
+                match selected {
+                    Some(columns) => Arc::new(PhysicalProjection::new(types, columns, scan)),
+                    None => scan,
+                }
             }
             LogicalKind::Projection { .. } => {
                 let child = next_child("projection")?;
@@ -2075,7 +2114,7 @@ impl PlanGenerator {
                 }
                 Arc::new(PhysicalUngroupedAggregate::new(types, aggregates, child)?)
             }
-            LogicalKind::Limit { limit, offset } => {
+            LogicalKind::Limit { limit, offset, .. } => {
                 let child = next_child("limit")?;
                 if matches!(
                     limit,
@@ -2103,6 +2142,7 @@ impl PlanGenerator {
                 limit,
                 offset,
                 dynamic_filter,
+                ..
             } => Arc::new(PhysicalTopN::new(
                 types,
                 orders,

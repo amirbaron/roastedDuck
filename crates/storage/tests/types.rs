@@ -69,7 +69,7 @@ fn insert_rows(manager: &TransactionManager, table: &Arc<DataTable>, rows: &[Vec
             .local_append(&mut state, &DataChunk::new(columns, chunk_rows.len()))
             .unwrap();
     }
-    table.finalize_local_append(state);
+    table.finalize_local_append(state).unwrap();
     manager.commit(&transaction).unwrap();
 }
 

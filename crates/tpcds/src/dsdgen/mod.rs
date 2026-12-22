@@ -294,9 +294,9 @@ impl TableWriter {
     }
 
     /// `Flush`: publishes the appended rows to the transaction.
-    fn finish(self) {
+    fn finish(self) -> Result<()> {
         let state = self.state.into_inner().unwrap_or_else(PoisonError::into_inner);
-        state.storage.finalize_local_append(state.append);
+        state.storage.finalize_local_append(state.append)
     }
 }
 
@@ -610,7 +610,7 @@ pub(crate) fn dsdgen(target: &DsdgenTarget, scale: f64, suffix: &[u8], client: &
     // Every task finished, and with it its reference to the writers.
     let writers = Arc::try_unwrap(writers).map_err(|_| Error::internal("dsdgen tasks outlived the generation"))?;
     for writer in writers {
-        writer.finish();
+        writer.finish()?;
     }
     generated
 }

@@ -1,4 +1,4 @@
-//! `LIKE` patterns as cheaper string functions (DuckDB's `LikeOptimizationRule`) and
+//! `LIKE` and `GLOB` patterns as cheaper string functions (DuckDB's `LikeOptimizationRule`) and
 //! `prefix`/`contains`/`suffix` with an empty needle (DuckDB's `EmptyNeedleRemovalRule`).
 
 use roastedduck_ast::ExpressionType;
@@ -11,31 +11,59 @@ use crate::expression_rewriter::RuleContext;
 use crate::expression_util::{constant_or_null, try_evaluate_scalar};
 use crate::optimizer::bind_scalar_function;
 
-/// A pattern without wildcards (`PatternIsConstant`).
-fn is_constant(pattern: &[u8]) -> bool {
-    !pattern.iter().any(|&c| c == b'%' || c == b'_')
+/// How a pattern is matched (`PatternMatchType`).
+#[derive(Clone, Copy)]
+enum PatternMatch {
+    Like,
+    Glob,
 }
 
-/// `abc%`: a fixed prefix followed by `%`s only (`PatternIsPrefix`).
-fn is_prefix(pattern: &[u8]) -> bool {
-    let end = pattern.iter().rposition(|&c| c != b'%').map_or(0, |i| i + 1);
-    end != pattern.len() && is_constant(&pattern[..end])
-}
-
-/// `%abc`: `%`s followed by a fixed suffix (`PatternIsSuffix`).
-fn is_suffix(pattern: &[u8]) -> bool {
-    let start = pattern.iter().position(|&c| c != b'%').unwrap_or(pattern.len());
-    start != 0 && is_constant(&pattern[start..])
-}
-
-/// `%abc%`: a fixed infix between `%`s (`PatternIsContains`).
-fn is_contains(pattern: &[u8]) -> bool {
-    let start = pattern.iter().position(|&c| c != b'%').unwrap_or(pattern.len());
-    let end = pattern.iter().rposition(|&c| c != b'%').map_or(0, |i| i + 1);
-    if start == 0 || end == pattern.len() {
-        return false;
+impl PatternMatch {
+    /// The wildcard for any number of characters.
+    const fn any(self) -> u8 {
+        match self {
+            Self::Like => b'%',
+            Self::Glob => b'*',
+        }
     }
-    start >= end || is_constant(&pattern[start..end])
+
+    /// A pattern without wildcards (`PatternIsConstant`).
+    fn is_constant(self, pattern: &[u8]) -> bool {
+        let special: &[u8] = match self {
+            Self::Like => b"%_",
+            Self::Glob => b"*?[\\",
+        };
+        !pattern.iter().any(|c| special.contains(c))
+    }
+
+    /// Where the pattern starts and ends without the leading and the trailing [`Self::any`]s.
+    fn trimmed(self, pattern: &[u8]) -> (usize, usize) {
+        let start = pattern
+            .iter()
+            .position(|&c| c != self.any())
+            .unwrap_or(pattern.len());
+        let end = pattern
+            .iter()
+            .rposition(|&c| c != self.any())
+            .map_or(0, |i| i + 1);
+        (start, end)
+    }
+
+    /// The function that tests for the pattern's only text: `abc%` is a prefix, `%abc` a
+    /// suffix and `%abc%` contained (`PatternIsPrefix`, `PatternIsSuffix`,
+    /// `PatternIsContains`).
+    fn function(self, pattern: &[u8]) -> Option<&'static str> {
+        let (start, end) = self.trimmed(pattern);
+        if end != pattern.len() && self.is_constant(&pattern[..end]) {
+            Some("prefix")
+        } else if start != 0 && self.is_constant(&pattern[start..]) {
+            Some("suffix")
+        } else if start != 0 && end != pattern.len() && self.is_constant(&pattern[start..end]) {
+            Some("contains")
+        } else {
+            None
+        }
+    }
 }
 
 pub fn like_optimization(
@@ -47,9 +75,11 @@ pub fn like_optimization(
     let ExpressionKind::Function(function) = &mut expression.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
-    let is_not_like = match &*function.function.name {
-        b"~~" => false,
-        b"!~~" => true,
+    let (matching, is_not_like) = match &*function.function.name {
+        b"~~" => (PatternMatch::Like, false),
+        b"!~~" => (PatternMatch::Like, true),
+        b"~~~" => (PatternMatch::Glob, false),
+        b"!~~~" => (PatternMatch::Glob, true),
         _ => return Ok(RuleOutcome::Unchanged),
     };
     if function.children.len() != 2 {
@@ -70,7 +100,7 @@ pub fn like_optimization(
         return Ok(RuleOutcome::Unchanged);
     };
     let mut children = std::mem::take(&mut function.children);
-    if is_constant(&pattern) {
+    if matching.is_constant(&pattern) {
         let comparison = if is_not_like {
             ExpressionType::CompareNotequal
         } else {
@@ -85,18 +115,12 @@ pub fn like_optimization(
             _ => RuleOutcome::Unchanged,
         });
     }
-    let name = if is_prefix(&pattern) {
-        "prefix"
-    } else if is_suffix(&pattern) {
-        "suffix"
-    } else if is_contains(&pattern) {
-        "contains"
-    } else {
+    let Some(name) = matching.function(&pattern) else {
         function.children = children;
         return Ok(RuleOutcome::Unchanged);
     };
-    // The pattern without its `%`s.
-    let needle: Vec<u8> = pattern.into_iter().filter(|&c| c != b'%').collect();
+    // The pattern without its wildcards.
+    let needle: Vec<u8> = pattern.into_iter().filter(|&c| c != matching.any()).collect();
     children[1] = Expression::constant(Value::varchar(String::from_utf8_lossy(&needle)));
     let mut result = bind_scalar_function(context.client, name, children, false)?;
     if let ExpressionKind::Function(function) = &mut result.kind {

@@ -61,8 +61,7 @@ impl ColumnBindingReplacer {
         for child in &mut op.children {
             self.visit_operator(child);
         }
-        self.replace_outputs(op);
-        op.for_each_expression_mut(|expression| self.visit_expression(expression));
+        self.visit_operator_expressions(op);
     }
 
     /// Rewrites `op` and everything below it, children first, except the subtree of the
@@ -75,6 +74,11 @@ impl ColumnBindingReplacer {
         for child in &mut op.children {
             self.visit_operator_until(child, stop_operator);
         }
+        self.visit_operator_expressions(op);
+    }
+
+    /// Rewrites `op` itself, not what is below it.
+    pub fn visit_operator_expressions(&self, op: &mut LogicalOperator) {
         self.replace_outputs(op);
         op.for_each_expression_mut(|expression| self.visit_expression(expression));
     }

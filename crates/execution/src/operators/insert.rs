@@ -214,7 +214,7 @@ impl Sink for PhysicalInsert {
         else {
             return Ok(());
         };
-        collection.finalize();
+        collection.finalize()?;
         let count = collection.total_rows();
         let row_group_size = table.row_groups().row_group_size();
         if count >= row_group_size {
@@ -246,7 +246,7 @@ impl Sink for PhysicalInsert {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let (Some(table), Some(append)) = (&global.table, append) {
-            table.finalize_local_append(append);
+            table.finalize_local_append(append)?;
         }
         Ok(SinkFinalize::Ready)
     }
@@ -268,8 +268,7 @@ pub(crate) fn append_collections<'a>(
             break;
         }
     }
-    table.finalize_local_append(append);
-    appended
+    appended.and(table.finalize_local_append(append))
 }
 
 impl Source for PhysicalInsert {

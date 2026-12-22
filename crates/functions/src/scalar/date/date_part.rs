@@ -950,7 +950,7 @@ fn bind_struct_date_part(function: &mut ScalarFunction, input: &BindInput<'_>) -
         let part = checked_part(&name, ty)?;
         if names.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Duplicate struct entry name \"{name}\" in {}",
+                "Duplicate struct entry name \"{name}\" in \"{}\"",
                 function.name
             )));
         }

@@ -2,6 +2,7 @@
 //! the smallest and largest value, exact or truncated to their first 12 bytes, whether any
 //! value has non-ASCII characters, and the shortest, longest and total length.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -315,6 +316,19 @@ impl StringStats {
             }
         }
         FilterPropagateResult::FilterAlwaysFalse
+    }
+
+    /// The least string above every value, or that no value exceeds: the maximum, or for a
+    /// truncated one the next prefix, if there is one (`GetStringStatsMax`).
+    pub fn upper_bound(&self) -> Option<Cow<'_, [u8]>> {
+        let max = self.max()?;
+        if self.max_type == StringStatsType::ExactStats {
+            return Some(Cow::Borrowed(max));
+        }
+        let last = max.iter().rposition(|&byte| byte != 0xFF)?;
+        let mut next = max[..=last].to_vec();
+        next[last] += 1;
+        Some(Cow::Owned(next))
     }
 
     /// A bound as storage versions before v2.0.0 write it (`LegacyConstructMinMax`): the
@@ -945,6 +959,18 @@ mod tests {
             constant.check_zonemap(CompareOp::Equal, &[b"x"]),
             FilterPropagateResult::FilterAlwaysTrue
         );
+    }
+
+    #[test]
+    fn upper_bound_of_truncated_maximum() {
+        let exact = written(&[b"b", b"d"]);
+        assert_eq!(exact.upper_bound().as_deref(), Some(&b"d"[..]));
+        let mut truncated = written(&[b"abcdefghijklmnop"]);
+        assert_eq!(truncated.upper_bound().as_deref(), Some(&b"abcdefghijkm"[..]));
+        truncated.set_max(&[b'a', 0xFF, 0xFF], StringStatsType::TruncatedStats);
+        assert_eq!(truncated.upper_bound().as_deref(), Some(&b"b"[..]));
+        truncated.set_max(&[0xFF; 3], StringStatsType::TruncatedStats);
+        assert_eq!(truncated.upper_bound(), None);
     }
 
     #[test]

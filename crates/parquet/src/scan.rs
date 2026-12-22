@@ -1088,7 +1088,7 @@ impl PreparedFile {
             if matches!(
                 filter.check_statistics(&BaseStatistics::from_constant(&value)),
                 FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
-            ) || !crate::filter::constant_passes(filter, &value)?
+            ) || !filter.passes_constant(&value)?
             {
                 return Ok(true);
             }
@@ -1449,7 +1449,7 @@ fn prepare_file(
             match mapping.direct_source(position) {
                 Some(ColumnSource::RowGroupNumber) => group_filters.push(filter.clone()),
                 Some(ColumnSource::Constant(value)) => {
-                    if !crate::filter::constant_passes(filter, value)? {
+                    if !filter.passes_constant(value)? {
                         skip_file = true;
                     }
                 }
@@ -1458,6 +1458,10 @@ fn prepare_file(
                 }) => {
                     global_positions.entry(*index).or_insert(position);
                     reader_filters.push_filter(*index, filter.clone());
+                }
+                None if let Some((index, filter)) = mapping.struct_filter(position, filter) => {
+                    global_positions.entry(index).or_insert(position);
+                    reader_filters.push_filter(index, filter);
                 }
                 _ => mapping.filters.push((position, filter.clone())),
             }

@@ -6,7 +6,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatsData};
-use roastedduck_types::{LogicalTypeId, Value, Vector};
+use roastedduck_types::{LogicalTypeId, Value};
 
 mod bloom;
 use crate::reader::ParquetReader;
@@ -333,12 +333,4 @@ pub fn prune_row_group(
         }
     }
     Ok(false)
-}
-
-/// Whether a constant value passes `filter` (for filename and hive partition columns).
-pub fn constant_passes(filter: &TableFilter, value: &Value) -> Result<bool> {
-    let vector = Vector::constant(value)?;
-    let mut sel = vec![0u32];
-    filter.select(&vector, 1, &mut sel)?;
-    Ok(!sel.is_empty())
 }

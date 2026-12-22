@@ -44,6 +44,7 @@ pub fn push_down_sampling(optimizer: &Optimizer, op: &mut LogicalOperator) -> Re
             op.kind = LogicalKind::Limit {
                 limit: BoundLimitNode::ConstantValue(rows),
                 offset: BoundLimitNode::Unset,
+                unpruned_offset: None,
             };
             op.children.push(child);
         } else {

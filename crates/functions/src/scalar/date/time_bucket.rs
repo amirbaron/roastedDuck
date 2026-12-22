@@ -180,6 +180,9 @@ fn bucket_months(width: i32, value: i32, origin: i32) -> Result<Date> {
 
 /// `time_bucket(width, value)` for a classified width.
 fn bucket<T: Bucketed>(width: Interval, value: T, kind: Width) -> Result<T> {
+    if kind == Width::Unclassified {
+        return bucket(width, value, classify_or_error(width)?);
+    }
     if !value.finite() {
         return Ok(value);
     }
@@ -194,12 +197,15 @@ fn bucket<T: Bucketed>(width: Interval, value: T, kind: Width) -> Result<T> {
             epoch_months(value),
             DEFAULT_ORIGIN_MONTHS,
         )?),
-        Width::Unclassified => bucket(width, value, classify_or_error(width)?),
+        Width::Unclassified => Err(Error::internal("time_bucket with an unclassified width")),
     }
 }
 
 /// `time_bucket(width, value, offset)`.
 fn bucket_offset<T: Bucketed>(width: Interval, value: T, offset: Interval, kind: Width) -> Result<T> {
+    if kind == Width::Unclassified {
+        return bucket_offset(width, value, offset, classify_or_error(width)?);
+    }
     if !value.finite() {
         return Ok(value);
     }
@@ -215,7 +221,7 @@ fn bucket_offset<T: Bucketed>(width: Interval, value: T, offset: Interval, kind:
             let bucketed = timestamp_from_datetime(bucketed, Time(0))?;
             Ok(T::from_timestamp(timestamp_add_interval(bucketed, offset)?))
         }
-        Width::Unclassified => bucket_offset(width, value, offset, classify_or_error(width)?),
+        Width::Unclassified => Err(Error::internal("time_bucket with an unclassified width")),
     }
 }
 
@@ -223,6 +229,9 @@ fn bucket_offset<T: Bucketed>(width: Interval, value: T, offset: Interval, kind:
 fn bucket_origin<T: Bucketed>(width: Interval, value: T, origin: T, kind: Width) -> Result<Option<T>> {
     if !origin.finite() {
         return Ok(None);
+    }
+    if kind == Width::Unclassified {
+        return bucket_origin(width, value, origin, classify_or_error(width)?);
     }
     if !value.finite() {
         return Ok(Some(value));
@@ -238,7 +247,7 @@ fn bucket_origin<T: Bucketed>(width: Interval, value: T, origin: T, kind: Width)
             epoch_months(value),
             epoch_months(origin),
         )?)?,
-        Width::Unclassified => return bucket_origin(width, value, origin, classify_or_error(width)?),
+        Width::Unclassified => return Err(Error::internal("time_bucket with an unclassified width")),
     }))
 }
 

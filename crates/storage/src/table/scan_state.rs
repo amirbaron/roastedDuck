@@ -410,7 +410,6 @@ impl TableScanState {
     /// virtual columns require no database reads. Intersect segment
     /// statistics across filters so rejected spans do not trigger I/O.
     pub fn prefetch_runs(&self) -> roastedduck_common::Result<Vec<roastedduck_buffer::PrefetchRun>> {
-        use crate::statistics::FilterPropagateResult;
         let state = &self.table_state;
         let Some((_, group)) = &state.row_group else {
             return Ok(Vec::new());
@@ -430,8 +429,10 @@ impl TableScanState {
                 let first = segment.row_start;
                 let end = segment.row_end();
                 if !ranges.iter().any(|rows| rows.start < end && first < rows.end)
-                    || entry.filter.check_statistics(&segment.node.statistics())
-                        == FilterPropagateResult::FilterAlwaysFalse
+                    || entry
+                        .filter
+                        .check_statistics(&segment.node.statistics())
+                        .matches_nothing()
                 {
                     continue;
                 }

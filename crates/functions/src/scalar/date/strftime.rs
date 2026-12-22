@@ -204,8 +204,11 @@ fn bind_strptime(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRe
     let value = &crate::constant_argument(input, 1, parameter, &name, true)?;
     let formats: Vec<StrTimeFormat> = if value.is_null() {
         Vec::new()
-    } else if value.logical_type().id() == LogicalTypeId::Varchar {
-        vec![parse_strptime_format(&crate::values::as_text(value)?)?]
+    } else if matches!(
+        value.logical_type().id(),
+        LogicalTypeId::Varchar | LogicalTypeId::Enum
+    ) {
+        vec![parse_strptime_format(&value_text(value)?)?]
     } else if value.logical_type().child_type().is_some_and(|child| {
         // the list isn't cast to the parameter's type yet: `[]` and `[NULL]` have no text
         matches!(child.id(), LogicalTypeId::Varchar | LogicalTypeId::SqlNull)

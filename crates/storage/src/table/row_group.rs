@@ -1,7 +1,7 @@
 //! A horizontal partition of a table of up to 122,880 rows (DuckDB's `RowGroup`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
@@ -13,6 +13,7 @@ use super::column_data::{
     ColumnAppendState, ColumnData, ColumnDataType, ColumnScanState, ScanCasts, UpdateRegistration,
 };
 use super::row_version_manager::RowVersionManager;
+use super::row_versions::RowVersions;
 use super::scan_state::{CollectionScanState, ScanFilterInfo, ScanSampling, StorageIndex};
 use super::segment_tree::Segment;
 use crate::VECTOR_SIZE;
@@ -182,7 +183,7 @@ pub struct RowGroup {
     columns: Vec<OnceLock<Arc<ColumnData>>>,
     /// What the columns not built yet are made from.
     unloaded: Option<Box<UnloadedColumns>>,
-    version_info: Mutex<Option<Arc<RowVersionManager>>>,
+    versions: Arc<RowVersions>,
     /// Where the columns' metadata is on disk.
     metadata: Mutex<RowGroupMetadata>,
     /// Set when the row group was copied for an ALTER TABLE or moved to another
@@ -249,7 +250,7 @@ impl RowGroup {
             count: AtomicU64::new(count),
             columns: columns.into_iter().map(OnceLock::from).collect(),
             unloaded: None,
-            version_info: Mutex::default(),
+            versions: Arc::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
             transient: Mutex::default(),
@@ -272,9 +273,7 @@ impl RowGroup {
         if let Some(unloaded) = &mut row_group.unloaded {
             unloaded.statistics = statistics;
         }
-        row_group
-            .version_info_lock()
-            .clone_from(&self.version_info_lock());
+        row_group.versions = Arc::clone(&self.versions);
         row_group.set_metadata(metadata);
         row_group
     }
@@ -299,10 +298,8 @@ impl RowGroup {
                     .map(Arc::new)
             })
             .collect::<Result<Vec<_>>>()?;
-        let row_group = Self::from_columns(columns, self.count());
-        row_group
-            .version_info_lock()
-            .clone_from(&self.version_info_lock());
+        let mut row_group = Self::from_columns(columns, self.count());
+        row_group.versions = Arc::clone(&self.versions);
         Ok(row_group)
     }
 
@@ -325,10 +322,8 @@ impl RowGroup {
                     .map(Arc::new)
             })
             .collect::<Result<Vec<_>>>()?;
-        let row_group = Self::from_columns(columns, self.count());
-        row_group
-            .version_info_lock()
-            .clone_from(&self.version_info_lock());
+        let mut row_group = Self::from_columns(columns, self.count());
+        row_group.versions = Arc::clone(&self.versions);
         Ok(row_group)
     }
 
@@ -354,7 +349,7 @@ impl RowGroup {
                     .collect(),
                 statistics: Vec::new(),
             })),
-            version_info: Mutex::default(),
+            versions: Arc::default(),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(false),
             transient: Mutex::default(),
@@ -364,15 +359,17 @@ impl RowGroup {
     /// A row group of `count` rows stored in the database file whose columns' data is
     /// read from the metadata at `stored.column_pointers` when first used (DuckDB's
     /// `RowGroup` built from a `RowGroupPointer`); `stored` is kept for checkpoints to
-    /// reuse.
+    /// reuse. The deletes at `deletes` are read when first used, too.
     pub fn from_metadata(
         io: Arc<TableIoManager>,
         types: Arc<[LogicalType]>,
         metadata: Arc<MetadataManager>,
         stored: RowGroupMetadata,
         count: u64,
+        deletes: Vec<MetaBlockPointer>,
     ) -> Self {
         let pointers = Arc::clone(&stored.column_pointers);
+        let versions = Arc::new(RowVersions::stored(Arc::clone(&metadata), deletes));
         Self {
             count: AtomicU64::new(count),
             columns: (0..pointers.len()).map(|_| OnceLock::new()).collect(),
@@ -384,7 +381,7 @@ impl RowGroup {
                 pointers,
                 statistics: Vec::new(),
             })),
-            version_info: Mutex::default(),
+            versions,
             metadata: Mutex::new(stored),
             has_changes: AtomicBool::new(false),
             transient: Mutex::default(),
@@ -443,7 +440,7 @@ impl RowGroup {
                 data,
                 statistics,
             })),
-            version_info: Mutex::new(self.version_info_lock().clone()),
+            versions: Arc::clone(&self.versions),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(true),
             transient: Mutex::default(),
@@ -458,7 +455,7 @@ impl RowGroup {
             count: AtomicU64::new(self.count()),
             columns: columns.into_iter().map(OnceLock::from).collect(),
             unloaded: None,
-            version_info: Mutex::new(self.version_info_lock().clone()),
+            versions: Arc::clone(&self.versions),
             metadata: Mutex::default(),
             has_changes: AtomicBool::new(true),
             transient: Mutex::default(),
@@ -524,8 +521,10 @@ impl RowGroup {
         if self.has_changes.load(Ordering::Acquire) {
             return true;
         }
+        // Deletes that were not read have not changed.
         if self
-            .version_info()
+            .versions
+            .if_loaded()
             .is_some_and(|info| info.has_unserialized_changes())
         {
             return true;
@@ -653,23 +652,56 @@ impl RowGroup {
         self.loaded_columns().map(|column| column.allocation_size()).sum()
     }
 
-    fn version_info_lock(&self) -> MutexGuard<'_, Option<Arc<RowVersionManager>>> {
-        self.version_info.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The version info, if any row has version information; reads the deletes stored in
+    /// the file when they were not yet.
+    pub fn version_info(&self) -> Result<Option<&Arc<RowVersionManager>>> {
+        self.versions.get()
     }
 
-    /// The version info, if any row has version information.
-    pub fn version_info(&self) -> Option<Arc<RowVersionManager>> {
-        self.version_info_lock().clone()
+    /// The version info, if any row has version information and it is in memory.
+    pub fn version_info_if_loaded(&self) -> Option<&Arc<RowVersionManager>> {
+        self.versions.if_loaded()
     }
 
-    pub fn set_version_info(&self, info: Arc<RowVersionManager>) {
-        *self.version_info_lock() = Some(info);
+    /// Whether the file has deletes of the row group that were not read yet.
+    pub fn has_unloaded_deletes(&self) -> bool {
+        self.versions.has_unloaded_deletes()
+    }
+
+    /// The metadata blocks the deletes were last written to.
+    pub(crate) fn deletes_pointers(&self) -> Vec<MetaBlockPointer> {
+        match self.versions.unloaded_pointers() {
+            Some(pointers) => pointers.to_vec(),
+            None => self
+                .versions
+                .if_loaded()
+                .map(|info| info.storage_pointers())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Writes the deletes committed as of `checkpoint_id`, or keeps the stored ones when
+    /// they did not change; returns their metadata blocks (`CheckpointDeletes`).
+    pub(crate) fn checkpoint_deletes(
+        &self,
+        metadata: &MetadataManager,
+        checkpoint_id: u64,
+        count: u64,
+    ) -> Result<Vec<MetaBlockPointer>> {
+        if let Some(pointers) = self.versions.unloaded_pointers() {
+            metadata.clear_modified_blocks(pointers)?;
+            return Ok(pointers.to_vec());
+        }
+        match self.versions.if_loaded() {
+            Some(info) => info.checkpoint(metadata, checkpoint_id, count),
+            None => Ok(Vec::new()),
+        }
     }
 
     /// The version info, created if needed, for a change; its per-row ids are charged to
     /// the buffer manager.
-    fn get_or_create_version_info(&self) -> Arc<RowVersionManager> {
-        let info = Arc::clone(self.version_info_lock().get_or_insert_with(Arc::default));
+    fn get_or_create_version_info(&self) -> Result<&Arc<RowVersionManager>> {
+        let info = self.versions.get_or_create()?;
         let io = self.unloaded.as_ref().map(|unloaded| &unloaded.io).or_else(|| {
             self.columns
                 .iter()
@@ -678,7 +710,7 @@ impl RowGroup {
         if let Some(io) = io {
             info.track_memory(io.buffer_manager());
         }
-        info
+        Ok(info)
     }
 
     // ----------------------------------------------------------------------------------
@@ -730,7 +762,7 @@ impl RowGroup {
                     Err(_) => FilterPropagateResult::NoPruningPossible,
                 }
             };
-            if result == FilterPropagateResult::FilterAlwaysFalse {
+            if result.matches_nothing() {
                 return false;
             }
             // 2.0.1 `IsRootNonSelectivityOptionalFilter`: optional filters only prune row
@@ -800,24 +832,31 @@ impl RowGroup {
         vector_index: usize,
         sel: &mut Vec<u32>,
         max_count: usize,
-    ) -> usize {
+    ) -> Result<usize> {
         if options.insert_type == InsertedScanType::AllRows
             && options.delete_type == DeletedScanType::IncludeAllDeleted
         {
             sel.clear();
-            return max_count;
+            return Ok(max_count);
         }
-        if let Some(info) = self.version_info() {
-            return info.sel_vector(options, vector_index, sel, max_count);
+        if let Some(info) = self.version_info()? {
+            return Ok(info.sel_vector(options, vector_index, sel, max_count));
         }
         sel.clear();
-        max_count
+        Ok(max_count)
     }
 
-    /// Count only the visible part of this assignment, using the same
-    /// snapshot and vector boundaries as the subsequent scan.
-    pub(crate) fn visible_row_count(&self, transaction: TransactionData, mut vector: usize, mut rows: u64) -> u64 {
-        let Some(info) = self.version_info() else { return rows };
+    /// How many of the `rows` rows from vector `vector` on the transaction sees
+    /// (`GetVisibleRowCount`), using the vector boundaries of a scan.
+    pub(crate) fn visible_row_count(
+        &self,
+        transaction: TransactionData,
+        mut vector: usize,
+        mut rows: u64,
+    ) -> Result<u64> {
+        let Some(info) = self.version_info()? else {
+            return Ok(rows);
+        };
         let options = ScanOptions::new(transaction);
         let mut sel = Vec::new();
         let mut visible = 0;
@@ -827,7 +866,7 @@ impl RowGroup {
             vector += 1;
             rows -= count;
         }
-        visible
+        Ok(visible)
     }
 
     /// Skips vectors whose segments' zone maps rule out a filter; returns `false` if the
@@ -894,7 +933,7 @@ impl RowGroup {
                 continue;
             }
             let mut valid_sel = std::mem::take(&mut state.valid_sel);
-            let mut count = self.sel_vector(options, state.vector_index, &mut valid_sel, max_count);
+            let mut count = self.sel_vector(options, state.vector_index, &mut valid_sel, max_count)?;
             let row_id_start = row_start + current_row;
             if let Some(ScanSampling::Rows(sample)) = state.sampling.as_ref()
                 && !sample.includes_all()
@@ -1094,7 +1133,7 @@ impl RowGroup {
             ));
         }
         Ok(self
-            .version_info()
+            .version_info()?
             .is_none_or(|info| info.fetch(transaction, row)))
     }
 
@@ -1184,17 +1223,26 @@ impl RowGroup {
 
     /// Publishes `count` appended rows as inserted by the transaction, up to the row group
     /// size (`AppendVersionInfo`).
-    pub fn append_version_info(&self, transaction: TransactionData, count: u64, row_group_size: u64) {
+    pub fn append_version_info(
+        &self,
+        transaction: TransactionData,
+        count: u64,
+        row_group_size: u64,
+    ) -> Result<()> {
         let start = self.count();
         let end = (start + count).min(row_group_size);
-        self.get_or_create_version_info()
+        self.get_or_create_version_info()?
             .append_version_info(transaction, start, end);
         self.set_count(end);
+        Ok(())
     }
 
+    /// Stamps rows published by [`RowGroup::append_version_info`], which created their
+    /// version info, as committed (`CommitAppend`).
     pub fn commit_append(&self, commit_id: u64, start: u64, count: u64) {
-        self.get_or_create_version_info()
-            .commit_append(commit_id, start, count);
+        if let Some(info) = self.versions.if_loaded() {
+            info.commit_append(commit_id, start, count);
+        }
     }
 
     /// Truncates the row group to `new_count` rows (`RevertAppend`).
@@ -1202,7 +1250,7 @@ impl RowGroup {
         if new_count > self.count() {
             return Err(Error::internal("RowGroup::RevertAppend new_count out of range"));
         }
-        self.get_or_create_version_info().revert_append(new_count);
+        self.get_or_create_version_info()?.revert_append(new_count);
         for column in self.loaded_columns() {
             column.revert_append(new_count)?;
         }
@@ -1214,9 +1262,11 @@ impl RowGroup {
         Ok(())
     }
 
+    /// Drops the insert versions of rows every transaction sees (`CleanupAppend`).
     pub fn cleanup_append(&self, lowest_transaction: u64, start: u64, count: u64) {
-        self.get_or_create_version_info()
-            .cleanup_append(lowest_transaction, start, count);
+        if let Some(info) = self.versions.if_loaded() {
+            info.cleanup_append(lowest_transaction, start, count);
+        }
     }
 
     // ----------------------------------------------------------------------------------
@@ -1233,7 +1283,7 @@ impl RowGroup {
         row_group_start: u64,
         records: &mut Vec<DeleteRecord>,
     ) -> Result<u64> {
-        let info = self.get_or_create_version_info();
+        let info = self.get_or_create_version_info()?;
         let mut deleted = 0;
         let mut current: Option<usize> = None;
         let mut rows: Vec<u16> = Vec::new();
@@ -1248,7 +1298,7 @@ impl RowGroup {
                     .enumerate()
                     .all(|(index, &row)| usize::from(row) == index);
                 records.push(DeleteRecord {
-                    version_info: Arc::clone(&info),
+                    version_info: Arc::clone(info),
                     vector_index: vector,
                     base_row: row_group_start + vector as u64 * VECTOR_SIZE,
                     rows: if consecutive {
@@ -1350,10 +1400,11 @@ impl RowGroup {
     // ----------------------------------------------------------------------------------
 
     /// Rows whose delete is not committed.
-    pub fn committed_row_count(&self) -> u64 {
+    pub fn committed_row_count(&self) -> Result<u64> {
         let count = self.count();
-        self.version_info()
-            .map_or(count, |info| count - info.committed_deleted_count(count))
+        Ok(self
+            .version_info()?
+            .map_or(count, |info| count - info.committed_deleted_count(count)))
     }
 
     pub fn column_statistics(&self, column: usize) -> Result<BaseStatistics> {

@@ -307,6 +307,21 @@ impl Expression {
                     .map_or(&[][..], |order| &order.orders),
                 aggregate.function.ops.is_state_export(),
             ),
+            // `BetweenToString`: only an inclusive range is spelled BETWEEN.
+            ExpressionKind::Between(between) if !(between.lower_inclusive && between.upper_inclusive) => {
+                let input = between.input.to_bytes();
+                bytes!(
+                    "((",
+                    input.clone(),
+                    if between.lower_inclusive { " >= " } else { " > " },
+                    between.lower.to_bytes(),
+                    ") AND (",
+                    input,
+                    if between.upper_inclusive { " <= " } else { " < " },
+                    between.upper.to_bytes(),
+                    "))"
+                )
+            }
             ExpressionKind::Between(between) => bytes!(
                 "(",
                 between.input.to_bytes(),

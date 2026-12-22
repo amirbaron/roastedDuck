@@ -1234,11 +1234,13 @@ impl ColumnData {
             if !stats.can_have_null() && !stats.can_have_no_null() {
                 return None;
             }
-            return (filter.check_statistics(&stats) == FilterPropagateResult::FilterAlwaysFalse)
+            return filter
+                .check_statistics(&stats)
+                .matches_nothing()
                 .then(|| segment.row_end());
         }
         if !matches!(self.kind, ColumnKind::Standard { .. })
-            || self.check_zonemap(state, filter) != FilterPropagateResult::FilterAlwaysFalse
+            || !self.check_zonemap(state, filter).matches_nothing()
         {
             return None;
         }

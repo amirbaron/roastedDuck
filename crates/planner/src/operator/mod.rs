@@ -135,7 +135,7 @@ pub struct LogicalGet {
     /// The catalog and schema of the scanned table, for `EXPLAIN`.
     pub table_schema: Option<(roastedduck_common::ByteString, roastedduck_ast::SchemaKey)>,
     /// Filters pushed into the scan, keyed by the filtered column's index in
-    /// `returned_types` (DuckDB's `LogicalGet::table_filters`).
+    /// `column_ids` (DuckDB's `LogicalGet::table_filters`).
     pub table_filters: roastedduck_storage::TableFilterSet,
     /// Filters that joins above set at run time, keyed by position in `column_ids`
     /// (DuckDB's `LogicalGet::dynamic_filters`).
@@ -550,6 +550,9 @@ pub enum LogicalKind {
     Limit {
         limit: BoundLimitNode,
         offset: BoundLimitNode,
+        /// The constant offset of the query, if the `RowGroupPruner` lowered `offset` by the
+        /// rows of the row groups the scan leaves out (DuckDB's `LogicalLimit::unpruned_offset`).
+        unpruned_offset: Option<u64>,
     },
     Order {
         orders: Vec<BoundOrderByNode>,
@@ -559,6 +562,8 @@ pub enum LogicalKind {
         orders: Vec<BoundOrderByNode>,
         limit: u64,
         offset: u64,
+        /// As in [`LogicalKind::Limit`].
+        unpruned_offset: Option<u64>,
         /// The run-time filter on the first ORDER BY column pushed into scans, which
         /// the Top-N tightens as its heap fills (DuckDB's `LogicalTopN::dynamic_filter`).
         dynamic_filter: Option<Arc<roastedduck_storage::table_filter::DynamicFilterData>>,
@@ -1998,7 +2003,7 @@ impl LogicalOperator {
                     callback(condition)?;
                 }
             }
-            LogicalKind::Limit { limit, offset } => {
+            LogicalKind::Limit { limit, offset, .. } => {
                 for node in [limit, offset] {
                     if let Some(expression) = node.expression_mut() {
                         callback(expression)?;
@@ -2086,7 +2091,7 @@ impl LogicalOperator {
                     callback(condition)?;
                 }
             }
-            LogicalKind::Limit { limit, offset } => {
+            LogicalKind::Limit { limit, offset, .. } => {
                 for node in [limit, offset] {
                     if let Some(expression) = node.expression() {
                         callback(expression)?;

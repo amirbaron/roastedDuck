@@ -1518,7 +1518,7 @@ fn checkpoint_row_groups<W>(
     // `CollectionCheckpointState`: the row group at each position with its first row id,
     // `None` once dropped.
     let mut segments: Vec<Option<SegmentNode<RowGroup>>> = nodes.iter().cloned().map(Some).collect();
-    let mut vacuum = initialize_vacuum_state(table, &nodes, &mut segments, settings);
+    let mut vacuum = initialize_vacuum_state(table, &nodes, &mut segments, settings)?;
     let mut dropped_any = segments.iter().any(Option::is_none);
     // Whether the row group at a position is a merged one, written in any case.
     let mut merged = vec![false; segment_count];
@@ -1562,7 +1562,7 @@ fn checkpoint_row_groups<W>(
             VacuumDecision::Keep => {
                 // The row group is kept as it is: try to compress its version information.
                 if let Some(segment) = segments[segment_idx].as_ref()
-                    && let Some(version_info) = segment.node.version_info()
+                    && let Some(version_info) = segment.node.version_info_if_loaded()
                 {
                     version_info.compress_version_ids(settings.lowest_active_start, segment.node.count());
                 }
@@ -1722,9 +1722,7 @@ fn finalize_table(
             let stored = row_group.metadata();
             metadata.clear_modified_blocks(&stored.column_pointers)?;
             metadata.clear_modified_blocks(&stored.extra_metadata_block_pointers())?;
-            if let Some(version_info) = row_group.version_info() {
-                metadata.clear_modified_blocks(&version_info.storage_pointers())?;
-            }
+            metadata.clear_modified_blocks(&row_group.deletes_pointers())?;
             for index in 0..row_group.column_count() {
                 blocks.add_reused_column(&reused_column_data(row_group, index)?);
             }
@@ -1795,10 +1793,8 @@ fn finalize_table(
             pointer
                 .per_column_metadata_blocks
                 .clone_from(&stored.per_column_metadata_blocks);
-            if let Some(version_info) = row_group.version_info() {
-                pointer.deletes_pointers =
-                    version_info.checkpoint(metadata, checkpoint_id, pointer.tuple_count)?;
-            }
+            pointer.deletes_pointers =
+                row_group.checkpoint_deletes(metadata, checkpoint_id, pointer.tuple_count)?;
             metadata.clear_modified_blocks(&stored.column_pointers)?;
             metadata.clear_modified_blocks(&stored.extra_metadata_block_pointers())?;
             for (index, stats) in table_stats.iter_mut().enumerate() {
@@ -1856,10 +1852,7 @@ fn finalize_table(
             pointer.has_metadata_blocks = true;
             pointer.extra_metadata_blocks = written_column_blocks.blocks();
         }
-        if let Some(version_info) = row_group.version_info() {
-            pointer.deletes_pointers =
-                version_info.checkpoint(metadata, checkpoint_id, pointer.tuple_count)?;
-        }
+        pointer.deletes_pointers = row_group.checkpoint_deletes(metadata, checkpoint_id, pointer.tuple_count)?;
         metadata.clear_modified_blocks(&reused_column_blocks)?;
         persisted.push(PersistedRowGroup {
             row_group: Arc::clone(row_group),
@@ -2077,7 +2070,7 @@ fn initialize_vacuum_state(
     nodes: &[SegmentNode<RowGroup>],
     segments: &mut [Option<SegmentNode<RowGroup>>],
     settings: TableWriteSettings,
-) -> VacuumState {
+) -> Result<VacuumState> {
     let mut state = VacuumState {
         // Deletes can only be vacuumed by a full checkpoint.
         can_vacuum_deletes: settings.full_checkpoint,
@@ -2096,7 +2089,7 @@ fn initialize_vacuum_state(
                 *segment = None;
             }
         }
-        return state;
+        return Ok(state);
     }
     // The index strategy decides whether the vacuum may move surviving row ids.
     state.index_strategy = table.vacuum_index_strategy();
@@ -2112,7 +2105,7 @@ fn initialize_vacuum_state(
     let mut committed_counts = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.iter().enumerate() {
         let row_group = &node.node;
-        let count = row_group.committed_row_count();
+        let count = row_group.committed_row_count()?;
         if legacy_vacuum_with_stable_row_ids {
             committed_counts.push(count);
         }
@@ -2153,7 +2146,7 @@ fn initialize_vacuum_state(
             segments[index] = None;
         }
     }
-    state
+    Ok(state)
 }
 
 /// `RowGroupCollection::ScheduleVacuumTasks`: whether the row groups from `segment_idx`

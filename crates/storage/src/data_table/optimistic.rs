@@ -43,12 +43,13 @@ impl OptimisticCollection {
     }
 
     /// Publishes the appended rows (`FinalizeAppend`); further appends start a new one.
-    pub fn finalize(&mut self) {
+    pub fn finalize(&mut self) -> Result<()> {
         if let Some(mut append) = self.append.take() {
             self.row_groups
                 .collection()
-                .finalize_append(self.transaction, &mut append);
+                .finalize_append(self.transaction, &mut append)?;
         }
+        Ok(())
     }
 
     /// Rows in the collection (finalized appends only).
@@ -70,8 +71,7 @@ impl OptimisticCollection {
     /// (the merge of `CollectionMerger::Flush`).
     pub fn append_collection(&mut self, other: &Self, writer: &mut OptimisticDataWriter) -> Result<()> {
         other.scan(|chunk| self.append(chunk, writer))?;
-        self.finalize();
-        Ok(())
+        self.finalize()
     }
 
     /// Calls `f` with the rows in chunks, in order (`Chunks`).

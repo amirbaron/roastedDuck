@@ -8,6 +8,10 @@ use crate::{LogicalType, LogicalTypeId};
 /// emit directly (`PushdownExtract`).
 pub use crate::generated::enums::ColumnIndexType;
 
+/// The first index of virtual columns, such as `rowid`, `filename` and `merge_action` (DuckDB's
+/// `VIRTUAL_COLUMN_START`).
+pub const VIRTUAL_COLUMN_START: u64 = 1 << 63;
+
 /// A column, or a field path into a STRUCT (by field index) or VARIANT (by field name)
 /// column (DuckDB's `ColumnIndex`). The stored metadata owns native field-name bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +114,28 @@ impl ColumnIndex {
             return child.scan_type();
         }
         &self.ty
+    }
+
+    /// The name of what a scan of this index of the column `column_name` produces
+    /// (`GetName`): the path of a pushdown extract (`i.a.b`), else the column's name.
+    pub fn name(&self, column_name: roastedduck_common::ByteString) -> roastedduck_common::ByteString {
+        let mut name = column_name;
+        let mut current = self;
+        while current.is_pushdown_extract()
+            && let Some(child) = current.child_indexes.first()
+        {
+            name.push(b'.');
+            if child.has_primary_index() {
+                let fields = current.ty.struct_children().unwrap_or_default();
+                if let Some((field, _)) = fields.get(child.index as usize) {
+                    name.push_bytes(field);
+                }
+            } else {
+                name.push_bytes(child.field_name());
+            }
+            current = child;
+        }
+        name
     }
 
     /// Makes this index a pushdown extract of its single child path out of a column of

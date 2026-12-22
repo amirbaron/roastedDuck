@@ -1,0 +1,58 @@
+# name: conformance/regressions/string_statistics.test
+# description: Comparisons with strings that exact and truncated column bounds decide.
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+CREATE TABLE st AS SELECT CASE WHEN i % 5 = 0 THEN NULL ELSE 'pre_' || lpad(i::VARCHAR, 6, '0') || repeat('z', i % 9) END s, i FROM range(200000) r(i)
+
+query I
+SELECT count(*) FROM st WHERE s < 'pre_1'
+----
+80000
+
+query I
+SELECT count(*) FROM st WHERE s < 'pre_2'
+----
+160000
+
+query I
+SELECT count(*) FROM st WHERE s <= 'pre_199999'
+----
+159999
+
+query I
+SELECT count(*) FROM st WHERE s >= 'pre_000001'
+----
+160000
+
+query I
+SELECT count(*) FROM st WHERE s > 'pre_'
+----
+160000
+
+query I
+SELECT count(*) FROM st WHERE s > 'pre_00000100' OR s = 'q'
+----
+160000
+
+query I
+SELECT count(*) FROM st WHERE s >= 'pre_' AND s < 'pre`'
+----
+160000
+
+query I
+SELECT count(*) FROM st WHERE NOT s < 'pre`'
+----
+0
+
+query I
+SELECT count(*) FROM st a JOIN st b ON a.s < b.s WHERE a.i < 20 AND b.i < 20
+----
+120
+
+query I
+SELECT count(*) FROM (SELECT min(s) m FROM st) x, st WHERE st.s >= x.m
+----
+160000

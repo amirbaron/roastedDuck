@@ -1,6 +1,8 @@
 //! Statistics of expressions (DuckDB's `statistics/expression/propagate_*.cpp`):
 //! comparisons, conjunctions, BETWEENs and NULL tests the statistics decide are folded.
 
+use std::cmp::Ordering;
+
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
@@ -8,7 +10,7 @@ use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, Num
 use roastedduck_types::{LogicalTypeId, PhysicalType, Value};
 
 use super::{
-    StatisticsPropagator, function, greater, greater_equal, has_min_max, numeric_max, numeric_min,
+    StatisticsPropagator, function, greater, has_min_max, numeric_max, numeric_min,
     numeric_value, set_max, set_min,
 };
 use crate::expression_util::{boolean_value, constant_or_null, try_evaluate_scalar};
@@ -89,13 +91,29 @@ impl StatisticsPropagator<'_> {
     }
 
     /// Whether `left <comparison> right` is decided by the statistics (DuckDB's
-    /// `PropagateComparison`; numeric types only).
+    /// `PropagateComparison`).
     pub(super) fn propagate_comparison(
         left: &BaseStatistics,
         right: &BaseStatistics,
         comparison: ExpressionType,
     ) -> FilterPropagateResult {
-        use FilterPropagateResult as R;
+        let has_null = left.can_have_null() || right.can_have_null();
+        if left.logical_type().physical_type() == PhysicalType::Varchar {
+            let (Some(left_strings), Some(right_strings)) = (left.string(), right.string()) else {
+                return FilterPropagateResult::NoPruningPossible;
+            };
+            if left.logical_type() != right.logical_type() {
+                return FilterPropagateResult::NoPruningPossible;
+            }
+            let (lmax, rmax) = (left_strings.upper_bound(), right_strings.upper_bound());
+            return compare_ranges(
+                (left_strings.min(), lmax.as_deref()),
+                (right_strings.min(), rmax.as_deref()),
+                comparison,
+                has_null,
+                |left, right| Some(left.cmp(right)),
+            );
+        }
         if !matches!(
             left.logical_type().physical_type(),
             PhysicalType::Bool
@@ -112,90 +130,19 @@ impl StatisticsPropagator<'_> {
                 | PhysicalType::Int128
                 | PhysicalType::Float
                 | PhysicalType::Double
-        ) {
-            return R::NoPruningPossible;
+        ) || !has_min_max(left)
+            || !has_min_max(right)
+        {
+            return FilterPropagateResult::NoPruningPossible;
         }
-        if !has_min_max(left) || !has_min_max(right) {
-            return R::NoPruningPossible;
-        }
-        let (Some(lmin), Some(lmax), Some(rmin), Some(rmax)) = (
-            numeric_min(left),
-            numeric_max(left),
-            numeric_min(right),
-            numeric_max(right),
-        ) else {
-            return R::NoPruningPossible;
-        };
-        if lmin.compare(rmin).is_none() {
-            // Different physical types: nothing can be said.
-            return R::NoPruningPossible;
-        }
-        let has_null = left.can_have_null() || right.can_have_null();
-        let always_true = if has_null {
-            R::FilterTrueOrNull
-        } else {
-            R::FilterAlwaysTrue
-        };
-        let always_false = if has_null {
-            R::FilterFalseOrNull
-        } else {
-            R::FilterAlwaysFalse
-        };
-        match comparison {
-            ExpressionType::CompareEqual => {
-                if greater(lmin, rmax) || greater(rmin, lmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareNotequal => {
-                if lmin == lmax && lmin == rmin && rmin == rmax {
-                    always_false
-                } else if greater(lmin, rmax) || greater(rmin, lmax) {
-                    always_true
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareGreaterthan => {
-                if greater(lmin, rmax) {
-                    always_true
-                } else if greater_equal(rmin, lmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareGreaterthanorequalto => {
-                if greater_equal(lmin, rmax) {
-                    always_true
-                } else if greater(rmin, lmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareLessthan => {
-                if greater(rmin, lmax) {
-                    always_true
-                } else if greater_equal(lmin, rmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            ExpressionType::CompareLessthanorequalto => {
-                if greater_equal(rmin, lmax) {
-                    always_true
-                } else if greater(lmin, rmax) {
-                    always_false
-                } else {
-                    R::NoPruningPossible
-                }
-            }
-            _ => R::NoPruningPossible,
-        }
+        // Bounds of different physical types do not compare: nothing can be said.
+        compare_ranges(
+            (numeric_min(left), numeric_max(left)),
+            (numeric_min(right), numeric_max(right)),
+            comparison,
+            has_null,
+            NumericValue::compare,
+        )
     }
 
     /// DuckDB's `PropagateExpression(BoundComparisonExpression)`.
@@ -781,4 +728,40 @@ pub(super) fn try_propagate_cast(
         set_max(&mut result, Some(max));
     }
     Some(result)
+}
+
+/// What the ranges (minimum and maximum, if known) of two operands say about
+/// `left <comparison> right` (DuckDB's `PropagateValueComparison`).
+fn compare_ranges<T: Copy>(
+    (lmin, lmax): (Option<T>, Option<T>),
+    (rmin, rmax): (Option<T>, Option<T>),
+    comparison: ExpressionType,
+    has_null: bool,
+    compare: impl Fn(T, T) -> Option<Ordering>,
+) -> FilterPropagateResult {
+    use FilterPropagateResult as R;
+    let order = |left: Option<T>, right: Option<T>| compare(left?, right?);
+    let greater = |left, right| order(left, right) == Some(Ordering::Greater);
+    let greater_equal = |left, right| matches!(order(left, right), Some(Ordering::Greater | Ordering::Equal));
+    let equal = |left, right| order(left, right) == Some(Ordering::Equal);
+    let disjoint = || greater(lmin, rmax) || greater(rmin, lmax);
+    let (always_true, always_false) = match comparison {
+        ExpressionType::CompareEqual => (false, disjoint()),
+        ExpressionType::CompareNotequal => (
+            disjoint(),
+            equal(lmin, lmax) && equal(rmin, rmax) && equal(lmin, rmin),
+        ),
+        ExpressionType::CompareGreaterthan => (greater(lmin, rmax), greater_equal(rmin, lmax)),
+        ExpressionType::CompareGreaterthanorequalto => (greater_equal(lmin, rmax), greater(rmin, lmax)),
+        ExpressionType::CompareLessthan => (greater(rmin, lmax), greater_equal(lmin, rmax)),
+        ExpressionType::CompareLessthanorequalto => (greater_equal(rmin, lmax), greater(lmin, rmax)),
+        _ => (false, false),
+    };
+    match (always_true, always_false, has_null) {
+        (true, _, false) => R::FilterAlwaysTrue,
+        (true, _, true) => R::FilterTrueOrNull,
+        (_, true, false) => R::FilterAlwaysFalse,
+        (_, true, true) => R::FilterFalseOrNull,
+        _ => R::NoPruningPossible,
+    }
 }

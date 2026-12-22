@@ -32,7 +32,7 @@ fn normalize_column_ref_aliases(expression: &mut Expression, get: &LogicalGet) {
         if column.index == COLUMN_IDENTIFIER_ROW_ID {
             expression.alias = "rowid".into();
         } else {
-            let name = get.column_name(column);
+            let name = column.name(get.column_name(column));
             if !name.is_empty() {
                 expression.alias = name;
             }
@@ -192,12 +192,8 @@ impl FilterPushdown<'_> {
             return self.finish_pushdown(op);
         };
         let mut pushdown_results = Vec::new();
-        let supported = |column, filter: &roastedduck_storage::TableFilter| match (
-            &get.function.filter_support,
-            &get.bind_data,
-        ) {
-            (Some(supported), Some(data)) => supported(data.as_ref(), column, filter),
-            _ => true,
+        let supported = |position, filter: &roastedduck_storage::TableFilter| {
+            crate::filter_combiner::supports_table_filter(get, position, filter)
         };
         get.table_filters =
             self.combiner

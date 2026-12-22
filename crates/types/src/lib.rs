@@ -49,7 +49,7 @@ pub mod vector_ops;
 pub use cast_rules::implicit_cast_cost;
 pub use chunk::DataChunk;
 pub use column_data_collection::ColumnDataCollection;
-pub use column_index::{ColumnIndex, ColumnIndexType};
+pub use column_index::{ColumnIndex, ColumnIndexType, VIRTUAL_COLUMN_START};
 pub use date::{Date, DateParseError, ParsedDate};
 pub use generated::enums::{ExtraTypeInfoType, GeometryStorageType, LogicalTypeId};
 pub use generated::interval::Interval;

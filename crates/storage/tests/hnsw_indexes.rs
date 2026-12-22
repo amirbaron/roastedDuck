@@ -534,7 +534,7 @@ fn delete_commit_waits_for_index_publication_after_build_classification() -> Res
             .tree()
             .nodes()
             .iter()
-            .map(|node| node.node.committed_row_count())
+            .map(|node| node.node.committed_row_count().unwrap())
             .sum();
         if committed_rows == 1 {
             break;

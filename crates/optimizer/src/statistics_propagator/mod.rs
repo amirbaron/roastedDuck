@@ -17,6 +17,7 @@ mod geometry;
 mod nested;
 mod scalar_bounds;
 mod scan;
+mod string_functions;
 
 pub use arithmetic::DivisionSettings;
 pub use scan::check_scan_filter;
@@ -203,11 +204,6 @@ fn set_max(stats: &mut BaseStatistics, value: Option<NumericValue>) {
 /// `left > right` for two bounds of the same type.
 fn greater(left: NumericValue, right: NumericValue) -> bool {
     left.compare(right) == Some(Ordering::Greater)
-}
-
-/// `left >= right` for two bounds of the same type.
-fn greater_equal(left: NumericValue, right: NumericValue) -> bool {
-    matches!(left.compare(right), Some(Ordering::Greater | Ordering::Equal))
 }
 
 /// The two sentinel values of temporal types, in their storage type.

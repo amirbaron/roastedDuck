@@ -9,13 +9,12 @@
 
 use std::cmp::Ordering;
 
+use roastedduck_common::Result;
 use roastedduck_row::sort::{NullOrder, OrderType};
 use roastedduck_types::Value;
 
-use super::chunk_info::ScanOptions;
 use super::row_group::RowGroup;
 use super::segment_tree::SegmentNode;
-use crate::VECTOR_SIZE;
 use crate::statistics::BaseStatistics;
 use crate::transaction::TransactionData;
 
@@ -191,22 +190,6 @@ pub fn retrieve_stat(
     }
 }
 
-/// The rows of `row_group` the transaction sees (`RowGroup::GetVisibleRowCount`).
-fn visible_row_count(row_group: &RowGroup, transaction: TransactionData) -> u64 {
-    let count = row_group.count();
-    let Some(versions) = row_group.version_info() else {
-        return count;
-    };
-    let options = ScanOptions::new(transaction);
-    let mut sel = Vec::new();
-    let mut visible = 0;
-    for (vector_index, start) in (0..count).step_by(VECTOR_SIZE as usize).enumerate() {
-        let max_count = (count - start).min(VECTOR_SIZE) as usize;
-        visible += versions.sel_vector(options, vector_index, &mut sel, max_count) as u64;
-    }
-    visible
-}
-
 /// How many rows of `row_group` surely have a non-NULL order value
 /// (`GetMinimumQualifyingTupleCount`).
 fn minimum_qualifying_tuple_count(
@@ -214,21 +197,21 @@ fn minimum_qualifying_tuple_count(
     stats: &BaseStatistics,
     column_type: OrderByColumnType,
     transaction: TransactionData,
-) -> u64 {
+) -> Result<u64> {
     if !stats.can_have_null() {
-        return visible_row_count(row_group, transaction);
+        return row_group.visible_row_count(transaction, 0, row_group.count());
     }
     if column_type == OrderByColumnType::Numeric {
         let Some(numeric) = stats.numeric() else {
-            return 0;
+            return Ok(0);
         };
         if !numeric.has_min_max() {
-            return 0;
+            return Ok(0);
         }
-        return if numeric.is_constant() { 1 } else { 2 };
+        return Ok(if numeric.is_constant() { 1 } else { 2 });
     }
     // String bounds may be truncated: nothing is known about the values.
-    0
+    Ok(0)
 }
 
 /// A row group with trustworthy statistics, keyed by its order statistic.
@@ -248,7 +231,7 @@ fn add_row_groups(
     column_type: OrderByColumnType,
     stat_type: OrderByStatistics,
     transaction: TransactionData,
-) {
+) -> Result<()> {
     let opposite = stat_type.opposite();
     let mut last_unresolved = 0;
     let mut last_unresolved_boundary = retrieve_stat(&entries[0].stats, opposite, column_type);
@@ -259,7 +242,7 @@ fn add_row_groups(
         &entries[0].stats,
         column_type,
         transaction,
-    );
+    )?;
     for (index, entry) in entries.iter().enumerate() {
         while last_unresolved != index {
             if !compare_values(&entry.key, last_unresolved_boundary.as_ref(), stat_type) {
@@ -282,14 +265,15 @@ fn add_row_groups(
                 &upcoming.stats,
                 column_type,
                 transaction,
-            );
+            )?;
             last_unresolved_boundary = retrieve_stat(&upcoming.stats, opposite, column_type);
         }
         if qualifying_tuples >= row_limit {
-            return;
+            return Ok(());
         }
         ordered.push(entry.position);
     }
+    Ok(())
 }
 
 /// The positions of the row groups of `row_groups` in the order `options` asks for
@@ -299,7 +283,7 @@ pub fn order_row_groups(
     row_groups: &[SegmentNode<RowGroup>],
     options: &RowGroupOrderOptions,
     transaction: TransactionData,
-) -> Vec<usize> {
+) -> Result<Vec<usize>> {
     let mut null_only = Vec::new();
     let mut ambiguous = Vec::new();
     let mut entries = Vec::new();
@@ -338,9 +322,9 @@ pub fn order_row_groups(
         .unwrap_or_default();
 
     let mut ordered = Vec::with_capacity(row_groups.len());
-    let add_ordered = |ordered: &mut Vec<usize>| {
+    let add_ordered = |ordered: &mut Vec<usize>| -> Result<()> {
         if remaining.is_empty() {
-            return;
+            return Ok(());
         }
         match options.row_limit {
             Some(row_limit) => add_row_groups(
@@ -351,19 +335,22 @@ pub fn order_row_groups(
                 options.order_by,
                 transaction,
             ),
-            None => ordered.extend(remaining.iter().map(|entry| entry.position)),
+            None => {
+                ordered.extend(remaining.iter().map(|entry| entry.position));
+                Ok(())
+            }
         }
     };
     if options.null_order == NullOrder::NullsFirst {
         ordered.extend(null_only.iter().skip(options.leading_null_group_offset as usize));
         ordered.extend(&ambiguous);
-        add_ordered(&mut ordered);
+        add_ordered(&mut ordered)?;
     } else {
-        add_ordered(&mut ordered);
+        add_ordered(&mut ordered)?;
         ordered.extend(&ambiguous);
         ordered.extend(&null_only);
     }
-    ordered
+    Ok(ordered)
 }
 
 /// The row groups an OFFSET skips entirely, scanning in the order of `order_by` statistics

@@ -256,7 +256,7 @@ impl Sink for PhysicalUpdate {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
-            self.table.finalize_local_append(append);
+            self.table.finalize_local_append(append)?;
         }
         Ok(SinkFinalize::Ready)
     }

@@ -2473,6 +2473,7 @@ dependencies = [
  "md-5 0.10.6",
  "memchr",
  "regex",
+ "regex-automata",
  "regex-syntax",
  "roastedduck-ast",
  "roastedduck-buffer",

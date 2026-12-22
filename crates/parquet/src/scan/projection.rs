@@ -5,7 +5,7 @@ use super::{ChildProjection, ColumnIndex, ColumnSource, ParquetBindData, TableFi
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::{CastParameters, cast_vector};
 use roastedduck_types::variant::VariantPathComponent;
-use roastedduck_types::{LogicalType, Vector};
+use roastedduck_types::{LogicalType, LogicalTypeId, Vector};
 
 #[derive(Debug)]
 pub(super) struct OutputMapping {
@@ -81,6 +81,50 @@ impl OutputMapping {
             Some(field) => self.sources.get(field.source),
             None => self.sources.get(position),
         }
+    }
+
+    /// The filter on the output column `position`, a field of a struct read as stored, as
+    /// one on the read struct, with the struct's index in the reader. There it can skip row
+    /// groups, like a filter on a whole column.
+    pub fn struct_filter(&self, position: usize, filter: &TableFilter) -> Option<(usize, TableFilter)> {
+        let field = self.fields.get(position)?;
+        let ColumnSource::Reader {
+            index,
+            cast: None,
+            target,
+        } = self.sources.get(field.source)?
+        else {
+            return None;
+        };
+        // A typed VARIANT is read as a tree of structs that is not its type.
+        if !matches!(target.id(), LogicalTypeId::Struct | LogicalTypeId::Tuple) {
+            return None;
+        }
+        let mut ty = target;
+        let mut path = Vec::with_capacity(field.steps.len());
+        for step in &field.steps {
+            let Step::Struct(child_index) = step else {
+                return None;
+            };
+            let (name, child) = ty.struct_children()?.get(*child_index)?;
+            path.push((*child_index, name));
+            ty = child;
+        }
+        // The filter is on the values after a cast to the requested type.
+        if ty != &field.target {
+            return None;
+        }
+        let filter = path
+            .into_iter()
+            .rev()
+            .fold(filter.clone(), |filter, (child_index, name)| {
+                TableFilter::StructExtract {
+                    child_index,
+                    child_name: name.clone(),
+                    child_filter: Box::new(filter),
+                }
+            });
+        Some((*index, filter))
     }
 
     pub fn project(&self, data: &ParquetBindData, roots: Vec<Vector>, count: usize) -> Result<Vec<Vector>> {
@@ -162,7 +206,6 @@ fn typed_path(
     field: &OutputField,
 ) -> Option<Vec<usize>> {
     use roastedduck_storage::statistics::{find_child_stats, is_fully_shredded, typed_stats};
-    use roastedduck_types::LogicalTypeId;
     let [Step::Variant(path)] = field.steps.as_slice() else {
         return None;
     };
@@ -226,7 +269,7 @@ impl OutputMapping {
             else {
                 continue;
             };
-            if target.id() != roastedduck_types::LogicalTypeId::Variant {
+            if target.id() != LogicalTypeId::Variant {
                 continue;
             }
             let column = &mut columns[*index];

@@ -174,10 +174,21 @@ fn comparison_stats(left: &BaseStatistics, right: &BaseStatistics, op: E) -> Opt
 }
 
 fn boolean_filter(stats: &BaseStatistics) -> Prune {
-    if !stats.can_have_no_null() || stats.numeric_max().and_then(|v| v.as_bool()) == Some(false) {
-        Prune::FilterAlwaysFalse
-    } else if !stats.can_have_null() && stats.numeric_min().and_then(|v| v.as_bool()) == Some(true) {
-        Prune::FilterAlwaysTrue
+    let nullable = stats.can_have_null();
+    if !stats.can_have_no_null() {
+        Prune::FilterFalseOrNull
+    } else if stats.numeric_max().and_then(|v| v.as_bool()) == Some(false) {
+        if nullable {
+            Prune::FilterFalseOrNull
+        } else {
+            Prune::FilterAlwaysFalse
+        }
+    } else if stats.numeric_min().and_then(|v| v.as_bool()) == Some(true) {
+        if nullable {
+            Prune::FilterTrueOrNull
+        } else {
+            Prune::FilterAlwaysTrue
+        }
     } else {
         Prune::NoPruningPossible
     }
@@ -318,86 +329,6 @@ fn excludes_range(stats: &BaseStatistics, candidates: &[Expression]) -> Option<b
         .filter(|n| (low..=high).contains(n))
         .collect::<std::collections::BTreeSet<_>>();
     Some(covered.len() == span)
-}
-
-/// Transform a pair of text bounds. Substrings preserve ordering if
-/// every value loses the same prefix. Case conversion only preserves a
-/// shared prefix, since the mapping itself need not be monotone.
-fn text_range(expr: &Expression, child: &BaseStatistics) -> Option<BaseStatistics> {
-    use roastedduck_function::FunctionState;
-    use roastedduck_storage::statistics::StringStatsType::{ExactStats, TruncatedStats};
-    use roastedduck_types::{DataChunk, LogicalType, Vector};
-
-    let ExpressionKind::Function(call) = &expr.kind else {
-        return None;
-    };
-    let name = &*call.function.name;
-    let case = matches!(name, b"upper" | b"lower" | b"ucase" | b"lcase");
-    let slice = matches!(name, b"array_slice" | b"list_slice");
-    if expr.return_type.id() != LogicalTypeId::Varchar
-        || child.logical_type().id() != LogicalTypeId::Varchar
-        || (!case && !slice && !matches!(name, b"left" | b"substr" | b"substring"))
-    {
-        return None;
-    }
-    let strings = child.string()?;
-    let (low, high) = (strings.min()?, strings.max()?);
-    let complete = |bytes: &[u8]| std::str::from_utf8(bytes).map_or_else(|err| err.valid_up_to(), str::len);
-    let shared = low.iter().zip(high).take_while(|(a, b)| a == b).count();
-    let shared = &low[..complete(&low[..shared])];
-    let mut rest = Vec::new();
-    let mut skip = 0;
-    for (index, arg) in call.children.iter().enumerate().skip(1) {
-        let value = arg.as_constant()?;
-        if index > 2 || value.is_null() {
-            return None;
-        }
-        if !slice || value.logical_type().id() != LogicalTypeId::List {
-            let n = usize::try_from(value.as_i128()?).ok()?;
-            if index == 1 && name != b"left" {
-                skip = n.saturating_sub(1);
-            }
-        }
-        rest.push(Vector::constant(value).ok()?);
-    }
-    if std::str::from_utf8(shared).ok()?.chars().count() < skip || (case && shared.is_empty()) {
-        return None;
-    }
-    let transform = |bytes: &[u8]| {
-        let source = Value::try_varchar(&bytes[..complete(bytes)]).ok()?;
-        let mut args = vec![Vector::constant(&source).ok()?];
-        args.extend(rest.iter().cloned());
-        let mut state = FunctionState {
-            bind_data: call.bind_info.clone(),
-            ..FunctionState::default()
-        };
-        let mut output = Vector::flat(LogicalType::VARCHAR, 1);
-        (call.function.kernel)(&DataChunk::new(args, 1), &mut state, &mut output).ok()?;
-        let value = output.get_value(0);
-        Some(value.as_bytes()?.to_vec())
-    };
-    let mut result = BaseStatistics::create_unknown(expr.return_type.clone());
-    result.set_validity(child.can_have_null(), child.can_have_no_null());
-    let output = result.string_mut()?;
-    if case {
-        let bound = transform(shared)?;
-        let kind = if low == high && strings.min_type() == ExactStats && strings.max_type() == ExactStats {
-            ExactStats
-        } else {
-            TruncatedStats
-        };
-        output.set_min(&bound, kind);
-        output.set_max(&bound, kind);
-    } else {
-        let lo = transform(low)?;
-        let hi = transform(high)?;
-        if lo > hi {
-            return None;
-        }
-        output.set_min(&lo, strings.min_type());
-        output.set_max(&hi, strings.max_type());
-    }
-    Some(result)
 }
 
 fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSettings) -> Option<BaseStatistics> {
@@ -542,6 +473,7 @@ fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSetting
                 &*call.function.name,
                 b"map_extract_value"
                     | b"map_values"
+                    | b"flatten"
                     | b"list_position"
                     | b"array_position"
                     | b"list_indexof"
@@ -561,16 +493,22 @@ fn derive(expr: &Expression, input: &[BaseStatistics], settings: DivisionSetting
                 b"left"
                     | b"substr"
                     | b"substring"
+                    | b"substring_grapheme"
                     | b"array_slice"
                     | b"list_slice"
+                    | b"repeat"
                     | b"upper"
                     | b"lower"
                     | b"ucase"
                     | b"lcase"
             ) && expr.return_type.id() == LogicalTypeId::Varchar =>
         {
-            let child = derive(call.children.first()?, input, settings)?;
-            text_range(expr, &child)
+            let children = call
+                .children
+                .iter()
+                .map(|child| derive(child, input, settings))
+                .collect::<Option<Vec<_>>>()?;
+            super::string_functions::propagate(expr, &children)
         }
         ExpressionKind::Function(call) if call.children.len() == 1 => {
             let child = derive(&call.children[0], input, settings)?;
@@ -634,9 +572,8 @@ fn string_predicate(
         return None;
     };
     let name = &*call.function.name;
-    let glob = matches!(name, b"~~~" | b"glob");
     let prefix = matches!(name, b"prefix" | b"starts_with" | b"^@");
-    if !glob && !prefix && !matches!(name, b"suffix" | b"ends_with" | b"contains") {
+    if !prefix && !matches!(name, b"suffix" | b"ends_with" | b"contains") {
         return None;
     }
     let pattern = pattern.as_constant()?;
@@ -645,27 +582,7 @@ fn string_predicate(
     if !child.can_have_no_null() || pattern.is_null() {
         return Some(Prune::FilterFalseOrNull);
     }
-    let mut needle = pattern.as_bytes()?;
-    if glob {
-        let end = needle.strip_suffix(b"*");
-        let literal = end.unwrap_or(needle);
-        if literal.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')) {
-            return None;
-        }
-        if end.is_none() {
-            return string_comparison(
-                &child,
-                &BaseStatistics::from_constant(pattern),
-                if negated {
-                    E::CompareNotequal
-                } else {
-                    E::CompareEqual
-                },
-            );
-        }
-        needle = literal;
-    }
-    let prefix = prefix || glob;
+    let needle = pattern.as_bytes()?;
     let matches = if stats.has_max_string_length && (stats.max_string_length as usize) < needle.len() {
         false
     } else if prefix && needle.is_empty() {
@@ -702,10 +619,18 @@ fn string_predicate(
             value.ends_with(needle)
         }
     };
-    Some(if matches == negated {
+    if negated {
+        // Rows that do not match may be NULL, which `NOT` does not make true.
+        return matches.then_some(if child.can_have_null() {
+            Prune::FilterFalseOrNull
+        } else {
+            Prune::FilterAlwaysFalse
+        });
+    }
+    Some(if !matches {
         Prune::FilterAlwaysFalse
     } else if child.can_have_null() {
-        Prune::NoPruningPossible
+        Prune::FilterTrueOrNull
     } else {
         Prune::FilterAlwaysTrue
     })
@@ -917,6 +842,10 @@ pub(super) fn compare_bounds(
     }
     if let Some(result) = string_comparison(left, right, op) {
         return result;
+    }
+    if left.string().is_some() {
+        // Like the zone maps, which only rule out strings (`StringStats::CheckZonemap`).
+        return Prune::NoPruningPossible;
     }
     match StatisticsPropagator::propagate_comparison(left, right, op) {
         Prune::FilterFalseOrNull => Prune::FilterAlwaysFalse,

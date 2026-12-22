@@ -129,7 +129,7 @@ fn plan_returns_exactly_one_row(op: &LogicalOperator) -> bool {
                 && aggregate.grouping_functions.is_empty()
         }
         LogicalKind::DummyScan { .. } => true,
-        LogicalKind::Limit { limit, offset } => {
+        LogicalKind::Limit { limit, offset, .. } => {
             if !matches!(limit, BoundLimitNode::ConstantValue(1)) {
                 return false;
             }
@@ -286,6 +286,7 @@ fn plan_uncorrelated_subquery(
             let limit = LogicalOperator::new(LogicalKind::Limit {
                 limit: BoundLimitNode::ConstantValue(1),
                 offset: BoundLimitNode::Unset,
+                unpruned_offset: None,
             })
             .with_children(vec![plan]);
             let count_star = builtin_aggregate(&context, "count_star", Vec::new())?;

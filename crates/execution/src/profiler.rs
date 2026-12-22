@@ -47,7 +47,9 @@ struct OperatorMetrics {
     rows: u64,
     /// The bytes of these chunks.
     size_bytes: u64,
+    /// The time in its calls, `nested` of it in calls of operators that run inside it.
     time: Duration,
+    nested: Duration,
     scan: ScanMetrics,
 }
 
@@ -57,6 +59,7 @@ impl OperatorMetrics {
         self.rows += other.rows;
         self.size_bytes += other.size_bytes;
         self.time += other.time;
+        self.nested += other.nested;
         self.scan.rows_scanned += other.scan.rows_scanned;
         self.scan.row_groups_scanned += other.scan.row_groups_scanned;
         if let Some(bytes) = other.scan.bytes_scanned {
@@ -72,6 +75,11 @@ impl OperatorMetrics {
             .scan
             .total_row_groups_to_scan
             .max(other.scan.total_row_groups_to_scan);
+    }
+
+    /// The time spent in the operator itself.
+    fn own_time(&self) -> Duration {
+        self.time.saturating_sub(self.nested)
     }
 
     /// Adds what another operator did.
@@ -108,7 +116,7 @@ impl ProfilingNode {
 
     /// `SumSubtreeTime`.
     fn subtree_time(&self) -> Duration {
-        self.metrics.time + self.children.iter().map(Self::subtree_time).sum::<Duration>()
+        self.metrics.own_time() + self.children.iter().map(Self::subtree_time).sum::<Duration>()
     }
 
     /// `CollapseSecureViews`: drops the operators of a secure view, keeping the time spent in
@@ -117,6 +125,7 @@ impl ProfilingNode {
     fn collapse_secure_views(&mut self) {
         if self.operator_type == "SECURE_VIEW" {
             self.metrics.time = self.subtree_time();
+            self.metrics.nested = Duration::ZERO;
             self.children.clear();
             return;
         }
@@ -156,7 +165,7 @@ impl ProfilingNode {
         let metrics = &self.metrics;
         add("type", ProfileValue::Text(self.operator_type.as_str().into()));
         add("name", ProfileValue::Text(self.name.as_str().into()));
-        add("timing", ProfileValue::Double(metrics.time.as_secs_f64()));
+        add("timing", ProfileValue::Double(metrics.own_time().as_secs_f64()));
         add("intermediate_rows", ProfileValue::UInt(metrics.rows));
         add("intermediate_size_bytes", ProfileValue::UInt(metrics.size_bytes));
         if self.is_table_scan() {
@@ -204,7 +213,7 @@ impl RenderSource for &ProfilingNode {
         params.insert(RenderTreeNode::CARDINALITY, self.metrics.rows.to_string());
         params.insert(
             RenderTreeNode::TIMING,
-            format!("{:.2}s", self.metrics.time.as_secs_f64()),
+            format!("{:.2}s", self.metrics.own_time().as_secs_f64()),
         );
         RenderTreeNode::new(self.operator_type.as_str(), params)
     }
@@ -580,7 +589,7 @@ impl QueryProfiler {
         }
         set(
             metric::QUERY_CPU_TIME,
-            ProfileValue::Double(total.time.as_secs_f64()),
+            ProfileValue::Double(total.own_time().as_secs_f64()),
         );
         set(metric::QUERY_SQL, ProfileValue::Text(self.query.clone()));
         set(
@@ -779,6 +788,20 @@ impl OperatorProfiler {
             self.peak_memory = self.peak_memory.max(memory.used_memory_estimate());
             self.peak_temp_dir_size = self.peak_temp_dir_size.max(memory.used_swap());
         }
+    }
+
+    /// [`Self::record`] for an operator that the one at `parent` runs itself.
+    pub(crate) fn record_nested(
+        &mut self,
+        parent: usize,
+        position: usize,
+        started: Instant,
+        output: Option<&DataChunk>,
+    ) {
+        let before = self.operators[position].1.time;
+        self.record(position, started, output);
+        let elapsed = self.operators[position].1.time - before;
+        self.operators[parent].1.nested += elapsed;
     }
 
     /// What the thread's scan of the operator at `position` read

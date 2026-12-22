@@ -589,17 +589,19 @@ impl RowGroupCollection {
         &self,
         state: &ParallelCollectionScanState,
         order: Option<(&RowGroupOrderOptions, TransactionData)>,
-    ) {
+    ) -> Result<()> {
         let (row_groups, end) = self.row_groups_and_end();
         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.max_row = end;
         inner.order = order
-            .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction));
+            .map(|(options, transaction)| order_row_groups(&row_groups.tree.nodes(), options, transaction))
+            .transpose()?;
         inner.row_groups = Some(row_groups);
         inner.next_row_group = 0;
         inner.vector_index = 0;
         inner.batch_index = 0;
         inner.processed_rows = 0;
+        Ok(())
     }
 
     /// Hands the next row group of a parallel scan to `scan_state`; returns `false` when
@@ -666,7 +668,7 @@ impl RowGroupCollection {
                     let start = node.row_start + vector_index as u64 * VECTOR_SIZE;
                     let count =
                         node.node
-                            .visible_row_count(transaction, vector_index, max_row.saturating_sub(start));
+                            .visible_row_count(transaction, vector_index, max_row.saturating_sub(start))?;
                     scan_state.row_number_base = counter.fetch_add(count, Ordering::Relaxed);
                 }
                 (position, node, max_row, row_groups, vector_index)
@@ -737,7 +739,7 @@ impl RowGroupCollection {
                 .ok_or_else(|| Error::internal("index build row disappeared during delete classification"))?;
             if node
                 .node
-                .version_info()
+                .version_info()?
                 .is_some_and(|versions| versions.is_committed_deleted(row_id as u64 - node.row_start))
             {
                 deleted.push(position as u32);
@@ -899,7 +901,7 @@ impl RowGroupCollection {
 
     /// Publishes the appended rows with insert versions of the transaction
     /// (`FinalizeAppend`).
-    pub fn finalize_append(&self, transaction: TransactionData, state: &mut TableAppendState) {
+    pub fn finalize_append(&self, transaction: TransactionData, state: &mut TableAppendState) -> Result<()> {
         let mut remaining = state.total_append_count;
         let mut position = state.start_row_group;
         while remaining > 0 {
@@ -908,7 +910,7 @@ impl RowGroupCollection {
             };
             let append_count = remaining.min(self.row_group_size - node.node.count());
             node.node
-                .append_version_info(transaction, append_count, self.row_group_size);
+                .append_version_info(transaction, append_count, self.row_group_size)?;
             remaining -= append_count;
             position += 1;
         }
@@ -919,6 +921,7 @@ impl RowGroupCollection {
         state.total_append_count = 0;
         let local = std::mem::take(&mut state.stats);
         self.stats().merge_distinct(&local);
+        Ok(())
     }
 
     /// Marks rows `row_start..row_start + count` as committed (`CommitAppend`).
@@ -1235,7 +1238,7 @@ impl RowGroupCollection {
     }
 
     /// Rows whose delete is not committed, summed over row groups.
-    pub fn committed_row_count(&self) -> u64 {
+    pub fn committed_row_count(&self) -> Result<u64> {
         self.row_groups()
             .tree
             .nodes()

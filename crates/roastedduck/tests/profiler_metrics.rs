@@ -98,7 +98,8 @@ fn optimizer_timings_are_listed_for_the_passes_that_ran() -> Result<()> {
     let optimizer = result["optimizer"].as_object().unwrap();
     assert!(optimizer.contains_key("filter_pushdown"), "{result}");
     assert!(optimizer.contains_key("aggregate_function_rewriter"), "{result}");
-    for absent in ["join_order", "regex_range", "compressed_materialization", "materialized_cte"] {
+    assert!(optimizer.contains_key("regex_range"), "{result}");
+    for absent in ["join_order", "compressed_materialization", "materialized_cte"] {
         assert!(!optimizer.contains_key(absent), "{absent}: {result}");
     }
     Ok(())

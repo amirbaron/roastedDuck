@@ -1183,7 +1183,7 @@ pub(crate) const fn repository_type_number(kind: RepositoryType) -> u8 {
 }
 
 /// The columns of `duckdb_extension_repositories()`.
-const REPOSITORY_COLUMNS: crate::system_functions::Columns = &[
+const REPOSITORY_COLUMNS: crate::catalog_scan::Columns = &[
     ("repository_name", || roastedduck_types::LogicalType::VARCHAR),
     ("prefix", || roastedduck_types::LogicalType::VARCHAR),
     ("type", || roastedduck_types::LogicalType::VARCHAR),
@@ -1201,54 +1201,50 @@ const REPOSITORY_COLUMNS: crate::system_functions::Columns = &[
 /// through the client's file system.
 pub(crate) fn table_function() -> roastedduck_function::TableFunctionSet {
     use roastedduck_types::{LogicalType, Value};
-    crate::system_functions::init_rows_function(
-        "duckdb_extension_repositories",
-        REPOSITORY_COLUMNS,
-        |context| {
-            let source = context.function_client.settings();
-            let settings = Settings::from_settings(|name| {
-                source
-                    .as_ref()
-                    .and_then(|source| source.current_setting(name).ok())
-            });
-            let mut entries: Vec<Repository> = KNOWN_REPOSITORIES
-                .iter()
-                .filter_map(|(name, _, _)| known_repository(name))
-                .collect();
-            entries.extend(repositories(&settings)?);
-            // Only user-provided repositories have keys of their own.
-            let list = |values: Vec<Value>| {
-                if values.is_empty() {
-                    Value::null(LogicalType::list(LogicalType::VARCHAR))
-                } else {
-                    Value::list(LogicalType::VARCHAR, values)
-                }
-            };
-            Ok(entries
-                .into_iter()
-                .map(|repository| {
-                    vec![
-                        Value::varchar(&repository.name),
-                        Value::varchar(&repository.path),
-                        Value::varchar(repository.kind.name()),
-                        list(
-                            repository
-                                .public_keys
-                                .iter()
-                                .map(|key| Value::varchar(public_key_fingerprint(key)))
-                                .collect(),
-                        ),
-                        list(repository.public_keys.iter().map(Value::varchar).collect()),
-                        if repository.host.is_empty() {
-                            Value::null(LogicalType::VARCHAR)
-                        } else {
-                            Value::varchar(&repository.host)
-                        },
-                    ]
-                })
-                .collect())
-        },
-    )
+    crate::catalog_scan::rows_function("duckdb_extension_repositories", REPOSITORY_COLUMNS, |context| {
+        let source = context.function_client.settings();
+        let settings = Settings::from_settings(|name| {
+            source
+                .as_ref()
+                .and_then(|source| source.current_setting(name).ok())
+        });
+        let mut entries: Vec<Repository> = KNOWN_REPOSITORIES
+            .iter()
+            .filter_map(|(name, _, _)| known_repository(name))
+            .collect();
+        entries.extend(repositories(&settings)?);
+        // Only user-provided repositories have keys of their own.
+        let list = |values: Vec<Value>| {
+            if values.is_empty() {
+                Value::null(LogicalType::list(LogicalType::VARCHAR))
+            } else {
+                Value::list(LogicalType::VARCHAR, values)
+            }
+        };
+        Ok(entries
+            .into_iter()
+            .map(|repository| {
+                vec![
+                    Value::varchar(&repository.name),
+                    Value::varchar(&repository.path),
+                    Value::varchar(repository.kind.name()),
+                    list(
+                        repository
+                            .public_keys
+                            .iter()
+                            .map(|key| Value::varchar(public_key_fingerprint(key)))
+                            .collect(),
+                    ),
+                    list(repository.public_keys.iter().map(Value::varchar).collect()),
+                    if repository.host.is_empty() {
+                        Value::null(LogicalType::VARCHAR)
+                    } else {
+                        Value::varchar(&repository.host)
+                    },
+                ]
+            })
+            .collect())
+    })
 }
 
 #[cfg(test)]

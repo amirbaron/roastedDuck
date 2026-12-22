@@ -15,6 +15,7 @@ mod avro;
 mod aws;
 #[cfg(test)]
 mod catalog_backend_tests;
+mod catalog_scan;
 mod checkpoint;
 mod config;
 mod database;

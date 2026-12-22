@@ -522,10 +522,11 @@ impl TableAppends {
     }
 
     /// `Flush`: publishes the appended rows to the transaction.
-    fn finish(self) {
+    fn finish(self) -> Result<()> {
         for (_, storage, state) in self.appends {
-            storage.finalize_local_append(state);
+            storage.finalize_local_append(state)?;
         }
+        Ok(())
     }
 }
 
@@ -893,7 +894,7 @@ pub(crate) fn load_tpch_data(
         let generated = appender
             .append_data(children, current_step, &mut appends)
             .and_then(|()| appender.flush(&mut appends));
-        appends.finish();
+        appends.finish()?;
         return generated;
     };
     // Twenty parts per scale factor by default.
@@ -920,7 +921,7 @@ pub(crate) fn load_tpch_data(
                 .try_for_each(|(table, chunk)| appends.push(table, chunk))
         },
     );
-    appends.finish();
+    appends.finish()?;
     generated
 }
 

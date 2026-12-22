@@ -267,6 +267,7 @@ fn limit_and_offset() {
     let limit = LogicalOperator::new(LogicalKind::Limit {
         limit: BoundLimitNode::ConstantValue(2),
         offset: BoundLimitNode::ConstantValue(1),
+        unpruned_offset: None,
     })
     .with_children(vec![ints(&[Some(1), Some(2), Some(3), Some(4)])]);
     assert_eq!(

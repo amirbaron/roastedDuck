@@ -81,6 +81,12 @@ pub trait FunctionData: Any + Send + Sync + fmt::Debug {
         None
     }
 
+    /// Bounds that hold every string for which the call is true of its first argument, if
+    /// known (`range_min` and `range_max` of DuckDB's `RegexpMatchesBindData`).
+    fn match_range(&self) -> Option<(&[u8], &[u8])> {
+        None
+    }
+
     /// Whether a reader has replaced an input with an expression
     /// whose original SQL is no longer present in the logical plan.
     fn has_pushed_projection(&self) -> bool {

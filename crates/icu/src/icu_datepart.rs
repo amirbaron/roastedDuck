@@ -610,7 +610,7 @@ fn bind_struct(
         let part_code = Part::parse(&part_name)?;
         if names.iter().any(|name| name.eq_ignore_ascii_case(&part_name)) {
             return Err(Error::binder(roastedduck_common::byte_format!(
-                "Duplicate struct entry name \"{part_name}\" in {}",
+                "Duplicate struct entry name \"{part_name}\" in \"{}\"",
                 function.name
             )));
         }

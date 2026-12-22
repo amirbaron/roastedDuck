@@ -5,9 +5,11 @@
 
 use roastedduck_ast::{ExpressionType, JoinType, WindowBoundary, WindowExcludeMode};
 use roastedduck_common::Result;
+use roastedduck_function::aggregate::{AggregateFunction, OrderDependence};
 use roastedduck_planner::expression::{
-    AggregateType, BoundAggregateExpression, BoundOrderModifier, BoundWindowExpression,
+    AggregateType, BoundAggregateExpression, BoundOrderByNode, BoundOrderModifier, BoundWindowExpression,
 };
+use roastedduck_planner::expression_binder::is_functionally_dependent;
 use roastedduck_planner::operator::{JoinCondition, LogicalAggregate, LogicalComparisonJoin};
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
@@ -28,26 +30,57 @@ pub fn optimize_window_self_joins(optimizer: &Optimizer, plan: &mut LogicalOpera
     Ok(())
 }
 
+/// Whether the window's ORDER BY cannot change the aggregate: rows that tie on the argument
+/// ordering have equal arguments (2.0.1's `FrameOrderIsRedundant`).
+fn frame_order_is_redundant(window: &BoundWindowExpression) -> bool {
+    !window.arg_orders.is_empty()
+        && window.children.iter().all(|argument| {
+            is_functionally_dependent(argument, window.arg_orders.iter().map(|order| &order.expression))
+        })
+}
+
+/// The orderings the aggregate must see its rows in: the argument ordering, with ties broken
+/// by the window's.
+fn aggregate_orders(window: &BoundWindowExpression) -> Vec<BoundOrderByNode> {
+    let mut orders = window.arg_orders.clone();
+    if !frame_order_is_redundant(window) {
+        orders.extend_from_slice(&window.orders);
+    }
+    orders
+}
+
+/// An ordered DISTINCT aggregate may only be ordered by what its arguments determine
+/// (2.0.1's `IsOrderableDistinctAggregate`).
+fn is_orderable_distinct_aggregate(window: &BoundWindowExpression, function: &AggregateFunction) -> bool {
+    function.order_dependence == OrderDependence::NotOrderDependent
+        || !window.distinct
+        || aggregate_orders(window)
+            .iter()
+            .all(|order| is_functionally_dependent(&order.expression, &window.children))
+}
+
 /// Whether the window function is an aggregate over its whole partition (DuckDB's
-/// `CanOptimize(BoundWindowExpression, BoundWindowExpression)`).
+/// `CanOptimize(BoundWindowExpression, BoundWindowExpression)`). Without an ORDER BY all
+/// rows of a partition are peers of the current one.
 fn can_optimize_window(window: &BoundWindowExpression, first: &BoundWindowExpression) -> bool {
-    window.aggregate.is_some()
-        && window.orders.is_empty()
+    let all_peers = window.orders.is_empty();
+    window
+        .aggregate
+        .as_ref()
+        .is_some_and(|function| is_orderable_distinct_aggregate(window, function))
         && !window.partitions.is_empty()
         && window.exclude_clause == WindowExcludeMode::NoOther
         && window.partitions_are_equivalent(first)
-        && matches!(
-            window.start,
-            WindowBoundary::UnboundedPreceding
-                | WindowBoundary::CurrentRowRange
-                | WindowBoundary::CurrentRowGroups
-        )
-        && matches!(
-            window.end,
-            WindowBoundary::UnboundedFollowing
-                | WindowBoundary::CurrentRowRange
-                | WindowBoundary::CurrentRowGroups
-        )
+        && match window.start {
+            WindowBoundary::UnboundedPreceding => true,
+            WindowBoundary::CurrentRowRange | WindowBoundary::CurrentRowGroups => all_peers,
+            _ => false,
+        }
+        && match window.end {
+            WindowBoundary::UnboundedFollowing => true,
+            WindowBoundary::CurrentRowRange | WindowBoundary::CurrentRowGroups => all_peers,
+            _ => false,
+        }
 }
 
 /// Whether the window's input can be copied and evaluated twice (DuckDB's
@@ -70,9 +103,13 @@ fn translate_aggregate(
     return_type: &roastedduck_types::LogicalType,
 ) -> Option<Expression> {
     let function = window.aggregate.clone()?;
-    let order_bys = (!window.arg_orders.is_empty()).then(|| BoundOrderModifier {
-        orders: window.arg_orders.clone(),
-    });
+    // An ORDER BY changes nothing for an aggregate that does not depend on the order.
+    let orders = if function.order_dependence == OrderDependence::NotOrderDependent {
+        Vec::new()
+    } else {
+        aggregate_orders(window)
+    };
+    let order_bys = (!orders.is_empty()).then_some(BoundOrderModifier { orders });
     Some(Expression::new(
         ExpressionType::BoundAggregate,
         return_type.clone(),

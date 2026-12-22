@@ -193,9 +193,7 @@ impl<'a> NotNullExpressionAnalyzer<'a> {
                     return false;
                 };
                 // 2.0.1: a filter pushed into the scan that rejects NULLs proves it.
-                if let Some(filter) = usize::try_from(column.index)
-                    .ok()
-                    .and_then(|key| get.table_filters.filters.get(&key))
+                if let Some(filter) = get.table_filters.filters.get(&(binding.column_index as usize))
                     && crate::operator::table_filter_rejects_null(filter)
                 {
                     return true;

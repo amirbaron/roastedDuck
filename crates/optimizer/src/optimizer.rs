@@ -493,6 +493,10 @@ impl Optimizer {
             crate::cte_filter_pusher::push_cte_filters(optimizer, plan)
         })?;
         crate::cte_filter_pusher::clear_dependencies(&mut plan);
+        let plan = self.run(OptimizerType::RegexRange, plan, |_, mut plan| {
+            crate::regex_range_filter::add_range_filters(&mut plan);
+            Ok(plan)
+        })?;
         // IN lists as comparisons or MARK joins.
         let plan = self.run(OptimizerType::InClause, plan, |optimizer, mut plan| {
             crate::in_clause_rewriter::rewrite_in_clauses(optimizer, &mut plan)?;
@@ -616,7 +620,7 @@ impl Optimizer {
         // ORDER BY ... LIMIT over a table scan reads the row groups in the order's
         // direction, leaving out those that cannot reach the result.
         let plan = self.run(OptimizerType::RowGroupPruner, plan, |optimizer, plan| {
-            Ok(crate::row_group_pruner::optimize(optimizer, plan))
+            crate::row_group_pruner::optimize(optimizer, plan)
         })?;
         // Unfiltered table scans implement SYSTEM sampling directly.
         let plan = self.run(OptimizerType::SamplingPushdown, plan, |optimizer, mut plan| {
@@ -624,8 +628,8 @@ impl Optimizer {
             Ok(plan)
         })?;
         // ORDER BY + LIMIT becomes a Top-N.
-        let plan = self.run(OptimizerType::TopN, plan, |_, plan| {
-            Ok(crate::topn::optimize(plan))
+        let plan = self.run(OptimizerType::TopN, plan, |optimizer, plan| {
+            Ok(crate::topn::optimize(plan, &optimizer.context().casts))
         })?;
         // Top-N / LIMIT / SAMPLE pick their rows on few columns, then fetch the rest by
         // row id.
@@ -636,6 +640,7 @@ impl Optimizer {
         // The tables' statistics do not describe what a data-modifying CTE leaves for the
         // rest of the statement to read.
         let mut prune_again = false;
+        let mut statistics = None;
         let plan = if cte_contains_dml(&plan) {
             plan
         } else {
@@ -646,9 +651,19 @@ impl Optimizer {
                     let mut propagator = StatisticsPropagator::new(optimizer, &mut plan)?;
                     propagator.propagate_statistics(&mut plan)?;
                     prune_again = propagator.removed_expressions;
+                    statistics = Some(propagator.into_statistics_map());
                     Ok(plan)
                 },
             )?
+        };
+        // Expressions move above joins that remove rows, or below joins that add some.
+        let plan = if let Some(mut statistics) = statistics {
+            self.run(OptimizerType::ProjectionPlacement, plan, |optimizer, mut plan| {
+                crate::projection_placement::place_projections(optimizer, &mut statistics, &mut plan)?;
+                Ok(plan)
+            })?
+        } else {
+            plan
         };
         // `row_number()` windows filtered to the first rows become grouped aggregates.
         let plan = self.run(
@@ -681,6 +696,11 @@ impl Optimizer {
         // Cheap predicates first.
         let plan = self.run(OptimizerType::ReorderFilter, plan, |_, mut plan| {
             crate::expression_heuristics::reorder_filters(&mut plan);
+            Ok(plan)
+        })?;
+        // Large aggregates, sorts and windows work through ranges of a column in turn.
+        let plan = self.run(OptimizerType::PartitionedExecution, plan, |optimizer, mut plan| {
+            crate::partitioned_execution::optimize(optimizer, &mut plan)?;
             Ok(plan)
         })?;
         // Hash joins filter their probe side scans by the range of their build keys.

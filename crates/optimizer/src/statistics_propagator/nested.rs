@@ -61,10 +61,15 @@ pub(super) fn propagate(
         {
             Some(BaseStatistics::from_constant(&Value::null(result.clone())))
         }
+        // `ListFlattenStats`: only a NULL outer list gives NULL, whatever its inner lists are.
+        (b"flatten", [list]) if list.child().is_some_and(|inner| inner.logical_type() == result) => {
+            let mut inner = list.child()?.clone();
+            inner.set_validity(list.can_have_null(), list.can_have_no_null());
+            Some(inner)
+        }
         _ => None,
     }
 }
-
 
 /// An element of a list or array, possibly NULL for an invalid index.
 pub(super) fn extract(

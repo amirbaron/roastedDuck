@@ -31,16 +31,25 @@ pub(super) fn propagate_scalar_function(
     let ExpressionKind::Function(function) = &expression.kind else {
         return Ok(None);
     };
-    if let [child] = child_stats
-        && let Some(stats) =
-            super::scalar_bounds::string_unary(&function.function.name, &expression.return_type, child)
-    {
+    let string_stats = super::string_functions::propagate(expression, child_stats).or_else(|| {
+        let [child] = child_stats else {
+            return None;
+        };
+        super::scalar_bounds::string_unary(&function.function.name, &expression.return_type, child)
+    });
+    if let (Some(stats), Some(child)) = (string_stats, child_stats.first()) {
         // Preserve the existing ASCII fast path for length and case conversion.
         if child.string().is_some_and(|s| !s.has_unicode)
             && let ExpressionKind::Function(call) = &mut expression.kind
             && let Some(kernel) = call.function.ascii_kernel.take()
         {
             call.function.kernel = kernel;
+        }
+        // `RepeatStringStats`: every result fits into a string.
+        if let ExpressionKind::Function(call) = &mut expression.kind
+            && call.function.name == "repeat"
+        {
+            call.function.errors = roastedduck_function::FunctionErrors::CannotError;
         }
         return Ok(Some(stats));
     }

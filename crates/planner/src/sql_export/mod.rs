@@ -365,6 +365,8 @@ struct ExportContext<'a> {
     named: Vec<NamedRelation>,
     /// Scalar producers shared by the current LIMIT and its child query.
     limit_sources: Vec<(u64, ExportedChild)>,
+    /// Whether the nearest LIMIT or Top-N above has kept the offset of the query.
+    has_unpruned_offset: bool,
 }
 
 impl<'a> ExportContext<'a> {
@@ -375,6 +377,7 @@ impl<'a> ExportContext<'a> {
             aliases: HashSet::new(),
             named: Vec::new(),
             limit_sources: Vec::new(),
+            has_unpruned_offset: false,
         }
     }
 
@@ -575,17 +578,35 @@ impl<'a> ExportContext<'a> {
             LogicalKind::Aggregate(aggregate) => self.export_aggregate(op, aggregate),
             LogicalKind::Order { orders, .. } => self.export_ordered(op, orders),
             LogicalKind::TopN {
-                orders, limit, offset, ..
+                orders,
+                limit,
+                offset,
+                unpruned_offset,
+                ..
             } => {
-                let mut result = self.export_ordered(op, orders)?;
+                let above = std::mem::replace(&mut self.has_unpruned_offset, unpruned_offset.is_some());
+                let result = self.export_ordered(op, orders);
+                self.has_unpruned_offset = above;
+                let mut result = result?;
+                let offset = unpruned_offset.unwrap_or(*offset);
                 result.query.modifiers.push(ResultModifier::Limit(LimitModifier {
                     limit: Some(Box::new(ParsedExpression::constant(Value::bigint(*limit as i64)))),
-                    offset: Some(Box::new(ParsedExpression::constant(Value::bigint(*offset as i64)))),
+                    offset: Some(Box::new(ParsedExpression::constant(Value::bigint(offset as i64)))),
                     limit_type: LimitValueType::RowCount,
                 }));
                 Ok(result)
             }
-            LogicalKind::Limit { limit, offset } => self.export_limit(op, limit, offset),
+            LogicalKind::Limit {
+                limit,
+                offset,
+                unpruned_offset,
+            } => {
+                let above = std::mem::replace(&mut self.has_unpruned_offset, unpruned_offset.is_some());
+                let unpruned_offset = unpruned_offset.map(crate::BoundLimitNode::ConstantValue);
+                let result = self.export_limit(op, limit, unpruned_offset.as_ref().unwrap_or(offset));
+                self.has_unpruned_offset = above;
+                result
+            }
             LogicalKind::Distinct {
                 distinct_targets,
                 order_by,
@@ -771,7 +792,7 @@ impl<'a> ExportContext<'a> {
                 "The source does not retain the SQL predicate used for file pruning",
             ));
         }
-        if get
+        if !self.has_unpruned_offset && get
             .row_group_order
             .as_ref()
             .is_some_and(|options| options.row_group_offset != 0 || options.leading_null_group_offset != 0)
@@ -932,18 +953,16 @@ impl<'a> ExportContext<'a> {
         let plain = plain_scope(&source.relation.query);
         let mut context = binding_context(&[(&source, plain)]);
         let mut select = Self::forward_fields(&source, &fields, plain);
-        // Table filters are keyed by the table's column (the row id by `usize::MAX`), which
-        // the source names whether or not the scan still reads it.
         let mut predicates = Vec::new();
         for (key, filter) in &get.table_filters.filters {
-            let (name, ty) = if *key == usize::MAX {
-                (ByteString::from("rowid"), LogicalType::BIGINT)
-            } else {
-                let Some(ty) = get.returned_types.get(*key) else {
-                    return Err(unsupported_feature("The table filter has no scan column"));
-                };
-                (column_name_alias[*key].clone(), ty.clone())
+            let Some(column) = get.column_ids.get(*key).filter(|column| !column.is_pushdown_extract()) else {
+                return Err(unsupported_feature("The table filter has no scan column"));
             };
+            let name = column_name_alias
+                .get(column.index as usize)
+                .cloned()
+                .unwrap_or_else(|| get.column_name(column));
+            let ty = get.column_type(column);
             let binding = ColumnBinding::new(u64::MAX - 1, *key as u64);
             context.entries.insert(
                 binding,

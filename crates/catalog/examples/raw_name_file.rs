@@ -158,7 +158,7 @@ fn run() -> Result<()> {
         };
         let mut local = data.initialize_local_append(&append, TableConstraints::default())?;
         data.local_append(&mut local, &DataChunk::new(vec![Vector::constant(&next)?], 1))?;
-        data.finalize_local_append(local);
+        data.finalize_local_append(local)?;
         manager.commit(&append)?;
         let mut on_start = |_: roastedduck_storage::metadata::MetaBlockPointer, lock: &mut dyn FnMut()| {
             lock();

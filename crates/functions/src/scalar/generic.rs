@@ -326,14 +326,9 @@ pub fn constant_or_null_functions() -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        if input.argument_types[0].id() == LogicalTypeId::Unknown {
-            return Err(crate::parameter_not_resolved());
-        }
-        let Some(value) = &input.constants[0] else {
-            return Err(Error::binder("ConstantOrNull requires a constant input"));
-        };
+        let value = crate::constant_argument(input, 0, "arg1", "constant_or_null", true)?;
         function.return_type = input.argument_types[0].clone();
-        Ok(Some(Arc::new(ConstantValue(value.clone()))))
+        Ok(Some(Arc::new(ConstantValue(value))))
     });
     function.resolves_types = true;
     function.varargs = Some(LogicalType::ANY);

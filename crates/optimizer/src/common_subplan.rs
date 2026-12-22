@@ -231,6 +231,17 @@ impl CommonSubplanFinder {
             if get.is_native_table() {
                 get.column_ids.push(ColumnIndex::new(COLUMN_IDENTIFIER_ROW_ID));
             }
+            for (position, filter) in std::mem::take(&mut get.table_filters.filters) {
+                let index = column_ids.get(position).map(|column| column.index);
+                match get
+                    .column_ids
+                    .iter()
+                    .position(|column| Some(column.index) == index)
+                {
+                    Some(position) => get.table_filters.push_filter(position, filter),
+                    None => can_materialize = false,
+                }
+            }
             if column_ids
                 .iter()
                 .any(|column| column.is_row_id_column() || !column.child_indexes.is_empty())

@@ -164,7 +164,8 @@ impl ScanExplainInfo {
     }
 
     /// DuckDB's `PhysicalTableScan::ParamsToString` for a scan with projection and filter
-    /// pushdown.
+    /// pushdown: `projection` is empty if the output of the scan is not narrowed, or nothing
+    /// is read from it; neither lists any columns.
     pub fn params(
         &self,
         projection: &[usize],
@@ -182,14 +183,10 @@ impl ScanExplainInfo {
                 .then(|| self.projection_name(index))
                 .flatten()
         };
-        let projected: Vec<&[u8]> = if projection.is_empty() {
-            (0..self.column_names.len()).filter_map(projected_name).collect()
-        } else {
-            projection
-                .iter()
-                .filter_map(|&index| projected_name(index))
-                .collect()
-        };
+        let projected: Vec<&[u8]> = projection
+            .iter()
+            .filter_map(|&index| projected_name(index))
+            .collect();
         result.insert(
             "Projections".to_owned(),
             roastedduck_common::ByteString::join(&projected, b"\n"),
@@ -491,7 +488,7 @@ impl Source for PhysicalSeqScan {
                 );
             }
             // Fetch the indexed rows, then scan only the transaction-local rows.
-            let parallel = self.table.initialize_local_parallel_scan(&self.transaction);
+            let parallel = self.table.initialize_local_parallel_scan(&self.transaction)?;
             parallel.set_verify_parallelism(verify_parallelism);
             return Ok(SeqScanGlobal {
                 prefetch: None,
@@ -509,7 +506,7 @@ impl Source for PhysicalSeqScan {
         }
         let parallel = self
             .table
-            .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref());
+            .initialize_parallel_scan(&self.transaction, self.row_group_order.as_ref())?;
         parallel.set_verify_parallelism(verify_parallelism);
         Ok(SeqScanGlobal {
             prefetch: prefetch::Prefetch::new(self, ctx),

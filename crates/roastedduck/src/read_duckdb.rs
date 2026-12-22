@@ -754,7 +754,7 @@ fn prepare_file(
         for (&position, filter) in &filters.filters {
             match sources.get(position) {
                 Some(ColumnSource::Constant(value, _)) => {
-                    if !roastedduck_parquet::filter::constant_passes(filter, value)? {
+                    if !filter.passes_constant(value)? {
                         return Ok(None);
                     }
                 }
@@ -789,7 +789,7 @@ fn prepare_file(
     let parallel = if index_rows.is_some() {
         ParallelTableScanState::default()
     } else {
-        storage.initialize_parallel_scan(&data.transaction, None)
+        storage.initialize_parallel_scan(&data.transaction, None)?
     };
     Ok(Some(FileScan {
         reader,

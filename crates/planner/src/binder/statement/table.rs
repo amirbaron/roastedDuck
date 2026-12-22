@@ -7,7 +7,7 @@ use std::sync::Arc;
 use roastedduck_ast::{Constraint, ParsedExpression, ParsedExpressionKind};
 use roastedduck_catalog::{CatalogEntry, CatalogType, EntryKind, TableEntry};
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, Value};
+use roastedduck_types::{LogicalType, VIRTUAL_COLUMN_START, Value};
 
 use super::super::expression::expand_star_expression;
 use super::super::{BindScope, Binder, Binding, BindingAlias, BindingKind, BoundStatement};
@@ -366,10 +366,6 @@ pub(crate) fn verify_not_excluded(expression: &mut ParsedExpression) -> Result<(
     }
     crate::expression_binder::for_each_child(expression, &mut verify_not_excluded)
 }
-
-/// The virtual `merge_action` column of `MERGE INTO ... RETURNING` (DuckDB's
-/// `VIRTUAL_COLUMN_START`).
-pub const VIRTUAL_COLUMN_START: u64 = 1 << 63;
 
 /// [`bind_returning`] with an extra virtual column `(name, type)` that the child outputs
 /// after the table's columns.

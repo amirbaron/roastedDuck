@@ -647,7 +647,7 @@ fn finishing_checkpoint_keeps_a_required_row_group() {
             .initialize_append_with_indexes(transaction.data(), true)
             .unwrap();
         rows.append(&chunk(&[(Some(value), "x")]), &mut state).unwrap();
-        rows.finalize_append(transaction.data(), &mut state);
+        rows.finalize_append(transaction.data(), &mut state).unwrap();
         rows.row_group_count()
     };
     assert_eq!(append(1), 1);

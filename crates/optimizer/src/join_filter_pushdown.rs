@@ -26,6 +26,35 @@ pub struct PushdownColumn {
     pub binding: ColumnBinding,
     /// The scan's type of the column, once a scan is reached.
     pub storage_type: Option<LogicalType>,
+    /// The casts between the scan's column and the searched operator's.
+    path: casts::CastPath,
+}
+
+impl PushdownColumn {
+    pub fn new(binding: ColumnBinding) -> Self {
+        Self {
+            binding,
+            storage_type: None,
+            path: casts::CastPath::default(),
+        }
+    }
+
+    /// Whether casts change the type of the scan's column on the way.
+    pub fn is_cast(&self) -> bool {
+        self.path != casts::CastPath::Identity
+    }
+
+    /// Whether the scan's values keep their order through the casts, none of which can fail
+    /// or give NULL for another value.
+    pub fn keeps_order(&self, casts: &CastFunctionSet) -> bool {
+        let Some(storage) = &self.storage_type else {
+            return false;
+        };
+        self.path
+            .clone()
+            .bind(casts, storage, ExpressionType::CompareLessthan)
+            .is_some_and(|steps| steps.iter().all(|step| !step.try_cast && !step.can_fail))
+    }
 }
 
 /// A scan that can receive a run-time filter (DuckDB's `PushdownFilterTarget`).
@@ -125,7 +154,7 @@ pub fn get_pushdown_filter_targets(
         .map(|(index, column)| FilterColumn {
             join_filter: index,
             binding: column.binding,
-            path: casts::CastPath::default(),
+            path: column.path,
         })
         .collect();
     let mut found = Vec::new();
@@ -146,6 +175,7 @@ pub fn get_pushdown_filter_targets(
                 .map(|(column, ty)| PushdownColumn {
                     binding: column.binding,
                     storage_type: Some(ty),
+                    path: column.path,
                 })
                 .collect(),
         }

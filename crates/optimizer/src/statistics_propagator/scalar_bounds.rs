@@ -62,12 +62,6 @@ pub(super) fn string_unary(name: &[u8], ty: &LogicalType, child: &BaseStatistics
         return None;
     }
     let stats = child.string()?;
-    if matches!(name, b"lower" | b"upper" | b"lcase" | b"ucase") && ty.id() == LogicalTypeId::Varchar {
-        // Unicode case conversion can change the byte length and ordering.
-        let mut result = BaseStatistics::create_unknown(ty.clone());
-        result.set_validity(child.can_have_null(), child.can_have_no_null());
-        return Some(result);
-    }
     if *ty != LogicalType::BIGINT || !stats.has_max_string_length {
         return None;
     }

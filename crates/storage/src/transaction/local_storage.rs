@@ -327,7 +327,7 @@ impl LocalTableStorage {
                 })?;
                 table
                     .row_groups()
-                    .finalize_append(transaction.data(), &mut append);
+                    .finalize_append(transaction.data(), &mut append)?;
                 Ok(())
             })();
             if let Err(error) = copied {

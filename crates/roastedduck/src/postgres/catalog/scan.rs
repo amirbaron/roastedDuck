@@ -751,7 +751,7 @@ fn configure(plan: &mut LogicalOperator, counts: &HashMap<usize, usize>) {
     }
 }
 fn push_limit(plan: &mut LogicalOperator) {
-    if let LogicalKind::Limit { limit, offset } = &plan.kind
+    if let LogicalKind::Limit { limit, offset, .. } = &plan.kind
         && matches!(limit, BoundLimitNode::Unset | BoundLimitNode::ConstantValue(_))
         && matches!(offset, BoundLimitNode::Unset | BoundLimitNode::ConstantValue(_))
     {

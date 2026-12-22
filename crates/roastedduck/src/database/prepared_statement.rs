@@ -382,6 +382,8 @@ impl Connection {
             && prepared.preparation_plan.as_ref().is_some_and(contains_data_source)
         {
             prepared.properties.always_require_rebind = true;
+            // Binding again uses the settings of the time.
+            prepared.default_collation = None;
         }
         self.prepare_aggregate_layouts(prepared)
     }

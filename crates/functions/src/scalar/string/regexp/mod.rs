@@ -3,6 +3,7 @@
 //! `regexp/regexp_extract_all.cpp`, `regexp_escape.cpp`) and `string_split`,
 //! `string_split_regex` (`string_split.cpp`).
 
+mod match_range;
 pub(crate) mod util;
 
 use std::any::Any;
@@ -36,6 +37,8 @@ struct RegexpBindData {
     names: Vec<roastedduck_common::ByteString>,
     /// 2.0.1's `k` option of `regexp_extract`: no match returns the input.
     keep_input: bool,
+    /// The bounds of the strings `regexp_full_match` can accept.
+    match_range: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl FunctionData for RegexpBindData {
@@ -45,6 +48,10 @@ impl FunctionData for RegexpBindData {
 
     fn init_error(&self) -> Option<&Error> {
         self.invalid_constant.as_ref()
+    }
+
+    fn match_range(&self) -> Option<(&[u8], &[u8])> {
+        self.match_range.as_ref().map(|(min, max)| (min.as_slice(), max.as_slice()))
     }
 }
 
@@ -121,6 +128,10 @@ fn bind_matches(full: bool) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> B
         let options = options_from(input, 2, &function.name, None, None)?;
         let pattern = constant_pattern(input.constants.get(1));
         let (constant, invalid_constant) = compile_constant(pattern.as_deref(), options, full);
+        let match_range = pattern
+            .filter(|_| full && constant.is_some())
+            .and_then(|pattern| util::parse(pattern.as_bytes(), options).ok())
+            .and_then(|pattern| match_range::match_range(&pattern));
         Ok(Some(Arc::new(RegexpBindData {
             options,
             constant,
@@ -129,6 +140,7 @@ fn bind_matches(full: bool) -> impl Fn(&mut ScalarFunction, &BindInput<'_>) -> B
             group: None,
             names: Vec::new(),
             keep_input: false,
+            match_range,
         })))
     }
 }
@@ -288,6 +300,7 @@ fn bind_replace(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         group: None,
         names: Vec::new(),
         keep_input: false,
+        match_range: None,
     })))
 }
 
@@ -498,6 +511,7 @@ fn bind_extract(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindRes
         group,
         names,
         keep_input,
+        match_range: None,
     })))
 }
 
@@ -687,6 +701,7 @@ fn bind_extract_all(function: &mut ScalarFunction, input: &BindInput<'_>) -> Bin
         group: Some(0),
         names: Vec::new(),
         keep_input: false,
+        match_range: None,
     })))
 }
 
@@ -782,6 +797,7 @@ fn bind_extract_all_struct(function: &mut ScalarFunction, input: &BindInput<'_>)
         group: None,
         names,
         keep_input: false,
+        match_range: None,
     })))
 }
 

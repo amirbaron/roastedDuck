@@ -1,20 +1,26 @@
 //! `MERGE INTO` (DuckDB's `PhysicalMergeInto`): each input row is classified as matched,
 //! not matched by the target or not matched by the source, and goes to the first action
 //! of its class whose condition holds. Actions sink into their own INSERT, UPDATE or
-//! DELETE operator, which are not part of the pipeline tree.
+//! DELETE operator, which the merge runs itself: they are part of the plan, but not of its
+//! pipelines.
 
 use std::any::Any;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use roastedduck_ast::{MergeActionCondition, MergeActionType};
+use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_planner::Expression;
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
+use super::PhysicalProjection;
 use super::modify::count_types;
 use crate::expression_executor::ExpressionExecutor;
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::profiler::{OperatorProfiler, operator_key};
 use crate::{ExecutionContext, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// One action of a merge (DuckDB's `MergeIntoOperator`).
@@ -45,11 +51,68 @@ const fn action_condition_to_string(condition: MergeActionCondition) -> &'static
     }
 }
 
+/// The name of an action (`MergeActionName`).
+const fn action_name(action: MergeActionType) -> &'static str {
+    match action {
+        MergeActionType::MergeUpdate => "UPDATE",
+        MergeActionType::MergeInsert => "INSERT",
+        MergeActionType::MergeDelete => "DELETE",
+        MergeActionType::MergeDoNothing => "DO NOTHING",
+        MergeActionType::MergeError => "ERROR",
+    }
+}
+
+/// The rows a merge hands to the operator of an action (DuckDB's
+/// `PhysicalMergeActionSource`). It stands for them in the plan and gives the operator its
+/// input types: the merge sinks the rows into the operator directly.
+#[derive(Debug)]
+pub struct PhysicalMergeActionSource {
+    types: Vec<LogicalType>,
+    condition: MergeActionCondition,
+    action: MergeActionType,
+}
+
+impl PhysicalMergeActionSource {
+    pub fn new(types: Vec<LogicalType>, condition: MergeActionCondition, action: MergeActionType) -> Self {
+        Self {
+            types,
+            condition,
+            action,
+        }
+    }
+}
+
+impl PhysicalOperator for PhysicalMergeActionSource {
+    fn name(&self) -> &'static str {
+        "MERGE_ACTION_SOURCE"
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+    fn children(&self) -> &[PhysicalRef] {
+        &[]
+    }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        let mut result = RenderParams::new();
+        result.insert(
+            "Action".to_owned(),
+            format!(
+                "{} THEN {}",
+                action_condition_to_string(self.condition),
+                action_name(self.action)
+            ),
+        );
+        crate::operator::set_estimated_cardinality(&mut result, estimated_cardinality);
+        result
+    }
+}
+
 /// Runs the actions of a `MERGE INTO` (DuckDB's `PhysicalMergeInto`).
 #[derive(Debug)]
 pub struct PhysicalMergeInto {
     types: Vec<LogicalType>,
-    children: [PhysicalRef; 1],
+    /// The merge's input, then what the actions with an operator run.
+    plan: Vec<PhysicalRef>,
     actions: Vec<MergeIntoOperator>,
     /// The actions of each class of [`MATCH_ACTIONS`].
     action_ranges: [Range<usize>; 3],
@@ -84,15 +147,46 @@ impl PhysicalMergeInto {
         } else {
             count_types()
         };
+        let mut plan = vec![child];
+        for action in &flat {
+            let Some(op) = &action.op else {
+                continue;
+            };
+            plan.push(if return_chunk {
+                returning_projection(&types, action.action_type, op)
+            } else {
+                Arc::clone(op)
+            });
+        }
         Self {
             types,
-            children: [child],
+            plan,
             actions: flat,
             action_ranges,
             row_id_index,
             source_marker,
             return_chunk,
         }
+    }
+
+    /// Measures the operators of the actions, if the query is profiled: the merge itself at
+    /// position 0, then those of each action at its [`ActionOperator`]s.
+    fn action_profiler(&self, ctx: &ExecutionContext) -> Option<OperatorProfiler> {
+        let profiler = ctx.profiler.clone()?;
+        let mut keys = vec![operator_key(self)];
+        let mut plan = self.plan[1..].iter();
+        for action in &self.actions {
+            let key = |op: Option<&PhysicalRef>| op.map_or(0, |op| operator_key(op.as_ref()));
+            let op = action.op.as_ref();
+            let output = op.and_then(|_| plan.next()).filter(|_| self.return_chunk);
+            let input = op.and_then(|op| op.children().first());
+            let (projection, source) = match input.and_then(|input| input.children().first()) {
+                Some(source) => (input, Some(source)),
+                None => (None, input),
+            };
+            keys.extend([key(source), key(projection), key(op), key(output)]);
+        }
+        Some(OperatorProfiler::new(profiler, keys.into_iter()))
     }
 
     fn sink_of(&self, index: usize) -> Option<&dyn ErasedSink> {
@@ -179,10 +273,19 @@ impl PhysicalMergeInto {
                 remaining = Some(Vec::new());
                 input
             };
+            if let Some(profiler) = &mut local.profiler {
+                let position = ActionOperator::Source.position(index);
+                profiler.record_nested(0, position, Instant::now(), Some(&selected));
+            }
             let action_input = match &mut state.executor {
                 Some(executor) => {
+                    let started = local.profiler.is_some().then(Instant::now);
                     let mut output = DataChunk::default();
                     executor.execute(&selected, &mut output)?;
+                    if let (Some(profiler), Some(started)) = (&mut local.profiler, started) {
+                        let position = ActionOperator::Projection.position(index);
+                        profiler.record_nested(0, position, started, Some(&output));
+                    }
                     output
                 }
                 None => selected,
@@ -197,10 +300,45 @@ impl PhysicalMergeInto {
             let (Some(op_global), Some(op_local)) = (&global.states[index], &mut state.local) else {
                 return Err(Error::internal("merge action without sink state"));
             };
+            let started = local.profiler.is_some().then(Instant::now);
             sink.sink(ctx, &action_input, op_global.as_ref(), op_local.as_mut())?;
+            if let (Some(profiler), Some(started)) = (&mut local.profiler, started) {
+                profiler.record_nested(0, ActionOperator::Modify.position(index), started, None);
+            }
         }
         Ok(())
     }
+}
+
+/// The operators of an action, by their position in the profiler of the merge.
+#[derive(Clone, Copy)]
+enum ActionOperator {
+    Source,
+    Projection,
+    Modify,
+    Returning,
+}
+
+impl ActionOperator {
+    fn position(self, action: usize) -> usize {
+        1 + action * 4 + self as usize
+    }
+}
+
+/// The rows an action returns: those of its operator and the name of the action.
+fn returning_projection(types: &[LogicalType], action: MergeActionType, op: &PhysicalRef) -> PhysicalRef {
+    let columns = types.len() - 1;
+    let mut select_list: Vec<Expression> = types[..columns]
+        .iter()
+        .enumerate()
+        .map(|(index, ty)| Expression::reference("", ty.clone(), index as u64))
+        .collect();
+    select_list.push(Expression::constant(Value::varchar(action_name(action))));
+    Arc::new(PhysicalProjection::new(
+        types.to_vec(),
+        select_list,
+        Arc::clone(op),
+    ))
 }
 
 /// The rows `rows` of `chunk`.
@@ -220,7 +358,10 @@ impl PhysicalOperator for PhysicalMergeInto {
         &self.types
     }
     fn children(&self) -> &[PhysicalRef] {
-        &self.children
+        &self.plan[..1]
+    }
+    fn explain_children(&self) -> &[PhysicalRef] {
+        &self.plan
     }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
@@ -252,6 +393,7 @@ struct ActionLocal {
 pub struct MergeLocal {
     actions: Vec<ActionLocal>,
     merged_count: u64,
+    profiler: Option<OperatorProfiler>,
 }
 
 impl Sink for PhysicalMergeInto {
@@ -293,6 +435,7 @@ impl Sink for PhysicalMergeInto {
         Ok(MergeLocal {
             actions,
             merged_count: 0,
+            profiler: self.action_profiler(ctx),
         })
     }
 
@@ -318,12 +461,16 @@ impl Sink for PhysicalMergeInto {
         Ok(SinkResult::NeedMoreInput)
     }
 
-    fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, local: Self::Local) -> Result<()> {
+    fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, mut local: Self::Local) -> Result<()> {
         for (index, action) in local.actions.into_iter().enumerate() {
             if let (Some(sink), Some(state), Some(op_local)) =
                 (self.sink_of(index), &global.states[index], action.local)
             {
+                let started = Instant::now();
                 sink.combine(ctx, state.as_ref(), op_local)?;
+                if let Some(profiler) = &mut local.profiler {
+                    profiler.record_nested(0, ActionOperator::Modify.position(index), started, None);
+                }
             }
         }
         global
@@ -360,6 +507,7 @@ pub struct MergeSourceLocal {
     index: usize,
     states: Vec<Option<Box<dyn Any + Send>>>,
     count_emitted: bool,
+    profiler: Option<OperatorProfiler>,
 }
 
 impl PhysicalMergeInto {
@@ -409,6 +557,7 @@ impl Source for PhysicalMergeInto {
             index: 0,
             states,
             count_emitted: false,
+            profiler: self.return_chunk.then(|| self.action_profiler(ctx)).flatten(),
         })
     }
 
@@ -445,8 +594,12 @@ impl Source for PhysicalMergeInto {
                 local.index += 1;
                 continue;
             };
+            let started = Instant::now();
             let mut scan = DataChunk::default();
             let result = source.get_data(ctx, &mut scan, state.as_ref(), op_local.as_mut())?;
+            if let Some(profiler) = &mut local.profiler {
+                profiler.record_nested(0, ActionOperator::Modify.position(index), started, Some(&scan));
+            }
             if result == SourceResult::Blocked {
                 return Ok(SourceResult::Blocked);
             }
@@ -456,16 +609,15 @@ impl Source for PhysicalMergeInto {
             if scan.is_empty() {
                 continue;
             }
-            let name = match self.actions[index].action_type {
-                MergeActionType::MergeUpdate => "UPDATE",
-                MergeActionType::MergeInsert => "INSERT",
-                MergeActionType::MergeDelete => "DELETE",
-                _ => return Err(Error::internal("Unsupported merge action for RETURNING")),
-            };
+            let started = Instant::now();
+            let name = action_name(self.actions[index].action_type);
             let len = scan.len();
             let mut columns = scan.into_columns();
             columns.push(Vector::constant(&Value::varchar(name))?.flattened(len));
             chunk.set_columns(columns, len);
+            if let Some(profiler) = &mut local.profiler {
+                profiler.record_nested(0, ActionOperator::Returning.position(index), started, Some(chunk));
+            }
             return Ok(SourceResult::HaveMoreOutput);
         }
         chunk.set_len(0);

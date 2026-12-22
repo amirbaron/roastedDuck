@@ -159,7 +159,7 @@ impl Analysis {
                 if id >= get.returned_types.len()
                     || column.is_pushdown_extract()
                     || column.has_type()
-                    || get.table_filters.filters.contains_key(&id)
+                    || get.table_filters.filters.contains_key(&index)
                     || get.dynamic_filters.is_some()
                     || get
                         .column_ids

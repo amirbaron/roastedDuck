@@ -38,10 +38,12 @@ use roastedduck_planner::{
     LogicalOperatorType,
 };
 use roastedduck_storage::table_filter::TableFilter;
+use roastedduck_types::compare::CompareOp;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
 use crate::expression_util::can_throw;
+use crate::filter_pushdown::FilterPushdown;
 use crate::optimizer::{Optimizer, bind_aggregate_function};
 
 /// References to `from` above an inner join that now read `to` (the other side of an
@@ -60,15 +62,6 @@ enum PushdownExtractSupport {
     Unchecked,
     Disabled,
     Enabled,
-}
-
-/// DuckDB's `BaseColumnPrunerMode`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PrunerMode {
-    #[default]
-    Default,
-    /// Any reference to a child of a column disables the pushdown of its extracts.
-    DisablePushdownExtract,
 }
 
 /// A chain of extracts on a referenced column (DuckDB's `ReferencedStructExtract`).
@@ -229,7 +222,6 @@ struct RemoveUnusedColumns<'a> {
     mapped_ancestor: bool,
     /// How each binding is referenced (DuckDB's `column_references`).
     column_references: HashMap<ColumnBinding, ReferencedColumn>,
-    mode: PrunerMode,
 }
 
 impl<'a> RemoveUnusedColumns<'a> {
@@ -240,7 +232,6 @@ impl<'a> RemoveUnusedColumns<'a> {
             everything_referenced,
             mapped_ancestor: false,
             column_references: HashMap::new(),
-            mode: PrunerMode::Default,
         }
     }
 
@@ -262,22 +253,19 @@ impl<'a> RemoveUnusedColumns<'a> {
 
     /// Adds a reference to a part of a column (`AddBinding(col, child_column)`).
     fn add_child_binding(&mut self, binding: ColumnBinding, child_column: ColumnIndex) {
-        let mode = self.mode;
-        let column = match self.column_references.entry(binding) {
-            std::collections::hash_map::Entry::Vacant(vacant) => vacant.insert(ReferencedColumn {
-                bindings: 1,
-                child_columns: vec![child_column],
-                ..ReferencedColumn::default()
-            }),
+        match self.column_references.entry(binding) {
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(ReferencedColumn {
+                    bindings: 1,
+                    child_columns: vec![child_column],
+                    ..ReferencedColumn::default()
+                });
+            }
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 let column = occupied.into_mut();
                 column.bindings += 1;
                 merge_child_columns(&mut column.child_columns, child_column);
-                column
             }
-        };
-        if mode == PrunerMode::DisablePushdownExtract {
-            column.supports_pushdown_extract = PushdownExtractSupport::Disabled;
         }
     }
 
@@ -467,21 +455,50 @@ impl<'a> RemoveUnusedColumns<'a> {
     /// expressions for the columns that moved below it. Returns the join replacements
     /// made in the subtree, in visiting order.
     fn visit_operator(&mut self, op: &mut LogicalOperator) -> Result<Vec<JoinReplacement>> {
+        while self.remove_unused_windows(op) {
+            // A window operator without windows only passes on the rows of its child.
+            let child = op.children.swap_remove(0);
+            *op = child;
+        }
         let previous = self.mapped_ancestor;
         let view = matches!(op.kind, LogicalKind::SecureView(_));
         self.mapped_ancestor |= view;
+        let scan = matches!(op.kind, LogicalKind::Get(_));
         let (own, below) = self.visit_operator_inner(op)?;
         self.mapped_ancestor = previous;
         if view {
             self.remap_view(op, &below)?;
         }
-        self.apply_replacements(op, &below);
+        // A filter left on top of a scan reads the new columns already.
+        if !scan || matches!(op.kind, LogicalKind::Get(_)) {
+            self.apply_replacements(op, &below);
+        }
         if let LogicalKind::ComparisonJoin(join) = &mut op.kind {
             remove_duplicate_conditions(join);
         }
         let mut replacements = own;
         replacements.extend(below);
         Ok(replacements)
+    }
+
+    /// Drops the window expressions of `op` nothing references; whether none is left. Volatile
+    /// ones stay: a reference to an output does not tell that its producer is volatile.
+    fn remove_unused_windows(&mut self, op: &mut LogicalOperator) -> bool {
+        let LogicalKind::Window { window_index } = op.kind else {
+            return false;
+        };
+        if self.everything_referenced {
+            return false;
+        }
+        for (position, expression) in op.expressions.iter().enumerate() {
+            if expression.is_volatile() {
+                self.column_references
+                    .entry(ColumnBinding::new(window_index, position as u64))
+                    .or_default();
+            }
+        }
+        self.clear_unused_expressions(&mut op.expressions, window_index, true);
+        op.expressions.is_empty()
     }
 
     /// Rewrites the column references in `op`'s expressions: first the join replacements
@@ -695,9 +712,7 @@ impl<'a> RemoveUnusedColumns<'a> {
             }
             LogicalOperatorType::LogicalGet => {
                 self.visit_operator_expressions(op);
-                if let LogicalKind::Get(get) = &mut op.kind {
-                    self.remove_columns_from_get(get)?;
-                }
+                self.remove_columns_from_get(op)?;
                 let mut below = Vec::new();
                 for child in &mut op.children {
                     // Table in-out functions read their input entirely.
@@ -709,8 +724,12 @@ impl<'a> RemoveUnusedColumns<'a> {
                 if let LogicalKind::Distinct { distinct_type, .. } = &op.kind
                     && *distinct_type != DistinctType::DistinctOn
                 {
-                    // All columns take part in the DISTINCT.
-                    self.everything_referenced = true;
+                    // All columns take part in the DISTINCT, but not those of its siblings.
+                    let everything_referenced = std::mem::replace(&mut self.everything_referenced, true);
+                    self.visit_operator_expressions(op);
+                    let below = self.visit_operator_children(op)?;
+                    self.everything_referenced = everything_referenced;
+                    return Ok((own, below));
                 }
             }
             LogicalOperatorType::LogicalRecursiveCte => {
@@ -727,11 +746,10 @@ impl<'a> RemoveUnusedColumns<'a> {
                 if let LogicalKind::CteRef {
                     table_index,
                     cte_index,
-                    chunk_types,
                     ..
                 } = &op.kind
                 {
-                    self.visit_cte_ref(*table_index, *cte_index, chunk_types.len())?;
+                    self.visit_cte_ref(*table_index, *cte_index)?;
                 }
             }
             LogicalOperatorType::LogicalCopyToFile
@@ -1003,7 +1021,7 @@ impl<'a> RemoveUnusedColumns<'a> {
     }
 
     /// A CTE reader: the columns referenced above it are the CTE's referenced columns.
-    fn visit_cte_ref(&mut self, table_index: u64, cte_index: u64, column_count: usize) -> Result<()> {
+    fn visit_cte_ref(&mut self, table_index: u64, cte_index: u64) -> Result<()> {
         let mut shared = self.shared.borrow_mut();
         let analyzing = shared.analyze_recursive;
         let Some(cte_map) = shared.cte_map.as_mut() else {
@@ -1024,10 +1042,8 @@ impl<'a> RemoveUnusedColumns<'a> {
                 .filter(|binding| binding.table_index == table_index)
                 .copied(),
         );
-        // A reader whose columns are all needed by its parent (e.g. directly below a set
-        // operation) references the whole CTE.
-        entry.everything_referenced |=
-            self.everything_referenced || (!analyzing && column_count == entry.column_references.len());
+        // The references are counted per reader; the CTE decides whether they cover it.
+        entry.everything_referenced |= self.everything_referenced;
         Ok(())
     }
 
@@ -1052,7 +1068,18 @@ impl<'a> RemoveUnusedColumns<'a> {
             entry.expected_readers.extend(expected_readers);
             entry.everything_referenced = false;
         }
-        let mut below = self.visit_in_child_scope(&mut op.children[1], true)?;
+        // The outputs of a CTE are those of its readers' side: only the referenced ones stay,
+        // unless an operator above, such as an INSERT, relies on all of them.
+        let prune_outputs = !self.everything_referenced
+            && op
+                .column_bindings()
+                .iter()
+                .any(|binding| self.column_references.contains_key(binding));
+        let mut readers = self.child(!prune_outputs);
+        if prune_outputs {
+            readers.column_references.clone_from(&self.column_references);
+        }
+        let mut below = readers.visit_operator(&mut op.children[1])?;
         let (referenced_columns, everything_referenced) = {
             let shared = self.shared.borrow();
             let entry = shared
@@ -1117,7 +1144,10 @@ impl<'a> RemoveUnusedColumns<'a> {
     /// Narrows a scan to the referenced columns (DuckDB's `RemoveColumnsFromLogicalGet`).
     /// Columns read only through extracts are scanned with the fields they need, or, when
     /// the scan supports it, replaced by one column per extracted field.
-    fn remove_columns_from_get(&mut self, get: &mut LogicalGet) -> Result<()> {
+    fn remove_columns_from_get(&mut self, op: &mut LogicalOperator) -> Result<()> {
+        let LogicalKind::Get(get) = &mut op.kind else {
+            return Err(Error::internal("not a scan"));
+        };
         if self.everything_referenced || !supports_projection_pushdown(get) {
             return Ok(());
         }
@@ -1127,19 +1157,14 @@ impl<'a> RemoveUnusedColumns<'a> {
         let mut projection_selection: Vec<u64> = (0..column_count).collect();
         self.clear_unused_expressions(&mut projection_selection, get.table_index, false);
 
-        // FIXME (DuckDB's): a field read by a filter disables the pushdown of extracts,
-        // as it would mean rewriting the table filters.
-        self.mode = PrunerMode::DisablePushdownExtract;
         // ...and those the pushed-down filters need as well.
-        for (&column, filter) in &get.table_filters.filters {
-            let index = old_column_ids
-                .iter()
-                .position(|id| id.index == column as u64)
+        for (&index, filter) in &get.table_filters.filters {
+            let column = old_column_ids
+                .get(index)
                 .ok_or_else(|| Error::internal("Could not find column index for table filter"))?;
-            let column_type = get.column_type(&ColumnIndex::new(column as u64));
             let column_ref = Expression::column_ref(
                 String::new(),
-                column_type,
+                get.column_type(column),
                 ColumnBinding::new(get.table_index, index as u64),
                 0,
             );
@@ -1201,31 +1226,117 @@ impl<'a> RemoveUnusedColumns<'a> {
             new_column_ids.push(ColumnIndex::new(any_column));
         }
         get.column_ids = new_column_ids;
-        if !supports_filter_prune(get) {
-            return Ok(());
+        // The filters on the extracted fields enter the scan again below, as filters on the
+        // new columns.
+        let mut field_filters = FieldFilters::default();
+        for (position, filter) in std::mem::take(&mut get.table_filters.filters) {
+            let binding = ColumnBinding::new(get.table_index, position as u64);
+            let paths = self.shared.borrow().pushdown.get(&binding).cloned();
+            if let Some(paths) = paths {
+                let column_type = get.column_type(&old_column_ids[position]);
+                let column_ref = Expression::column_ref(String::new(), column_type, binding, 0);
+                self.split_field_filter(filter, &column_ref, &paths, &mut field_filters)?;
+                continue;
+            }
+            let position = original_ids
+                .iter()
+                .position(|&original| original == position as u64)
+                .ok_or_else(|| Error::internal("Could not find the scanned column of a table filter"))?;
+            get.table_filters.push_filter(position, filter);
         }
-        // Output only the columns used above, not the filter-only ones.
-        get.projection_ids.clear();
-        let mut filtered_original_ids = Vec::new();
-        let mut column_index = 0;
-        for &to_keep in &projection_selection {
-            while column_index < column_selection.len() {
-                if column_selection[column_index] == to_keep {
-                    filtered_original_ids.push(to_keep);
-                    break;
+        if supports_filter_prune(get) {
+            // Output only the columns used above, not the filter-only ones.
+            get.projection_ids = original_ids
+                .iter()
+                .enumerate()
+                .filter(|(_, original)| projection_selection.binary_search(original).is_ok())
+                .map(|(position, _)| position as u64)
+                .collect();
+        }
+        self.push_field_filters(op, field_filters)
+    }
+
+    /// Splits a filter on a column whose extracts became the columns `paths` into the
+    /// predicates on those columns and the filters that only prune.
+    fn split_field_filter(
+        &self,
+        filter: TableFilter,
+        column: &Expression,
+        paths: &PushdownColumns,
+        result: &mut FieldFilters,
+    ) -> Result<()> {
+        match filter {
+            TableFilter::And(children) => {
+                for child in children {
+                    self.split_field_filter(child, column, paths, result)?;
                 }
-                column_index += 1;
+            }
+            TableFilter::Optional(_) | TableFilter::SelectivityOptional(_) | TableFilter::Dynamic(_) => {
+                // Without its column such a filter is left out: it is never needed.
+                if let Some((filter, position)) = paths.iter().find_map(|(path, position)| {
+                    Some((field_filter(&filter, path, &column.return_type)?, *position))
+                }) {
+                    result.pruning.push((position, filter));
+                }
+            }
+            filter => {
+                if !is_predicate(&filter) {
+                    return Err(Error::internal(
+                        "RemoveUnusedColumns - a filter on an extracted field has no expression",
+                    ));
+                }
+                let mut predicate = self
+                    .table_filter_expression(&filter, column)?
+                    .ok_or_else(|| Error::internal("RemoveUnusedColumns - lost a table filter"))?;
+                let shared = self.shared.borrow();
+                Rewriter {
+                    joins: &[],
+                    replacements: &shared.replacements,
+                    pushdown: &shared.pushdown,
+                }
+                .rewrite(&mut predicate);
+                result.predicates.push(predicate);
             }
         }
-        let mut column_index = 0;
-        for &column in &filtered_original_ids {
-            while column_index < original_ids.len() {
-                if original_ids[column_index] == column {
-                    get.projection_ids.push(column_index as u64);
-                } else if original_ids[column_index] > column {
-                    break;
+        Ok(())
+    }
+
+    /// Pushes the filters on extracted fields back into the scan that now produces those
+    /// fields as columns of their own: there they are ordinary filters, which can skip row
+    /// groups.
+    fn push_field_filters(&self, op: &mut LogicalOperator, filters: FieldFilters) -> Result<()> {
+        if !filters.predicates.is_empty() {
+            let mut scan = std::mem::replace(op, LogicalOperator::new(LogicalKind::CrossProduct));
+            // A scan only takes filters while it has none.
+            let others = match &mut scan.kind {
+                LogicalKind::Get(get) => std::mem::take(&mut get.table_filters.filters),
+                _ => return Err(Error::internal("not a scan")),
+            };
+            let mut filter = LogicalOperator::new(LogicalKind::Filter {
+                projection_map: Vec::new(),
+            })
+            .with_expressions(filters.predicates);
+            filter.estimated_cardinality = scan.estimated_cardinality;
+            *op = FilterPushdown::new(self.optimizer, true).rewrite(filter.with_children(vec![scan]))?;
+            let remaining = matches!(op.kind, LogicalKind::Filter { .. });
+            let scan = if remaining { &mut op.children[0] } else { &mut *op };
+            if let LogicalKind::Get(get) = &mut scan.kind {
+                for (position, filter) in others {
+                    get.table_filters.push_filter(position, filter);
                 }
-                column_index += 1;
+                if remaining {
+                    // The filter left on top reads its columns from the output of the scan.
+                    get.projection_ids.clear();
+                }
+            }
+        }
+        let scan = match op.kind {
+            LogicalKind::Filter { .. } => &mut op.children[0],
+            _ => op,
+        };
+        if let LogicalKind::Get(get) = &mut scan.kind {
+            for (position, filter) in filters.pruning {
+                get.table_filters.push_filter(position as usize, filter);
             }
         }
         Ok(())
@@ -1246,7 +1357,10 @@ impl<'a> RemoveUnusedColumns<'a> {
             {
                 continue;
             }
-            column.supports_pushdown_extract = if supports_pushdown_extract(get, column_id.index) {
+            // An extract of a column that is itself a pushed-down extract is relative to that
+            // one, not to the stored column.
+            let supported = !column_id.is_pushdown_extract() && supports_pushdown_extract(get, column_id.index);
+            column.supports_pushdown_extract = if supported {
                 PushdownExtractSupport::Enabled
             } else {
                 PushdownExtractSupport::Disabled
@@ -1254,19 +1368,39 @@ impl<'a> RemoveUnusedColumns<'a> {
         }
     }
 
-    /// The expression of a table filter over `column` (DuckDB's `TableFilter::ToExpression`),
-    /// as far as the column references go: the operands other than the column are left
-    /// out. `None` for a filter that is constant.
+    /// The expression of a table filter over `column` (DuckDB's `TableFilter::ToExpression`).
+    /// A filter that is no predicate ([`is_predicate`]) stands for its column references
+    /// only; `None` if it has none.
     fn table_filter_expression(
         &self,
         filter: &TableFilter,
         column: &Expression,
     ) -> Result<Option<Expression>> {
         Ok(match filter {
-            TableFilter::ConstantComparison { .. }
-            | TableFilter::IsNull
-            | TableFilter::IsNotNull
-            | TableFilter::In(_) => Some(column.clone()),
+            TableFilter::ConstantComparison { op, constant } => Some(Expression::comparison(
+                comparison_type(*op),
+                column.clone(),
+                Expression::constant(constant.clone()),
+            )),
+            TableFilter::IsNull | TableFilter::IsNotNull => Some(Expression::operator(
+                if matches!(filter, TableFilter::IsNull) {
+                    ExpressionType::OperatorIsNull
+                } else {
+                    ExpressionType::OperatorIsNotNull
+                },
+                LogicalType::BOOLEAN,
+                vec![column.clone()],
+            )),
+            TableFilter::In(values) => {
+                let mut children = Vec::with_capacity(values.len() + 1);
+                children.push(column.clone());
+                children.extend(values.iter().cloned().map(Expression::constant));
+                Some(Expression::operator(
+                    ExpressionType::CompareIn,
+                    LogicalType::BOOLEAN,
+                    children,
+                ))
+            }
             TableFilter::Or(children) | TableFilter::And(children) => {
                 let mut expressions = Vec::with_capacity(children.len());
                 for child in children {
@@ -1317,6 +1451,82 @@ impl<'a> RemoveUnusedColumns<'a> {
                 }
             }
         })
+    }
+}
+
+/// The filters on the fields of a column that became columns of their own.
+#[derive(Default)]
+struct FieldFilters {
+    /// What the rows must satisfy, over the new columns.
+    predicates: Vec<Expression>,
+    /// Filters that only prune, by the position of the new column.
+    pruning: Vec<(u64, TableFilter)>,
+}
+
+/// Whether a table filter is a predicate every row must satisfy, with an expression of its
+/// own (unlike the filters made during execution).
+fn is_predicate(filter: &TableFilter) -> bool {
+    match filter {
+        TableFilter::ConstantComparison { .. }
+        | TableFilter::IsNull
+        | TableFilter::IsNotNull
+        | TableFilter::In(_) => true,
+        TableFilter::And(children) | TableFilter::Or(children) => children.iter().all(is_predicate),
+        TableFilter::StructExtract { child_filter, .. } => is_predicate(child_filter),
+        TableFilter::Optional(_) | TableFilter::SelectivityOptional(_) | TableFilter::Dynamic(_) => false,
+        TableFilter::Expression(filter) => filter.as_any().is::<ExpressionTableFilter>(),
+    }
+}
+
+/// The filter on a column of type `ty` as one on the field at `path`, if it reads nothing
+/// else and the field keeps its type.
+fn field_filter(filter: &TableFilter, path: &ColumnIndex, ty: &LogicalType) -> Option<TableFilter> {
+    let all = |children: &[TableFilter]| {
+        children
+            .iter()
+            .map(|child| field_filter(child, path, ty))
+            .collect::<Option<Vec<_>>>()
+    };
+    Some(match filter {
+        TableFilter::Optional(child) => match child {
+            Some(child) => TableFilter::Optional(Some(Box::new(field_filter(child, path, ty)?))),
+            None => TableFilter::Optional(None),
+        },
+        TableFilter::SelectivityOptional(optional) => {
+            let mut optional = optional.clone();
+            optional.child = field_filter(&optional.child, path, ty)?;
+            TableFilter::SelectivityOptional(optional)
+        }
+        TableFilter::And(children) => TableFilter::And(all(children)?),
+        TableFilter::Or(children) => TableFilter::Or(all(children)?),
+        TableFilter::StructExtract {
+            child_index,
+            child_filter,
+            ..
+        } => {
+            if path.index != *child_index as u64 {
+                return None;
+            }
+            let (_, field_type) = ty.struct_children()?.get(*child_index)?;
+            match path.child_indexes.first() {
+                Some(child) => field_filter(child_filter, child, field_type)?,
+                None if !path.has_type() || path.ty == *field_type => (**child_filter).clone(),
+                None => return None,
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// The expression type of a table filter's comparison.
+fn comparison_type(op: CompareOp) -> ExpressionType {
+    match op {
+        CompareOp::Equal => ExpressionType::CompareEqual,
+        CompareOp::NotEqual => ExpressionType::CompareNotequal,
+        CompareOp::LessThan => ExpressionType::CompareLessthan,
+        CompareOp::LessThanOrEqual => ExpressionType::CompareLessthanorequalto,
+        CompareOp::GreaterThan => ExpressionType::CompareGreaterthan,
+        CompareOp::GreaterThanOrEqual => ExpressionType::CompareGreaterthanorequalto,
     }
 }
 

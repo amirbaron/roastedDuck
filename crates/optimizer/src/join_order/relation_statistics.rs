@@ -440,8 +440,25 @@ fn total_domain(stats: &BaseStatistics, rows: u64) -> DistinctCount {
     )
 }
 
+fn is_not_like(filter: &dyn roastedduck_storage::table_filter::ExpressionFilter) -> bool {
+    filter
+        .as_any()
+        .downcast_ref::<roastedduck_planner::operator::ExpressionTableFilter>()
+        .is_some_and(|filter| match &filter.expression.kind {
+            ExpressionKind::Function(function) => function.function.name.as_bytes() == b"!~~",
+            _ => false,
+        })
+}
+
 fn inspect_table_filter(rows: u64, filter: &TableFilter, stats: &BaseStatistics) -> u64 {
     match filter {
+        // A NULL satisfies neither LIKE nor NOT LIKE, so only a column without NULLs may use
+        // the complement of LIKE's selectivity.
+        TableFilter::Expression(filter)
+            if rows > 0 && !stats.can_have_null() && is_not_like(filter.as_ref()) =>
+        {
+            ((rows as f64 * (1.0 - DEFAULT_SELECTIVITY)) as u64).max(1)
+        }
         TableFilter::And(children) => children
             .iter()
             .map(|child| inspect_table_filter(rows, child, stats))
@@ -475,7 +492,11 @@ pub fn extract_get_stats(op: &mut LogicalOperator, context: &ClientContext) -> R
     let mut filtered = rows;
     let mut has_filter = false;
     for (&index, filter) in &get.table_filters.filters {
-        if let Some(stats) = table_column_statistics(context, get, &ColumnIndex::new(index as u64)) {
+        let stats = get
+            .column_ids
+            .get(index)
+            .and_then(|column| table_column_statistics(context, get, column));
+        if let Some(stats) = stats {
             if filter.check_statistics(&stats)
                 == roastedduck_storage::statistics::FilterPropagateResult::FilterAlwaysTrue
             {
@@ -511,8 +532,10 @@ pub fn extract_get_stats(op: &mut LogicalOperator, context: &ClientContext) -> R
         result.row_retention = 0.0;
     }
     for column in &mut result.columns {
-        if let Some(id) = get.column_ids.get(column.binding.column_index as usize)
-            && let Some(filter) = get.table_filters.filters.get(&(id.index as usize))
+        if let Some(filter) = get
+            .table_filters
+            .filters
+            .get(&(column.binding.column_index as usize))
             && !filter.is_optional()
             && let Some(bound) = table_bound(filter)
         {
