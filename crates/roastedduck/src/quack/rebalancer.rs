@@ -12,12 +12,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::Result;
+use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_execution::operators::SinkOrder;
 use roastedduck_execution::operators::batch_memory_manager::BatchMemoryManager;
 use roastedduck_execution::parallel::InterruptState;
-use roastedduck_execution::{ExecutionContext, FinalizeTaskResult, PartitionInfo, SinkResult};
+use roastedduck_execution::{
+    ErasedSink, ErasedSource, ExecutionContext, FinalizeTaskResult, OperatorPartitionInfo, PartitionInfo,
+    PhysicalOperator, PhysicalRef, Sink, SinkFinalize, SinkResult,
+};
 use roastedduck_quack::payload::{ChunkPayload, PayloadWriter};
-use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
+use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE};
 
 use super::settings;
 
@@ -167,7 +171,7 @@ pub(super) struct Rebalancer<E> {
 impl<E: BatchEmitter> Rebalancer<E> {
     /// `MakeQuackRebalancerGlobalState`; the settings are those of the client that runs the
     /// query.
-    pub(super) fn new(ctx: &ExecutionContext, column_count: usize, order: SinkOrder, emitter: E) -> Self {
+    fn new(ctx: &ExecutionContext, column_count: usize, order: SinkOrder, emitter: E) -> Self {
         let memory_per_thread = column_count.max(1) as u64 * MEMORY_PER_COLUMN;
         let target_bytes = settings::client_number(settings::TARGET_BATCH_BYTES).max(1);
         Self {
@@ -202,7 +206,7 @@ impl<E: BatchEmitter> Rebalancer<E> {
         &self.emitter
     }
 
-    pub(super) fn max_threads(&self, source_max: usize) -> usize {
+    fn max_threads(&self, source_max: usize) -> usize {
         if self.order != SinkOrder::ByBatchIndex {
             return source_max;
         }
@@ -304,7 +308,7 @@ impl<E: BatchEmitter> Rebalancer<E> {
     }
 
     /// `QuackRebalancerSink`. A blocked call has not looked at the chunk yet.
-    pub(super) fn sink(
+    fn sink(
         &self,
         ctx: &ExecutionContext,
         chunk: &DataChunk,
@@ -366,7 +370,7 @@ impl<E: BatchEmitter> Rebalancer<E> {
     }
 
     /// `QuackRebalancerNextBatch`.
-    pub(super) fn next_batch(&self, local: &mut LocalBatches, partition: &PartitionInfo) -> Result<()> {
+    fn next_batch(&self, local: &mut LocalBatches, partition: &PartitionInfo) -> Result<()> {
         if self.order == SinkOrder::ByBatchIndex {
             self.close_batch(local, partition.min_batch_index)?;
             self.memory.update_min_batch_index(partition.min_batch_index);
@@ -375,7 +379,7 @@ impl<E: BatchEmitter> Rebalancer<E> {
     }
 
     /// `QuackRebalancerCombine`.
-    pub(super) fn combine(&self, ctx: &ExecutionContext, mut local: LocalBatches) -> Result<()> {
+    fn combine(&self, ctx: &ExecutionContext, mut local: LocalBatches) -> Result<()> {
         let min_batch_index = ctx.partition_info.min_batch_index;
         self.close_batch(&mut local, min_batch_index)?;
         if self.order == SinkOrder::ByBatchIndex {
@@ -386,13 +390,13 @@ impl<E: BatchEmitter> Rebalancer<E> {
     }
 
     /// Numbers the rest of the batches (`FinalizeCut`).
-    pub(super) fn finalize(&self) {
+    fn finalize(&self) {
         self.settle_up_to(u64::MAX);
     }
 
     /// The tasks that send what is left; once nothing is, the stream ends
     /// (`QuackEmitRemainingEvent`).
-    pub(super) fn finalize_tasks(&self, ctx: &ExecutionContext) -> Result<usize> {
+    fn finalize_tasks(&self, ctx: &ExecutionContext) -> Result<usize> {
         let ready = self.ready_count.load(Ordering::Acquire);
         if ready > 0 {
             return Ok(ready.min(ctx.env.threads()));
@@ -405,11 +409,133 @@ impl<E: BatchEmitter> Rebalancer<E> {
         Ok(0)
     }
 
-    pub(super) fn poll_finalize_task(&self, ctx: &ExecutionContext) -> Result<FinalizeTaskResult> {
+    fn poll_finalize_task(&self, ctx: &ExecutionContext) -> Result<FinalizeTaskResult> {
         Ok(if self.emit_ready(Some(&ctx.interrupt_state))? {
             FinalizeTaskResult::Finished
         } else {
             FinalizeTaskResult::Blocked
         })
+    }
+}
+
+/// What an operator does whose rows go into a stream.
+pub(super) trait StreamOperator: std::fmt::Debug + Send + Sync + Sized + 'static {
+    type Emitter: BatchEmitter;
+
+    fn name(&self) -> &'static str;
+
+    fn params(&self) -> RenderParams {
+        RenderParams::new()
+    }
+
+    /// Opens the stream when the query starts.
+    fn open(&self) -> Result<Self::Emitter>;
+
+    /// The rows that the operator itself returns, if any.
+    fn as_source(_operator: &BatchSink<Self>) -> Option<&dyn ErasedSource> {
+        None
+    }
+}
+
+/// The operator that puts the rows of its child into a stream.
+#[derive(Debug)]
+pub(super) struct BatchSink<S> {
+    pub stream: S,
+    pub order: SinkOrder,
+    pub types: Vec<LogicalType>,
+    pub children: [PhysicalRef; 1],
+}
+
+impl<S: StreamOperator> PhysicalOperator for BatchSink<S> {
+    fn name(&self) -> &'static str {
+        self.stream.name()
+    }
+    fn types(&self) -> &[LogicalType] {
+        &self.types
+    }
+    fn children(&self) -> &[PhysicalRef] {
+        &self.children
+    }
+    fn as_sink(&self) -> Option<&dyn ErasedSink> {
+        Some(self)
+    }
+    fn as_source(&self) -> Option<&dyn ErasedSource> {
+        S::as_source(self)
+    }
+    fn parallel_sink(&self) -> bool {
+        self.order != SinkOrder::SingleThreaded
+    }
+    fn sink_order_dependent(&self) -> bool {
+        true
+    }
+    fn required_partition_info(&self) -> OperatorPartitionInfo {
+        if self.order == SinkOrder::ByBatchIndex {
+            OperatorPartitionInfo::batch_index()
+        } else {
+            OperatorPartitionInfo::no_partition_info()
+        }
+    }
+    fn params_to_string(&self, _: u64) -> RenderParams {
+        self.stream.params()
+    }
+}
+
+impl<S: StreamOperator> Sink for BatchSink<S> {
+    type Global = Rebalancer<S::Emitter>;
+    type Local = LocalBatches;
+
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
+        let columns = self.children[0].types().len();
+        Ok(Rebalancer::new(ctx, columns, self.order, self.stream.open()?))
+    }
+
+    fn local_sink_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<Self::Local> {
+        Ok(LocalBatches::default())
+    }
+
+    fn sink(
+        &self,
+        ctx: &ExecutionContext,
+        chunk: &DataChunk,
+        global: &Self::Global,
+        local: &mut Self::Local,
+    ) -> Result<SinkResult> {
+        global.sink(ctx, chunk, local)
+    }
+
+    fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, local: Self::Local) -> Result<()> {
+        global.combine(ctx, local)
+    }
+
+    fn finalize(&self, _: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
+        global.finalize();
+        Ok(SinkFinalize::Ready)
+    }
+
+    fn max_threads(&self, global: &Self::Global, source_max: usize) -> usize {
+        global.max_threads(source_max)
+    }
+
+    fn next_batch(
+        &self,
+        _: &ExecutionContext,
+        global: &Self::Global,
+        local: &mut Self::Local,
+        partition: &PartitionInfo,
+    ) -> Result<()> {
+        global.next_batch(local, partition)
+    }
+
+    fn finalize_tasks(&self, ctx: &ExecutionContext, global: &Self::Global) -> Result<usize> {
+        global.finalize_tasks(ctx)
+    }
+
+    fn poll_finalize_task(
+        &self,
+        ctx: &ExecutionContext,
+        global: &Self::Global,
+        _: usize,
+    ) -> Result<FinalizeTaskResult> {
+        global.poll_finalize_task(ctx)
     }
 }

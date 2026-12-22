@@ -72,7 +72,7 @@ impl TransactionContext {
     /// context.
     fn take_current(&mut self) -> Option<Arc<Transaction>> {
         self.client.set_transaction_context(None);
-        self.client.set_active_transaction(None);
+        self.client.set_active_transaction(None, false);
         self.current.take()
     }
 
@@ -130,7 +130,8 @@ impl TransactionContext {
     pub fn current(&mut self) -> Arc<Transaction> {
         let transaction = Arc::clone(self.current.get_or_insert_with(|| Arc::new(self.manager.begin())));
         let erased: Arc<dyn std::any::Any + Send + Sync> = transaction.clone();
-        self.client.set_active_transaction(Some(Arc::downgrade(&erased)));
+        self.client
+            .set_active_transaction(Some(Arc::downgrade(&erased)), !self.auto_commit);
         transaction
     }
 

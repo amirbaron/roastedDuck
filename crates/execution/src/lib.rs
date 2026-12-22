@@ -24,7 +24,7 @@ pub use constraints::table_constraints;
 pub use context::{ClientEnv, ExecutionContext, QueryClient, default_threads};
 pub use expression_executor::{ExpressionExecutor, ScalarEvaluator};
 pub use operator::{
-    ErasedSink, FinalizeTaskResult, Operator, OperatorPartitionData, OperatorPartitionInfo, OperatorResult, OrderPreservationType,
+    ErasedSink, ErasedSource, SinkState, FinalizeTaskResult, Operator, OperatorPartitionData, OperatorPartitionInfo, OperatorResult, OrderPreservationType,
     PartitionInfo, PhysicalOperator, PhysicalRef, Sink, SinkFinalize, SinkResult, Source, SourceResult,
 };
 pub use parallel::{

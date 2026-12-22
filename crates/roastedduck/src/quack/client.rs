@@ -106,6 +106,10 @@ impl Caller {
         self.is_abandoned.store(true, Ordering::Relaxed);
     }
 
+    pub(super) const fn query_id(&self) -> Option<u64> {
+        self.query_id
+    }
+
     /// The threads for requests besides those of the query.
     pub(super) fn async_threads(&self) -> usize {
         self.client.as_deref().map_or(1, async_threads)

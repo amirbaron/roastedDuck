@@ -592,6 +592,9 @@ impl PlanGenerator {
             && let Some(backend) = &table.backend
         {
             backend.validate_insert(insert.return_chunk)?;
+            if let Some(plan) = backend.insert_plan() {
+                return remote_insert(context, plan, resolve_defaults(insert, child)?);
+            }
             let mut columns = vec![0; child.types().len()];
             if insert.column_index_map.is_empty() {
                 columns = (0..child.types().len()).collect();
@@ -613,29 +616,7 @@ impl PlanGenerator {
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &insert.table)?;
         let storage = table_storage(&insert.table)?;
-        let child = if insert.column_index_map.is_empty() {
-            child
-        } else {
-            let input_types = child.types().to_vec();
-            let expressions = insert
-                .column_index_map
-                .iter()
-                .enumerate()
-                .map(|(column, source)| match source {
-                    Some(source) => input_types
-                        .get(*source)
-                        .map(|ty| Expression::reference("", ty.clone(), *source as u64))
-                        .ok_or_else(|| Error::internal("insert column map out of range")),
-                    None => insert
-                        .bound_defaults
-                        .get(column)
-                        .cloned()
-                        .ok_or_else(|| Error::internal("insert without a default")),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let types = expressions.iter().map(|e| e.return_type.clone()).collect();
-            Arc::new(PhysicalProjection::new(types, expressions, child))
-        };
+        let child = resolve_defaults(insert, child)?;
         let constraints = table_constraints(
             &context.transaction,
             &context.catalogs,
@@ -1680,9 +1661,15 @@ impl PlanGenerator {
                 let context = self.context()?;
                 let info = *info;
                 let catalog = context.catalog(&info.catalog)?;
-                if catalog.backend().is_some() {
-                    match children.next() {
-                        Some(query) => {
+                if let Some(backend) = catalog.backend() {
+                    let query = children.next();
+                    let plan = match &query {
+                        Some(_) => backend.create_table_as_plan(&info.info)?,
+                        None => None,
+                    };
+                    match (query, plan) {
+                        (Some(query), Some(plan)) => remote_insert(context, plan, query)?,
+                        (Some(query), None) => {
                             let columns = (0..query.types().len()).collect();
                             Arc::new(crate::operators::PhysicalRemoteModify::new(
                                 query,
@@ -1695,7 +1682,7 @@ impl PlanGenerator {
                                 context.client.function_client.clone(),
                             ))
                         }
-                        None => self.ddl(
+                        (None, _) => self.ddl(
                             "CREATE_TABLE",
                             types,
                             Arc::new(crate::operators::BackendCreateAction {
@@ -2865,6 +2852,54 @@ fn plan_copy_to_file(
         operator.with_parallel_writes()
     } else {
         operator
+    }))
+}
+
+/// Computes the defaults of the columns an INSERT leaves out
+/// (`PhysicalPlanGenerator::ResolveDefaultsProjection`).
+fn resolve_defaults(insert: &LogicalInsert, child: PhysicalRef) -> Result<PhysicalRef> {
+    if insert.column_index_map.is_empty() {
+        return Ok(child);
+    }
+    let input_types = child.types().to_vec();
+    let expressions = insert
+        .column_index_map
+        .iter()
+        .enumerate()
+        .map(|(column, source)| match source {
+            Some(source) => input_types
+                .get(*source)
+                .map(|ty| Expression::reference("", ty.clone(), *source as u64))
+                .ok_or_else(|| Error::internal("insert column map out of range")),
+            None => insert
+                .bound_defaults
+                .get(column)
+                .cloned()
+                .ok_or_else(|| Error::internal("insert without a default")),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let types = expressions.iter().map(|e| e.return_type.clone()).collect();
+    Ok(Arc::new(PhysicalProjection::new(types, expressions, child)))
+}
+
+/// The operator of another system for an INSERT of `rows`.
+fn remote_insert(
+    context: &PlanContext,
+    plan: Box<dyn std::any::Any + Send + Sync>,
+    rows: PhysicalRef,
+) -> Result<PhysicalRef> {
+    let plan = plan
+        .downcast::<crate::operators::RemoteInsertPlan>()
+        .map_err(|_| Error::internal("a catalog with an unknown plan for INSERT"))?;
+    Ok((plan.0)(crate::operators::RemoteInsertInput {
+        order: crate::operators::SinkOrder::of(
+            rows.as_ref(),
+            context.threads,
+            context.preserve_insertion_order,
+        ),
+        rows,
+        client: Arc::clone(&context.client.function_client),
+        transaction: Arc::clone(&context.transaction),
     }))
 }
 

@@ -1,6 +1,7 @@
 //! The catalog of an attached server (`QuackCatalog`): what the server says about its schemas,
 //! tables and views, and the DDL that goes to it.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 
@@ -15,13 +16,14 @@ use roastedduck_catalog::{
     TableEntry, Transaction, ViewEntry,
 };
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, ErrorKind, Result, byte_format};
+use roastedduck_execution::operators::RemoteInsertPlan;
 use roastedduck_function::FunctionClient;
 use roastedduck_planner::ClientContext;
 use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use super::client::{Caller, ClientConnection};
 use super::transaction::RemoteTransaction;
-use super::{INTERRUPT_INTERVAL, client_streams, scan};
+use super::{INTERRUPT_INTERVAL, client_streams, insert, scan};
 
 pub(crate) const TYPE: &str = "quack";
 
@@ -113,6 +115,14 @@ impl Snapshot {
 /// the attached database is this side's (`GetRemoteName`).
 fn remote_name(schema: &SchemaKey, name: &ByteString) -> ByteString {
     QualifiedName::from_qualification(schema.path(), name.clone()).to_sql(QualifiedNameToStringMode::Default)
+}
+
+/// The statement that creates the entry at the server.
+fn remote_sql(info: &CreateInfo) -> Result<ByteString> {
+    let mut info = info.clone();
+    info.catalog.clear();
+    info.to_sql()
+        .ok_or_else(|| Error::internal("a CREATE statement without SQL"))
 }
 
 impl QuackCatalog {
@@ -373,8 +383,10 @@ impl QuackCatalog {
         mut table: TableEntry,
     ) -> Result<CatalogEntry> {
         table.backend = Some(Arc::new(QuackTable {
+            catalog: Weak::clone(&self.own),
             connection: Arc::clone(&self.connection),
-            name: remote_name(schema, &name),
+            name: name.clone(),
+            remote_name: remote_name(schema, &name),
             types: table
                 .columns
                 .iter()
@@ -530,8 +542,6 @@ impl CatalogBackend for QuackCatalog {
         transaction: &Transaction,
         info: &CreateInfo,
     ) -> Result<Option<Arc<CatalogEntry>>> {
-        let mut info = info.clone();
-        info.catalog.clear();
         let unsupported = |what| Err(Error::not_implemented(format!("{what} not implemented yet")));
         let entry = match &info.kind {
             CreateInfoKind::Schema(_) => {
@@ -551,10 +561,8 @@ impl CatalogBackend for QuackCatalog {
             CreateInfoKind::Trigger(_) => return unsupported("CreateTrigger"),
             CreateInfoKind::Secret(_) => return unsupported("CreateSecret"),
         };
-        let sql = info
-            .to_sql()
-            .ok_or_else(|| Error::internal("a CREATE statement without SQL"))?;
-        self.write(client, transaction)?.change_catalog(sql)?;
+        self.write(client, transaction)?
+            .change_catalog(remote_sql(info)?)?;
         Ok(Some(Arc::new(entry)))
     }
 
@@ -574,6 +582,21 @@ impl CatalogBackend for QuackCatalog {
             .to_sql_bytes()
             .ok_or_else(|| Error::internal("a DROP statement without SQL"))?;
         self.write(client, transaction)?.change_catalog(sql)
+    }
+
+    fn create_table_as_plan(&self, info: &CreateInfo) -> Result<Option<Box<dyn Any + Send + Sync>>> {
+        let CreateInfoKind::Table(table) = &info.kind else {
+            return Err(Error::internal("CREATE TABLE AS without a table"));
+        };
+        let catalog = self.own()?;
+        let target = insert::Target {
+            name: table.table.clone(),
+            remote_name: remote_name(&info.schema, &table.table),
+            create: Some(remote_sql(info)?),
+        };
+        Ok(Some(Box::new(RemoteInsertPlan(Box::new(move |input| {
+            insert::plan(catalog, target, input)
+        })))))
     }
 
     fn alter(&self, _: &Arc<FunctionClient>, _: &Transaction, _: &AlterInfo) -> Result<()> {
@@ -630,9 +653,12 @@ impl QuackCatalog {
 /// A table of the server (`QuackTableCatalogEntry`).
 #[derive(Debug)]
 struct QuackTable {
+    /// The catalog has the table in its snapshot.
+    catalog: Weak<QuackCatalog>,
     connection: Arc<ClientConnection>,
-    /// Its name at the server.
     name: ByteString,
+    /// Its name at the server.
+    remote_name: ByteString,
     types: Vec<LogicalType>,
 }
 
@@ -648,6 +674,18 @@ impl TableBackend for QuackTable {
             bind_data: Some(bind_data),
             virtual_columns: scan::virtual_columns(),
         })
+    }
+
+    fn insert_plan(&self) -> Option<Box<dyn Any + Send + Sync>> {
+        let catalog = self.catalog.upgrade()?;
+        let target = insert::Target {
+            name: self.name.clone(),
+            remote_name: self.remote_name.clone(),
+            create: None,
+        };
+        Some(Box::new(RemoteInsertPlan(Box::new(move |input| {
+            insert::plan(catalog, target, input)
+        }))))
     }
 
     fn validate_insert(&self, returning: bool) -> Result<()> {

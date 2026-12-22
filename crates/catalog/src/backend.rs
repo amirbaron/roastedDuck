@@ -1,5 +1,6 @@
 //! Internal adapters for engine-owned catalogs and tables with non-native storage.
 //! These Rust traits are not an extension loading ABI or a public plugin protocol.
+use std::any::Any;
 use std::sync::Arc;
 
 use roastedduck_ast::SchemaKey;
@@ -44,6 +45,13 @@ pub trait CatalogBackend: std::fmt::Debug + Send + Sync {
         Err(roastedduck_common::Error::not_implemented(
             "CREATE is not implemented for this catalog",
         ))
+    }
+    /// The provider's own operator for a CREATE TABLE AS, as [`TableBackend::insert_plan`].
+    fn create_table_as_plan(
+        &self,
+        _info: &roastedduck_ast::CreateInfo,
+    ) -> Result<Option<Box<dyn Any + Send + Sync>>> {
+        Ok(None)
     }
     fn drop_entry(
         &self,
@@ -95,6 +103,11 @@ pub trait TableBackend: std::fmt::Debug + Send + Sync {
         Err(roastedduck_common::Error::not_implemented(
             "MERGE is not implemented for this table",
         ))
+    }
+    /// The provider's own operator for an INSERT: a `RemoteInsertPlan` of the executor, which
+    /// this crate does not know. Without one the rows go through [`TableMutation`].
+    fn insert_plan(&self) -> Option<Box<dyn Any + Send + Sync>> {
+        None
     }
     fn begin_insert(
         &self,
