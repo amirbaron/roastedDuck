@@ -10,7 +10,7 @@ use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result, byte_for
 use roastedduck_planner::remote_pushdown;
 use roastedduck_types::Value;
 
-use super::Connection;
+use super::{AttachPurpose, Connection};
 use crate::attached::AttachedDatabase;
 
 /// `CONNECTED_PARAMETERS_ERROR`
@@ -121,7 +121,7 @@ impl Connection {
             external_resource: target.external_resource.clone(),
         };
         info.options.insert("hidden".into(), Value::boolean(true));
-        self.run_attach(&info)?;
+        self.run_attach(&info, AttachPurpose::Connect)?;
         let database = self
             .database
             .instance

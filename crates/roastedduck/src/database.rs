@@ -3334,6 +3334,15 @@ impl Database {
     }
 }
 
+/// What a database is attached for.
+#[derive(Clone, Copy, Debug)]
+enum AttachPurpose {
+    /// `ATTACH`
+    Statement,
+    /// `CONNECT`, which makes up a name for the database.
+    Connect,
+}
+
 /// The legacy parser can claim the entire input. Otherwise the PEG parser
 /// consumes a single top-level statement at a time.
 #[derive(Debug)]
@@ -3510,6 +3519,10 @@ impl Drop for Connection {
     fn drop(&mut self) {
         // `ClientContext::Destroy`: a query still running is ended first.
         self.cleanup_active_query();
+        if self.is_connected() {
+            // What `CONNECT` attached for itself, nobody else can detach.
+            let _ = self.run_disconnect();
+        }
         // Without an open transaction (which rolls back when its context drops), the
         // databases it used are let go of now (`MetaTransaction::Finalize`).
         if !self.transactions.has_current() {
@@ -5509,7 +5522,7 @@ impl Connection {
     /// `PhysicalAttach::GetDataInternal`. `ATTACH TO NEW TEMPORARY EXTERNAL RESOURCE`
     /// provisions a resource the attachment owns: DETACH tears it down. `ATTACH TO EXTERNAL
     /// RESOURCE <name>` borrows a registered one: DETACH leaves it for DESTROY.
-    fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo) -> Result<()> {
+    fn run_attach(&mut self, info: &roastedduck_ast::AttachInfo, purpose: AttachPurpose) -> Result<()> {
         let Some(external) = info.external_resource.as_deref() else {
             if let Some(attached) = self.attach_database(info)? {
                 self.warn_if_ducklake_metadata(info, &attached)?;
@@ -5520,8 +5533,11 @@ impl Connection {
         let instance = &self.database.instance;
         let (launched, owner, borrowed) = if external.reference_name.is_empty() {
             // The scoped resource is anonymous; its log entries are labelled with the
-            // database it backs.
-            let resource_name = String::from_utf8_lossy(info.name.as_bytes()).into_owned();
+            // database it backs, unless that has no name anybody gave it.
+            let resource_name = match purpose {
+                AttachPurpose::Statement => String::from_utf8_lossy(info.name.as_bytes()).into_owned(),
+                AttachPurpose::Connect => String::new(),
+            };
             let params: Vec<(roastedduck_common::ByteString, Value)> = external
                 .params
                 .iter()
@@ -6504,7 +6520,7 @@ impl Connection {
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::Attach(info) => {
-                self.run_attach(info)?;
+                self.run_attach(info, AttachPurpose::Statement)?;
                 return Ok(StatementRun::Done(nothing()));
             }
             LogicalKind::ExternalResource(data) => {
