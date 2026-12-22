@@ -8,6 +8,7 @@ pub(crate) use prefetch::PendingRead;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::external_file_cache::CacheValidationMode;
 use roastedduck_storage::TableFilter;
 use roastedduck_types::{LogicalType, Sel, SelectionVector, Value, Vector, VectorKind};
 
@@ -82,7 +83,6 @@ impl ParquetReader {
                 Arc::new(CachedMetadata {
                     metadata: Arc::clone(&metadata),
                     footer_len: loaded.footer_len,
-                    validate: handle.validate(),
                     last_modified: handle.last_modified()?,
                     version_tag: handle.version_tag()?,
                 }),
@@ -371,8 +371,6 @@ impl ParquetReader {
 pub struct CachedMetadata {
     pub metadata: Arc<FileMetaData>,
     footer_len: u32,
-    /// Whether the file's handle validated cached data (`validate`).
-    validate: bool,
     /// The file's modification time (microseconds) and version tag when it was read.
     last_modified: i64,
     version_tag: String,
@@ -393,7 +391,7 @@ impl CachedMetadata {
     ) -> Result<bool> {
         Ok(
             roastedduck_function::external_file_cache::ExternalFileCache::is_valid(
-                self.validate,
+                handle.validate(),
                 &self.version_tag,
                 self.last_modified,
                 &handle.version_tag()?,
@@ -403,13 +401,17 @@ impl CachedMetadata {
     }
 
     /// The cached footer of `path`, if the file has not changed since (`TryLoadCaches`).
-    pub fn lookup(cache: &roastedduck_function::ObjectCache, path: &[u8]) -> Option<Arc<Self>> {
+    pub fn lookup(
+        cache: &roastedduck_function::ObjectCache,
+        path: &[u8],
+        validation: CacheValidationMode,
+    ) -> Option<Arc<Self>> {
         let entry = cache.get::<Self>(&Self::key(path))?;
         let metadata =
             std::fs::metadata(roastedduck_function::file_system::local_reader_path(path).ok()?).ok()?;
         let (last_modified, version_tag) = roastedduck_function::caching_file_system::file_version(&metadata);
         roastedduck_function::external_file_cache::ExternalFileCache::is_valid(
-            entry.validate,
+            validation.should_validate(path),
             &entry.version_tag,
             entry.last_modified,
             &version_tag,

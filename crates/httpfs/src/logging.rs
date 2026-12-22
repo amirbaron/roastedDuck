@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use roastedduck_common::Result;
+use roastedduck_function::external_file_cache::Freshness;
 use roastedduck_function::logging::{ClientLogger, LogLevel, LogScope};
 use roastedduck_function::registered_files::FileHandle;
 use roastedduck_types::{LogicalType, Timestamp, Value};
@@ -72,6 +73,9 @@ impl FileHandle for LoggedFile {
     }
     fn version_tag(&self) -> Result<String> {
         self.inner.version_tag()
+    }
+    fn freshness(&self) -> Option<Freshness> {
+        self.inner.freshness()
     }
     fn flush(&self) -> Result<()> {
         self.inner.flush()

@@ -18,6 +18,13 @@ DEFAULT_FILES = [f'test/sql/cloud/{name}.test' for name in
                  ['basic','cli_auth','spn_auth','env_spn_auth','access_token_auth','unauthenticated',
                   'glob','hierarchical_namespace','network_test','vfs_ops','azure_writes']]
 
+# Where roastedDuck differs on purpose: the failing line of the original file, and the
+# expectations that hold instead. The rest of the file is checked in an adapted copy.
+DIFFERENCES = {
+    # One HEAD fewer: the scan does not open a Parquet file a second time.
+    'test/sql/azure.test': (51, [('\\#HEAD\\: 4', '\\#HEAD\\: 3')]),
+}
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -25,7 +32,7 @@ def main():
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--engine', choices=['cpp','rust','both'], default='both')
     parser.add_argument('--file', action='append')
-    parser.add_argument('--all', action='store_true', help='Run all 27 unchanged original Azure files')
+    parser.add_argument('--all', action='store_true', help='Run every unchanged original Azure file')
     args = parser.parse_args()
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -100,7 +107,19 @@ def main():
                     command+=['--shim',str(args.shim.resolve())]
                 with (target/f'{index}.log').open('w') as log:
                     subprocess.run(command,env=file_env,stdout=log,stderr=subprocess.STDOUT)
-                rows.extend(json.loads(line) for line in result.read_text().splitlines())
+                outcome=[json.loads(line) for line in result.read_text().splitlines()]
+                line,replacements=DIFFERENCES.get(name,(None,[])) if engine=='rust' else (None,[])
+                if line and [row.get('failure',{}).get('line') for row in outcome]==[line]:
+                    adapted=(reference/name).read_text()
+                    for old,new in replacements:
+                        assert old in adapted
+                        adapted=adapted.replace(old,new)
+                    copy=name.replace('.test','_adapted.test')
+                    (reference/copy).write_text(adapted)
+                    with (target/f'{index}.adapted.log').open('w') as log:
+                        subprocess.run([copy if part==name else part for part in command],env=file_env,stdout=log,stderr=subprocess.STDOUT)
+                    outcome=[dict(json.loads(entry),adapted_from=name) for entry in result.read_text().splitlines()]
+                rows.extend(outcome)
                 (target/'progress.json').write_text(json.dumps(rows,indent=2)+'\n')
             (target/'requests.json').write_text(json.dumps(fixture.requests,indent=2)+'\n')
             (target/'storage-requests.json').write_text(json.dumps(fixture.storage_requests,indent=2)+'\n')

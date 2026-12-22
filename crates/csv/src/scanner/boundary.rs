@@ -88,15 +88,16 @@ impl CsvIterator {
         let bytes_per_thread = Self::bytes_per_thread(options);
         self.first_one = false;
         self.boundary.boundary_idx += 1;
-        let Some(buffer) = buffer_manager.get_buffer(self.boundary.buffer_idx)? else {
+        let Some((actual_size, is_last_buffer)) = buffer_manager.buffer_extent(self.boundary.buffer_idx)?
+        else {
             return Ok(false);
         };
-        if buffer.is_last_buffer && self.boundary.buffer_pos + bytes_per_thread > buffer.actual_size() {
+        if is_last_buffer && self.boundary.buffer_pos + bytes_per_thread > actual_size {
             return Ok(false);
-        } else if self.boundary.buffer_pos + bytes_per_thread >= buffer.actual_size() {
+        } else if self.boundary.buffer_pos + bytes_per_thread >= actual_size {
             self.boundary.buffer_idx += 1;
             self.boundary.buffer_pos = 0;
-            if buffer_manager.get_buffer(self.boundary.buffer_idx)?.is_none() {
+            if buffer_manager.buffer_extent(self.boundary.buffer_idx)?.is_none() {
                 return Ok(false);
             }
         } else {

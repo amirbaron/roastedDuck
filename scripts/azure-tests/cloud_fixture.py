@@ -231,6 +231,13 @@ class CloudFixture(IdentityFixture):
             ET.SubElement(root, 'NextMarker').text = str(start + page_size) if start + page_size < len(names) else ''
             handler.respond(200, ET.tostring(root), {'Content-Type':'application/xml'})
             return True
+        if blob and handler.command == 'DELETE':
+            # Unlike Path - Delete, Delete Blob answers 202.
+            if entries.pop(path, None) is None:
+                handler.error(404, 'BlobNotFound')
+            else:
+                handler.respond(202)
+            return True
         block_key = (account, container, path)
         if handler.command == 'PUT' and query.get('comp') == 'block':
             self.staged_blocks.setdefault(block_key, {})[query['blockid']] = body

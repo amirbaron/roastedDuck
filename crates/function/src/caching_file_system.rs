@@ -6,13 +6,14 @@
 //! reads, size and modification time from the cache without touching the file.
 
 use std::fs::File;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_buffer::{BufferHandle, DestroyBufferUpon, MemoryTag};
 use roastedduck_common::{Error, ErrorKind, Result};
 
 use crate::external_file_cache::{
-    CacheValidationMode, CachedFile, ExternalFileCache,
+    CacheValidationMode, CachedFile, CachedFileRange, ExternalFileCache, Freshness, ValidationInfo,
 };
 
 fn io_error(message: impl Into<roastedduck_common::ByteString>) -> Error {
@@ -49,11 +50,9 @@ fn native_io_reason(error: &std::io::Error) -> roastedduck_common::ByteString {
 #[derive(Debug)]
 struct OpenFile {
     file: ReadFile,
-    size: u64,
-    /// Microseconds since the Unix epoch, including the fraction of the second.
-    last_modified: i64,
-    /// The device, inode, size and modification time (`GetPosixVersionTag`), hex-encoded.
-    version_tag: String,
+    /// The version when the file was opened. The tag of a local file is its device, inode,
+    /// size and modification time (`GetPosixVersionTag`), hex-encoded.
+    version: ValidationInfo,
 }
 
 #[derive(Debug)]
@@ -101,17 +100,16 @@ impl OpenFile {
             let version_tag = handle.version_tag()?;
             return Ok(Self {
                 file: ReadFile::Registered(handle),
-                size,
-                last_modified,
-                version_tag,
+                version: ValidationInfo { file_size: size, last_modified, version_tag, freshness: None },
             });
         }
         if let Some(file) = crate::object_store::lookup(path) {
             return Ok(Self {
-                size: file.bytes.len() as u64,
                 file: ReadFile::Memory(Arc::clone(&file.bytes)),
-                last_modified: 0,
-                version_tag: String::new(),
+                version: ValidationInfo {
+                    file_size: file.bytes.len() as u64,
+                    ..ValidationInfo::default()
+                },
             });
         }
         let delay_ms = crate::file_system::opener()
@@ -144,10 +142,25 @@ impl OpenFile {
                 delay_ms,
                 logger: crate::logging::FileSystemLogger::open(path),
             },
-            size: metadata.len(),
-            last_modified,
-            version_tag,
+            version: ValidationInfo {
+                file_size: metadata.len(),
+                last_modified,
+                version_tag,
+                freshness: None,
+            },
         })
+    }
+
+    /// The version that is read, with what the reads so far say about using their data again.
+    fn validation(&self) -> ValidationInfo {
+        ValidationInfo { freshness: self.freshness(), ..self.version.clone() }
+    }
+
+    fn freshness(&self) -> Option<Freshness> {
+        match &self.file {
+            ReadFile::Registered(handle) => handle.freshness(),
+            _ => None,
+        }
     }
 
     /// Reads `buffer.len()` bytes at `location`, counted for the running query
@@ -162,7 +175,7 @@ impl OpenFile {
     /// `LocalFileSystem::Read` of `buffer.len()` bytes at `location`.
     fn read_untracked(&self, path: &[u8], buffer: &mut [u8], location: u64) -> Result<()> {
         let end = location.checked_add(buffer.len() as u64);
-        if end.is_none_or(|end| end > self.size) {
+        if end.is_none_or(|end| end > self.version.file_size) {
             return Err(io_error(roastedduck_common::byte_format!(
                 "Could not read enough bytes from file \"{path}\": attempted to read {} bytes from location {location}",
                 buffer.len()
@@ -300,6 +313,24 @@ impl CachedRead {
             },
             ReadData::Owned(bytes) => &bytes[self.offset..self.offset + self.len],
         }
+    }
+}
+
+/// Copies the part of `blocks` from `location` on that fills `target`.
+fn copy_blocks(blocks: &[(Arc<CachedFileRange>, BufferHandle)], target: &mut [u8], location: u64) {
+    let end = location + target.len() as u64;
+    for (block, pin) in blocks {
+        let start = block.location.max(location);
+        let stop = block.end().min(end);
+        if start >= stop {
+            continue;
+        }
+        let dest = (start - location) as usize;
+        let src = (start - block.location) as usize;
+        let count = (stop - start) as usize;
+        // SAFETY: every pin references a completed block. Its contents
+        // are immutable while in the cache.
+        target[dest..dest + count].copy_from_slice(unsafe { &pin.as_slice()[src..src + count] });
     }
 }
 
@@ -453,17 +484,31 @@ impl CachingFileHandle {
         if let Some(open) = &*file {
             return Ok(Arc::clone(open));
         }
-        let open = Arc::new(OpenFile::open(&self.path, self.direct_io)?);
+        // Blocks are fetched in parallel, which a handle with a read buffer of its own
+        // cannot do (`FILE_FLAGS_PARALLEL_ACCESS`). Without the cache that buffer still
+        // saves requests to a caller that reads little at a time.
+        let direct_io = self.direct_io || self.cache_enabled();
+        let open = Arc::new(OpenFile::open(&self.path, direct_io)?);
         if let Some(cached_file) = cached_file {
+            let current = open.validation();
             let mut state = cached_file.write();
-            if !CachedFile::is_valid(&state, self.validate(), &open.version_tag, open.last_modified) {
-                state.drop_blocks();
+            let expired = !self.validate() && state.validation.is_expired();
+            // Without validation the cached version stands until its server's deadline.
+            if self.validate() || expired || state.validation.file_size == 0 {
+                let valid = !expired && state.validation.is_valid_for(self.validate(), &current);
+                if !valid {
+                    state.drop_blocks();
+                }
+                // Validators confirm the data anew; without them its first deadline stays.
+                let deadline = state.validation.freshness;
+                let keep_deadline = valid && !current.has_validators();
+                state.validation = current;
+                if keep_deadline {
+                    state.validation.freshness = deadline;
+                }
+                state.can_seek = true;
+                state.on_disk_file = matches!(open.file, ReadFile::Local { .. });
             }
-            state.file_size = open.size;
-            state.last_modified = open.last_modified;
-            state.version_tag.clone_from(&open.version_tag);
-            state.can_seek = true;
-            state.on_disk_file = matches!(open.file, ReadFile::Local { .. });
         }
         *file = Some(Arc::clone(&open));
         Ok(open)
@@ -505,7 +550,7 @@ impl CachingFileHandle {
 
     /// `GetFileSize`.
     pub fn file_size(&self) -> Result<u64> {
-        self.property(|state| state.file_size, |file| file.size)
+        self.property(|state| state.validation.file_size, |file| file.version.file_size)
     }
 
     pub fn on_disk_file(&self) -> Result<bool> {
@@ -521,12 +566,15 @@ impl CachingFileHandle {
 
     /// `GetLastModifiedTime`, in microseconds since the epoch.
     pub fn last_modified(&self) -> Result<i64> {
-        self.property(|state| state.last_modified, |file| file.last_modified)
+        self.property(|state| state.validation.last_modified, |file| file.version.last_modified)
     }
 
     /// `GetVersionTag`.
     pub fn version_tag(&self) -> Result<String> {
-        self.property(|state| state.version_tag.clone(), |file| file.version_tag.clone())
+        self.property(
+            |state| state.validation.version_tag.clone(),
+            |file| file.version.version_tag.clone(),
+        )
     }
 
     /// Reads `buffer.len()` bytes at `location` from the file, bypassing the cache
@@ -575,29 +623,48 @@ impl CachingFileHandle {
         self.read_internal(nr_bytes, location, Some(source))
     }
 
-    /// The version tag of the open file (empty if not opened), and whether the file
-    /// gives nothing to validate cached data by (`no_validation_metadata`).
-    fn validation_metadata(&self) -> (String, bool) {
-        match &*lock(&self.file) {
-            Some(open) => (
-                open.version_tag.clone(),
-                self.validate() && open.version_tag.is_empty() && open.last_modified == 0,
-            ),
-            None => (String::new(), self.validate()),
+    /// Whether reads go through the cache: it is on, and its data of the file is fresh or
+    /// can be told from that of another version (`ReadsAreCached`).
+    pub fn caches_reads(&self) -> Result<bool> {
+        if !self.cache_enabled() {
+            return Ok(false);
         }
+        let Some(cached_file) = self.ensure_cached_file_current()? else {
+            return Ok(false);
+        };
+        let has_validators =
+            self.validate() && lock(&self.file).as_ref().is_some_and(|file| file.version.has_validators());
+        let state = cached_file.read();
+        Ok(if self.validate() && state.validation.freshness.is_none() {
+            has_validators
+        } else {
+            !state.validation.is_expired()
+        })
     }
 
-    /// Whether reads go through the cache: it is on and cached data of the file can be
-    /// validated (the check at the start of `Read`).
-    pub fn caches_reads(&self) -> bool {
-        self.cache_enabled() && !self.validation_metadata().1
+    /// Applies to the cache what the responses to a read said: how long their data may be
+    /// used, and that the file is still the cached version (`ReconcileCacheAfterRead`).
+    fn reconcile_cache(&self, cached_file: &CachedFile) {
+        let Some(open) = lock(&self.file).clone() else {
+            return;
+        };
+        // A file without a server has said all it can when it was opened.
+        if !matches!(open.file, ReadFile::Registered(_)) {
+            return;
+        }
+        let current = open.validation();
+        let mut state = cached_file.write();
+        if state.validation.is_valid_for(self.validate(), &current) {
+            state.validation.freshness = Freshness::stricter(state.validation.freshness, current.freshness);
+        } else {
+            // Readers keep the blocks they have pinned; the next reads fetch new ones.
+            state.validation = current;
+            state.drop_blocks();
+        }
     }
 
     fn read_internal(&self, nr_bytes: u64, location: u64, source: Option<&[u8]>) -> Result<CachedRead> {
         let len = usize::try_from(nr_bytes).map_err(|_| Error::internal("read larger than memory"))?;
-        let end = location
-            .checked_add(nr_bytes)
-            .ok_or_else(|| io_error("Read offset exceeds file size"))?;
         if nr_bytes == 0 {
             return Ok(CachedRead { data: ReadData::Owned(Vec::new()), offset: 0, len });
         }
@@ -607,15 +674,63 @@ impl CachingFileHandle {
             return Ok(CachedRead { data: ReadData::Owned(bytes), offset: 0, len });
         };
         let manager = cache.buffer_manager();
-        if !self.caches_reads() {
+        if !self.caches_reads()? {
             // Charge uncached reads too, and release the memory immediately
             // when the last reader drops its pin.
             let pin = manager.allocate(MemoryTag::ExternalFileCache, len, true)?;
             pin.block().set_destroy_buffer_upon(DestroyBufferUpon::Unpin);
             // SAFETY: this unpublished buffer is held by just this pin.
-            self.fill(unsafe { &mut pin.as_mut_slice()[..len] }, location, source)?;
+            let target = unsafe { &mut pin.as_mut_slice()[..len] };
+            if source.is_some() {
+                self.fill(target, location, source)?;
+            } else {
+                self.read_uncached(cache, target, location)?;
+            }
             return Ok(CachedRead::pinned(pin, 0, len));
         }
+        let mut blocks = self.pin_blocks(cache, nr_bytes, location, source)?;
+        if blocks.len() == 1 {
+            let (block, pin) = blocks.remove(0);
+            let offset = (location - block.location) as usize;
+            return Ok(CachedRead::pinned(pin, offset, len));
+        }
+        // Parquet decoders need contiguous bytes. Keep the underlying blocks
+        // pinned for the lifetime of this read, as in FileBufferHandleGroup.
+        let merged = manager.allocate(MemoryTag::Allocator, len, true)?;
+        merged.block().set_destroy_buffer_upon(DestroyBufferUpon::Unpin);
+        // SAFETY: merged is newly allocated and immutable after this copy.
+        copy_blocks(&blocks, unsafe { &mut merged.as_mut_slice()[..len] }, location);
+        let pins = blocks.into_iter().map(|(_, pin)| pin).collect();
+        Ok(CachedRead { data: ReadData::Combined { merged, _pins: pins }, offset: 0, len })
+    }
+
+    /// Fills `buffer` from `location` on, through the cache if it keeps the file.
+    pub fn read_into(&self, buffer: &mut [u8], location: u64) -> Result<()> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        match &self.cache {
+            Some(cache) if self.caches_reads()? => {
+                let blocks = self.pin_blocks(cache, buffer.len() as u64, location, None)?;
+                copy_blocks(&blocks, buffer, location);
+                Ok(())
+            }
+            Some(cache) => self.read_uncached(cache, buffer, location),
+            None => self.read_direct(buffer, location),
+        }
+    }
+
+    /// The blocks of the cache that cover a range, in order and in memory.
+    fn pin_blocks(
+        &self,
+        cache: &ExternalFileCache,
+        nr_bytes: u64,
+        location: u64,
+        source: Option<&[u8]>,
+    ) -> Result<Vec<(Arc<CachedFileRange>, BufferHandle)>> {
+        let end = location
+            .checked_add(nr_bytes)
+            .ok_or_else(|| io_error("Read offset exceeds file size"))?;
         let file = self
             .ensure_cached_file_current()?
             .ok_or_else(|| Error::internal("missing cached file"))?;
@@ -636,65 +751,160 @@ impl CachingFileHandle {
             )
         };
         let blocks = cache.acquire_blocks(&file, begin, limit, max);
-        let mut pins = Vec::with_capacity(blocks.len());
-        for block in &blocks {
-            let mut slot = lock(&block.block);
-            if let Some(handle) = slot.as_ref()
-                && let Some(pin) = manager.try_pin(handle)?
-            {
-                pins.push(pin);
-                continue;
-            }
-            let bytes =
-                usize::try_from(block.nr_bytes).map_err(|_| Error::internal("cache block too large"))?;
-            // DuckDB's external cache blocks include the eight-byte storage
-            // header before alignment. Rust temporary buffers have no header.
-            let allocation = bytes
-                .checked_add(8)
-                .ok_or_else(|| Error::internal("cache block too large"))?;
-            let pin = manager.allocate(
-                MemoryTag::ExternalFileCache,
-                allocation,
-                !cache.can_spill(&self.path, block.nr_bytes),
-            )?;
-            let supplied = source.and_then(|input| {
-                let offset = usize::try_from(block.location.checked_sub(location)?).ok()?;
-                input.get(offset..offset.checked_add(bytes)?)
-            });
-            // SAFETY: this is a fresh allocation and no other reader can
-            // see its block handle until this fill succeeds.
-            self.fill(
-                unsafe { &mut pin.as_mut_slice()[..bytes] },
-                block.location,
-                supplied,
-            )?;
+        let missing = blocks.iter().filter(|block| !block.is_loaded()).count();
+        let pins = if source.is_some() || missing < 2 {
+            blocks
+                .iter()
+                .map(|block| self.pin_block(cache, block, location, source))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            self.fetch_parallel(cache, missing, blocks.iter().collect(), |block| {
+                self.pin_block(cache, block, location, None)
+            })?
+        };
+        self.reconcile_cache(&file);
+        Ok(blocks.into_iter().zip(pins).collect())
+    }
+
+    /// The pinned block, read from the file unless the cache still holds it.
+    fn pin_block(
+        &self,
+        cache: &ExternalFileCache,
+        block: &CachedFileRange,
+        location: u64,
+        source: Option<&[u8]>,
+    ) -> Result<BufferHandle> {
+        let manager = cache.buffer_manager();
+        let mut slot = lock(&block.block);
+        if let Some(handle) = slot.as_ref()
+            && let Some(pin) = manager.try_pin(handle)?
+        {
+            return Ok(pin);
+        }
+        let bytes = usize::try_from(block.nr_bytes).map_err(|_| Error::internal("cache block too large"))?;
+        // DuckDB's external cache blocks include the eight-byte storage
+        // header before alignment. Rust temporary buffers have no header.
+        let allocation = bytes
+            .checked_add(8)
+            .ok_or_else(|| Error::internal("cache block too large"))?;
+        let pin = manager.allocate(
+            MemoryTag::ExternalFileCache,
+            allocation,
+            !cache.can_spill(&self.path, block.nr_bytes),
+        )?;
+        let supplied = source.and_then(|input| {
+            let offset = usize::try_from(block.location.checked_sub(location)?).ok()?;
+            input.get(offset..offset.checked_add(bytes)?)
+        });
+        // SAFETY: this is a fresh allocation and no other reader can
+        // see its block handle until this fill succeeds.
+        self.fill(
+            unsafe { &mut pin.as_mut_slice()[..bytes] },
+            block.location,
+            supplied,
+        )?;
+        let reuse_prohibited = lock(&self.file)
+            .as_ref()
+            .is_some_and(|file| file.freshness() == Some(Freshness::Never));
+        if !reuse_prohibited {
             *slot = Some(Arc::clone(pin.block()));
-            pins.push(pin);
         }
-        if pins.len() == 1 {
-            let offset = (location - blocks[0].location) as usize;
-            return Ok(CachedRead::pinned(pins.remove(0), offset, len));
-        }
-        // Parquet decoders need contiguous bytes. Keep the underlying blocks
-        // pinned for the lifetime of this read, as in FileBufferHandleGroup.
-        let merged = manager.allocate(MemoryTag::Allocator, len, true)?;
-        merged.block().set_destroy_buffer_upon(DestroyBufferUpon::Unpin);
-        // SAFETY: merged is newly allocated and immutable after this copy.
-        let target = unsafe { &mut merged.as_mut_slice()[..len] };
-        for (block, pin) in blocks.iter().zip(&pins) {
-            let start = block.location.max(location);
-            let stop = block.end().min(end);
-            if start >= stop {
-                continue;
+        Ok(pin)
+    }
+
+    /// Runs `fetch` on every item, of which `requests` need the file, with helper threads
+    /// if the file is remote (DuckDB's `FetchBlockTask`s on the asynchronous scheduler).
+    /// The results are in the order of `items`.
+    fn fetch_parallel<I: Send, T: Send>(
+        &self,
+        cache: &ExternalFileCache,
+        requests: usize,
+        items: Vec<I>,
+        fetch: impl Fn(I) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let client = crate::file_system::opener();
+        let permits = if crate::file_system::is_remote_file(&self.path) {
+            let limit = client
+                .as_ref()
+                .and_then(|client| client.settings()?.current_setting("async_threads").ok()?.as_i64())
+                .map_or(0, |threads| usize::try_from(threads).unwrap_or(0));
+            cache.fetch_permits(requests.saturating_sub(1), limit)
+        } else {
+            Vec::new()
+        };
+        let count = items.len();
+        let queue = Mutex::new(items.into_iter().enumerate());
+        let failed = AtomicBool::new(false);
+        let work = || -> Result<Vec<(usize, T)>> {
+            let mut done = Vec::new();
+            while !failed.load(Ordering::Relaxed) {
+                let Some((index, item)) = lock(&queue).next() else {
+                    break;
+                };
+                let result = client
+                    .as_ref()
+                    .map_or(Ok(()), |client| client.interrupt_check())
+                    .and_then(|()| fetch(item));
+                match result {
+                    Ok(result) => done.push((index, result)),
+                    Err(error) => {
+                        failed.store(true, Ordering::Relaxed);
+                        return Err(error);
+                    }
+                }
             }
-            let dest = (start - location) as usize;
-            let src = (start - block.location) as usize;
-            let count = (stop - start) as usize;
-            // SAFETY: every pin references a completed block. Its contents
-            // are immutable while in the cache.
-            target[dest..dest + count].copy_from_slice(unsafe { &pin.as_slice()[src..src + count] });
+            Ok(done)
+        };
+        let metrics = roastedduck_common::profiling::active_metrics();
+        let mut results = std::thread::scope(|scope| {
+            let helpers: Vec<_> = permits
+                .into_iter()
+                .filter_map(|permit| {
+                    let (work, client, metrics) = (&work, client.clone(), metrics.as_ref());
+                    std::thread::Builder::new()
+                        .name("file-fetch".into())
+                        .spawn_scoped(scope, move || {
+                            let _permit = permit;
+                            let _opener = client.map(crate::file_system::activate_opener);
+                            let _metrics = roastedduck_common::profiling::activate(metrics);
+                            work()
+                        })
+                        .ok()
+                })
+                .collect();
+            let mut results = work();
+            for helper in helpers {
+                let helped = helper
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::internal("A file read panicked")));
+                results = results.and_then(|mut results| {
+                    results.append(&mut helped?);
+                    Ok(results)
+                });
+            }
+            results
+        })?;
+        if results.len() != count {
+            return Err(Error::internal("A file read is missing a part"));
         }
-        Ok(CachedRead { data: ReadData::Combined { merged, _pins: pins }, offset: 0, len })
+        results.sort_unstable_by_key(|(index, _)| *index);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Reads a range the cache does not keep (`ReadUncached`): in the parts a cached read
+    /// is split into, so the requests are the same with and without the cache.
+    fn read_uncached(&self, cache: &ExternalFileCache, buffer: &mut [u8], location: u64) -> Result<()> {
+        let (_, max) = cache.block_sizes(&self.path, self.reader_sized);
+        let max = usize::try_from(max).unwrap_or(usize::MAX);
+        // A handle opened with a read buffer serves one read at a time.
+        if buffer.len() <= max || !self.direct_io || !crate::file_system::is_remote_file(&self.path) {
+            return self.read_direct(buffer, location);
+        }
+        let parts: Vec<_> = buffer.chunks_mut(max).enumerate().collect();
+        self.fetch_parallel(cache, parts.len(), parts, |(index, part)| {
+            self.read_direct(part, location + (index * max) as u64)
+        })?;
+        Ok(())
     }
 
     fn fill(&self, buffer: &mut [u8], location: u64, source: Option<&[u8]>) -> Result<()> {
@@ -753,11 +963,11 @@ mod tests {
         assert!(cache.should_cache_file(b"https://example.org/data.parquet"));
         let file = CachingFileHandle::open(Some(cache.clone()), &path, CacheValidationMode::NoValidation)?;
         assert!(file.validate());
-        assert!(!file.caches_reads());
+        assert!(!file.caches_reads().unwrap());
         assert_eq!(file.read(32, 17)?.bytes()[0], 17);
         assert!(cache.cached_file_information().is_empty());
         cache.set_cache_local_files(true);
-        assert!(file.caches_reads());
+        assert!(file.caches_reads().unwrap());
         assert_eq!(file.read(32, 17)?.bytes()[0], 17);
         assert_eq!(cache.cached_file_information().len(), 1);
         cache.set_cache_local_files(false);
@@ -877,7 +1087,7 @@ mod tests {
         assert_eq!(cache.cached_file_count(), 1);
         cache.set_enabled(false);
         assert_eq!(cache.cached_file_count(), 0);
-        assert!(!handle.caches_reads());
+        assert!(!handle.caches_reads().unwrap());
         assert_eq!(handle.read(100, 100).unwrap().bytes(), expected(100, 100));
         assert_eq!(ranges(&cache), Vec::new());
         cache.set_enabled(true);

@@ -608,7 +608,7 @@ impl LeafReader {
     fn cache_page_header_range(&self, offset: u64) -> Result<()> {
         const ASSUMED_HEADER_SIZE: u64 = 256;
         let file = &self.context.file;
-        if self.context.prefetch || !file.handle().caches_reads() {
+        if self.context.prefetch || !file.handle().caches_reads()? {
             return Ok(());
         }
         let len = file.size().saturating_sub(offset).min(ASSUMED_HEADER_SIZE);

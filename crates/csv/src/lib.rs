@@ -16,3 +16,4 @@ pub mod schema;
 pub mod sniff_csv;
 pub mod sniffer;
 pub mod state_machine;
+mod stored_file;

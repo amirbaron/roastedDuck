@@ -292,10 +292,12 @@ fn create_huggingface_secret(input: &CreateSecretInput) -> Result<KeyValueSecret
     for (name, value) in &input.options {
         let lower = name.to_ascii_lowercase();
         let Some(ty) = parameters.get(std::str::from_utf8(&lower).unwrap_or("")) else {
-            let default_string = if input.provider.is_empty() { "default " } else { "" };
-            return Err(Error::binder(byte_format!(
-                "Unknown parameter \"{name}\" for secret type \"huggingface\" with {default_string}provider \"{provider}\""
-            )));
+            return Err(unknown_parameter(
+                name,
+                "huggingface",
+                provider,
+                input.provider.is_empty(),
+            ));
         };
         token = value
             .default_cast_as(ty)
@@ -539,7 +541,6 @@ fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             input.provider.is_empty(),
         ));
     }
-    let default_string = if input.provider.is_empty() { "default " } else { "" };
     let mut map = BTreeMap::new();
     // r2 defaults precede explicit endpoint/url_style overrides.
     if input.secret_type == "r2" {
@@ -559,10 +560,7 @@ fn create_s3_secret(input: &CreateSecretInput) -> Result<KeyValueSecret> {
         let native = name.to_ascii_lowercase();
         let lower = std::str::from_utf8(native.as_bytes()).unwrap_or("").to_owned();
         let Some(ty) = parameters.get(&lower) else {
-            return Err(Error::binder(byte_format!(
-                "Unknown parameter \"{name}\" for secret type \"{}\" with {default_string}provider \"{provider}\"",
-                input.secret_type
-            )));
+            return Err(unknown_parameter(name, &input.secret_type, provider, input.provider.is_empty()));
         };
         let cast = value.default_cast_as(ty).map_err(|error| {
             let message = error.raw_message();
@@ -1179,6 +1177,15 @@ fn type_not_found(secret_type: &str) -> Error {
     }
 }
 
+/// The error of an option that a secret of this type and provider does not have
+/// (`SecretManager::BindCreateSecret`).
+fn unknown_parameter(name: &ByteString, secret_type: &str, provider: &str, was_default: bool) -> Error {
+    Error::binder(byte_format!(
+        "Unknown parameter \"{name}\" for secret type \"{secret_type}\" with {}provider \"{provider}\"",
+        if was_default { "default " } else { "" }
+    ))
+}
+
 /// `SecretManager::ThrowProviderNotFoundError`.
 fn provider_not_found(secret_type: &str, provider: &str, was_default: bool) -> Error {
     let extension = find_extension(format!("{secret_type}/{provider}"), EXTENSION_SECRET_PROVIDERS);
@@ -1525,17 +1532,13 @@ impl SecretManager {
         if !known_type || (provider != "config" && provider != "env") {
             return Err(provider_not_found(&input.secret_type, &provider, was_default));
         }
-        let default_string = if was_default { "default " } else { "" };
         let parameters = Parameters::new("http", &provider);
         let mut options = BTreeMap::new();
         for (name, value) in &input.options {
             let native = name.to_ascii_lowercase();
             let lower = std::str::from_utf8(&native).unwrap_or("");
             let Some(ty) = parameters.get(lower) else {
-                return Err(Error::binder(byte_format!(
-                    "Unknown parameter \"{name}\" for secret type \"{}\" with {default_string}provider \"{provider}\"",
-                    input.secret_type
-                )));
+                return Err(unknown_parameter(name, &input.secret_type, &provider, was_default));
             };
             let cast = value.default_cast_as(ty).map_err(|error| {
                 let message = error.raw_message();

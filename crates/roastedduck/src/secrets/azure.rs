@@ -15,13 +15,15 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
         return Err(provider_not_found("azure", provider, input.provider.is_empty()));
     }
     let mut map = BTreeMap::new();
-    for (key, value) in &input.options {
-        let key = String::from_utf8_lossy(key.to_ascii_lowercase().as_bytes()).into_owned();
+    for (name, value) in &input.options {
+        let key = String::from_utf8_lossy(name.to_ascii_lowercase().as_bytes()).into_owned();
         let Some(ty) = parameters.get(&key) else {
-            let default = if input.provider.is_empty() { "default " } else { "" };
-            return Err(Error::binder(format!(
-                "Unknown parameter '{key}' for secret type 'azure' with {default}provider '{provider}'"
-            )));
+            return Err(super::unknown_parameter(
+                name,
+                "azure",
+                provider,
+                input.provider.is_empty(),
+            ));
         };
         let value = value.default_cast_as(ty).map_err(|error| {
             Error::binder(format!(
@@ -73,6 +75,7 @@ impl roastedduck_httpfs::azure::ResolveAzureSecret for AzureSecretLookup {
             .lookup_secret(path, "azure")?
             .map(|entry| {
                 Ok(roastedduck_httpfs::azure::AzureSecret {
+                    storage: entry.storage,
                     name: String::from_utf8_lossy(entry.secret.name.as_bytes()).into_owned(),
                     provider: entry.secret.provider,
                     values: entry.secret.map,

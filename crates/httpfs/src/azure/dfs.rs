@@ -8,22 +8,21 @@ use roastedduck_function::registered_files::{FileHandle, FileSystem};
 
 use super::client::Client;
 use super::url::encode;
-use super::{AzureBlobFileSystem, io_error};
+use super::{AzureBlobFileSystem, Listed, as_directory, components, io_error};
 
 #[derive(Debug)]
 pub struct AzureDfsFileSystem;
 
-#[derive(Debug)]
-struct PathEntry {
-    name: String,
-    directory: bool,
+fn text(path: &[u8]) -> Result<&str> {
+    std::str::from_utf8(path).map_err(io_error)
 }
 
 fn client(path: &[u8]) -> Result<Client> {
-    Client::new(std::str::from_utf8(path).map_err(io_error)?)
+    Client::new(text(path)?)
 }
 
-fn paths(client: &Client, directory: &str, recursive: bool) -> Result<Vec<PathEntry>> {
+/// `ListPaths`. A missing directory is empty.
+fn paths(client: &Client, directory: &str, recursive: bool) -> Result<Vec<Listed>> {
     let mut result = Vec::new();
     let mut marker = String::new();
     loop {
@@ -36,6 +35,13 @@ fn paths(client: &Client, directory: &str, recursive: bool) -> Result<Vec<PathEn
             query.push_str(&encode(directory, false));
         }
         let mut response = client.request("GET", None, &query, Vec::new(), &[])?;
+        if response
+            .headers()
+            .get("x-ms-error-code")
+            .is_some_and(|code| code == "PathNotFound")
+        {
+            return Ok(result);
+        }
         client.check(&response, "ListPaths")?;
         let next = response
             .headers()
@@ -52,16 +58,19 @@ fn paths(client: &Client, directory: &str, recursive: bool) -> Result<Vec<PathEn
         let value: serde_json::Value = serde_json::from_slice(&body).map_err(io_error)?;
         if let Some(entries) = value.get("paths").and_then(serde_json::Value::as_array) {
             for entry in entries {
-                let name = entry
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| io_error("ADLS path has no name"))?;
-                let directory = entry
-                    .get("isDirectory")
-                    .is_some_and(|v| v.as_bool() == Some(true) || v.as_str() == Some("true"));
-                result.push(PathEntry {
-                    name: name.into(),
-                    directory,
+                let field = |name: &str| match entry.get(name) {
+                    Some(serde_json::Value::String(text)) => Some(text.clone()),
+                    Some(serde_json::Value::Null) | None => None,
+                    Some(value) => Some(value.to_string()),
+                };
+                result.push(Listed {
+                    name: field("name").ok_or_else(|| io_error("ADLS path has no name"))?,
+                    directory: field("isDirectory").as_deref() == Some("true"),
+                    metadata: Listed::metadata(
+                        field("contentLength").as_deref(),
+                        field("lastModified").as_deref(),
+                        field("etag").as_deref(),
+                    ),
                 });
             }
         }
@@ -75,32 +84,27 @@ fn paths(client: &Client, directory: &str, recursive: bool) -> Result<Vec<PathEn
     }
 }
 
+/// `Walk`: adds the files below `directory` that match the pattern, whose component `index`
+/// is the first one to match below it.
 fn walk(
     client: &Client,
     directory: &str,
-    pattern: &str,
-    end: usize,
-    result: &mut Vec<ByteString>,
+    pattern: &[&str],
+    index: usize,
+    result: &mut Vec<Listed>,
 ) -> Result<()> {
-    let recursive = pattern[..end].contains("**");
-    if recursive && end < pattern.len() {
-        return Err(Error::not_implemented(format!(
-            "abfss do not manage recursive lookup patterns, {pattern} is therefor illegal, only pattern ending by ** are allowed."
-        )));
-    }
+    let recursive = pattern[index] == "**";
     for entry in paths(client, directory, recursive)? {
         if entry.directory {
+            let name = entry.name.rsplit('/').next().unwrap_or_default();
             if !recursive
-                && end < pattern.len()
-                && roastedduck_common::glob::glob(entry.name.as_bytes(), &pattern.as_bytes()[..end])
+                && index + 1 < pattern.len()
+                && roastedduck_common::glob::glob(name.as_bytes(), pattern[index].as_bytes())
             {
-                let next = pattern[end + 1..]
-                    .find('/')
-                    .map_or(pattern.len(), |offset| end + 1 + offset);
-                walk(client, &entry.name, pattern, next, result)?;
+                walk(client, &entry.name, pattern, index + 1, result)?;
             }
-        } else if roastedduck_common::glob::glob(entry.name.as_bytes(), pattern.as_bytes()) {
-            result.push(format!("{}{}", client.parsed.result_prefix(), entry.name).into());
+        } else if crate::s3::path_matches(&components(&entry.name), pattern, true) {
+            result.push(entry);
         }
     }
     Ok(())
@@ -135,36 +139,29 @@ impl FileSystem for AzureDfsFileSystem {
     }
     fn glob(&self, path: &[u8]) -> Result<Vec<ByteString>> {
         let client = client(path)?;
-        let Some(wildcard) = client.parsed.path.find(['*', '[', '\\']) else {
+        let wildcard = ['*', '[', '\\'];
+        if !client.parsed.path.contains(wildcard) {
             return if self.is_file(path)? {
                 Ok(vec![path.into()])
             } else {
                 Ok(Vec::new())
             };
-        };
-        let root = client.parsed.path[..wildcard].rfind('/').unwrap_or(0);
-        let end = client.parsed.path[root + 1..]
-            .find('/')
-            .map_or(client.parsed.path.len(), |offset| root + 1 + offset);
+        }
+        let pattern = components(&client.parsed.path);
+        let index = pattern
+            .iter()
+            .position(|part| part.contains(wildcard))
+            .unwrap_or_default();
         let mut result = Vec::new();
-        walk(
-            &client,
-            &client.parsed.path[..root],
-            &client.parsed.path,
-            end,
-            &mut result,
-        )?;
-        Ok(result)
+        walk(&client, &pattern[..index].join("/"), &pattern, index, &mut result)?;
+        // The matches keep the form of the pattern, `<container>@<account>.<endpoint>/` or
+        // `<account>.<endpoint>/<container>/`.
+        let prefix = text(&path[..path.len() - client.parsed.path.len()])?;
+        Ok(result.into_iter().map(|file| file.matched(prefix)).collect())
     }
     fn is_file(&self, path: &[u8]) -> Result<bool> {
         let client = client(path)?;
-        let response = client.request(
-            "HEAD",
-            Some(client.parsed.path.trim_end_matches('/')),
-            "",
-            Vec::new(),
-            &[],
-        )?;
+        let response = client.properties(client.parsed.path.trim_end_matches('/'))?;
         if response.status().as_u16() == 404 {
             return Ok(false);
         }
@@ -173,14 +170,8 @@ impl FileSystem for AzureDfsFileSystem {
         Ok(!path.ends_with(b"/") && !directory_header(&response))
     }
     fn is_dir(&self, path: &[u8]) -> Result<bool> {
-        let client = client(path)?;
-        let response = client.request(
-            "HEAD",
-            Some(client.parsed.path.trim_end_matches('/')),
-            "",
-            Vec::new(),
-            &[],
-        )?;
+        let client = Client::for_directory(text(path)?)?;
+        let response = client.properties(client.parsed.path.trim_end_matches('/'))?;
         if response.status().as_u16() == 404 {
             return Ok(false);
         }
@@ -189,7 +180,7 @@ impl FileSystem for AzureDfsFileSystem {
         Ok(path.ends_with(b"/") || directory_header(&response))
     }
     fn mkdir(&self, path: &[u8]) -> Result<()> {
-        let client = client(path)?;
+        let client = Client::for_directory(text(path)?)?;
         let response = client.request(
             "PUT",
             Some(&client.parsed.path),
@@ -203,6 +194,9 @@ impl FileSystem for AzureDfsFileSystem {
         let client = client(path)?;
         let response = client.request("DELETE", Some(&client.parsed.path), "", Vec::new(), &[])?;
         client.check(&response, "Delete of")
+    }
+    fn list_files_recursive(&self, path: &[u8]) -> Result<Vec<ByteString>> {
+        self.glob(format!("{}**", as_directory(text(path)?)).as_bytes())
     }
     fn rename(&self, _source: &[u8], _target: &[u8]) -> Result<()> {
         // The pinned extension inherits FileSystem's unsupported MoveFile.

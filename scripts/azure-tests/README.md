@@ -32,10 +32,10 @@ does not emulate ADLS Gen2 or Azure identity providers; passing these checks doe
 not establish those capabilities or live-cloud acceptance. The C++ extension is
 used only by the separate oracle process.
 
-`dfs_control.py` runs 12 paired ADLS SQL controls against `dfs_fixture.py`, a separate
+`dfs_control.py` runs 18 paired ADLS SQL controls against `dfs_fixture.py`, a separate
 loopback REST fixture. It verifies SharedKey signatures, hierarchical listings,
 continuation pages, sequential append positions and visibility on flush. Tests
-cover `abfs://` and `abfss://`, reads, the upstream glob restrictions, intermediate
+cover `abfs://` and `abfss://`, reads, recursive globs, missing directories, intermediate
 commits, close=true and partitioned Parquet. It takes `--cli`, `--oracle`,
 `--extension` and `--out`; `--engine cpp` can qualify the fixture independently.
 This is protocol-fixture acceptance, not an Azurite ADLS capability or live Azure.
@@ -59,11 +59,17 @@ the real SQL lookup, including helper descendants. Pass `--api-probe` pointing a
 the signed `aws_interrupt_probe` example to verify the actual Rust ErrorKind as
 well as the native CLI behavior.
 
-`upstream_cloud.py --all` runs all 27 original Azure files, including the four
+`upstream_checks.py` runs the two check scripts of the extension, which count token
+requests and compare the spelling of ADLS glob results. It takes `--cli`, `--oracle`,
+`--source`, `--extension` and `--out`.
+
+`upstream_cloud.py --all` runs all 30 original Azure files, including the four
 fixed-port proxy tests, both large/concurrent write suites and data integrity.
 It uses owned TLS/token/storage services and a CONNECT proxy restricted to the
 fixture hostnames. Ports 3128 and 3129 must be free; the script never stops another
 service to obtain them. Original SQL and data remain unchanged and are hashed.
+Where roastedDuck differs on purpose (`DIFFERENCES` in the script), the original file runs
+first and must fail at the known line; a copy with the other expectation checks the rest.
 The integrity case uses real persistent secret files in an owned directory and
 sets both of its upstream prerequisite environment variables.
 

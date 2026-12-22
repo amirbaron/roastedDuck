@@ -86,10 +86,12 @@ pub(super) fn create(input: &CreateSecretInput) -> Result<KeyValueSecret> {
             other => other,
         };
         let Some(ty) = parameters.get(&lower) else {
-            let default = if input.provider.is_empty() { "default " } else { "" };
-            return Err(Error::binder(roastedduck_common::byte_format!(
-                "Unknown parameter '{name}' for secret type 'postgres' with {default}provider '{provider}'"
-            )));
+            return Err(super::unknown_parameter(
+                name,
+                "postgres",
+                provider,
+                input.provider.is_empty(),
+            ));
         };
         let value = value.default_cast_as(ty).map_err(|error| {
             Error::binder(format!(

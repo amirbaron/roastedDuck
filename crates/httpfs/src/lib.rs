@@ -439,7 +439,7 @@ struct HttpFile {
     agent: Arc<client_cache::Client>,
     signing: Option<s3::RequestSigning>,
     logger: Option<logging::HttpLogger>,
-    // Azure's opt-in stats count Content-Length even on HEAD; HTTPFS counts streamed bytes.
+    // Azure's opt-in stats count the length of response bodies; HTTPFS counts streamed bytes.
     azure_stats: Option<bool>,
     client: Option<std::sync::Weak<roastedduck_function::FunctionClient>>,
     /// The read buffer of a handle opened without direct I/O; `None` reads exact ranges.
@@ -649,6 +649,12 @@ pub(crate) fn take_response_metadata<B>(
 }
 
 fn request_error(error: &ureq::Error, method: &str, url: &str, httplib: bool) -> Error {
+    let reason = failure_reason(error, url, httplib);
+    io_error(format!("{reason} error for HTTP {method} to '{url}'"))
+}
+
+/// Why a request got no response, in the words of the HTTP client in use.
+fn failure_reason(error: &ureq::Error, url: &str, httplib: bool) -> String {
     if let ureq::Error::Other(error) = error
         && let Some(certificate) = error.downcast_ref::<openssl_tls::CertificateError>()
     {
@@ -659,7 +665,7 @@ fn request_error(error: &ureq::Error, method: &str, url: &str, httplib: bool) ->
         } else {
             "SSL server verification failed"
         };
-        return io_error(format!("{reason} error for HTTP {method} to '{url}'"));
+        return reason.into();
     }
     if let ureq::Error::Other(error) = error {
         let reason = if error.is::<openssl_tls::CertificateFileError>() {
@@ -684,7 +690,7 @@ fn request_error(error: &ureq::Error, method: &str, url: &str, httplib: bool) ->
             None
         };
         if let Some(reason) = reason {
-            return io_error(format!("{reason} error for HTTP {method} to '{url}'"));
+            return reason.into();
         }
     }
     let connection_reason = if httplib {
@@ -730,10 +736,7 @@ fn request_error(error: &ureq::Error, method: &str, url: &str, httplib: bool) ->
         ureq::Error::Http(error) if error.to_string().contains("uri") => Some(uri_reason),
         _ => None,
     };
-    if let Some(reason) = reason {
-        return io_error(format!("{reason} error for HTTP {method} to '{url}'"));
-    }
-    io_error(format!("{error} error for HTTP {method} to '{url}'"))
+    reason.map_or_else(|| error.to_string(), str::to_owned)
 }
 
 /// Whether an HTTP secret that applies to `url` switches certificate verification off (DuckDB
@@ -967,6 +970,7 @@ impl HttpFile {
                 }
                 let result = result.map(|response| {
                     if self.azure_stats == Some(true)
+                        && request_method != "HEAD"
                         && let Some(client) = &client
                     {
                         let length = response
@@ -1126,6 +1130,7 @@ impl HttpFile {
                             self.parameters.httplib,
                         );
                     }
+                    Err(error) if self.azure_stats.is_some() => last = azure::transport_error(&error, url),
                     Err(error) => last = request_error(&error, request_method, url, self.parameters.httplib),
                 }
             }

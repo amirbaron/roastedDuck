@@ -264,7 +264,7 @@ fn read_parquet_partition_stats(
         };
         let mut result = Vec::new();
         for path in &data.files.files {
-            let Some(entry) = crate::reader::CachedMetadata::lookup(cache, path) else {
+            let Some(entry) = crate::reader::CachedMetadata::lookup(cache, path, data.options.cache_validation) else {
                 return Vec::new();
             };
             result.extend(entry.metadata.row_groups.iter().map(|group| {

@@ -1,5 +1,6 @@
 //! Database-local filesystem callbacks. File contents remain streamed, never cached here.
 use crate::ObjectCache;
+use crate::external_file_cache::Freshness;
 use roastedduck_common::{ByteString, Error, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,6 +36,11 @@ pub trait FileHandle: std::fmt::Debug + Send + Sync {
     /// without one retain the existing size/modification-time validation.
     fn version_tag(&self) -> Result<String> {
         Ok(String::new())
+    }
+    /// How long data read so far may be used again (`GetCacheValidUntil`); `None` when the
+    /// file system does not say. Reads can only shorten it.
+    fn freshness(&self) -> Option<Freshness> {
+        None
     }
     fn flush(&self) -> Result<()>;
     /// Explicit successful writer finalization. Remote filesystems can complete an
