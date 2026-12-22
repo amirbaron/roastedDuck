@@ -96,6 +96,7 @@ def main():
                  checkpoint_role='test/sql/storage/attach_checkpoint.test' in files) as cluster:
         seed(cluster,args.source,args.oracle,out,args.dataset_extensions)
         env=dict(cluster.environment,POSTGRES_TEST_DATABASE_AVAILABLE='1',
+                 POSTGRES_CONNECTION_IS_DIRECT='1',POSTGRES_TEST_SERVER_ON_HOST='1',
                  SLT_ORACLE_EXTENSION_DIRECTORY=str(extensions),TMPDIR=str(cluster.tmp))
         env.pop('LOCAL_EXTENSION_REPO',None)
         if args.all or args.slow:
