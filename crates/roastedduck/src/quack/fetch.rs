@@ -148,7 +148,7 @@ impl Shared {
         while let Some(request) = self.next_request() {
             let outcome = self.connection.fetch(&self.caller, request).and_then(|response| {
                 // Before the batch is published, so that batches come in another order.
-                self.delay.wait()?;
+                self.delay.wait(&self.caller)?;
                 check(&request, response)
             });
             self.finish_request(request.batch_index, outcome);

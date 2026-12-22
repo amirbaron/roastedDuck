@@ -9,6 +9,7 @@ use roastedduck_execution::parallel::InterruptState;
 use roastedduck_quack::payload::ChunkPayload;
 use roastedduck_quack::stream_buffer::{Push, Wake};
 
+use super::client::Caller;
 use super::rebalancer::{BatchEmitter, BatchSink, StreamOperator};
 use super::result_stream::{Columns, ResultStream};
 use super::settings;
@@ -39,6 +40,7 @@ impl ResultCollector for StreamCollector {
 #[derive(Debug)]
 pub(super) struct StreamEmitter {
     stream: Arc<ResultStream>,
+    caller: Caller,
     delay: super::DebugDelay,
 }
 
@@ -49,7 +51,7 @@ impl BatchEmitter for StreamEmitter {
         batch: ChunkPayload,
         task: Option<&InterruptState>,
     ) -> Result<Option<ChunkPayload>> {
-        self.delay.wait()?;
+        self.delay.wait(&self.caller)?;
         let bytes = batch.size() as u64;
         let wake = || {
             let task = task?.clone();
@@ -79,6 +81,7 @@ impl StreamOperator for Arc<ResultStream> {
     fn open(&self) -> Result<StreamEmitter> {
         Ok(StreamEmitter {
             stream: Self::clone(self),
+            caller: Caller::current(),
             delay: super::DebugDelay::of_client(settings::DEBUG_EMIT_DELAY),
         })
     }

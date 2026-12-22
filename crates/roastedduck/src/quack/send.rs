@@ -122,7 +122,7 @@ impl Shared {
             wake(&blocked);
             let sent = self
                 .delay
-                .wait()
+                .wait(&self.caller)
                 .and_then(|()| self.connection.send_data(&self.caller, message.as_slice()));
             drop(message);
             queue = self.queue();

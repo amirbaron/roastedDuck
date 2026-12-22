@@ -87,13 +87,18 @@ impl DebugDelay {
         }
     }
 
-    fn wait(self) -> Result<()> {
+    /// Waits, unless the query of `caller` is over before.
+    fn wait(self, caller: &client::Caller) -> Result<()> {
         if self.max_millis > 0 {
             let mut random = [0; 8];
             roastedduck_crypto::generate_random_data(&mut random)?;
-            std::thread::sleep(Duration::from_millis(
-                u64::from_le_bytes(random) % self.max_millis,
-            ));
+            let mut left = Duration::from_millis(u64::from_le_bytes(random) % self.max_millis);
+            while !left.is_zero() {
+                caller.check()?;
+                let step = left.min(INTERRUPT_INTERVAL);
+                std::thread::sleep(step);
+                left -= step;
+            }
         }
         Ok(())
     }

@@ -219,7 +219,9 @@ fn a_waiting_client_can_be_cancelled_and_runs_out_of_time() {
     };
     let error = client(&uri).post(b"wait", hurried).unwrap_err();
     assert!(
-        error.to_string().contains("Timeout error for HTTP POST"),
+        error
+            .to_string()
+            .contains("Timeout was reached error for HTTP POST"),
         "{error}"
     );
     assert!(started.elapsed() < Duration::from_secs(10));
