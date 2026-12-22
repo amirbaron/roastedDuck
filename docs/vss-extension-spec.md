@@ -25,10 +25,11 @@ contract is that source, and the USearch 2.26.1 headers in it, in `src/include/u
 The optimizer uses an index for:
 
 - `ORDER BY distance LIMIT k`, with `array_distance`, `array_cosine_distance` or
-  `array_negative_inner_product` of the column and a constant, their operators, and
-  `1 - array_cosine_similarity`;
+  `array_negative_inner_product` of the column and a constant, or `1 - array_cosine_similarity`. The
+  operators `<->` and `<=>` take lists in DuckDB 2.0.1, so they do not use an index;
 - `min_by(row, distance, k)` without groups;
-- both of these with a filter, and with `column IN (constants)`, when `hnsw_prefilter` is on;
+- both of these with a filter that the scan can take, and with a longer `column IN (constants)`, when
+  `hnsw_prefilter` is on;
 - `LATERAL` joins whose inner side is one of these, and joins grouped by the outer row. The plan has
   the operator `HNSW_INDEX_JOIN`.
 
@@ -47,7 +48,8 @@ vector takes the slot over. Compacting puts nodes that are visited together next
 
 The index is one stream of bytes, in a chain of blocks of a `FixedSizeAllocator`: a pointer to the next
 block, then data. The stream is USearch's own format. The database file and the WAL store the
-allocator's buffers, as for an ART. A changed index is written at the next checkpoint; until then,
+allocator's buffers, as for an ART. The blocks have a fixed size, so the database needs DuckDB's default
+block size of 256 KiB. A changed index is written at the next checkpoint; until then,
 the WAL has the changes of the table, and opening the database applies them to the index.
 
 An index that was not needed yet stays unbound: its buffers are kept, and it is loaded when a query,
@@ -55,8 +57,9 @@ a change or a pragma uses it.
 
 ## Differences from DuckDB
 
-They are listed in [divergences.md](../conformance/divergences.md#vector-search). In short, a query gives
-the rows its own transaction added, and a filter does not leave it with fewer rows than there are.
+They are listed in [divergences.md](../conformance/divergences.md#vector-search). In short, a query also
+finds the rows that its own transaction added, or that others deleted after it started, and a join can
+have a condition on the table it searches.
 
 ## What must hold
 

@@ -161,30 +161,6 @@ The current full Rust run reaches these explicit unsupported-load failures. Its
 remaining results are still being collected; no new failure is accepted by name
 similarity or by the extension suffix. Final review must inspect each raw failure.
 
-## VSS persistence boundary
-
-roastedDuck's compatible VSS implementation uses in-memory Rust HNSW indexes.
-Cross-engine HNSW persistence is deferred under the current scope. Setting
-`hnsw_enable_experimental_persistence=true` does not enable an unimplemented
-persistent format. A database containing a C++ HNSW index can be opened and read
-with that index left unbound; unsupported mutation/checkpoint binding is rejected.
-
-Five unchanged pinned VSS files require persistent HNSW creation and retain raw
-failures at that boundary:
-
-- `test/sql/hnsw/hnsw_basic.test`
-- `test/sql/hnsw/hnsw_crud.test`
-- `test/sql/hnsw/hnsw_insert.test`
-- `test/sql/hnsw/hnsw_insert_wal.test`
-- `test/sql/slow/hnsw_reclaim_storage.test_slow`
-
-The original `hnsw_experimental_persistence.test` only checks disabled-persistence
-rejection and passes unchanged. The eleven other in-memory originals also pass.
-Separately named memory supplements preserve selected SQL assertions from the
-persistence files without converting their original raw failures into passes.
-See [the VSS spec](../docs/vss-extension-spec.md) for source pins, all test verdicts,
-recall results, predicate-expansion behavior, and measured shared SQL quirks.
-
 ## Uninitialized reference VARIANT padding
 
 C++ 1.5.6 can include uninitialized bytes in a VARIANT BLOB when a NULL
@@ -324,6 +300,37 @@ Where roastedDuck differs from the fts extension of DuckDB 2.0.1:
   depends on which part of the query plan runs first.
 - `rank` can differ for documents with practically equal scores: the last bit of a sum depends on
   the order of its parts. This was one of about 4,000 random searches.
+
+## Vector search
+
+A graph of one thread is the same in both engines, and gives the same results. Where roastedDuck differs
+from the vss extension of DuckDB 2.0.1:
+
+- **Rows of the own transaction.** An index has no rows before they are committed. DuckDB misses them in a
+  search; roastedDuck compares them one by one.
+- **Rows of older snapshots.** DuckDB takes a deleted row out of the graph at once, and a transaction
+  that still sees the row no longer finds it. roastedDuck keeps it until no transaction needs it. When a
+  search finds rows that its transaction does not see, DuckDB returns fewer; roastedDuck searches again
+  among the visible ones.
+- **Joins with a condition on the inner table**, as in
+  `LATERAL (SELECT ... FROM v WHERE label = 'a' ORDER BY ... LIMIT 2)`. DuckDB ends with a fatal internal
+  error or ignores the condition. roastedDuck applies it as in a scan. A `LEFT JOIN` with an empty inner
+  table keeps its outer rows.
+- **`USING hnsw` in lower case** makes an index that DuckDB never uses, because it compares the name with
+  `HNSW`. roastedDuck ignores the case.
+- **`min_by(x, distance, NULL)`** has the same error with and without an index. DuckDB raises an internal
+  error with one.
+- **`NULL` vectors and `<->` or `<=>`.** DuckDB can fail with "can not contain NULL values", depending on
+  the plan, because copying a `NULL` array gives it `NULL` elements. In roastedDuck the distance is `NULL`.
+- **Some WALs.** DuckDB crashes when it opens certain files that have changes of an index in the WAL,
+  also files that it wrote itself. roastedDuck reads them.
+- **`PRAGMA hnsw_compact_index`** sorts the nodes. DuckDB leaves the order of equal ones to the C++
+  standard library, so the graph can differ after it. With a stable sort in DuckDB the graphs are equal.
+- **Space in the file.** DuckDB does not free the blocks of the index's old version when it writes a new
+  one. roastedDuck does.
+
+Both engines ignore the `OFFSET` of a search that uses the index, and both can return fewer rows than the
+`LIMIT` when parts of the graph cannot be reached.
 
 ## Autoloading a bundled extension needs no install
 
