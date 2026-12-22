@@ -1101,13 +1101,10 @@ impl PlanGenerator {
         types: Vec<LogicalType>,
     ) -> Result<PhysicalRef> {
         let mut children = children.into_iter();
-        let (Some(left), Some(right)) = (children.next(), children.next()) else {
+        let (Some(mut left), Some(mut right)) = (children.next(), children.next()) else {
             return Err(Error::internal("delim join must have two inputs"));
         };
-        let cardinalities = (
-            comparison_join::estimate_cardinality(&left),
-            comparison_join::estimate_cardinality(&right),
-        );
+        let cardinalities = (left.estimate_cardinality(), right.estimate_cardinality());
         // DuckDB's `PhysicalRightDelimJoin` (flipped): the duplicate-eliminated input is
         // the right (build) side and the subquery side probes; else the left input is
         // duplicate eliminated and the subquery side builds.

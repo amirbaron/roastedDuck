@@ -20,7 +20,6 @@ use roastedduck_types::{LogicalType, LogicalTypeId};
 
 use super::comparison_join::remap_references;
 use super::PlanGenerator;
-use super::comparison_join::estimate_cardinality;
 use crate::operator::PhysicalRef;
 use crate::operators::{
     PhysicalAsOfJoin, PhysicalHashAggregate, PhysicalNestedLoopJoin, PhysicalProjection,
@@ -167,12 +166,14 @@ impl PlanGenerator {
             return Ok(Arc::new(PhysicalProjection::new(types, select_list, plan)));
         }
         let mut children = children.into_iter();
-        let (Some(left), Some(right)) = (children.next(), children.next()) else {
+        let (Some(mut left), Some(mut right)) = (children.next(), children.next()) else {
             return Err(Error::internal("ASOF join must have two inputs"));
         };
+        let left_is_small = left.estimated_cardinality.is_some()
+            && left.estimate_cardinality() < self.join_settings().asof_loop_join_threshold;
         let cardinalities = [
-            estimate_cardinality(&left) as usize,
-            estimate_cardinality(&right) as usize,
+            left.estimate_cardinality() as usize,
+            right.estimate_cardinality() as usize,
         ];
         let left_types = left.types.clone();
         let right_types = right.types.clone();
@@ -192,8 +193,7 @@ impl PlanGenerator {
         if inequalities != 1 {
             return Err(Error::internal("Invalid ASOF JOIN comparison"));
         }
-        let threshold = self.join_settings().asof_loop_join_threshold;
-        if (join.predicate.is_some() || (cardinalities[0] as u64) < threshold)
+        if (join.predicate.is_some() || left_is_small)
             && let Some(plan) = plan_asof_loop_join(&join, &types, &left_types, &right_types, &left, &right)?
         {
             return Ok(plan);

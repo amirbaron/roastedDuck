@@ -7,10 +7,10 @@ use std::sync::Arc;
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::operator::{JoinCondition, LogicalComparisonJoin};
-use roastedduck_planner::{BoundLimitNode, Expression, ExpressionKind, LogicalKind, LogicalOperator};
+use roastedduck_planner::{Expression, ExpressionKind, LogicalOperator};
 use roastedduck_types::LogicalType;
 
-use super::{PlanGenerator, table_storage};
+use super::PlanGenerator;
 use crate::operator::PhysicalRef;
 use crate::operators::{
     PhysicalBlockwiseNLJoin, PhysicalCrossProduct, PhysicalHashJoin, PhysicalIEJoin, PhysicalNestedLoopJoin,
@@ -50,64 +50,6 @@ impl Default for JoinPlanSettings {
             dynamic_or_filter_threshold: 50,
             perfect_ht_threshold: 12,
         }
-    }
-}
-
-/// DuckDB's `LogicalOperator::EstimateCardinality` and its overrides: the larger
-/// estimate of the children unless the operator knows better.
-pub(crate) fn estimate_cardinality(op: &LogicalOperator) -> u64 {
-    if let Some(estimate) = op.estimated_cardinality {
-        return estimate;
-    }
-    let children_max = || op.children.iter().map(estimate_cardinality).max().unwrap_or(0);
-    match &op.kind {
-        LogicalKind::Get(get) => {
-            if let Some(rows) = get
-                .table
-                .as_ref()
-                .and_then(|entry| table_storage(entry).ok())
-                .map(|storage| storage.total_rows())
-            {
-                return rows;
-            }
-            op.children.first().map_or(1, estimate_cardinality)
-        }
-        LogicalKind::Aggregate(aggregate) if aggregate.groups.is_empty() => 1,
-        LogicalKind::Limit { limit, .. } => {
-            let child = children_max();
-            match limit {
-                BoundLimitNode::ConstantValue(value) => child.min(*value),
-                BoundLimitNode::ConstantPercentage(percentage) => (child as f64 * percentage) as u64,
-                _ => child,
-            }
-        }
-        LogicalKind::TopN { limit, .. } => children_max().min(*limit),
-        LogicalKind::Sample { sample_options } => {
-            let child = children_max();
-            if sample_options.is_percentage {
-                let percentage = sample_options.sample_size.as_f64().unwrap_or(100.0);
-                let sampled = child as f64 * (percentage / 100.0);
-                if sampled > child as f64 {
-                    child
-                } else {
-                    sampled as u64
-                }
-            } else {
-                let size = sample_options
-                    .sample_size
-                    .as_i128()
-                    .and_then(|size| u64::try_from(size).ok())
-                    .unwrap_or(u64::MAX);
-                child.min(size)
-            }
-        }
-        LogicalKind::Set { .. }
-        | LogicalKind::Reset { .. }
-        | LogicalKind::Pragma { .. }
-        | LogicalKind::Prepare { .. }
-        | LogicalKind::CreateTable(_)
-        | LogicalKind::Create { .. } => 1,
-        _ => children_max(),
     }
 }
 
@@ -358,10 +300,10 @@ impl PlanGenerator {
         types: Vec<LogicalType>,
     ) -> Result<PhysicalRef> {
         let mut children = children.into_iter();
-        let (Some(left), Some(right)) = (children.next(), children.next()) else {
+        let (Some(mut left), Some(mut right)) = (children.next(), children.next()) else {
             return Err(Error::internal("comparison join must have two inputs"));
         };
-        let cardinalities = (estimate_cardinality(&left), estimate_cardinality(&right));
+        let cardinalities = (left.estimate_cardinality(), right.estimate_cardinality());
         let left = self.plan(left)?;
         let right = self.plan(right)?;
         // The children's plans carry the estimates computed here (DuckDB sets

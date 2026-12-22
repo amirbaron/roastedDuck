@@ -152,7 +152,7 @@ fn range_cardinality(bind_data: Option<&dyn FunctionData>) -> Option<u64> {
         return Some(0);
     }
     if bind_data.generate_series {
-        end += 1;
+        end += if increment < 0 { -1 } else { 1 };
     }
     // `Hugeint::Cast<idx_t>` yields 0 for values outside idx_t.
     let mut cardinality = u64::try_from((end - start) / increment).unwrap_or(0);
@@ -203,7 +203,7 @@ fn integer_overload(name: &'static str, arguments: usize, generate_series: bool)
         })
         .with_scan(range_scan)
         .with_in_out(range_in_out(generate_series))
-        .with_cardinality(range_cardinality);
+        .with_exact_cardinality(range_cardinality);
     function.in_out = true;
     function.set_returning = true;
     function
