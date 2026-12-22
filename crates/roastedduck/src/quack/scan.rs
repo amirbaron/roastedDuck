@@ -336,7 +336,14 @@ fn start_scan(data: &ScanData, column_ids: &[u64]) -> Result<SharedScan> {
     };
     let fetcher = query
         .needs_more_fetch
-        .then(|| Fetcher::start(Arc::clone(&query.connection), caller, query.query_uuid))
+        .then(|| {
+            Fetcher::start(
+                Arc::clone(&query.connection),
+                caller,
+                query.query_uuid,
+                &query.rows,
+            )
+        })
         .transpose();
     let fetcher = fetcher.inspect_err(|_| query.cancel())?;
     let client = roastedduck_function::file_system::opener();

@@ -116,7 +116,7 @@ impl StreamOperator for InsertStatement {
                 inline_rows: Some(0),
             },
         )?;
-        Sender::start(Arc::clone(connection), caller, stream_id, query_uuid)
+        Ok(Sender::new(Arc::clone(connection), caller, stream_id, query_uuid))
     }
 }
 

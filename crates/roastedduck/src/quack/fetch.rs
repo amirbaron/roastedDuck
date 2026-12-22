@@ -1,7 +1,6 @@
 //! Reads the batches of a query ahead of the scan that uses them (`QuackFetcher`).
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_quack::message::{FetchRequest, FetchResponse};
@@ -9,27 +8,49 @@ use roastedduck_quack::stream_buffer::{Claim, DenseSet, Pop, StreamBuffer};
 use roastedduck_types::DataChunk;
 
 use super::client::{Caller, ClientConnection};
+use super::helpers::Helpers;
 use super::{DebugDelay, settings};
 
 /// The batches of one query on their way.
 #[derive(Debug)]
-pub(super) struct Fetcher {
-    shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
-}
+pub(super) struct Fetcher(Arc<Shared>);
 
 #[derive(Debug)]
 struct Shared {
     connection: Arc<ClientConnection>,
     caller: Caller,
     query_uuid: i128,
-    /// The batches that may be on their way or wait in the buffer at a time.
-    depth: usize,
+    read_ahead: ReadAhead,
+    helpers: Helpers,
     delay: DebugDelay,
     buffer: StreamBuffer<Vec<DataChunk>>,
     progress: Mutex<Progress>,
     /// Signals that there is room for another batch, or that there will be no more.
     changed: Condvar,
+}
+
+/// How many batches may be on their way or wait in the buffer at a time.
+#[derive(Clone, Copy, Debug)]
+struct ReadAhead {
+    /// One for each task of the scan, however large they are.
+    min: usize,
+    max: usize,
+    /// What they may take together, or 0 for no limit.
+    bytes: u64,
+}
+
+impl ReadAhead {
+    /// DuckDB reads as many batches as it has threads for (`GetReadAheadDepth`), of 32 MiB each.
+    /// That is for a slow network, where many small batches should be on their way. The large
+    /// ones only fill the memory.
+    fn depth(self, largest: u64) -> usize {
+        match self.bytes.checked_div(largest) {
+            Some(count) if self.bytes > 0 => usize::try_from(count)
+                .unwrap_or(usize::MAX)
+                .clamp(self.min, self.max),
+            _ => self.max,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -41,6 +62,8 @@ struct Progress {
     outstanding: usize,
     /// What arrived. The server may drop the batches up to the first gap.
     received: DenseSet,
+    /// The bytes of the largest batch so far.
+    largest: u64,
     /// No more requests: the result ended, failed, or nobody wants it.
     has_ended: bool,
     /// The number of batches, which the server tells with the end of the result.
@@ -48,88 +71,81 @@ struct Progress {
 }
 
 impl Fetcher {
-    /// Starts to fetch the batches after those the query was answered with.
-    pub(super) fn start(connection: Arc<ClientConnection>, caller: Caller, query_uuid: i128) -> Result<Self> {
+    /// Starts to fetch the batches after `first`, which came with the answer to the query.
+    pub(super) fn start(
+        connection: Arc<ClientConnection>,
+        caller: Caller,
+        query_uuid: i128,
+        first: &[DataChunk],
+    ) -> Result<Self> {
         let threads = caller.async_threads();
-        let depth = match usize::try_from(settings::client_number(settings::FETCH_READ_AHEAD)) {
-            Ok(0) => threads,
-            depth => depth.unwrap_or(usize::MAX),
+        let read_ahead = match usize::try_from(settings::client_number(settings::FETCH_READ_AHEAD)) {
+            Ok(0) => ReadAhead {
+                min: caller.threads().min(threads),
+                max: threads,
+                bytes: connection.stream_buffer_bytes(),
+            },
+            depth => ReadAhead {
+                min: 1,
+                max: depth.unwrap_or(usize::MAX),
+                bytes: 0,
+            },
         };
         let shared = Arc::new(Shared {
             connection,
             caller,
             query_uuid,
-            depth,
+            read_ahead,
+            helpers: Helpers::new("quack-fetch", threads),
             delay: DebugDelay::of_client(settings::DEBUG_FETCH_DELAY),
-            // The depth limits what is in the buffer.
+            // The number of batches is limited instead.
             buffer: StreamBuffer::new(0),
-            progress: Mutex::default(),
+            progress: Mutex::new(Progress {
+                largest: size_of(first),
+                ..Progress::default()
+            }),
             changed: Condvar::new(),
         });
-        let mut fetcher = Self {
-            shared,
-            threads: Vec::new(),
-        };
-        for _ in 0..threads.min(depth) {
-            let shared = Arc::clone(&fetcher.shared);
-            let thread = std::thread::Builder::new()
-                .name("quack-fetch".to_owned())
-                .spawn(move || shared.run());
-            match thread {
-                Ok(thread) => fetcher.threads.push(thread),
-                // The others do the work, only not as fast.
-                Err(_) if !fetcher.threads.is_empty() => break,
-                Err(error) => {
-                    return Err(Error::new(
-                        ErrorKind::Io,
-                        format!("Failed to start a thread for a Quack scan: {error}"),
-                    ));
-                }
-            }
-        }
-        Ok(fetcher)
+        shared.add_thread()?;
+        Ok(Self(shared))
     }
 
     pub(super) fn claim(&self) -> Claim {
-        self.shared.buffer.claim()
+        self.0.buffer.claim()
     }
 
     /// Takes a claimed batch if it is there, which makes room for the next one.
     pub(super) fn pop(&self, claim: Claim) -> Pop<Vec<DataChunk>> {
-        let popped = self.shared.buffer.pop(claim);
+        let popped = self.0.buffer.pop(claim);
         if matches!(popped, Pop::Batch(..)) {
-            self.shared.progress().outstanding -= 1;
-            self.shared.changed.notify_one();
+            self.0.progress().outstanding -= 1;
+            self.0.changed.notify_one();
         }
         popped
     }
 
     /// See [`StreamBuffer::wake_when_ready`].
     pub(super) fn wake_when_ready(&self, claim: Claim, wake: Box<dyn FnOnce() + Send>) -> bool {
-        self.shared.buffer.wake_when_ready(claim, || wake)
+        self.0.buffer.wake_when_ready(claim, || wake)
     }
 
     /// Whether every batch arrived.
     pub(super) fn is_complete(&self) -> bool {
-        self.shared.buffer.is_finished() && self.shared.buffer.error().is_none()
+        self.0.buffer.is_finished() && self.0.buffer.error().is_none()
     }
 }
 
 impl Drop for Fetcher {
     /// Ends the requests and waits for their threads.
     fn drop(&mut self) {
-        self.shared.end();
+        self.0.end();
         if !self.is_complete() {
             // An answer may take as long as the query; the server gives it when it learns that
             // nobody wants it. If it does not, the threads stop waiting.
-            self.shared
-                .connection
-                .cancel(&self.shared.caller, self.shared.query_uuid);
-            self.shared.caller.abandon();
+            self.0.connection.cancel(&self.0.caller, self.0.query_uuid);
+            self.0.caller.abandon();
         }
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        self.0.helpers.join();
     }
 }
 
@@ -143,9 +159,18 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    fn add_thread(self: &Arc<Self>) -> Result<()> {
+        let shared = Arc::clone(self);
+        self.helpers.add(move || shared.run())
+    }
+
     /// Fetches batches until there are no more.
-    fn run(&self) {
-        while let Some(request) = self.next_request() {
+    fn run(self: &Arc<Self>) {
+        while let Some((request, has_room)) = self.next_request() {
+            if has_room {
+                // This thread is there, so it cannot fail.
+                let _ = self.add_thread();
+            }
             let outcome = self.connection.fetch(&self.caller, request).and_then(|response| {
                 // Before the batch is published, so that batches come in another order.
                 self.delay.wait(&self.caller)?;
@@ -155,13 +180,13 @@ impl Shared {
         }
     }
 
-    /// Waits for room for another batch. Requests go out in the order in which the scan
-    /// threads want the batches.
-    fn next_request(&self) -> Option<FetchRequest> {
+    /// Waits for room for another batch, and tells whether there is room for one more. Requests
+    /// go out in the order in which the scan threads want the batches.
+    fn next_request(&self) -> Option<(FetchRequest, bool)> {
         let mut progress = self
             .changed
             .wait_while(self.progress(), |progress| {
-                !progress.has_ended && progress.outstanding >= self.depth
+                !progress.has_ended && progress.outstanding >= self.read_ahead.depth(progress.largest)
             })
             .unwrap_or_else(PoisonError::into_inner);
         if progress.has_ended {
@@ -170,35 +195,39 @@ impl Shared {
         progress.last_requested += 1;
         progress.in_flight += 1;
         progress.outstanding += 1;
-        Some(FetchRequest {
+        let request = FetchRequest {
             query_uuid: self.query_uuid,
             batch_index: progress.last_requested,
             ack_index: progress.received.contiguous(),
-        })
+        };
+        let has_room = progress.outstanding < self.read_ahead.depth(progress.largest);
+        Some((request, has_room))
     }
 
     fn finish_request(&self, index: u64, outcome: Result<Fetched>) {
-        let has_batch = match outcome {
+        let batch = match outcome {
             Ok(Fetched::Batch(chunks)) => {
+                let bytes = size_of(&chunks);
                 self.buffer.push(index, chunks, 0);
-                true
+                Some(bytes)
             }
             Ok(Fetched::End { total }) => {
                 let mut progress = self.progress();
                 progress.has_ended = true;
                 progress.total = progress.total.or(total);
-                false
+                None
             }
             Err(error) => {
                 self.buffer.fail(error);
                 self.end();
-                false
+                None
             }
         };
         let mut progress = self.progress();
         progress.in_flight -= 1;
-        if has_batch {
+        if let Some(bytes) = batch {
             progress.received.insert(index);
+            progress.largest = progress.largest.max(bytes);
         } else {
             progress.outstanding -= 1;
         }
@@ -210,6 +239,10 @@ impl Shared {
             self.buffer.finish(total);
         }
     }
+}
+
+fn size_of(batch: &[DataChunk]) -> u64 {
+    batch.iter().map(|chunk| chunk.allocation_size() as u64).sum()
 }
 
 enum Fetched {

@@ -19,6 +19,9 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// The memory a body gets before any of it arrived.
 const INITIAL_BODY_BYTES: u64 = 1024 * 1024;
 
+/// The least room to make at a time for the rest of a long body.
+const ROOM_AHEAD_BYTES: u64 = 64 * 1024 * 1024;
+
 const READ_SIZE: usize = 16 * 1024;
 
 /// The type of every message (`application/vnd.duckdb`).
@@ -165,8 +168,15 @@ impl Channel {
         self.consume(ready);
         count -= ready as u64;
         while count > 0 {
-            // Room for as much as came so far: the length is only a promise.
-            let step = count.min((body.len() as u64).max(INITIAL_BODY_BYTES));
+            // The length is only a promise, so there is room for as much as came so far. A body
+            // that is longer than the first bytes gets more, which costs address space only, as
+            // to move it for every doubling takes as long as to receive it.
+            let ahead = if body.len() < INITIAL_BODY_BYTES as usize {
+                INITIAL_BODY_BYTES
+            } else {
+                (body.len() as u64).max(ROOM_AHEAD_BYTES)
+            };
+            let step = count.min(ahead);
             body.reserve(step as usize);
             let before = body.len();
             let result = with_patience(patience, || {

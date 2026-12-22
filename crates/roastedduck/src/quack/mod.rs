@@ -11,6 +11,7 @@ mod client_streams;
 mod fetch;
 mod fetch_collector;
 mod functions;
+mod helpers;
 mod insert;
 mod log;
 pub(crate) mod optimizer;

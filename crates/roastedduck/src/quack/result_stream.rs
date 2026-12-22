@@ -61,15 +61,21 @@ struct KeptBatch {
 }
 
 impl Kept {
-    fn release_acknowledged(&mut self) {
-        if self.keep_all {
-            return;
-        }
-        while let Some(first) = self.batches.first_entry()
-            && *first.key() <= self.acknowledged
+    /// Takes out what the client has. To free it takes a while, so the caller does that
+    /// without the lock.
+    fn take_acknowledged(&mut self) -> BTreeMap<u64, KeptBatch> {
+        if self.keep_all
+            || self
+                .batches
+                .first_key_value()
+                .is_none_or(|(&first, _)| first > self.acknowledged)
         {
-            self.rows -= first.remove().rows;
+            return BTreeMap::new();
         }
+        let others = self.batches.split_off(&self.acknowledged.saturating_add(1));
+        let taken = std::mem::replace(&mut self.batches, others);
+        self.rows -= taken.values().map(|batch| batch.rows).sum::<u64>();
+        taken
     }
 }
 
@@ -214,13 +220,17 @@ impl ResultStream {
     pub(super) fn serve(&self, index: u64, acknowledged: u64) -> Result<Served> {
         let inlined = self.inlined.load(Ordering::Acquire);
         let claim = index.saturating_add(inlined);
+        let released = {
+            let mut kept = self.kept();
+            kept.acknowledged = kept.acknowledged.max(acknowledged.saturating_add(inlined));
+            kept.take_acknowledged()
+        };
+        drop(released);
         loop {
             let popped = {
                 // Under the lock from the look to the keeping: of two requests for the batch,
                 // the second must find it kept.
                 let mut kept = self.kept();
-                kept.acknowledged = kept.acknowledged.max(acknowledged.saturating_add(inlined));
-                kept.release_acknowledged();
                 if let Some(batch) = kept.batches.get(&claim) {
                     return Ok(Served::Batch(Arc::clone(&batch.message)));
                 }
@@ -250,7 +260,9 @@ impl ResultStream {
     pub(super) fn stop_keeping(&self) {
         let mut kept = self.kept();
         kept.keep_all = false;
-        kept.release_acknowledged();
+        let released = kept.take_acknowledged();
+        drop(kept);
+        drop(released);
     }
 }
 

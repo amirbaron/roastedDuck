@@ -293,7 +293,7 @@ impl HttpClient {
         loop {
             let started = (SystemTime::now(), Instant::now());
             let answer = self.try_post(message, limits.timeout, &patience);
-            self.observe(started, answer.as_ref(), limits);
+            observe(started, answer.as_ref(), limits);
             match answer {
                 Ok(answer) if answer.is_refusal() && attempt < retries.count => {}
                 Ok(answer) => return self.check_status(answer),
@@ -323,31 +323,12 @@ impl HttpClient {
         Ok(answer)
     }
 
-    /// Tells the observer of a request what came of it.
-    fn observe(&self, started: (SystemTime, Instant), answer: Result<&Answer, &Failure>, limits: Limits<'_>) {
-        let Some(observer) = limits.observer else {
-            return;
-        };
-        let head = answer.map(|answer| AnswerHead {
-            status: answer.status,
-            reason: answer.reason().to_owned(),
-            headers: answer.head.headers.clone(),
-        });
-        observer(Observed {
-            started: started.0,
-            clock: started.1,
-            answer: head.as_ref().map_err(|failure| match failure {
-                Failure::Unanswered(error) | Failure::Other(error) => error,
-            }),
-        });
-    }
-
     fn check_status(&self, answer: Answer) -> Result<Vec<u8>> {
         if answer.status == 200 {
             return Ok(answer.body);
         }
         let (status, url) = (answer.status, self.url());
-        Err(self.failed(if self.is_pinned() {
+        Err(failed(if self.is_pinned() {
             format!("HTTP {status} for HTTP POST to '{url}'")
         } else if matches!(status, 408 | 418 | 429 | 500..600) && !matches!(status, 501 | 505 | 511) {
             // The statuses after which httpfs tries again (`HTTPUtil::IsRetryableStatus`).
@@ -380,17 +361,13 @@ impl HttpClient {
         self.endpoint.uri.ssl() && self.endpoint.uri.fingerprint().is_some()
     }
 
-    fn failed(&self, reason: impl fmt::Display) -> Error {
-        Error::new(ErrorKind::Io, format!("Failed to send message: {reason}"))
-    }
-
     fn problem(&self, problem: Problem) -> Error {
         let (kind, reason) = if self.is_pinned() {
             ("", problem.pinned())
         } else {
             ("IO Error: ", problem.httpfs())
         };
-        self.failed(format!("{kind}{reason} error for HTTP POST to '{}'", self.url()))
+        failed(format!("{kind}{reason} error for HTTP POST to '{}'", self.url()))
     }
 
     /// `otherwise` is the problem unless the query was cancelled or the time is over.
@@ -462,7 +439,7 @@ impl HttpClient {
             return self.problem(Problem::Handshake);
         }
         if self.is_pinned() {
-            return self.failed(format!(
+            return failed(format!(
                 "the certificate presented by {} does not match the pinned ssl_fingerprint",
                 self.endpoint.uri.http()
             ));
@@ -599,6 +576,29 @@ fn is_closed(error: &io::Error) -> bool {
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::WriteZero
     )
+}
+
+/// Tells the observer of a request what came of it.
+fn observe(started: (SystemTime, Instant), answer: Result<&Answer, &Failure>, limits: Limits<'_>) {
+    let Some(observer) = limits.observer else {
+        return;
+    };
+    let head = answer.map(|answer| AnswerHead {
+        status: answer.status,
+        reason: answer.reason().to_owned(),
+        headers: answer.head.headers.clone(),
+    });
+    observer(Observed {
+        started: started.0,
+        clock: started.1,
+        answer: head.as_ref().map_err(|failure| match failure {
+            Failure::Unanswered(error) | Failure::Other(error) => error,
+        }),
+    });
+}
+
+fn failed(reason: impl fmt::Display) -> Error {
+    Error::new(ErrorKind::Io, format!("Failed to send message: {reason}"))
 }
 
 /// Whether an idle connection can still be used: nothing to read means that it is neither

@@ -78,6 +78,7 @@ message_types! {
 
 impl MessageType {
     /// The type of the answer to a request that succeeds.
+    #[must_use]
     pub const fn response(self) -> Self {
         match self {
             Self::ConnectionRequest => Self::ConnectionResponse,

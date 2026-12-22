@@ -103,15 +103,12 @@ impl ChunkPayload {
 
     /// The message that starts with `header` and ends with the chunks (`QuackPrependHeader`).
     pub(crate) fn with_header(mut self, header: &[u8]) -> MessageBytes {
-        let start = match HEADER_ROOM.checked_sub(header.len()) {
-            Some(start) => {
-                self.buffer[start..HEADER_ROOM].copy_from_slice(header);
-                start
-            }
-            None => {
-                self.buffer.splice(..HEADER_ROOM, header.iter().copied());
-                0
-            }
+        let start = if let Some(start) = HEADER_ROOM.checked_sub(header.len()) {
+            self.buffer[start..HEADER_ROOM].copy_from_slice(header);
+            start
+        } else {
+            self.buffer.splice(..HEADER_ROOM, header.iter().copied());
+            0
         };
         MessageBytes {
             buffer: self.buffer,

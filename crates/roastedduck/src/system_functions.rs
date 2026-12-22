@@ -297,7 +297,7 @@ fn table_rows(
             .iter()
             .any(|constraint| matches!(constraint, roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key));
         let (estimated_size, index_count) = match (&table.storage, &table.backend) {
-            (Some(storage), _) => (Some(storage.total_rows() as u64), storage.info().indexes().len()),
+            (Some(storage), _) => (Some(storage.total_rows()), storage.info().indexes().len()),
             (None, Some(backend)) => (backend.has_storage_info().then_some(0), 0),
             (None, None) => (Some(0), 0),
         };

@@ -291,13 +291,14 @@ fn serialize_flat(
 /// The strings of a flat vector as version 2.0.0 writes them: every length (0 for NULL),
 /// then the bytes of the non-NULL strings.
 fn serialize_strings(serializer: &mut dyn Serializer, flat: &Vector, count: usize) -> Result<()> {
+    let strings = flat.unified::<StringT>();
     let mut lengths = Vec::with_capacity(4 * count);
     let mut total = 0;
     for row in 0..count {
-        let length = if flat.is_null(row) {
-            0
+        let length = if strings.is_valid(row) {
+            strings.values[strings.slot(row)].len()
         } else {
-            flat.string_bytes(row).len()
+            0
         };
         total += length;
         let length =
@@ -305,8 +306,8 @@ fn serialize_strings(serializer: &mut dyn Serializer, flat: &Vector, count: usiz
         lengths.extend_from_slice(&length.to_le_bytes());
     }
     let mut bytes = Vec::with_capacity(total);
-    for row in (0..count).filter(|&row| !flat.is_null(row)) {
-        bytes.extend_from_slice(flat.string_bytes(row));
+    for row in (0..count).filter(|&row| strings.is_valid(row)) {
+        bytes.extend_from_slice(flat.string_value(&strings.values[strings.slot(row)]));
     }
     serializer.write_property(107, "byte_data_length", &(total as u64))?;
     write_data_property(serializer, 108, "length_data", &lengths);

@@ -309,7 +309,7 @@ fn success() -> Result<Reply> {
     message::encode_success().map(Reply::Owned)
 }
 
-/// Hands the client's rows to the statement that waits for them (SEND_DATA). Waits while the
+/// Hands the client's rows to the statement that waits for them (`SEND_DATA`). Waits while the
 /// statement has more of them than it can use, which slows down the client.
 fn receive(session: &Session, request: SendDataRequest<Vec<DataChunk>>) -> Result<Reply> {
     let stream = session

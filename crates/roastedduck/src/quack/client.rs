@@ -27,7 +27,7 @@ use crate::database::DatabaseInstance;
 
 /// A query may run for long before the server has an answer
 /// (`HttpsQuackClient::HTTP_TIMEOUT_SECONDS`).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(86400);
+const REQUEST_TIMEOUT: Duration = Duration::from_hours(24);
 
 /// How long the messages may take that only tidy up on the server.
 const TIDY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -113,8 +113,16 @@ impl Caller {
     }
 
     /// The threads for requests besides those of the query.
+    /// How many messages of the query may be on their way at a time.
     pub(super) fn async_threads(&self) -> usize {
         self.client.as_deref().map_or(1, async_threads)
+    }
+
+    /// The threads that work on the query.
+    pub(super) fn threads(&self) -> usize {
+        self.client
+            .as_deref()
+            .map_or(1, |client| settings::client_count(client, "threads"))
     }
 }
 
@@ -371,6 +379,12 @@ impl ClientConnection {
         }
     }
 
+    /// The bytes that the rows of one statement may take while they wait here, as at the server.
+    pub(super) fn stream_buffer_bytes(&self) -> u64 {
+        let instance = self.channel.database.upgrade();
+        instance.map_or(0, |instance| settings::stream_buffer_bytes(&instance))
+    }
+
     pub(super) fn fetch(
         &self,
         caller: &Caller,
@@ -468,11 +482,7 @@ impl Drop for ClientConnection {
 }
 
 fn async_threads(client: &FunctionClient) -> usize {
-    let threads = settings::client_setting(client, "async_threads").and_then(|value| value.as_u64());
-    threads
-        .and_then(|threads| usize::try_from(threads).ok())
-        .unwrap_or(1)
-        .max(1)
+    settings::client_count(client, "async_threads")
 }
 
 fn unexpected(expected: MessageType, response: &Response) -> Error {
@@ -589,7 +599,7 @@ impl Channel {
                     .collect()
             },
         );
-        let error = request.answer.err().map(|error| error.raw_message().to_owned());
+        let error = request.answer.err().map(|error| error.raw_message().into_owned());
         let response = match (request.answer, &error) {
             (Ok(answer), _) => Ok(LogResponse {
                 status: answer.status,

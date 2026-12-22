@@ -323,7 +323,7 @@ impl Connection {
         self.initial_cleanup()?;
         self.sync_global_settings();
         if self.is_connected() {
-            return self.prepare_connected(statement);
+            return Self::prepare_connected(statement);
         }
         let statement = if matches!(
             statement.kind,
@@ -380,7 +380,7 @@ impl Connection {
     }
 
     /// The connected database runs a statement as it is written, at each execution.
-    fn prepare_connected(&self, statement: SqlStatement) -> Result<PreparedStatement> {
+    fn prepare_connected(statement: SqlStatement) -> Result<PreparedStatement> {
         if !statement.named_param_map.is_empty() {
             return Err(connected_parameters_error());
         }

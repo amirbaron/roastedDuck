@@ -557,3 +557,20 @@ fn a_client_closes_with_a_result_half_read() {
     pair.client = connection();
     pair.wait_for_connections("0");
 }
+
+#[test]
+fn many_batches_are_on_their_way_at_a_time() {
+    let mut pair = Pair::new();
+    run(&mut pair.server, "SET GLOBAL quack_target_batch_bytes = 65536");
+    // About forty batches or more, each of which takes a tenth of a second on average.
+    run(
+        &mut pair.client,
+        "SET disabled_optimizers = 'remote_pushdown'; SET quack_debug_fetch_delay_ms = 200",
+    );
+    let started = Instant::now();
+    assert_eq!(
+        rows(&mut pair.client, "SELECT count(DISTINCT s) FROM q.numbers"),
+        ["300000"]
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

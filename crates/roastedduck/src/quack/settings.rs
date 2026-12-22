@@ -268,6 +268,15 @@ pub(super) fn client_setting(client: &FunctionClient, name: &str) -> Option<Valu
         .filter(|value| !value.is_null())
 }
 
+/// The value of the setting `name`, a number of threads, for a client; at least 1.
+pub(super) fn client_count(client: &FunctionClient, name: &str) -> usize {
+    client_setting(client, name)
+        .and_then(|value| value.as_i64())
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// The value of a text setting for the whole database.
 pub(super) fn database_text(instance: &DatabaseInstance, name: &str) -> Result<String> {
     instance

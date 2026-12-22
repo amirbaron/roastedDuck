@@ -7122,14 +7122,14 @@ impl Connection {
         let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
             .with_context(execution_client);
         match mode {
-            RunMode::Collect if collector.is_some() => self.finish_collected(run).map(StatementRun::Done),
+            RunMode::Collect if collector.is_some() => Self::finish_collected(run).map(StatementRun::Done),
             RunMode::Materialize(_) | RunMode::Collect => self.finish_execution(run).map(StatementRun::Done),
             RunMode::Pending { .. } => Ok(StatementRun::Executing(Box::new(run))),
         }
     }
 
     /// Runs a plan whose rows go to a [`ResultCollector`]; its result has none.
-    fn finish_collected(&mut self, run: PlanExecution) -> Result<MaterializedResult> {
+    fn finish_collected(run: PlanExecution) -> Result<MaterializedResult> {
         roastedduck_common::stack::grow_to(run.stack(), || {
             let (execution, names, types, return_type) = run.into_parts();
             drop(execution.finish()?);

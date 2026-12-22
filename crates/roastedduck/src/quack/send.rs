@@ -4,14 +4,14 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 
-use roastedduck_common::{Error, ErrorKind, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_execution::parallel::InterruptState;
 use roastedduck_quack::message::{FetchRequest, MessageBytes, Request, SendDataRequest, encode_send_data};
 use roastedduck_quack::payload::ChunkPayload;
 
 use super::client::{Caller, ClientConnection};
+use super::helpers::Helpers;
 use super::rebalancer::BatchEmitter;
 use super::{DebugDelay, INTERRUPT_INTERVAL, settings};
 
@@ -19,7 +19,6 @@ use super::{DebugDelay, INTERRUPT_INTERVAL, settings};
 #[derive(Debug)]
 pub(super) struct Sender {
     shared: Arc<Shared>,
-    threads: Vec<JoinHandle<()>>,
     /// What the statement said how many rows it inserted.
     inserted: AtomicU64,
 }
@@ -31,8 +30,9 @@ struct Shared {
     /// The name of the stream in the statement.
     stream_id: String,
     query_uuid: i128,
-    /// The batches that may wait for a thread.
-    room: usize,
+    /// The bytes that may be on their way or wait for a thread, or 0 for no limit.
+    room: u64,
+    helpers: Helpers,
     delay: DebugDelay,
     queue: Mutex<Queue>,
     /// Signals a new batch, one that arrived, and the end.
@@ -43,6 +43,10 @@ struct Shared {
 struct Queue {
     waiting: VecDeque<MessageBytes>,
     in_flight: usize,
+    /// The bytes that wait or are on their way.
+    bytes: u64,
+    /// The threads without work.
+    idle: usize,
     /// The tasks that have a batch the queue had no room for.
     blocked: Vec<InterruptState>,
     error: Option<Error>,
@@ -52,46 +56,26 @@ struct Queue {
 }
 
 impl Sender {
-    pub(super) fn start(
+    pub(super) fn new(
         connection: Arc<ClientConnection>,
         caller: Caller,
         stream_id: String,
         query_uuid: i128,
-    ) -> Result<Self> {
-        let threads = caller.async_threads();
-        let mut sender = Self {
+    ) -> Self {
+        Self {
             shared: Arc::new(Shared {
+                room: connection.stream_buffer_bytes(),
+                helpers: Helpers::new("quack-send", caller.async_threads()),
                 connection,
                 caller,
                 stream_id,
                 query_uuid,
-                room: threads,
                 delay: DebugDelay::of_client(settings::DEBUG_SEND_DELAY),
                 queue: Mutex::default(),
                 changed: Condvar::new(),
             }),
-            threads: Vec::with_capacity(threads),
             inserted: AtomicU64::new(u64::MAX),
-        };
-        for _ in 0..threads {
-            let shared = Arc::clone(&sender.shared);
-            let thread = std::thread::Builder::new()
-                .name("quack-send".to_owned())
-                .spawn(move || shared.send_batches())
-                .map_err(|error| {
-                    Error::new(
-                        ErrorKind::Io,
-                        format!("Failed to start a thread for Quack: {error}"),
-                    )
-                });
-            match thread {
-                Ok(thread) => sender.threads.push(thread),
-                // Fewer threads do as well.
-                Err(_) if !sender.threads.is_empty() => break,
-                Err(error) => return Err(error),
-            }
         }
-        Ok(sender)
     }
 
     /// The rows the statement inserted, if it said so.
@@ -113,28 +97,32 @@ impl Shared {
                 if queue.is_closed {
                     return;
                 }
+                queue.idle += 1;
                 queue = self.changed.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                queue.idle -= 1;
                 continue;
             };
             queue.in_flight += 1;
-            let blocked = std::mem::take(&mut queue.blocked);
             drop(queue);
-            wake(&blocked);
             let sent = self
                 .delay
                 .wait(&self.caller)
                 .and_then(|()| self.connection.send_data(&self.caller, message.as_slice()));
+            let bytes = message.as_slice().len() as u64;
             drop(message);
             queue = self.queue();
             queue.in_flight -= 1;
+            queue.bytes -= bytes;
             if let Err(error) = sent {
                 queue.error.get_or_insert(error);
-                queue.waiting.clear();
-                let blocked = std::mem::take(&mut queue.blocked);
-                drop(queue);
-                wake(&blocked);
-                queue = self.queue();
+                queue.drop_waiting();
             }
+            let blocked = std::mem::take(&mut queue.blocked);
+            drop(queue);
+            for task in blocked {
+                task.callback();
+            }
+            queue = self.queue();
             self.changed.notify_all();
         }
     }
@@ -164,9 +152,16 @@ impl Shared {
     }
 }
 
-fn wake(tasks: &[InterruptState]) {
-    for task in tasks {
-        task.callback();
+impl Queue {
+    fn push(&mut self, message: MessageBytes) {
+        self.bytes += message.as_slice().len() as u64;
+        self.waiting.push_back(message);
+    }
+
+    fn drop_waiting(&mut self) {
+        for message in self.waiting.drain(..) {
+            self.bytes -= message.as_slice().len() as u64;
+        }
     }
 }
 
@@ -182,7 +177,7 @@ impl BatchEmitter for Sender {
         if let Some(error) = &queue.error {
             return Err(error.clone());
         }
-        if queue.waiting.len() >= shared.room {
+        if shared.room > 0 && queue.bytes >= shared.room {
             queue.blocked.extend(task.cloned());
             return Ok(Some(batch));
         }
@@ -200,12 +195,15 @@ impl BatchEmitter for Sender {
             shared.caller.query_id(),
         )?;
         if settings::client_number(settings::DEBUG_DUPLICATE_SENDS) > 0 {
-            queue
-                .waiting
-                .push_back(MessageBytes::from(message.as_slice().to_vec()));
+            queue.push(MessageBytes::from(message.as_slice().to_vec()));
         }
-        queue.waiting.push_back(message);
+        queue.push(message);
+        let needs_thread = queue.waiting.len() > queue.idle;
         drop(queue);
+        if needs_thread {
+            let helper = Arc::clone(shared);
+            shared.helpers.add(move || helper.send_batches())?;
+        }
         shared.changed.notify_all();
         Ok(None)
     }
@@ -235,8 +233,8 @@ impl BatchEmitter for Sender {
             .rows
             .iter()
             .find(|chunk| !chunk.is_empty() && !chunk.columns().is_empty());
-        if let Some(rows) = row.and_then(|chunk| chunk.column(0).get_value(0).as_u64()) {
-            self.inserted.store(rows, Ordering::Release);
+        if let Some(rows) = row.and_then(|chunk| chunk.column(0).get_value(0).as_i64()) {
+            self.inserted.store(rows.cast_unsigned(), Ordering::Release);
         }
         shared.queue().is_finished = true;
         Ok(())
@@ -248,12 +246,10 @@ impl Drop for Sender {
         let is_finished = self.shared.queue().is_finished;
         if !is_finished {
             self.shared.caller.abandon();
-            self.shared.queue().waiting.clear();
+            self.shared.queue().drop_waiting();
         }
         self.shared.close();
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        self.shared.helpers.join();
         if !is_finished {
             // The statement would wait for a batch until the next one comes.
             self.shared

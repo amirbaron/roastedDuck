@@ -86,7 +86,11 @@ impl DenseSet {
 #[derive(Debug)]
 pub struct StreamBuffer<T> {
     state: Mutex<State<T>>,
-    changed: Condvar,
+    /// Signal a batch to those who wait for it. With one condition for all, each batch would
+    /// wake every request of a client that reads far ahead.
+    arrived: [Condvar; 32],
+    /// Signals room, and the end.
+    has_room: Condvar,
     /// The bytes the buffer holds before producers have to wait; 0 for no limit.
     capacity: u64,
 }
@@ -142,7 +146,7 @@ impl<T> State<T> {
     }
 
     /// Adds a batch that fits, and returns whom to wake.
-    fn add(&mut self, index: u64, batch: T, bytes: u64) -> Vec<Wake> {
+    fn add(&mut self, index: u64, batch: T, bytes: u64) -> Option<Wake> {
         self.seen.insert(index);
         self.batches.insert(index, (batch, bytes));
         self.bytes += bytes;
@@ -152,10 +156,7 @@ impl<T> State<T> {
             .waiting
             .iter()
             .position(|(claim, _)| matches!(claim, Claim::Any) || *claim == Claim::Batch(index));
-        waiter
-            .map(|position| self.waiting.swap_remove(position).1)
-            .into_iter()
-            .collect()
+        waiter.map(|position| self.waiting.swap_remove(position).1)
     }
 
     /// Everyone who waits, when the stream closes.
@@ -182,7 +183,8 @@ impl<T> StreamBuffer<T> {
                 waiting: Vec::new(),
                 waiting_for_room: Vec::new(),
             }),
-            changed: Condvar::new(),
+            arrived: [const { Condvar::new() }; 32],
+            has_room: Condvar::new(),
             capacity,
         }
     }
@@ -191,9 +193,30 @@ impl<T> StreamBuffer<T> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Tells everyone about a change, after the lock is gone.
-    fn announce(&self, wakes: Vec<Wake>) {
-        self.changed.notify_all();
+    /// Where to wait for a batch.
+    fn arrival(&self, claim: Claim) -> &Condvar {
+        let place = match claim {
+            Claim::Batch(index) => index as usize % self.arrived.len(),
+            Claim::Any => 0,
+        };
+        &self.arrived[place]
+    }
+
+    /// Tells about a new batch, after the lock is gone.
+    fn announce(&self, index: u64, wake: Option<Wake>) {
+        self.arrival(Claim::Batch(index)).notify_all();
+        self.arrival(Claim::Any).notify_all();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Tells everyone about the end, after the lock is gone.
+    fn announce_end(&self, wakes: Vec<Wake>) {
+        for arrived in &self.arrived {
+            arrived.notify_all();
+        }
+        self.has_room.notify_all();
         for wake in wakes {
             wake();
         }
@@ -217,9 +240,9 @@ impl<T> StreamBuffer<T> {
             state.waiting_for_room.extend(wake());
             return Push::Full(batch);
         }
-        let wakes = state.add(index, batch, bytes);
+        let wake = state.add(index, batch, bytes);
         drop(state);
-        self.announce(wakes);
+        self.announce(index, wake);
         Push::Taken
     }
 
@@ -227,14 +250,14 @@ impl<T> StreamBuffer<T> {
     pub fn push(&self, index: u64, batch: T, bytes: u64) {
         let mut state = self.lock();
         while !state.is_closed() && !state.seen.contains(index) && !state.fits(index, bytes, self.capacity) {
-            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = self.has_room.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         if state.is_closed() || state.seen.contains(index) {
             return;
         }
-        let wakes = state.add(index, batch, bytes);
+        let wake = state.add(index, batch, bytes);
         drop(state);
-        self.announce(wakes);
+        self.announce(index, wake);
     }
 
     /// Takes the claimed batch if it is there.
@@ -253,7 +276,10 @@ impl<T> StreamBuffer<T> {
         state.bytes -= bytes;
         let wakes = std::mem::take(&mut state.waiting_for_room);
         drop(state);
-        self.announce(wakes);
+        self.has_room.notify_all();
+        for wake in wakes {
+            wake();
+        }
         Pop::Batch(index, batch)
     }
 
@@ -273,7 +299,7 @@ impl<T> StreamBuffer<T> {
     pub fn wait(&self, claim: Claim) {
         let state = self.lock();
         if !state.is_ready(claim) {
-            drop(self.changed.wait_timeout(state, WAIT_SLICE));
+            drop(self.arrival(claim).wait_timeout(state, WAIT_SLICE));
         }
     }
 
@@ -296,7 +322,7 @@ impl<T> StreamBuffer<T> {
         state.finished = true;
         let wakes = state.all_waiting();
         drop(state);
-        self.announce(wakes);
+        self.announce_end(wakes);
     }
 
     /// Ends the stream with an error, unless it has one.
@@ -306,7 +332,7 @@ impl<T> StreamBuffer<T> {
         state.finished = true;
         let wakes = state.all_waiting();
         drop(state);
-        self.announce(wakes);
+        self.announce_end(wakes);
     }
 
     pub fn error(&self) -> Option<Error> {
