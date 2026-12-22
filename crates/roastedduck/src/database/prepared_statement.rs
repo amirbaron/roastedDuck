@@ -352,7 +352,10 @@ impl Connection {
             connection.on_statement_stack(depth, RunMode::MATERIALIZE, |connection, _| {
                 let transaction = connection.transactions.current();
                 let planner = Planner::new(connection.client_context(transaction));
-                let mut prepared = planner.prepare(statement)?;
+                let instance = connection.database.instance();
+                let mut prepared = crate::postgres::clear_cache::plan(instance, statement, |statement| {
+                    planner.prepare(statement)
+                })?;
                 connection.prepare_aggregate_layouts(&mut prepared)?;
                 Ok(prepared)
             })
@@ -538,7 +541,9 @@ impl Connection {
         let planner = Planner::new(prepared.binding_context(self.client_context(transaction)));
         let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
         let binding_timer = profiling::start_timer(metric::PLANNER_BINDING_TIME);
-        let rebound = planner.prepare_with_values(prepared, parameters);
+        let rebound = crate::postgres::clear_cache::plan(self.database.instance(), parameters, |parameters| {
+            planner.prepare_with_values(prepared, parameters)
+        });
         drop((binding_timer, planner_timer));
         let (rebound, plan) = rebound?;
         // `CheckIfPreparedStatementIsExecutable`

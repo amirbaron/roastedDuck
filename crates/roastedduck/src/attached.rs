@@ -161,6 +161,14 @@ impl AttachedDatabase {
         }
     }
 
+    /// The catalog of the PostgreSQL database that the database is.
+    pub(crate) fn postgres(&self) -> Option<&Arc<crate::postgres::catalog::PgCatalog>> {
+        match &self.storage {
+            DatabaseStorage::Postgres(catalog) => Some(catalog),
+            _ => None,
+        }
+    }
+
     /// Records the external resource behind the attachment.
     pub(crate) fn set_external_resource(&self, resource: AttachmentResource) {
         *self
@@ -356,6 +364,9 @@ impl AttachedDatabase {
             return Ok(());
         }
         let result = self.close_checkpoint(checkpoint, action);
+        if let Some(postgres) = self.postgres() {
+            postgres.close();
+        }
         self.closed.store(true, std::sync::atomic::Ordering::Release);
         result
     }
@@ -932,6 +943,15 @@ impl DatabaseManager {
         self.read().clone()
     }
 
+    /// The catalogs of the attached PostgreSQL databases with their names. No other database is
+    /// referenced: a detach at the same time must find the last reference to close its file.
+    pub(crate) fn postgres(&self) -> Vec<(Arc<[u8]>, Arc<crate::postgres::catalog::PgCatalog>)> {
+        self.read()
+            .iter()
+            .filter_map(|database| Some((database.name(), Arc::clone(database.postgres()?))))
+            .collect()
+    }
+
     /// The catalogs of the attached databases, `default` first, then in attach order; those
     /// still loading only with `loading`.
     pub fn catalogs(&self, default: &[u8], loading: bool) -> Vec<Arc<Catalog>> {
@@ -1237,60 +1257,55 @@ impl DatabaseManager {
             .map(Some)
     }
 
-    /// Opens the PostgreSQL database at `path` and registers it
-    /// (`DatabaseManager::AttachDatabase`). Returns `None` when `IF NOT EXISTS` found the name
-    /// taken.
+    /// Opens the Postgres database at `path` and registers it
+    /// (`DatabaseManager::AttachDatabase`). `find_secret` looks for the secret that another
+    /// one refers to. Returns `None` when `IF NOT EXISTS` found the name taken.
+    #[allow(clippy::too_many_arguments, reason = "what the statement and the session say")]
     pub fn attach_postgres(
         &self,
         info: &AttachInfo,
         path: &[u8],
         options: &AttachOptions,
-        config: crate::postgres::AttachConfig,
+        config: &crate::postgres::attach::AttachConfig,
+        secret: Option<&crate::secrets::KeyValueSecret>,
+        find_secret: impl FnOnce(&str) -> Result<Option<crate::secrets::KeyValueSecret>>,
         instance: &Arc<crate::database::DatabaseInstance>,
         client: &Arc<roastedduck_function::FunctionClient>,
     ) -> Result<Option<Arc<AttachedDatabase>>> {
-        let buffer_manager = &instance.env.buffer_manager;
+        use crate::postgres::secret_storage::{self, PostgresSecretStorage};
         let _guard = self.attach_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(name) = self.new_remote_name(info, path, options)? else {
             return Ok(None);
         };
+        let attached = String::from_utf8_lossy(name.as_bytes()).into_owned();
         let catalog = Arc::new(Catalog::unregistered_remote(&name, self.oid_allocator.clone())?);
-        let dsn = std::str::from_utf8(path)
+        let path = std::str::from_utf8(path)
             .map_err(|_| Error::invalid_input("Invalid Postgres connection string"))?;
-        let postgres = crate::postgres::auth::with_oauth(client, || {
-            crate::postgres::catalog::PgCatalog::new(
-                &catalog,
-                crate::postgres::auth::factory(
-                    Arc::downgrade(instance),
-                    &String::from_utf8_lossy(name.as_bytes()),
-                    dsn,
-                    config.secret_entry.as_ref(),
-                )?,
-                buffer_manager.clone(),
-                options.read_only(),
-                config.isolation,
-                config.schemas,
-                config.pool,
-                client,
-            )
-        })?;
-        let register_storage = crate::postgres::secret_storage::initialize(
+        let instance_ref = Arc::downgrade(instance);
+        let endpoint =
+            crate::postgres::auth::Endpoint::new(instance_ref.clone(), &attached, path, secret, find_secret)?;
+        let postgres = crate::postgres::catalog::PgCatalog::new(
+            &catalog,
+            endpoint,
+            config,
+            crate::postgres::pool::from_client(client)?,
+            instance.env.buffer_manager.clone(),
+            options.read_only(),
+            client,
+        )?;
+        let has_secrets = secret_storage::initialize(
             &postgres,
             &config.secret_table,
             config.explicit_secret_table,
-            &String::from_utf8_lossy(name.as_bytes()),
+            &attached,
         )?;
         catalog.set_backend(postgres.clone())?;
         let storage = DatabaseStorage::Postgres(postgres);
-        let database = self.add_remote(catalog, path.into(), storage, options, instance)?;
-        if register_storage {
-            instance.secrets.register_postgres_storage(
-                crate::postgres::secret_storage::PostgresSecretStorage::new(
-                    Arc::downgrade(instance),
-                    String::from_utf8_lossy(name.as_bytes()).into_owned(),
-                    config.secret_table,
-                ),
-            );
+        let shown = roastedduck_postgres::conninfo::redacted(path).as_bytes().into();
+        let database = self.add_remote(catalog, shown, storage, options, instance)?;
+        if has_secrets {
+            let storage = PostgresSecretStorage::new(instance_ref, attached, config.secret_table.clone());
+            instance.secrets.register_postgres_storage(storage);
         }
         Ok(Some(database))
     }

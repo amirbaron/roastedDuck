@@ -298,7 +298,15 @@ fn table_rows(
             .any(|constraint| matches!(constraint, roastedduck_ast::Constraint::Unique(unique) if unique.is_primary_key));
         let (estimated_size, index_count) = match (&table.storage, &table.backend) {
             (Some(storage), _) => (Some(storage.total_rows()), storage.info().indexes().len()),
-            (None, Some(backend)) => (backend.has_storage_info().then_some(0), 0),
+            (None, Some(backend))
+                if backend.has_storage_info(&context.function_client, &context.transaction)? =>
+            {
+                let is_unique = |constraint: &&roastedduck_ast::Constraint| {
+                    matches!(constraint, roastedduck_ast::Constraint::Unique(_))
+                };
+                (Some(0), table.constraints.iter().filter(is_unique).count())
+            }
+            (None, Some(_)) => (None, 0),
             (None, None) => (Some(0), 0),
         };
         let checks = table
@@ -1873,6 +1881,7 @@ fn database_size_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
         if catalog.attach_info().is_none_or(|info| info.hidden) {
             continue;
         }
+        let mut remote_size = 0;
         let (block_size, total, free) = match catalog.io() {
             Ok(io) if !io.block_manager().in_memory() => {
                 let block_manager = io.block_manager();
@@ -1883,21 +1892,22 @@ fn database_size_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 )
             }
             Ok(_) => (0, 0, 0),
-            // What a server stores is not known here (`Catalog::GetDatabaseSize`).
-            Err(_)
-                if catalog
+            Err(_) => {
+                let size = catalog
                     .backend()
-                    .is_some_and(|backend| backend.server().is_some()) =>
-            {
+                    .map(|backend| backend.database_size(&context.function_client));
+                let Some(size) = size.transpose()?.flatten() else {
+                    continue;
+                };
+                remote_size = size;
                 (0, 0, 0)
             }
-            Err(_) => continue,
         };
         let wal_size = catalog.wal().map_or(0, |wal| wal.size());
         let limit = buffer_manager.max_memory();
         rows.push(vec![
             text(&*catalog.name())?,
-            text(roastedduck_buffer::format_bytes(total * block_size))?,
+            text(roastedduck_buffer::format_bytes(total * block_size + remote_size))?,
             Value::bigint(i64::try_from(block_size).unwrap_or(i64::MAX)),
             Value::bigint(i64::try_from(total).unwrap_or(i64::MAX)),
             Value::bigint(i64::try_from(total - free.min(total)).unwrap_or(i64::MAX)),
