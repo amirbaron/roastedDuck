@@ -32,6 +32,8 @@ pub fn place_projections(
     statistics: &mut Statistics,
     plan: &mut LogicalOperator,
 ) -> Result<()> {
+    // The joins may be new: a lift restores their columns by type.
+    plan.resolve_operator_types()?;
     let mut path = Vec::new();
     while let Some(lift) = find_lift(plan, plan, &mut path, statistics) {
         apply_lift(optimizer, statistics, plan, &path, lift)?;
