@@ -33,7 +33,7 @@ def main():
     class Result(ctypes.Structure):
         _fields_ = [('cols', ctypes.c_uint64), ('rows', ctypes.c_uint64), ('changed', ctypes.c_uint64), ('columns', vp), ('error', vp), ('internal', vp)]
     lib.duckdb_library_version.restype = ctypes.c_char_p
-    assert lib.duckdb_library_version() == b'v1.5.6'
+    assert lib.duckdb_library_version() == b'v2.0.1'
     for name, args, restype in [('duckdb_create_config', [pp], ctypes.c_int), ('duckdb_set_config', [vp, ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int), ('duckdb_open_ext', [ctypes.c_char_p, pp, vp, pp], ctypes.c_int), ('duckdb_connect', [vp, pp], ctypes.c_int), ('duckdb_query', [vp, ctypes.c_char_p, ctypes.POINTER(Result)], ctypes.c_int), ('duckdb_column_count', [ctypes.POINTER(Result)], ctypes.c_uint64), ('duckdb_row_count', [ctypes.POINTER(Result)], ctypes.c_uint64), ('duckdb_result_error', [ctypes.POINTER(Result)], ctypes.c_char_p), ('duckdb_value_varchar', [ctypes.POINTER(Result), ctypes.c_uint64, ctypes.c_uint64], vp)]:
         f = getattr(lib, name)
         f.argtypes = args
@@ -141,7 +141,7 @@ def main():
             assert lib.duckdb_open_ext(None, ctypes.byref(db), config, ctypes.byref(err)) == 0
             lib.duckdb_destroy_config(ctypes.byref(config))
             assert lib.duckdb_connect(db, ctypes.byref(con)) == 0
-            path = directory / 'v1.5.6' / platform / 'c_only_probe.duckdb_extension'
+            path = directory / 'v2.0.1' / platform / 'c_only_probe.duckdb_extension'
             info = Path(str(path) + '.info')
             repo = origin + '/' + kind + '/repo'
             if kind not in ['empty', 'missing', 'builtin']:

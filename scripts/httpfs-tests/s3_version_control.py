@@ -30,7 +30,7 @@ class API:
                         ('changed', ctypes.c_uint64), ('columns', p), ('error', p), ('internal', p)]
         self.Result = Result
         self.lib.duckdb_library_version.restype = ctypes.c_char_p
-        assert self.lib.duckdb_library_version() == b'v1.5.6'
+        assert self.lib.duckdb_library_version() == b'v2.0.1'
         for name, arguments, result in [
             ('create_config', [pp], ctypes.c_int),
             ('set_config', [p, ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int),
