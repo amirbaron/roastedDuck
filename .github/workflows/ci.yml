@@ -115,7 +115,9 @@ jobs:
         run: |
           target/release/slt run --engine rust --root "$PWD/duckdb" --jobs 3 --timeout-secs 600 --out corpus.jsonl test > corpus.log 2>&1 || true
           sed -n '/^group/,$p' corpus.log
-          target/release/slt ratchet check --full corpus.jsonl
+          # DuckDB's own Linux build fails these, too.
+          grep -vxFf conformance/failing-on-linux.txt conformance/passing.txt > linux.txt
+          target/release/slt ratchet check --full corpus.jsonl --list linux.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
