@@ -19,7 +19,7 @@ establish runtime compatibility.
 
 `main` is the integration branch. `v1.5-variegata` is the current maintenance
 and release branch, matching DuckDB's 1.5 series. Tags and package versions
-match the compatibility target (`v1.5.6` / `1.5.6`). Preview status is separate.
+match the compatibility target (`v2.0.1` / `2.0.1`). Preview status is separate.
 Other version-family branches are added when their corresponding ports are
 maintained. The existing
 `amirbaron/rust-duckdb-port` development branch uses pull requests targeting

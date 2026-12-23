@@ -1,8 +1,9 @@
 # Extensions
 
-!!! note "Available in 1.5.6.post6"
-    The public packages add Avro and Excel to the bundled extensions.
-    See [installation](install.md) for the package commands.
+!!! note "roastedDuck 2.0.1"
+    This page describes release 2.0.1, which follows the extensions of DuckDB 2.0.1.
+    Quack is new. Several options and functions of the others changed: see
+    [what is new](releases.md#201).
 
 ## Bundled extensions
 
@@ -25,6 +26,9 @@ official C++ extension binaries are not used. A fresh database starts with them
 installed but not loaded; repeated `LOAD` is safe. Bare `INSTALL` and
 `FORCE INSTALL` succeed offline for these names, and `FROM` or `VERSION`
 overrides are rejected: upgrade roastedDuck to update them.
+
+`LOAD` with the path of an official DuckDB 2.0.1 file, such as
+`httpfs.duckdb_extension`, loads the bundled implementation of the same version.
 
 With `SET autoload_known_extensions=true`, a query that uses a function, file
 scheme, secret type or setting of one of these extensions loads it, as in DuckDB.
@@ -67,8 +71,7 @@ or `zstandard`. The reader accepts all of them. Other options are `ROOT_NAME`, `
 
 ## Excel workbooks
 
-Excel is bundled starting in roastedDuck 1.5.6.post6. Load it with `LOAD excel;`
-or Python's `con.load_extension("excel")`.
+Load it with `LOAD excel;` or Python's `con.load_extension("excel")`.
 
 ```sql
 LOAD excel;
@@ -224,17 +227,25 @@ The ICU data is embedded in the binary.
 
 ## What was tested
 
-Each extension's original SQL tests from its pinned upstream source were run
-unchanged on DuckDB 1.5.6 and on roastedDuck, against local MinIO, Azure,
-PostgreSQL 17, STS/SSO, metadata and proxy fixtures:
+The SQL tests of each extension, at the version DuckDB 2.0.1 uses, ran unchanged on DuckDB 2.0.1
+with its official extension and on roastedDuck. Servers for S3, Azure, PostgreSQL 17 and the
+AWS services ran on the same machine.
 
-| Extension | Original test files | Pass on both engines | Other verdicts |
+| Extension | Test files | Pass | Others |
 | --- | ---: | ---: | --- |
-| icu | 63 | 63 | none |
-| azure | 30 | 29 | one expects one more `HEAD` request than roastedDuck sends |
-| aws | 21 | 20 | one credential-refresh test fails the same way on both |
-| postgres_scanner | 152 | 145 | seven skip on both: missing PostGIS, RDS, OAuth-service and concurrency prerequisites |
-| httpfs | 132 | 116 | 8 disabled upstream or setup-only; 3 with the same non-pass on both; 1 out of memory only on DuckDB; 4 expect an install from a missing repository to fail |
+| avro | 32 | 31 | one needs Linux and was not run |
+| azure | 30 | 30 | |
+| excel | 36 | 36 | |
+| fts | 25 | 22 | two are skipped and one fails, on both engines |
+| httpfs | 148 | 137 | nine fail and two are skipped, on both engines |
+| postgres_scanner | 199 | 192 | seven are skipped on both engines: they need PostGIS, OAuth, RDS, Redshift or a special build |
+| quack | 104 | 104 | |
+| vss | 19 | 19 | |
+
+The aws tests that need no account pass, apart from one that also fails with DuckDB. The tests of
+icu are part of DuckDB's own SQL tests. Beyond these files, the requests, error messages and
+written files of both engines were compared; the results are in the
+[engineering record](https://github.com/amirbaron/roastedDuck/blob/main/docs/v2.0-extensions.md).
 
 These are local fixtures, not live AWS, Azure, Google Cloud, Redshift or Aurora
 accounts. The remaining differences are listed in the
@@ -376,8 +387,6 @@ loaded into memory when it is first used, and a changed index is written again a
 
 ### Python application startup
 
-For `roastedduck` 1.5.6.post3 or later (FTS and VSS were added in post3):
-
 ```python
 import duckdb
 
@@ -403,7 +412,7 @@ qualification of every client package or platform.
 | Persistent HNSW creation is rejected | `SET hnsw_enable_experimental_persistence = true` first. |
 | FTS results omit new documents | Create the index with `incremental=true`, or rebuild it with `overwrite=true`. |
 | HNSW query does not use the index | Check fixed FLOAT dimension, matching distance metric, ORDER BY/LIMIT shape and EXPLAIN. |
-| A `.duckdb_extension` C++ file is rejected | These are roastedDuck's compatible implementations; C++ extension binaries are not used. The stable C bridge is separate. |
+| A `.duckdb_extension` file is rejected | Files of extensions that are not bundled, or of another version, contain C++ code for DuckDB itself, which roastedDuck cannot run. Extensions built with DuckDB's stable C API can be loaded. |
 
 ## Extension development
 

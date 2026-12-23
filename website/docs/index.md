@@ -9,7 +9,7 @@ hide:
 
 Run analytical SQL over local data, embed the engine in an application, or use
 the selected Python, Go, and Swift clients. roastedDuck ports the engine to Rust
-while targeting the SQL and storage behavior of **DuckDB 1.5.6**.
+while targeting the SQL and storage behavior of **DuckDB 2.0.1**.
 
 This is a **public preview**. The compatibility target has extensive recorded
 differential testing, with known exceptions. It is independently maintained;

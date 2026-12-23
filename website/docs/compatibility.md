@@ -1,12 +1,11 @@
 # Compatibility and preview status
 
-roastedDuck targets **DuckDB 1.5.6**, with matching version-family branch naming.
-The `1.5.6.post6` release adds bundled Avro and Excel and retains the 1.5.6
-engine compatibility identifiers. See the [extension guide](extensions.md)
-for the supported SQL interfaces and the [release evidence](releases.md) for
-the published package checks.
-It is an experimental public preview. Evaluate your own workload and retain
-backups before using it with important data.
+roastedDuck targets **DuckDB 2.0.1**, with matching version-family branch naming.
+Release `2.0.1` is an experimental public preview. Evaluate your own workload and
+retain backups before using it with important data.
+
+A 2.0 release also opens the files of DuckDB 1.5 and older. See the
+[release notes](releases.md#201) for what changed since 1.5.6.
 
 ## Supported scope
 
@@ -15,7 +14,7 @@ backups before using it with important data.
 | macOS arm64 | Native SQL, shell, C API/ADBC, Python, Go, Swift | Other Mac architectures are outside the preview |
 | Linux arm64 | SQL, shell, C API/ADBC, Python, Go, Swift | No Linux benchmark headline |
 | Linux x86_64 | Same functional target | Current package/client CI runs natively; historical full-corpus qualification used translation |
-| Python | Normal CPython 3.10–3.14, 15 ABI/platform cells | Fresh source-built wheel qualification and ordinary PyPI installs; matching nonpasses retained |
+| Python | Normal CPython 3.11–3.15 | Fresh source-built wheel qualification and ordinary PyPI installs; matching nonpasses retained |
 | iOS arm64 simulator | 133 Swift cases and four encrypted checkpoint/reopen profiles | Simulator evidence only |
 | iOS arm64 device | Signed build | Physical execution/provisioning unverified |
 | Windows, Intel Mac, other clients | Outside release scope | No support claim |
@@ -51,22 +50,23 @@ or benchmark matrix.
 
 ## Bundled extensions
 
-Release 1.5.6.post4 bundles Rust implementations of DuckDB's httpfs, aws, azure,
-icu and postgres_scanner extensions; see the [extension guide](extensions.md#what-was-tested)
-for the per-extension test results. The differences that remain:
+The [extension guide](extensions.md#what-was-tested) has the test results of each extension.
+The main differences from DuckDB's:
 
-- **Autoloading needs no install.** With `autoload_known_extensions` on, a bundled
-  extension loads even when `autoinstall_extension_repository` points at a missing
-  repository. Four httpfs autoloading tests expect that install to fail.
-- **PostgreSQL connections:** a failed `ATTACH` makes one connection attempt where
-  DuckDB makes two. Passwords in a connection string are shown as `redacted`, by
-  `duckdb_databases()` and in errors.
-- **Debug verification pragmas:** `PRAGMA enable_verification` runs the regular
-  SELECT verifiers; `verify_external`, `verify_fetch_row`, `verify_serializer` and
-  `verify_parallelism` are accepted and do nothing.
-- **Cloud services** were tested against local fixtures (MinIO, an Azure
-  emulator and protocol fixtures, PostgreSQL 17, STS/SSO and metadata services),
-  not live AWS, Azure, Google Cloud, Redshift or Aurora accounts.
+- **Nothing is installed.** The extensions are part of the engine, so autoloading one works
+  without a repository, where DuckDB would fail to install it.
+- **Passwords are hidden.** `duckdb_databases()` and errors do not show the password of an attached
+  PostgreSQL, RDS or Redshift database.
+- **PostgreSQL queries give local results.** Where the server would compute something else, such
+  as for `NaN`, infinite dates or the sign of zero, the query is not sent there.
+- **Quack never sends a statement twice.** If the connection breaks before the answer, the
+  statement fails and may have run. DuckDB can send it again, which adds the rows of an `INSERT` twice.
+- **AWS:** `TYPE redshift`, `TYPE athena` and S3 Tables need extensions that roastedDuck does not have.
+- **Cloud services** were tested with servers on the same machine, not with accounts at AWS, Azure,
+  Google Cloud, Redshift or Aurora.
+
+[All differences](https://github.com/amirbaron/roastedDuck/blob/main/conformance/divergences.md)
+are listed in the repository, with their reasons.
 
 ## Known exceptions
 
