@@ -81,7 +81,7 @@ special	VALIDITY	Constant	2
 query IIIIIII
 SELECT count(*), count(d), count(big), count(f), bit_xor(hash(d)), bit_xor(hash(big)), bit_xor(hash(f)) FROM t_alprd;
 ----
-150000	150000	150000	136363	1425342526974798889	12677904010732895732	1494637151232055136
+150000	150000	150000	136363	1425342526974798889	4830560643514773497	1494637151232055136
 
 query TTTI
 SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_alprd') GROUP BY ALL ORDER BY ALL;
@@ -290,7 +290,7 @@ special	VALIDITY	Constant	2
 query IIIIIII
 SELECT count(*), count(d), count(big), count(f), bit_xor(hash(d)), bit_xor(hash(big)), bit_xor(hash(f)) FROM t_alprd;
 ----
-150000	150000	150000	136363	1425342526974798889	12677904010732895732	1494637151232055136
+150000	150000	150000	136363	1425342526974798889	4830560643514773497	1494637151232055136
 
 query TTTI
 SELECT column_name, segment_type, compression, count(*) FROM pragma_storage_info('t_alprd') GROUP BY ALL ORDER BY ALL;

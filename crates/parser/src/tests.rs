@@ -48,9 +48,17 @@ fn syntax_errors_are_tagged() {
     let error = error("SELEC 1");
     assert_eq!(error.subtype(), Some(SYNTAX_ERROR));
     assert_eq!(error.position(), Some(0));
+    // DuckDB keeps these in a hash map, whose order depends on the C++ library of the platform.
+    let extra = if cfg!(target_os = "linux") {
+        r#""location":"[0,5]","error_subtype":"SYNTAX_ERROR","position":"0""#
+    } else {
+        r#""location":"[0,5]","position":"0","error_subtype":"SYNTAX_ERROR""#
+    };
     assert_eq!(
         json("SELEC 1"),
-        r#"{"error":true,"error_type":"parser","error_message":"syntax error at or near \"SELEC\"","location":"[0,5]","position":"0","error_subtype":"SYNTAX_ERROR"}"#
+        format!(
+            r#"{{"error":true,"error_type":"parser","error_message":"syntax error at or near \"SELEC\"",{extra}}}"#
+        )
     );
 }
 

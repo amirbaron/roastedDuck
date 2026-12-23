@@ -22,7 +22,7 @@ jobs:
       - name: Install pinned Rust
         run: rustup show
       - name: Core regression tests
-        run: cargo test --locked -p roastedduck-common -p roastedduck-types -j 1
+        run: cargo test --locked --no-fail-fast -p roastedduck-common -p roastedduck-types -j 1
       - name: Generated code is up to date
         run: cargo run --locked -p codegen -j 1 -- --check
       - name: Shell source check
@@ -39,7 +39,7 @@ jobs:
         run: rustup show
       - name: Parser, parse tree, catalog and storage tests
         run: >-
-          cargo test --locked -p roastedduck-parser -p roastedduck-ast -p roastedduck-catalog
+          cargo test --locked --no-fail-fast -p roastedduck-parser -p roastedduck-ast -p roastedduck-catalog
           -p roastedduck-storage -j 1 -- --test-threads=2
   engine:
     # The engine's own integration tests (the roastedduck crate): persistence, WAL and
@@ -60,7 +60,7 @@ jobs:
         run: rustup show
       - name: Engine integration tests
         run: >-
-          cargo test --locked --release -p roastedduck -j 2 --test persistence
+          cargo test --locked --release --no-fail-fast -p roastedduck -j 2 --test persistence
           --test deep_statements --test ddl_dml --test aggregate_identity --test rowid_gaps
           -- --test-threads=2
       - name: sqllogictest regressions (roastedDuck)

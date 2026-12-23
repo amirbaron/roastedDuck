@@ -63,9 +63,21 @@ SET autoload_known_extensions = false
 statement ok
 SET autoinstall_known_extensions = false
 
+# mbedtls encrypts without the httpfs extension
 statement ok
-COPY (SELECT content FROM read_blob('data/attach_test/encrypted_gcm_key=abcde.db'))
-TO '{TEST_DIR}/encrypted_attach.db' (FORMAT BLOB)
+SET force_mbedtls_unsafe = true
+
+statement ok
+ATTACH '{TEST_DIR}/encrypted_attach.db' AS enc (ENCRYPTION_KEY 'abcde')
+
+statement ok
+CREATE TABLE enc.test AS SELECT range AS value FROM range(5)
+
+statement ok
+DETACH enc
+
+statement ok
+SET force_mbedtls_unsafe = false
 
 statement ok
 SET enable_logging = true

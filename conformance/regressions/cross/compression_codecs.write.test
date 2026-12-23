@@ -45,11 +45,13 @@ CREATE TABLE t_alp AS SELECT (i / 100)::DOUBLE AS d, CASE WHEN i % 9 = 0 THEN NU
     CASE i % 6 WHEN 0 THEN 'inf'::DOUBLE WHEN 1 THEN -0.0 WHEN 2 THEN 'nan'::DOUBLE WHEN 3 THEN 1e300
     ELSE i / 3 END AS special FROM range(150000) r(i);
 
+# sqrt rounds alike everywhere; the last bit of sin depends on the platform's math library
 statement ok
 SET force_compression = 'alprd';
 
 statement ok
-CREATE TABLE t_alprd AS SELECT sqrt(i::DOUBLE) AS d, (sin(i) * 1e10)::DOUBLE AS big,
+CREATE TABLE t_alprd AS SELECT sqrt(i::DOUBLE) AS d,
+    sqrt(((i * 7919) % 150001)::DOUBLE) * 1e10 AS big,
     CASE WHEN i % 11 = 0 THEN NULL ELSE cos(i) END::FLOAT AS f FROM range(150000) r(i);
 
 statement ok
