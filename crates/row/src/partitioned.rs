@@ -209,15 +209,24 @@ impl PartitionedTupleData {
         }
         let hashes = formats.column(self.hash_column);
         state.partition_indices.clear();
-        for i in 0..count {
-            let row = sel.map_or(i, |sel| sel[i] as usize);
-            let slot = hashes.slot(row);
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(hashes.slot_bytes(slot, 8));
-            let hash = u64::from_ne_bytes(bytes);
-            state
-                .partition_indices
-                .push(RadixPartitioning::partition_index(hash, self.radix_bits) as u32);
+        let radix_bits = self.radix_bits;
+        let partition =
+            |hash: [u8; 8]| RadixPartitioning::partition_index(u64::from_ne_bytes(hash), radix_bits) as u32;
+        match (hashes.flat_words(), sel) {
+            (Some(words), None) => {
+                let partitions = words[..count].iter().map(|&hash| partition(hash));
+                state.partition_indices.extend(partitions);
+            }
+            (Some(words), Some(sel)) => {
+                let partitions = sel[..count].iter().map(|&row| partition(words[row as usize]));
+                state.partition_indices.extend(partitions);
+            }
+            (None, _) => state.partition_indices.extend((0..count).map(|i| {
+                let row = sel.map_or(i, |sel| sel[i] as usize);
+                let mut hash = [0u8; 8];
+                hash.copy_from_slice(hashes.slot_bytes(hashes.slot(row), 8));
+                partition(hash)
+            })),
         }
         let single = build_partition_sel(state, sel, count);
         if let Some(partition_index) = single {
@@ -409,44 +418,72 @@ fn build_partition_sel(
     sel: Option<&[u32]>,
     count: usize,
 ) -> Option<usize> {
-    for &partition in &state.touched {
-        state.counts[partition as usize] = 0;
-    }
-    state.touched.clear();
-    for &partition in &state.partition_indices[..count] {
-        let slot = &mut state.counts[partition as usize];
-        if *slot == 0 {
-            state.touched.push(partition);
+    match sel {
+        Some(sel) => {
+            let rows = sel[..count].iter().max().map_or(0, |&max| max as usize + 1);
+            order_by_partition(state, rows, sel[..count].iter().copied())
         }
-        *slot += 1;
+        None => order_by_partition(state, count, 0..count as u32),
     }
-    let input = |i: usize| sel.map_or(i as u32, |sel| sel[i]);
-    let max_input = (0..count).map(input).max().map_or(0, |max| max as usize + 1);
-    if state.reverse_partition_sel.len() < max_input {
-        state.reverse_partition_sel.resize(max_input, 0);
+}
+
+/// [`build_partition_sel`] of the rows `input`, all below `rows`.
+fn order_by_partition(
+    state: &mut PartitionedAppendState,
+    rows: usize,
+    input: impl ExactSizeIterator<Item = u32>,
+) -> Option<usize> {
+    count_partitions(state);
+    if state.reverse_partition_sel.len() < rows {
+        state.reverse_partition_sel.resize(rows, 0);
     }
+    let reverse = &mut state.reverse_partition_sel[..rows];
     if let [partition] = state.touched[..] {
         state.partition_sel.clear();
-        state.partition_sel.extend((0..count).map(input));
-        for i in 0..count {
-            state.reverse_partition_sel[input(i) as usize] = i as u32;
+        state.partition_sel.extend(input);
+        for (position, &row) in state.partition_sel.iter().enumerate() {
+            reverse[row as usize] = position as u32;
         }
         return Some(partition as usize);
     }
-    state.touched.sort_unstable();
     let mut offset = 0;
     for &partition in &state.touched {
         state.offsets[partition as usize] = offset;
         offset += state.counts[partition as usize];
     }
-    state.partition_sel.clear();
-    state.partition_sel.resize(count, 0);
-    for i in 0..count {
-        let partition = state.partition_indices[i] as usize;
-        let position = state.offsets[partition];
-        state.offsets[partition] += 1;
-        state.reverse_partition_sel[input(i) as usize] = position;
-        state.partition_sel[position as usize] = input(i);
+    state.partition_sel.resize(input.len(), 0);
+    for (row, &partition) in input.zip(&state.partition_indices) {
+        let position = &mut state.offsets[partition as usize];
+        reverse[row as usize] = *position;
+        state.partition_sel[*position as usize] = row;
+        *position += 1;
     }
     None
+}
+
+/// Counts the rows of each partition and lists the partitions that have any, in order.
+fn count_partitions(state: &mut PartitionedAppendState) {
+    /// Up to this many partitions, looking at all of them costs less than a branch per row.
+    const FEW: usize = 256;
+    for &partition in &state.touched {
+        state.counts[partition as usize] = 0;
+    }
+    state.touched.clear();
+    if state.counts.len() <= FEW {
+        for &partition in &state.partition_indices {
+            state.counts[partition as usize] += 1;
+        }
+        let partitions = state.counts.iter().zip(0..);
+        let touched = partitions.filter_map(|(&count, partition)| (count != 0).then_some(partition));
+        state.touched.extend(touched);
+        return;
+    }
+    for &partition in &state.partition_indices {
+        let count = &mut state.counts[partition as usize];
+        if *count == 0 {
+            state.touched.push(partition);
+        }
+        *count += 1;
+    }
+    state.touched.sort_unstable();
 }

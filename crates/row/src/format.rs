@@ -9,9 +9,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{
-    DataChunk, ListEntry, PhysicalType, Sel, StringT, TypeInfo, ValidityMask, Vector,
-};
+use roastedduck_types::{DataChunk, ListEntry, PhysicalType, Sel, StringT, TypeInfo, ValidityMask, Vector};
 
 /// Maps logical rows to slots of a vector's data.
 #[derive(Clone, Debug)]
@@ -186,6 +184,11 @@ impl<'a> VectorFormat<'a> {
     pub(crate) fn run(&self, rows: Range<usize>, width: usize) -> Option<&'a [u8]> {
         (matches!(self.sel, SlotMap::Identity) && self.all_valid())
             .then(|| &self.data[rows.start * width..rows.end * width])
+    }
+
+    /// The bytes of every row of an 8-byte vector whose rows are its slots.
+    pub(crate) fn flat_words(&self) -> Option<&'a [[u8; 8]]> {
+        matches!(self.sel, SlotMap::Identity).then(|| self.data.as_chunks().0)
     }
 
     /// Pointer to the data of slot 0 of a fixed-width vector: slot `slot` is
