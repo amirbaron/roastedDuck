@@ -15,7 +15,7 @@ use roastedduck_arrow::{
 use roastedduck_ast::visit::{VisitorMut, walk_expression};
 use roastedduck_ast::{ParsedExpression, ParsedExpressionKind};
 use roastedduck_common::Error;
-use roastedduck_types::{DataChunk, LogicalType, Value};
+use roastedduck_types::{LogicalType, Value};
 
 use crate::data_chunk::{DuckdbDataChunk, wrap_chunk};
 use crate::error_data::{DuckdbErrorData, ErrorDataWrapper};
@@ -23,7 +23,7 @@ use crate::helper::{catch, lossy_str, opt_str};
 use crate::logical_types::{DuckdbLogicalType, type_ref};
 use crate::open::{DuckdbConnection, connection_ref};
 use crate::prepared::{CError, DuckdbPreparedStatement};
-use crate::result::{pack_chunks, result_data};
+use crate::result::{client_chunk, result_data};
 use crate::types::*;
 
 /// What a `duckdb_arrow_options` points to (DuckDB's `CClientArrowOptionsWrapper`).
@@ -43,23 +43,15 @@ pub struct ArrowResultWrapper {
     result: Result<MaterializedResult, CError>,
     /// The properties the result is converted with (`client_properties`).
     properties: ClientProperties,
-    /// The rows in chunks of `STANDARD_VECTOR_SIZE` rows, as DuckDB's collection holds
-    /// them.
-    chunks: Vec<DataChunk>,
     /// The next chunk to fetch.
     next_chunk: usize,
 }
 
 impl ArrowResultWrapper {
     fn new(outcome: roastedduck::Result<MaterializedResult>, properties: ClientProperties) -> Self {
-        let chunks = match &outcome {
-            Ok(result) => pack_chunks(result.types(), &crate::result::materialized_chunks(result)),
-            Err(_) => Vec::new(),
-        };
         Self {
             result: outcome.map_err(CError::new),
             properties,
-            chunks,
             next_chunk: 0,
         }
     }
@@ -392,21 +384,20 @@ pub unsafe extern "C" fn duckdb_query_arrow_array(
         return DuckdbState::DuckDBError;
     };
     // Fetching from a failed result fails (`TryFetch`).
-    if wrapper.result.is_err() {
+    let Ok(rows) = &wrapper.result else {
         return DuckdbState::DuckDBError;
-    }
-    let Some(chunk) = wrapper.chunks.get(wrapper.next_chunk) else {
-        return DuckdbState::DuckDBSuccess;
+    };
+    let chunk = match client_chunk(rows, wrapper.next_chunk) {
+        Ok(Some(chunk)) => chunk,
+        Ok(None) => return DuckdbState::DuckDBSuccess,
+        Err(_) => return DuckdbState::DuckDBError,
     };
     wrapper.next_chunk += 1;
-    if chunk.is_empty() {
-        return DuckdbState::DuckDBSuccess;
-    }
     // SAFETY: `out_array` points to NULL or writable Arrow array storage.
     let Some(target) = (unsafe { (*out_array).as_mut() }) else {
         return DuckdbState::DuckDBError;
     };
-    match catch(|| roastedduck_arrow::to_arrow_array(chunk, &wrapper.properties)) {
+    match catch(|| roastedduck_arrow::to_arrow_array(&chunk, &wrapper.properties)) {
         Ok(array) => {
             *target = array;
             DuckdbState::DuckDBSuccess
@@ -840,7 +831,7 @@ mod tests {
     use std::ffi::CStr;
 
     use roastedduck_arrow::{ArrowAppender, to_arrow_schema};
-    use roastedduck_types::{STANDARD_VECTOR_SIZE, Vector};
+    use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE, Vector};
 
     use super::*;
     use crate::helper::duckdb_free;

@@ -188,11 +188,16 @@ impl MaterializedResult {
         }
     }
 
+    /// The chunk that holds `row`, and the row's position in it.
+    pub fn locate(&self, row: usize) -> (usize, usize) {
+        let chunk = self.chunk_starts.partition_point(|&start| start <= row) - 1;
+        (chunk, row - self.chunk_starts[chunk])
+    }
+
     /// The value at `(column, row)`. For a buffer-managed result this reads the chunk
     /// holding the row; read whole results with [`MaterializedResult::chunks`].
     pub fn value(&self, column: usize, row: usize) -> Value {
-        let chunk = self.chunk_starts.partition_point(|&start| start <= row) - 1;
-        let offset = row - self.chunk_starts[chunk];
+        let (chunk, offset) = self.locate(row);
         match self.chunk(chunk) {
             Ok(data) => data.column(column).get_value(offset),
             Err(_) => Value::null(self.types[column].clone()),

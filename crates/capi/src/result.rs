@@ -62,9 +62,6 @@ pub(crate) struct ResultData {
     return_type: StatementReturnType,
     /// The error and its message (`QueryResult::GetError`).
     error: Option<(Error, CString)>,
-    /// The rows in chunks of `STANDARD_VECTOR_SIZE` rows, as DuckDB's
-    /// `ColumnDataCollection` holds them; made on first use.
-    collection: Option<Vec<DataChunk>>,
     /// The next chunk `duckdb_fetch_chunk` hands out of a materialized result.
     next_chunk: usize,
 }
@@ -90,7 +87,6 @@ impl ResultData {
             statement_type: StatementType::InvalidStatement,
             return_type: StatementReturnType::QueryResult,
             error: None,
-            collection: None,
             next_chunk: 0,
         };
         match outcome {
@@ -190,28 +186,21 @@ impl ResultData {
             .ok_or_else(|| Error::internal("Streaming C API result has no connection"))
     }
 
-    /// The rows in chunks of `STANDARD_VECTOR_SIZE` rows (`MaterializedQueryResult::Collection`).
-    fn collection(&mut self) -> &[DataChunk] {
-        if self.collection.is_none() {
-            let packed = match &self.state {
-                ResultState::Materialized(result) => pack_chunks(&self.types, &materialized_chunks(result)),
-                ResultState::Stream(_) | ResultState::Failed => Vec::new(),
-            };
-            self.collection = Some(packed);
+    /// The rows of a materialized result.
+    fn materialized(&self) -> Option<&MaterializedResult> {
+        match &self.state {
+            ResultState::Materialized(result) => Some(result),
+            ResultState::Stream(_) | ResultState::Failed => None,
         }
-        self.collection.as_deref().unwrap_or_default()
     }
 
     /// The next chunk of the result (`QueryResult::Fetch`): of the collection for a
     /// materialized result, from the query for a streaming one; `None` at the end.
     fn fetch(&mut self) -> roastedduck::Result<Option<DataChunk>> {
         match &self.state {
-            ResultState::Materialized(_) => {
-                let index = self.next_chunk;
-                let chunk = self.collection().get(index).map(flat_chunk);
-                if chunk.is_some() {
-                    self.next_chunk += 1;
-                }
+            ResultState::Materialized(result) => {
+                let chunk = client_chunk(result, self.next_chunk)?;
+                self.next_chunk += 1;
                 Ok(chunk)
             }
             ResultState::Stream(stream) => {
@@ -235,53 +224,36 @@ impl Drop for ResultData {
     }
 }
 
-/// The chunks of a materialized result: those of an in-memory result, or copies read
-/// from a buffer-managed one (none if they cannot be read).
-pub(crate) fn materialized_chunks(result: &MaterializedResult) -> std::borrow::Cow<'_, [DataChunk]> {
-    match result.in_memory_chunks() {
-        Some(chunks) => std::borrow::Cow::Borrowed(chunks),
-        None => std::borrow::Cow::Owned(result.collect_chunks().unwrap_or_default()),
-    }
+/// How many chunks a client sees of `result`.
+pub(crate) fn client_chunk_count(result: &MaterializedResult) -> usize {
+    result.row_count().div_ceil(STANDARD_VECTOR_SIZE)
 }
 
-/// Packs the rows of `chunks` into flat chunks of `STANDARD_VECTOR_SIZE` rows, like
-/// appending them to a `ColumnDataCollection`.
-pub(crate) fn pack_chunks(types: &[LogicalType], chunks: &[DataChunk]) -> Vec<DataChunk> {
-    let mut packed = Vec::new();
-    let mut current = DataChunk::with_types(types, STANDARD_VECTOR_SIZE);
-    for chunk in chunks {
-        if current.is_empty() && chunk.len() == STANDARD_VECTOR_SIZE {
-            packed.push(flat_chunk(chunk));
-            continue;
-        }
-        let mut offset = 0;
-        while offset < chunk.len() {
-            let count = (chunk.len() - offset).min(STANDARD_VECTOR_SIZE - current.len());
-            let start = current.len();
-            for column in 0..chunk.column_count() {
-                // Copying between vectors of one type only fails for corrupt vectors.
-                let _ = roastedduck_types::vector_ops::copy_rows(
-                    chunk.column(column),
-                    offset,
-                    count,
-                    current.column_mut(column),
-                    start,
-                );
-            }
-            current.set_len(start + count);
-            offset += count;
-            if current.len() == STANDARD_VECTOR_SIZE {
-                packed.push(std::mem::replace(
-                    &mut current,
-                    DataChunk::with_types(types, STANDARD_VECTOR_SIZE),
-                ));
-            }
-        }
+/// Chunk `index` as a client sees it, `None` after the last one: a copy in flat vectors, and all
+/// but the last chunk have `STANDARD_VECTOR_SIZE` rows, as in DuckDB's `ColumnDataCollection`.
+pub(crate) fn client_chunk(
+    result: &MaterializedResult,
+    index: usize,
+) -> roastedduck::Result<Option<DataChunk>> {
+    if index >= client_chunk_count(result) {
+        return Ok(None);
     }
-    if !current.is_empty() {
-        packed.push(current);
+    let start = index * STANDARD_VECTOR_SIZE;
+    let count = (result.row_count() - start).min(STANDARD_VECTOR_SIZE);
+    let mut copy = DataChunk::with_types(result.types(), STANDARD_VECTOR_SIZE);
+    let mut copied = 0;
+    while copied < count {
+        let (source, offset) = result.locate(start + copied);
+        let chunk = result.chunk(source)?;
+        let rows = (chunk.len() - offset).min(count - copied);
+        for (column, vector) in chunk.columns().iter().enumerate() {
+            let target = copy.column_mut(column);
+            roastedduck_types::vector_ops::copy_rows(vector, offset, rows, target, copied)?;
+        }
+        copied += rows;
     }
-    packed
+    copy.set_len(count);
+    Ok(Some(copy))
 }
 
 /// The data of a result.
@@ -441,7 +413,8 @@ fn translate_column(
         data: column.deprecated_data,
         row: 0,
     };
-    for chunk in materialized_chunks(result).iter() {
+    for chunk in result.chunks() {
+        let Ok(chunk) = chunk else { break };
         let vector = chunk.column(col).flattened(chunk.len());
         let written = match ty.id() {
             LogicalTypeId::Boolean => writer.copy(&vector, chunk.len(), |value: bool| value),
@@ -782,7 +755,7 @@ pub unsafe extern "C" fn duckdb_result_chunk_count(result: DuckdbResult) -> Idx 
     if data.result_set_type == ResultSetType::Deprecated || data.is_streaming() {
         return 0;
     }
-    data.collection().len() as Idx
+    data.materialized().map_or(0, client_chunk_count) as Idx
 }
 
 /// `duckdb_data_chunk duckdb_result_get_chunk(duckdb_result result, idx_t chunk_index)`
@@ -797,9 +770,13 @@ pub unsafe extern "C" fn duckdb_result_get_chunk(result: DuckdbResult, chunk_ind
         return std::ptr::null_mut();
     }
     data.result_set_type = ResultSetType::Materialized;
-    data.collection()
-        .get(chunk_index as usize)
-        .map_or(std::ptr::null_mut(), |chunk| wrap_chunk(flat_chunk(chunk)))
+    let Some(Ok(Some(chunk))) = data
+        .materialized()
+        .map(|result| client_chunk(result, chunk_index as usize))
+    else {
+        return std::ptr::null_mut();
+    };
+    wrap_chunk(chunk)
 }
 
 /// `bool duckdb_result_is_streaming(duckdb_result result)` (capi/result-c.cpp)
