@@ -769,11 +769,7 @@ fn operator_is_supported(op: &LogicalOperator) -> bool {
     match &op.kind {
         LogicalKind::ChunkGet { collection, .. } => {
             // Large inline data is not worth comparing.
-            collection
-                .iter()
-                .map(roastedduck_types::DataChunk::len)
-                .sum::<usize>()
-                < 1000
+            collection.row_count() < 1000
         }
         LogicalKind::Get(get) => {
             // The arguments of a call identify what it reads, unless there are none.

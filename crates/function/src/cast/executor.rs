@@ -116,12 +116,7 @@ pub fn cast_rows<O: NativeType>(
             }
         }
     }
-    if !null_rows.is_empty() {
-        let mask = result.validity_mut();
-        for row in null_rows {
-            mask.set_invalid(row, rows);
-        }
-    }
+    result.validity_mut().set_all_invalid(null_rows, rows);
     if constant {
         result.make_constant();
     }
@@ -266,12 +261,8 @@ impl StringColumn {
         let rows = self.values.len();
         let mut vector = Vector::flat(roastedduck_types::LogicalType::VARCHAR, rows);
         vector.values_mut::<StringT>()[..rows].copy_from_slice(&self.values);
-        if self.valid.iter().any(|valid| !valid) {
-            let mask = vector.validity_mut();
-            for (row, _) in self.valid.iter().enumerate().filter(|(_, valid)| !**valid) {
-                mask.set_invalid(row, rows);
-            }
-        }
+        let nulls = (0..rows).filter(|&row| !self.valid[row]);
+        vector.validity_mut().set_all_invalid(nulls, rows);
         vector.add_heap(self.heap);
         vector
     }

@@ -37,6 +37,11 @@ const fn extract_salt(hash: u64) -> u64 {
     hash | POINTER_MASK
 }
 
+/// The group row an entry points at (`ht_entry_t::GetPointer`).
+fn row_pointer(entry: u64) -> RowPtr {
+    RowPtr::from_ptr((entry & POINTER_MASK) as *mut u8)
+}
+
 /// Advances a probe position by an odd, salt-derived stride (`SaltIncrementAndWrap`).
 const fn next_offset(offset: u64, salt: u64, bitmask: u64) -> u64 {
     const INCREMENT_BITS: u32 = 5;
@@ -46,7 +51,8 @@ const fn next_offset(offset: u64, salt: u64, bitmask: u64) -> u64 {
 /// Finds the entry of each row in `remaining` (DuckDB's
 /// `GroupedAggregateHashTableInnerLoop`): rows whose probe reaches an empty entry claim it
 /// with their salt and go to `empty`; rows reaching an entry with their salt go to
-/// `compare`. `offsets[row]` is left at the entry found.
+/// `compare`, with the row it points at in `addresses`. An entry claimed by this very call
+/// has no row yet. `offsets[row]` is left at the entry found.
 ///
 /// The slices are locals so that their lengths stay in registers, and every probe position
 /// is masked, which lets the compiler drop the bounds checks.
@@ -56,10 +62,12 @@ fn probe(
     bitmask: u64,
     salts: &[u64],
     offsets: &mut [u64],
+    addresses: &mut [RowPtr],
     remaining: &[u32],
     empty: &mut Vec<u32>,
     compare: &mut Vec<u32>,
 ) {
+    let (salts, offsets) = (&salts[..addresses.len()], &mut offsets[..addresses.len()]);
     let mask = (entries.len() - 1) & usize::try_from(bitmask).unwrap_or(usize::MAX);
     // Written by index like DuckDB's selection vectors, into the spare capacity.
     empty.clear();
@@ -83,6 +91,7 @@ fn probe(
                 break;
             }
             if (*entry | POINTER_MASK) == salt {
+                addresses[row] = row_pointer(*entry);
                 compare_out[compare_count].write(index);
                 compare_count += 1;
                 break;
@@ -481,16 +490,16 @@ impl GroupedAggregateHashTable {
         let formats = ChunkFormat::new(&group_chunk)?;
 
         let hash_values = hashes.unified::<u64>();
-        if let Some(hll) = &mut self.hll {
-            for row in 0..count {
-                hll.insert_element(hash_values.values[hash_values.slot(row)]);
-            }
-        }
         self.addresses.clear();
         self.addresses.resize(count, RowPtr::NULL);
         self.new_group_rows.clear();
 
         if self.skip_lookups {
+            if let Some(hll) = &mut self.hll {
+                for row in 0..count {
+                    hll.insert_element(hash_values.values[hash_values.slot(row)]);
+                }
+            }
             // Just appending: every row becomes a group of its own.
             let rows: Vec<u32> = (0..count as u32).collect();
             self.partitioned
@@ -510,30 +519,29 @@ impl GroupedAggregateHashTable {
 
         self.ht_offsets.resize(count, 0);
         self.salts.resize(count, 0);
-        // Looking up every row's first entry in a branchless loop lets the cache misses
-        // overlap before the branchy probing loop below (DuckDB's `occupied_count`).
-        let mut occupied = 0usize;
-        {
-            let entries = &self.entries[..];
-            let mask = (entries.len() - 1) & usize::try_from(self.bitmask).unwrap_or(usize::MAX);
-            let offsets = self.ht_offsets[..count].iter_mut();
-            let salts = self.salts[..count].iter_mut();
-            let mut lookup = |offset: &mut u64, salt: &mut u64, hash: u64| {
-                let position = hash as usize & mask;
-                occupied += usize::from(entries[position] != 0);
-                *offset = position as u64;
-                *salt = extract_salt(hash);
-            };
-            if let Sel::Identity = hash_values.sel {
-                for ((offset, salt), &hash) in offsets.zip(salts).zip(&hash_values.values[..count]) {
-                    lookup(offset, salt, hash);
-                }
-            } else {
-                for (row, (offset, salt)) in offsets.zip(salts).enumerate() {
-                    lookup(offset, salt, hash_values.values[hash_values.slot(row)]);
-                }
+        let mask = (self.entries.len() - 1) as u64 & self.bitmask;
+        let offsets = &mut self.ht_offsets[..count];
+        let salts = self.salts[..count].iter_mut();
+        let place = |offset: &mut u64, salt: &mut u64, hash: u64| {
+            *offset = hash & mask;
+            *salt = extract_salt(hash);
+        };
+        if let Sel::Identity = hash_values.sel {
+            for ((offset, salt), &hash) in offsets.iter_mut().zip(salts).zip(&hash_values.values[..count]) {
+                place(offset, salt, hash);
+            }
+        } else {
+            for (row, (offset, salt)) in offsets.iter_mut().zip(salts).enumerate() {
+                place(offset, salt, hash_values.values[hash_values.slot(row)]);
             }
         }
+        // Looking up every row's first entry in a branchless loop lets the cache misses
+        // overlap before the branchy probing loop below (DuckDB's `occupied_count`).
+        let entries = &self.entries[..];
+        let occupied: usize = offsets
+            .iter()
+            .map(|&offset| usize::from(entries[offset as usize & (entries.len() - 1)] != 0))
+            .sum();
         std::hint::black_box(occupied);
 
         let [mut remaining, mut empty, mut compare, mut no_match] = std::mem::take(&mut self.probe_buffers);
@@ -555,6 +563,7 @@ impl GroupedAggregateHashTable {
                 self.bitmask,
                 &self.salts,
                 &mut self.ht_offsets,
+                &mut self.addresses,
                 &remaining,
                 &mut empty,
                 &mut compare,
@@ -563,13 +572,14 @@ impl GroupedAggregateHashTable {
                 self.append_new_groups(&formats, &empty)?;
                 self.new_group_rows.extend_from_slice(&empty);
                 new_groups += empty.len();
+                // The rows may have met entries of the groups that were just made.
+                for &index in &compare {
+                    let entry = self.entries[self.ht_offsets[index as usize] as usize];
+                    self.addresses[index as usize] = row_pointer(entry);
+                }
             }
             no_match.clear();
             if !compare.is_empty() {
-                for &index in &compare {
-                    let entry = self.entries[self.ht_offsets[index as usize] as usize];
-                    self.addresses[index as usize] = RowPtr::from_ptr((entry & POINTER_MASK) as *mut u8);
-                }
                 let compare_count = compare.len();
                 // SAFETY: every compared address is a pinned row of this table's layout.
                 unsafe {
@@ -591,6 +601,12 @@ impl GroupedAggregateHashTable {
         }
         self.probe_buffers = [remaining, empty, compare, no_match];
         self.count += new_groups;
+        // The hash of a known group was observed when the group was made.
+        if let Some(hll) = &mut self.hll {
+            for &row in &self.new_group_rows {
+                hll.insert_element(hash_values.values[hash_values.slot(row as usize)]);
+            }
+        }
         Ok(new_groups)
     }
 

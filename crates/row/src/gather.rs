@@ -161,10 +161,7 @@ pub(crate) unsafe fn gather_column(
     }
     if !nulls.is_empty() {
         let capacity = target.row_capacity();
-        let validity = target.validity_mut();
-        for row in nulls {
-            validity.set_invalid(row, capacity);
-        }
+        target.validity_mut().set_all_invalid(nulls, capacity);
     }
     Ok(())
 }

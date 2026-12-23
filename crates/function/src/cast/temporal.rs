@@ -39,6 +39,16 @@ fn to_text<I: NativeType>(write: fn(I, &mut Vec<u8>) -> Result<()>) -> BoundCast
     })
 }
 
+/// A kernel rendering timestamps of seconds or milliseconds as text. One beyond the
+/// microseconds has none: DuckDB raises an internal error for it, also under `TRY_CAST`.
+fn coarse_to_text(write: fn(i64, &mut Vec<u8>) -> Result<()>) -> BoundCastInfo {
+    BoundCastInfo::new(move |source, result, count, params| {
+        try_values_to_string::<i64>(source, result, count, params, |value, out| {
+            write(value, out).map_err(RowError::Error)
+        })
+    })
+}
+
 /// The temporal types as the C++ value types of 2.0.1's cast templates.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Temporal {
@@ -89,7 +99,7 @@ impl Temporal {
         match self {
             // A DATE source is an `i32` widened by the caller.
             Self::Date => Date(value as i32).write_to(&mut out),
-            Self::Time => Time(value).write_to(&mut out),
+            Self::Time => Time(value).write_to(&mut out)?,
             Self::Timestamp {
                 precision: ts::US_PRECISION,
                 tz,
@@ -240,10 +250,7 @@ fn date_cast(target: &LogicalType) -> Option<BoundCastInfo> {
 fn time_cast(source: &LogicalType, target: &LogicalType) -> Option<BoundCastInfo> {
     use LogicalTypeId as L;
     Some(match (source.id(), target.id()) {
-        (L::Time, L::Varchar) => to_text::<Time>(|time, out| {
-            time.write_to(out);
-            Ok(())
-        }),
+        (L::Time, L::Varchar) => to_text::<Time>(Time::write_to),
         // `TryCastTimeBase` scaling up; a `TIME` always fits.
         (L::Time, L::TimeNs) => BoundCastInfo::new(|source, result, count, params| {
             try_map_values::<Time, TimeNs>(source, result, count, params, |time| {
@@ -252,15 +259,9 @@ fn time_cast(source: &LogicalType, target: &LogicalType) -> Option<BoundCastInfo
             })
         }),
         (L::Time, L::TimeTz) => map::<Time, TimeTz>(TimeTz::from_time),
-        (L::TimeNs, L::Varchar) => to_text::<TimeNs>(|time, out| {
-            time.write_to(out);
-            Ok(())
-        }),
+        (L::TimeNs, L::Varchar) => to_text::<TimeNs>(TimeNs::write_to),
         (L::TimeNs, L::Time) => map::<TimeNs, Time>(TimeNs::to_time),
-        (L::TimeTz, L::Varchar) => to_text::<TimeTz>(|time, out| {
-            time.write_to(out);
-            Ok(())
-        }),
+        (L::TimeTz, L::Varchar) => to_text::<TimeTz>(TimeTz::write_to),
         (L::TimeTz, L::Time) => map::<TimeTz, Time>(TimeTz::time),
         _ => return None,
     })
@@ -302,14 +303,14 @@ fn timestamp_cast(source: &LogicalType, target: &LogicalType) -> Option<BoundCas
         (L::TimestampNs, L::Date | L::Timestamp | L::TimestampTz | L::TimestampMs) => try_cast(),
         (L::TimestampNs, L::Time | L::TimeNs) => try_cast_error(),
 
-        (L::TimestampMs, L::Varchar) => Some(to_text::<i64>(ts::write_ms_to)),
+        (L::TimestampMs, L::Varchar) => Some(coarse_to_text(ts::write_ms_to)),
         (
             L::TimestampMs,
             L::Date | L::Time | L::Timestamp | L::TimestampTz | L::TimestampNs | L::TimestampTzNs,
         ) => try_cast_error(),
         (L::TimestampMs, L::TimestampSec) => try_cast(),
 
-        (L::TimestampSec, L::Varchar) => Some(to_text::<i64>(ts::write_sec_to)),
+        (L::TimestampSec, L::Varchar) => Some(coarse_to_text(ts::write_sec_to)),
         (
             L::TimestampSec,
             L::Date

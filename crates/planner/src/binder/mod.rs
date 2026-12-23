@@ -234,8 +234,6 @@ impl BindingMode {
 #[derive(Debug, Default)]
 pub struct GlobalBinderState {
     bound_tables: AtomicU64,
-    /// Optional relation-only capture, shared with CTE and scalar-subquery binders.
-    external_replacements: Mutex<Option<Vec<roastedduck_ast::TableRef>>>,
     properties: Mutex<StatementProperties>,
     parameters: Mutex<Option<BoundParameterMap>>,
     mode: Mutex<BindingMode>,
@@ -300,35 +298,6 @@ impl Binder {
     /// requested, only a binder that explicitly allows NULL can retain it.
     pub fn can_contain_nulls(&self) -> bool {
         !self.context.config.legacy_disable_null_type || self.can_contain_nulls
-    }
-
-    pub(crate) fn capture_external_replacements(&self) {
-        *self
-            .global
-            .external_replacements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Vec::new());
-    }
-
-    pub(crate) fn retain_external_replacement(&self, table: &roastedduck_ast::TableRef) {
-        if let Some(replacements) = self
-            .global
-            .external_replacements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
-        {
-            replacements.push(table.clone());
-        }
-    }
-
-    pub(crate) fn take_external_replacements(&self) -> Vec<roastedduck_ast::TableRef> {
-        self.global
-            .external_replacements
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .unwrap_or_default()
     }
 
     /// The binder of a new statement (DuckDB's `Binder::CreateBinder` without parent).

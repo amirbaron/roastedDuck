@@ -48,7 +48,12 @@ pub fn compare(line: &str) -> Result<()> {
             } else {
                 LogicalType::BIGINT
             };
-            hive_value(&name, &name, &ty, &CastFunctionSet::new())?.try_to_sql_string()
+            let value = hive_value(&name, &name, &ty, &CastFunctionSet::new())?;
+            // The fixture is from before SQL text gave a NULL its type.
+            if value.is_null() {
+                return Ok("NULL".into());
+            }
+            value.try_to_sql_string()
         }
         _ => Err(Error::invalid_input("invalid hive oracle mode")),
     })();

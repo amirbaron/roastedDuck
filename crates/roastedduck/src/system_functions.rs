@@ -93,6 +93,10 @@ fn text_map<K: AsRef<[u8]>, V: AsRef<[u8]>>(entries: &[(K, V)]) -> Result<Value>
     Ok(Value::map(LogicalType::VARCHAR, LogicalType::VARCHAR, values))
 }
 
+fn tags_map(tags: &roastedduck_common::CaseInsensitiveMap<String>) -> Result<Value> {
+    text_map(&tags.iter().collect::<Vec<_>>())
+}
+
 fn schema_contents(schema: &CatalogEntry) -> Option<&SchemaEntry> {
     match &schema.kind {
         EntryKind::Schema(contents) => Some(contents),
@@ -318,7 +322,7 @@ fn table_rows(
                 text(entry.name())?,
                 oid_value(entry.oid),
                 comment_text(&entry.comment)?,
-                empty_map(),
+                tags_map(&entry.tags)?,
                 Value::boolean(entry.internal),
                 Value::boolean(entry.temporary),
                 Value::boolean(has_primary_key),
@@ -383,7 +387,7 @@ fn view_rows(
                 text(entry.name())?,
                 oid_value(entry.oid),
                 comment_text(&entry.comment)?,
-                empty_map(),
+                tags_map(&entry.tags)?,
                 Value::boolean(entry.internal),
                 Value::boolean(entry.temporary),
                 columns
@@ -461,7 +465,7 @@ fn trigger_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                         ),
                         text(trigger.for_each.name())?,
                         comment_text(&entry.comment)?,
-                        empty_map(),
+                        tags_map(&entry.tags)?,
                         Value::boolean(entry.temporary),
                         text(roastedduck_ast::trigger_entry_sql(entry.name(), trigger))?,
                     ])
@@ -533,7 +537,7 @@ fn index_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                     text(index.info.table.clone())?,
                     table_oid,
                     comment_text(&entry.comment)?,
-                    empty_map(),
+                    tags_map(&entry.tags)?,
                     Value::boolean(matches!(
                         constraint,
                         roastedduck_ast::IndexConstraintType::Unique
@@ -611,7 +615,7 @@ fn sequence_rows(context: &ClientContext) -> Result<Vec<Vec<Value>>> {
                 text(entry.name())?,
                 oid_value(entry.oid),
                 comment_text(&entry.comment)?,
-                empty_map(),
+                tags_map(&entry.tags)?,
                 Value::boolean(entry.temporary),
                 Value::bigint(data.start_value),
                 Value::bigint(data.min_value),

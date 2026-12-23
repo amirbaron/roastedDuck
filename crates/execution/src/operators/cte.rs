@@ -28,6 +28,7 @@ use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
     PhysicalOperator, PhysicalRef, SinkData, SinkState, set_estimated_cardinality,
 };
+use crate::operators::scan_batches::batch_offsets;
 use crate::operators::{CollectedResult, PhysicalResultCollector};
 use crate::{ExecutionContext, Executor, QueryOptions, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
@@ -594,43 +595,24 @@ impl CteScanGlobal {
     }
 }
 
-/// DuckDB's `GetColumnDataScanBatchSize`. Only cut between chunks, and leave
-/// enough independently claimable batches for the requested parallelism.
-fn batch_offsets(rows: &CteRows, preferred: u64, threads: usize) -> Vec<usize> {
-    let mut offsets = vec![0];
-    let count = match rows {
-        CteRows::Chunks(chunks) => chunks.iter().map(DataChunk::len).sum(),
-        CteRows::Collection(collection) => collection.count(),
-    };
-    let limit = count.div_ceil(threads.max(1)).max(STANDARD_VECTOR_SIZE);
-    let target = usize::try_from(preferred).unwrap_or(usize::MAX).min(limit);
-    let mut buffered = 0;
-    let mut end = 0;
-    let append = |size: usize| {
-        end += 1;
-        buffered += size;
-        if buffered >= target {
-            offsets.push(end);
-            buffered = 0;
-        }
-    };
-    match rows {
-        CteRows::Chunks(chunks) => chunks.iter().map(DataChunk::len).for_each(append),
-        CteRows::Collection(collection) => collection.chunk_row_counts().for_each(append),
-    }
-    if buffered != 0 {
-        offsets.push(end);
-    }
-    offsets
-}
-
 impl Source for PhysicalCteScan {
     type Global = CteScanGlobal;
     type Local = CteScanLocal;
 
     fn global_source_state(&self, ctx: &ExecutionContext, _: Option<&SinkState>) -> Result<Self::Global> {
         let rows = self.data.snapshot();
-        let offsets = ctx.source_batch_size.map(|size| batch_offsets(&rows, size, ctx.env.threads()));
+        let offsets = ctx.source_batch_size.map(|size| {
+            let threads = ctx.env.threads();
+            match &*rows {
+                CteRows::Chunks(chunks) => {
+                    let sizes = chunks.iter().map(DataChunk::len);
+                    batch_offsets(sizes.clone(), sizes.sum(), size, threads)
+                }
+                CteRows::Collection(collection) => {
+                    batch_offsets(collection.chunk_row_counts(), collection.count(), size, threads)
+                }
+            }
+        });
         Ok(CteScanGlobal {rows, next: AtomicUsize::new(0), offsets})
     }
 

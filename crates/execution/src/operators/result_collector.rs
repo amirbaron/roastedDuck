@@ -6,7 +6,8 @@ use roastedduck_common::{Error, Result};
 use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection};
 use roastedduck_types::{DataChunk, LogicalType};
 
-use super::buffered_data::BufferedData;
+use super::buffered_data::{BatchedBufferedData, BufferedData, SimpleBufferedData};
+use super::result_unit::{ResultFormat, ResultUnit, UnitWriter};
 use crate::operator::{
     ErasedSink, OperatorPartitionInfo, PartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
 };
@@ -100,6 +101,9 @@ pub struct PhysicalResultCollector {
     /// The bytes a streaming collector buffers before its sink blocks
     /// (`streaming_buffer_size`).
     buffer_size: usize,
+    /// What a streaming collector makes of the chunks for the client, unless it takes them as
+    /// they are.
+    format: Option<Arc<dyn ResultFormat>>,
     children: [PhysicalRef; 1],
 }
 
@@ -115,6 +119,7 @@ impl PhysicalResultCollector {
             kind,
             memory_type: QueryResultMemoryType::InMemory,
             buffer_size: DEFAULT_STREAMING_BUFFER_SIZE,
+            format: None,
             children: [child],
         }
     }
@@ -158,6 +163,13 @@ impl PhysicalResultCollector {
         collector
     }
 
+    /// The streaming collector that hands the rows out in `format`.
+    #[must_use]
+    pub fn with_format(mut self, format: Option<Arc<dyn ResultFormat>>) -> Self {
+        self.format = format;
+        self
+    }
+
     /// Whether the collector hands rows out while the query runs (`IsStreaming`).
     pub fn is_streaming(&self) -> bool {
         matches!(
@@ -173,6 +185,17 @@ impl PhysicalResultCollector {
             .downcast_ref::<Mutex<CollectedResult>>()
             .ok_or_else(|| Error::internal("result collector state has an unexpected type"))?;
         Ok(collected.lock().map_err(|_| poisoned())?.buffered.clone())
+    }
+
+    /// The writer of one thread, made for its first chunk.
+    fn writer<'a>(&self, writer: &'a mut Option<Box<dyn UnitWriter>>) -> Result<&'a mut dyn UnitWriter> {
+        if writer.is_none() {
+            *writer = self.format.as_ref().map(|format| format.writer(&self.types));
+        }
+        match writer {
+            Some(writer) => Ok(writer.as_mut()),
+            None => Err(Error::internal("a result without a format has no writer")),
+        }
     }
 
     pub fn kind(&self) -> CollectorKind {
@@ -283,13 +306,65 @@ pub struct CollectorLocal {
     collections: BTreeMap<u64, ColumnDataCollection>,
     /// The buffer of a streaming collector.
     buffered: Option<Arc<BufferedData>>,
+    /// Makes the units of a client's format; the first chunk creates it.
+    writer: Option<Box<dyn UnitWriter>>,
     /// A parked simple sink has already handed over this input.
     chunk_appended: bool,
     /// The batch a streaming batch collector sinks (`BufferedBatchCollectorLocalState`).
     current_batch: u64,
 }
 
+/// Hands over the units `chunk` completes, one after the other; false while the buffer is full.
+/// The call that follows goes on with the rest instead of the chunk.
+fn sink_formatted(
+    data: &SimpleBufferedData,
+    chunk: &DataChunk,
+    writer: &mut dyn UnitWriter,
+    chunk_appended: &mut bool,
+    ctx: &ExecutionContext,
+) -> Result<bool> {
+    if !std::mem::take(chunk_appended) {
+        writer.append(chunk)?;
+    }
+    while let Some(unit) = writer.next_complete() {
+        if !data.sink(ResultUnit::Formatted(unit), &ctx.interrupt_state) {
+            *chunk_appended = true;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Hands over the units `chunk` completes, unless the queue of its batch is full.
+fn sink_formatted_batch(
+    data: &BatchedBufferedData,
+    chunk: &DataChunk,
+    writer: &mut dyn UnitWriter,
+    ctx: &ExecutionContext,
+) -> Result<bool> {
+    let (partition, interrupt) = (&ctx.partition_info, &ctx.interrupt_state);
+    data.update_min_batch_index(partition.min_batch_index, interrupt)?;
+    if !data.has_room(partition.batch_index, interrupt) {
+        return Ok(false);
+    }
+    writer.append(chunk)?;
+    while let Some(unit) = writer.next_complete() {
+        data.append(ResultUnit::Formatted(unit), partition.batch_index, interrupt)?;
+    }
+    Ok(true)
+}
+
 impl CollectorLocal {
+    /// Hands over what is left in the writer, so that no unit has rows of two batches.
+    fn flush_units(&mut self, ctx: &ExecutionContext) -> Result<()> {
+        if let (Some(writer), Some(buffered)) = (&mut self.writer, &self.buffered) {
+            while let Some(unit) = writer.flush()? {
+                buffered.append_owed(unit, self.current_batch, &ctx.interrupt_state)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Files the chunks of the current batch under its index.
     fn flush_batch(&mut self) {
         if !self.chunks.is_empty() {
@@ -384,12 +459,20 @@ impl Sink for PhysicalResultCollector {
                 return Ok(SinkResult::Blocked);
             }
             let appended = match buffered.as_ref() {
+                BufferedData::Simple(data) if self.format.is_some() => {
+                    let writer = self.writer(&mut local.writer)?;
+                    sink_formatted(data, chunk, writer, &mut local.chunk_appended, ctx)?
+                }
+                BufferedData::Batched(data) if self.format.is_some() => {
+                    local.current_batch = ctx.partition_info.batch_index;
+                    sink_formatted_batch(data, chunk, self.writer(&mut local.writer)?, ctx)?
+                }
                 // `PhysicalBufferedCollector::Sink`.
                 BufferedData::Simple(data) => {
                     if std::mem::take(&mut local.chunk_appended) {
                         true
                     } else {
-                        let appended = data.sink(chunk, &ctx.interrupt_state);
+                        let appended = data.sink(ResultUnit::Chunk(chunk.compacted()), &ctx.interrupt_state);
                         local.chunk_appended = !appended;
                         appended
                     }
@@ -425,6 +508,7 @@ impl Sink for PhysicalResultCollector {
         local: &mut Self::Local,
         partition: &PartitionInfo,
     ) -> Result<()> {
+        local.flush_units(ctx)?;
         if let Some(BufferedData::Batched(data)) = local.buffered.as_deref() {
             // `PhysicalBufferedBatchCollector::NextBatch`.
             data.complete_batch(local.current_batch);
@@ -437,6 +521,7 @@ impl Sink for PhysicalResultCollector {
     }
 
     fn combine(&self, ctx: &ExecutionContext, global: &Self::Global, mut local: Self::Local) -> Result<()> {
+        local.flush_units(ctx)?;
         if let Some(buffered) = &local.buffered {
             if let BufferedData::Batched(data) = buffered.as_ref() {
                 // `PhysicalBufferedBatchCollector::Combine`.

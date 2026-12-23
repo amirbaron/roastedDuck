@@ -38,6 +38,7 @@ pub fn time_tz_normalized_micros(value: TimeTz) -> i64 {
 
 /// The smallest finite day sorts below negative infinity. Shifting
 /// a finite date across that sentinel is an out-of-range operation.
+#[inline]
 fn shift_date(date: Date, shifted: Option<i32>) -> Result<Date> {
     if !date.is_finite() {
         return Ok(date);
@@ -51,11 +52,13 @@ fn shift_date(date: Date, shifted: Option<i32>) -> Result<Date> {
 }
 
 /// `date + days` (DuckDB's `AddOperator<date_t, int32_t>`): infinities stay infinite.
+#[inline]
 pub fn date_add_days(date: Date, days: i32) -> Result<Date> {
     shift_date(date, date.0.checked_add(days))
 }
 
 /// `date - days` (DuckDB's `SubtractOperator<date_t, int32_t>`).
+#[inline]
 pub fn date_subtract_days(date: Date, days: i32) -> Result<Date> {
     shift_date(date, date.0.checked_sub(days))
 }

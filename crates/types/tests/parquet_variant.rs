@@ -1,7 +1,8 @@
 //! Parquet VARIANT dictionary keys must contain valid UTF-8.
 use roastedduck_common::ByteString;
-use roastedduck_parquet::variant::{VariantMetadata, VariantValue, decode, write::metadata_blob};
 use roastedduck_types::Value;
+use roastedduck_types::parquet_variant::{VariantMetadata, decode, encode::metadata_blob};
+use roastedduck_types::variant_value::VariantValue;
 #[test]
 fn variant_dictionary_keys_preserve_valid_bytes_and_reject_invalid_utf8() {
     for byte in 0..=255u8 {
@@ -32,8 +33,8 @@ fn variant_dictionary_keys_preserve_valid_bytes_and_reject_invalid_utf8() {
 
 #[test]
 fn deep_variant_round_trip_and_schema_cutoff() {
-    use roastedduck_parquet::variant::write::{AnalyzeData, encode_value};
     use roastedduck_types::LogicalTypeId;
+    use roastedduck_types::parquet_variant::encode::{AnalyzeData, encode_value};
     use roastedduck_types::variant_value::to_variant_data;
 
     let mut value = VariantValue::Primitive(Value::boolean(true));
@@ -65,7 +66,7 @@ fn deep_variant_round_trip_and_schema_cutoff() {
 
 #[test]
 fn sibling_offsets_and_excluded_keys() {
-    use roastedduck_parquet::variant::write::encode_value;
+    use roastedduck_types::parquet_variant::encode::encode_value;
     use roastedduck_types::variant_value::to_variant_data;
     // {"a":[true,false],"b":false} with nested offsets relative to each payload.
     let metadata = VariantMetadata::new(&metadata_blob(&["a".into(), "b".into()]).unwrap()).unwrap();

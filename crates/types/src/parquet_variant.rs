@@ -1,20 +1,16 @@
-//! VARIANT columns: the Parquet variant binary encoding (`variant_binary_decoder.cpp`)
-//! and shredded variants (`variant_shredded_conversion.cpp`), decoded into
-//! [`VariantValue`]s.
+//! The binary encoding of VARIANT that Parquet and Arrow share (`parquet_variant_encoding.cpp`,
+//! `parquet_variant_iterator.cpp` and `variant_binary_decoder.cpp`): a `metadata` dictionary of keys
+//! and a `value`, decoded here and written by [`encode`].
 
-pub mod read;
-pub mod write;
-
-pub use roastedduck_types::variant_value::{VariantValue, to_variant};
-
-use roastedduck_function::{NullHandling, ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::{LogicalType, Vector};
+pub mod encode;
 
 use std::collections::BTreeMap;
 
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_types::Value;
-use roastedduck_types::variant::VariantData;
+
+use crate::variant::VariantData;
+use crate::variant_value::{VariantValue, to_variant};
+use crate::{LogicalType, Value, Vector};
 
 fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message.into())
@@ -128,12 +124,12 @@ fn checked_string(bytes: &[u8]) -> Result<Value> {
             "Can't decode Variant short-string, string isn't valid UTF8",
         ));
     }
-    Ok(Value::bytes(roastedduck_types::LogicalType::VARCHAR, bytes))
+    Ok(Value::bytes(crate::LogicalType::VARCHAR, bytes))
 }
 
 /// `VariantBinaryDecoder::PrimitiveTypeDecode`.
 fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<VariantValue> {
-    use roastedduck_types::{Date, Time, Timestamp, Uuid};
+    use crate::{Date, Time, Timestamp, Uuid};
     let value = match primitive_type {
         0 => return Ok(VariantValue::null()),
         1 => Value::boolean(true),
@@ -190,7 +186,7 @@ fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<Va
         }
         17 => {
             let micros = i64::from_le_bytes(fixed(data, offset)?);
-            if !(0..=roastedduck_types::Interval::MICROS_PER_DAY).contains(&micros) {
+            if !(0..=crate::Interval::MICROS_PER_DAY).contains(&micros) {
                 return Err(io_error(format!(
                     "Corrupted VARIANT 'value' buffer, TIME value ({micros}) is out of range"
                 )));
@@ -346,74 +342,45 @@ fn element_count(data: &[u8], offset: usize, is_large: bool) -> Result<(usize, u
     }
 }
 
-/// `GetParquetVariantType`: the Parquet layout of an unshredded VARIANT.
-pub fn parquet_variant_type() -> LogicalType {
+/// The two binary fields of an unshredded VARIANT.
+pub fn storage_type() -> LogicalType {
     LogicalType::struct_type(vec![
         ("metadata".into(), LogicalType::BLOB),
         ("value".into(), LogicalType::BLOB),
     ])
-    .with_alias("PARQUET_VARIANT")
 }
 
-/// `variant_to_parquet_variant(VARIANT)` and `variant_bytes_to_variant(BLOB)`.
-pub fn functions() -> Vec<ScalarFunctionSet> {
-    let mut to_parquet = ScalarFunctionSet::new("variant_to_parquet_variant");
-    let mut function = ScalarFunction::new(
-        "variant_to_parquet_variant",
-        vec![LogicalType::variant()],
-        LogicalType::ANY,
-        |args, _, result| {
-            let input = args.column(0);
-            let count = args.len();
-            let rows = (0..count)
-                .map(|row| VariantData::from_vector(input, row))
-                .collect::<Result<Vec<_>>>()?;
-            let ty = parquet_variant_type();
-            let values = write::to_parquet_variant(&rows, None, &ty)?;
-            let mut output = Vector::flat(ty, count.max(1));
-            for (row, value) in values.iter().enumerate() {
-                output.set_value(row, value)?;
-            }
-            *result = output;
-            Ok(())
-        },
-    );
-    function = function.with_bind(|function, _| {
-        function.return_type = parquet_variant_type();
-        Ok(None)
-    });
-    function.null_handling = NullHandling::Special;
-    to_parquet.add(function.fallible());
+/// `ToParquetVariant` without shredding: `count` VARIANT rows as [`storage_type`]. A NULL row is a
+/// VARIANT null.
+pub fn encode_vector(source: &Vector, count: usize) -> Result<Vector> {
+    let rows = (0..count)
+        .map(|row| VariantData::from_vector(source, row))
+        .collect::<Result<Vec<_>>>()?;
+    let ty = storage_type();
+    let values = encode::to_parquet_variant(&rows, None, &ty)?;
+    let mut result = Vector::flat(ty, count.max(1));
+    for (row, value) in values.iter().enumerate() {
+        result.set_value(row, value)?;
+    }
+    Ok(result)
+}
 
-    let mut from_bytes = ScalarFunctionSet::new("variant_bytes_to_variant");
-    let mut function = ScalarFunction::new(
-        "variant_bytes_to_variant",
-        vec![LogicalType::BLOB],
-        LogicalType::variant(),
-        |args, _, result| {
-            // `ConvertBinaryToVariant`: the value follows the metadata in each blob.
-            let input = args.column(0);
-            let count = args.len();
-            let mut values = Vec::with_capacity(count);
-            for row in 0..count {
-                if input.is_null(row) {
-                    values.push(VariantValue::Missing);
-                    continue;
-                }
-                let bytes = input.string_bytes(row);
-                let metadata = VariantMetadata::new(bytes)?;
-                values.push(decode(&metadata, bytes, metadata.total_size)?);
-            }
-            let mut output = Vector::flat(LogicalType::variant(), count.max(1));
-            for (row, variant) in to_variant(&values)?.into_iter().enumerate() {
-                let value = variant.unwrap_or_else(|| Value::null(LogicalType::variant()));
-                output.set_value(row, &value)?;
-            }
-            *result = output;
-            Ok(())
-        },
-    );
-    function.null_handling = NullHandling::Special;
-    from_bytes.add(function);
-    vec![to_parquet.fallible(), from_bytes.fallible()]
+/// `ConvertBinary`: VARIANT rows of `count` blobs that hold the metadata and then the value.
+pub fn decode_vector(source: &Vector, count: usize) -> Result<Vector> {
+    let mut values = Vec::with_capacity(count);
+    for row in 0..count {
+        if source.is_null(row) {
+            values.push(VariantValue::Missing);
+            continue;
+        }
+        let bytes = source.string_bytes(row);
+        let metadata = VariantMetadata::new(bytes)?;
+        values.push(decode(&metadata, bytes, metadata.total_size)?);
+    }
+    let mut result = Vector::flat(LogicalType::variant(), count.max(1));
+    for (row, variant) in to_variant(&values)?.into_iter().enumerate() {
+        let value = variant.unwrap_or_else(|| Value::null(LogicalType::variant()));
+        result.set_value(row, &value)?;
+    }
+    Ok(result)
 }

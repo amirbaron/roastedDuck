@@ -1,0 +1,44 @@
+# name: conformance/regressions/comparison_simplification.test
+# description: Comparisons with NULL become checks for NULL, and comparisons with a comparison's outcome that comparison.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT * FROM (VALUES (1),(NULL),(3)) v(i);
+
+query II
+EXPLAIN SELECT i FROM t WHERE i IS DISTINCT FROM NULL;
+----
+physical_plan	<REGEX>:.*Filters:.*IS NOT NULL.*
+
+query II
+EXPLAIN SELECT i FROM t WHERE i IS NOT DISTINCT FROM NULL;
+----
+physical_plan	<REGEX>:.*Filters:.*IS NULL.*
+
+query II
+EXPLAIN SELECT i FROM t WHERE (i > 2) = false;
+----
+physical_plan	<REGEX>:.*Filters:.*i <= 2.*
+
+query II
+EXPLAIN SELECT i FROM t WHERE (i > 2) IS NOT DISTINCT FROM true;
+----
+physical_plan	<REGEX>:.*Filters:.*i > 2.*
+
+# Outside a filter NULL and false differ.
+query IIII
+SELECT i, (i > 2) = false, (i > 2) IS NOT DISTINCT FROM false, i IS DISTINCT FROM NULL FROM t;
+----
+1	true	true	true
+NULL	NULL	false	false
+3	false	false	true
+
+query I
+SELECT i FROM t WHERE (i > 2) = false;
+----
+1
+
+query I
+SELECT i FROM t WHERE (i > 2) IS NOT DISTINCT FROM false;
+----
+1

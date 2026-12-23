@@ -321,17 +321,14 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
             return Ok(());
         }
         if let (Sel::Identity, Some(words)) = (values.sel, values.validity.words()) {
-            // Flat with NULLs: 64 rows per validity word.
+            // Flat with NULLs: 64 rows per validity word, whose values that are not NULL are moved
+            // together, because a branch per row costs more than the copy.
             for (block, rows) in values.values[..count].chunks(64).enumerate() {
                 let word = words.get(block).copied().unwrap_or(u64::MAX);
                 if word == u64::MAX {
                     A::update_values(state, rows)?;
                 } else if word != 0 {
-                    for (bit, &value) in rows.iter().enumerate() {
-                        if word >> bit & 1 == 1 {
-                            A::update(state, value)?;
-                        }
-                    }
+                    A::update_values(state, valid_values(rows, word, &mut [rows[0]; 64]))?;
                 }
             }
             return Ok(());
@@ -417,6 +414,16 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         // SAFETY: per the trait contract the states are initialised, distinct and exclusive.
         A::import_states(&mut unsafe { StateImport::new(states, values) }, values)
     }
+}
+
+/// The rows whose bit in `word` is set, moved together at the start of `target`.
+fn valid_values<'a, T: Copy>(rows: &[T], word: u64, target: &'a mut [T; 64]) -> &'a [T] {
+    let mut count = 0;
+    for (bit, &value) in rows.iter().enumerate() {
+        target[count % 64] = value;
+        count += (word >> bit & 1) as usize;
+    }
+    &target[..count]
 }
 
 #[cfg(test)]

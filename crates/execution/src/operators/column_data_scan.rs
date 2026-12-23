@@ -1,21 +1,23 @@
 use crate::operator::set_estimated_cardinality;
 use roastedduck_common::tree_renderer::RenderParams;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use roastedduck_common::Result;
-use roastedduck_types::{DataChunk, LogicalType};
+use roastedduck_types::{DataChunk, LogicalType, SharedChunks};
 
 use crate::operator::{
     ErasedSource, OperatorPartitionData, OperatorPartitionInfo, PhysicalOperator, PhysicalRef, SinkState,
 };
+use crate::operators::scan_batches::batch_offsets;
 use crate::{ExecutionContext, Source, SourceResult};
 
 /// Scans materialised chunks (DuckDB's `PhysicalColumnDataScan`), e.g. for `VALUES`.
 #[derive(Debug)]
 pub struct PhysicalColumnDataScan {
     types: Vec<LogicalType>,
-    chunks: Arc<[DataChunk]>,
+    chunks: SharedChunks,
     column_ids: Option<Vec<u64>>,
     /// Whether this stands for an empty result (DuckDB's `PhysicalEmptyResult`).
     empty_result: bool,
@@ -25,7 +27,7 @@ impl PhysicalColumnDataScan {
     pub fn new(types: Vec<LogicalType>, chunks: Arc<[DataChunk]>) -> Self {
         Self {
             types,
-            chunks,
+            chunks: chunks.into(),
             column_ids: None,
             empty_result: false,
         }
@@ -33,15 +35,20 @@ impl PhysicalColumnDataScan {
 
     /// Keep the collection shared. Project only the chunk claimed by the
     /// current worker, preserving its cardinality even for COUNT(*).
-    pub(crate) fn projected(types:Vec<LogicalType>,chunks:Arc<[DataChunk]>,column_ids:Vec<u64>) -> Self {
-        Self {types,chunks,column_ids:Some(column_ids),empty_result:false}
+    pub(crate) fn projected(types: Vec<LogicalType>, chunks: SharedChunks, column_ids: Vec<u64>) -> Self {
+        Self {
+            types,
+            chunks,
+            column_ids: Some(column_ids),
+            empty_result: false,
+        }
     }
 
     /// A scan without rows planned for a `LOGICAL_EMPTY_RESULT`.
     pub fn empty_result(types: Vec<LogicalType>) -> Self {
         Self {
             types,
-            chunks: Arc::from([]),
+            chunks: Vec::new().into(),
             column_ids: None,
             empty_result: true,
         }
@@ -87,30 +94,73 @@ impl PhysicalOperator for PhysicalColumnDataScan {
     }
 }
 
-impl Source for PhysicalColumnDataScan {
-    /// Index of the next chunk to hand out; threads claim chunks atomically.
-    type Global = AtomicUsize;
-    /// The chunk this thread read last: its batch index.
-    type Local = usize;
+/// What the threads have claimed.
+#[derive(Debug)]
+pub struct ColumnDataScanGlobal {
+    next: AtomicUsize,
+    /// Where each batch starts, for a sink that needs batches. Otherwise a chunk is one.
+    offsets: Option<Vec<usize>>,
+    batches: usize,
+}
 
-    fn global_source_state(&self, _: &ExecutionContext, _: Option<&SinkState>) -> Result<AtomicUsize> {
-        Ok(AtomicUsize::new(0))
+/// The chunks one thread claimed and has not read yet.
+#[derive(Debug, Default)]
+pub struct ColumnDataScanLocal {
+    batch_index: usize,
+    claimed: Range<usize>,
+}
+
+impl Source for PhysicalColumnDataScan {
+    type Global = ColumnDataScanGlobal;
+    type Local = ColumnDataScanLocal;
+
+    fn global_source_state(
+        &self,
+        ctx: &ExecutionContext,
+        _: Option<&SinkState>,
+    ) -> Result<ColumnDataScanGlobal> {
+        let offsets = ctx.source_batch_size.map(|preferred| {
+            let sizes = self.chunks.chunk_sizes();
+            let rows = sizes.iter().sum();
+            batch_offsets(sizes.into_iter(), rows, preferred, ctx.env.threads())
+        });
+        Ok(ColumnDataScanGlobal {
+            next: AtomicUsize::new(0),
+            batches: offsets
+                .as_ref()
+                .map_or_else(|| self.chunks.chunk_count(), |offsets| offsets.len() - 1),
+            offsets,
+        })
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, _: &AtomicUsize) -> Result<usize> {
-        Ok(0)
+    fn local_source_state(
+        &self,
+        _: &ExecutionContext,
+        _: &ColumnDataScanGlobal,
+    ) -> Result<ColumnDataScanLocal> {
+        Ok(ColumnDataScanLocal::default())
     }
 
     fn get_data(
         &self,
         _: &ExecutionContext,
         chunk: &mut DataChunk,
-        next: &AtomicUsize,
-        batch_index: &mut usize,
+        global: &ColumnDataScanGlobal,
+        local: &mut ColumnDataScanLocal,
     ) -> Result<SourceResult> {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        *batch_index = index;
-        if let Some(source) = self.chunks.get(index) {
+        if local.claimed.is_empty() {
+            let batch = global.next.fetch_add(1, Ordering::Relaxed);
+            if batch >= global.batches {
+                return Ok(SourceResult::Finished);
+            }
+            local.batch_index = batch;
+            local.claimed = match &global.offsets {
+                Some(offsets) => offsets[batch]..offsets[batch + 1],
+                None => batch..batch + 1,
+            };
+        }
+        if let Some(index) = local.claimed.next() {
+            let source = self.chunks.chunk(index)?;
             let columns = if let Some(ids) = &self.column_ids {
                 ids.iter().map(|&id| source.column(id as usize).clone()).collect()
             } else {
@@ -118,7 +168,8 @@ impl Source for PhysicalColumnDataScan {
             };
             chunk.set_columns(columns, source.len());
         }
-        Ok(if index + 1 < self.chunks.len() {
+        let more = !local.claimed.is_empty() || global.next.load(Ordering::Relaxed) < global.batches;
+        Ok(if more {
             SourceResult::HaveMoreOutput
         } else {
             SourceResult::Finished
@@ -127,17 +178,17 @@ impl Source for PhysicalColumnDataScan {
 
     fn partition_data(
         &self,
-        _: &AtomicUsize,
-        batch_index: &usize,
+        _: &ColumnDataScanGlobal,
+        local: &ColumnDataScanLocal,
         _: &OperatorPartitionInfo,
     ) -> Result<OperatorPartitionData> {
         Ok(OperatorPartitionData {
-            batch_index: *batch_index as u64,
+            batch_index: local.batch_index as u64,
             partition_data: Vec::new(),
         })
     }
 
-    fn max_threads(&self, _: &AtomicUsize) -> usize {
-        self.chunks.len().max(1)
+    fn max_threads(&self, global: &ColumnDataScanGlobal) -> usize {
+        global.batches.max(1)
     }
 }

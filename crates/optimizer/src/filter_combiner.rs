@@ -20,7 +20,8 @@ use roastedduck_types::compare::CompareOp;
 use roastedduck_types::{Interval, LogicalType, LogicalTypeId, PhysicalType, Value};
 
 use crate::expression_util::{
-    boolean_value, compare_values, flip_comparison, replace_column_refs, try_evaluate_scalar, visit_column_refs,
+    boolean_value, compare_values, flip_comparison, replace_column_refs, struct_field, try_evaluate_scalar,
+    visit_column_refs,
 };
 
 /// What adding a filter to the combiner found (DuckDB's `FilterResult`).
@@ -882,7 +883,8 @@ fn bound_column_index(column_ids: &[ColumnIndex], expression: &Expression) -> Op
     match &expression.kind {
         ExpressionKind::ColumnRef(column) => filter_key(column_ids, column.binding),
         ExpressionKind::Function(function)
-            if matches!(&*function.function.name, b"struct_extract" | b"struct_extract_at") =>
+            if matches!(&*function.function.name, b"struct_extract" | b"struct_extract_at")
+                && struct_field(function).is_some() =>
         {
             bound_column_index(column_ids, function.children.first()?)
         }

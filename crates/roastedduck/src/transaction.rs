@@ -109,6 +109,12 @@ impl TransactionContext {
         self.invalidated
     }
 
+    /// Takes back the invalidation of a failure that changed nothing.
+    pub fn restore_validity(&mut self) {
+        self.invalidated = false;
+        self.invalidated_message.clear();
+    }
+
     /// The error that invalidated the open transaction, if one did.
     pub fn invalidated_message(&self) -> Option<&[u8]> {
         self.invalidated.then_some(&*self.invalidated_message)
@@ -162,6 +168,7 @@ impl TransactionContext {
         checkpoint: Option<CommitCheckpoint<'_>>,
     ) -> Result<()> {
         if self.auto_commit {
+            self.invalidated = false;
             return match self.take_current() {
                 Some(transaction) if success => self
                     .manager
@@ -196,15 +203,15 @@ impl TransactionContext {
     }
 
     /// `ClientContext::ApplyInvalidationPolicy` for an error outside a statement's run
-    /// (a parser error): the explicit transaction is invalidated if the policy says so;
-    /// `invalidates` is whether the error's kind invalidates transactions.
+    /// (a parser error): the active transaction, that of an open result included, is invalidated
+    /// if the policy says so; `invalidates` is whether the error's kind invalidates transactions.
     pub fn apply_invalidation_policy(&mut self, invalidates: bool) {
         let policy_invalidates = match self.invalidation_policy {
             roastedduck_ast::TransactionInvalidationPolicy::SyntacticErrorsDoNotInvalidate => invalidates,
             roastedduck_ast::TransactionInvalidationPolicy::StandardPolicy
             | roastedduck_ast::TransactionInvalidationPolicy::AllErrorsInvalidateTransaction => true,
         };
-        if policy_invalidates && !self.auto_commit {
+        if policy_invalidates && (!self.auto_commit || self.current.is_some()) {
             self.invalidated = true;
         }
     }

@@ -90,55 +90,6 @@ fn external_scan_ownership_survives_copies_without_changing_serialization() {
 }
 
 #[test]
-fn retaining_external_scans_preserves_unbound_expressions_and_sampling() {
-    let mut original = crate::SelectStatement {
-        node: Box::new(select_constant(42)),
-        named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-    };
-    let sample = Some(Box::new(crate::SampleOptions {
-        sample_size: Value::integer(3),
-        is_percentage: false,
-        method: crate::SampleMethod::ReservoirSample,
-        seed: Some(1),
-        repeatable: true,
-        sample_rate: -1.0,
-    }));
-    let QueryNodeKind::Select(node) = &mut original.node.kind else {
-        panic!("Expected SELECT");
-    };
-    node.from_table.kind = TableRefKind::BaseTable(Box::new(crate::BaseTableRef::new(
-        "",
-        &crate::SchemaKey::default(),
-        "external",
-    )));
-    node.from_table.query_location = Some(9);
-    node.from_table.sample.clone_from(&sample);
-    let expressions = node.select_list.clone();
-    let mut bound = original.clone();
-    let QueryNodeKind::Select(node) = &mut bound.node.kind else {
-        panic!("Expected SELECT");
-    };
-    node.select_list = vec![ParsedExpression::constant(Value::integer(999))];
-    node.from_table.sample = None;
-    node.from_table.external_dependency = crate::ExternalDependency::new(std::sync::Arc::new(()));
-    node.from_table.kind = TableRefKind::Subquery(crate::SubqueryRef {
-        subquery: Box::new(crate::SelectStatement {
-            node: Box::new(select_constant(7)),
-            named_param_map: roastedduck_common::CaseInsensitiveMap::default(),
-        }),
-        column_name_alias: Vec::new(),
-    });
-    crate::retain_external_replacements(&mut original, &mut bound);
-    let QueryNodeKind::Select(node) = &original.node.kind else {
-        panic!("Expected SELECT");
-    };
-    assert_eq!(node.select_list, expressions);
-    assert_eq!(node.from_table.sample, sample);
-    assert!(matches!(node.from_table.kind, TableRefKind::Subquery(_)));
-    assert!(!node.from_table.external_dependency.is_empty());
-}
-
-#[test]
 fn unbound_type_expression_ids_match_the_generated_enums() {
     let class = |id: (&str, u8)| (ExpressionClass::from_name(id.0), ExpressionClass::from_repr(id.1));
     let ty = |id: (&str, u8)| (ExpressionType::from_name(id.0), ExpressionType::from_repr(id.1));

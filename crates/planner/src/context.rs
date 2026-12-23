@@ -411,20 +411,8 @@ impl ClientContext {
         if !catalog.is_empty() || schema.is_empty() || schema.is_nested() || self.catalog(&name).is_none() {
             return Ok((ByteString::from(catalog), schema.clone()));
         }
-        let mut catalog_names: Vec<ByteString> = self
-            .search_path
-            .iter()
-            .filter(|(_, path_schema)| path_schema.eq_ignore_ascii_case(schema))
-            .map(|(path_catalog, _)| path_catalog.clone())
-            .collect();
-        if catalog_names.is_empty() {
-            catalog_names.push(self.default_catalog());
-        }
-        for catalog_name in catalog_names {
-            if self
-                .catalog(&catalog_name)
-                .is_some_and(|found| found.schema(&self.transaction, schema).is_some())
-            {
+        for (catalog_name, _) in self.search_path(b"", schema, CatalogType::Schema) {
+            if self.has_schema(&catalog_name, schema) {
                 return Err(Error::binder(roastedduck_common::byte_format!(
                     "Ambiguous reference to catalog or schema \"{name}\" - use a fully qualified path like '{}.{}'",
                     roastedduck_types::identifier::sql_identifier_bytes(&catalog_name),

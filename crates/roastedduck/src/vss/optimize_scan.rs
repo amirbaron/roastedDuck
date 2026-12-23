@@ -107,6 +107,7 @@ fn constant_in(node: &LogicalOperator) -> Result<Option<ConstantIn>> {
     };
     let mut hashes = HashSet::new();
     for chunk in collection.iter() {
+        let chunk = chunk?;
         let values = chunk.column(0).flattened(chunk.len());
         let mut hashed = Vector::flat(LogicalType::UBIGINT, chunk.len());
         hash_vector(&values, chunk.len(), &mut hashed)?;

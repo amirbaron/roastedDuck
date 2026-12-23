@@ -202,6 +202,10 @@ pub trait SettingsSource: Send + Sync + std::fmt::Debug {
     fn check_lock(&self, _name: &str) -> Result<()> {
         Ok(())
     }
+    /// Whether `PRAGMA verify_parallelism` is on: scans hand out one vector at a time.
+    fn verify_parallelism(&self) -> bool {
+        false
+    }
     /// Every option with its current value.
     fn settings(&self) -> Vec<SettingInfo>;
     /// What shows plans in the client's own formats, if it has any.

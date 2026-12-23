@@ -544,7 +544,7 @@ fn build_variant_children(writer: &mut VariantWriter, shredding: Option<&Logical
     let shredded_on =
         shredding.filter(|ty| !matches!(ty.id(), LogicalTypeId::Any | LogicalTypeId::Variant | LogicalTypeId::SqlNull));
     let typed = shredded_on
-        .map(crate::variant::write::transform_typed_value)
+        .map(roastedduck_types::parquet_variant::encode::transform_typed_value)
         .transpose()?;
     let is_shredded = shredded_on.is_some();
     let child_define = schema.max_define + 1;
@@ -616,7 +616,7 @@ fn transform_variant_columns(
         }
         if writer.child_count() == 2 && !writer.analyzed {
             // `AnalyzeSchema` over the first row group.
-            let mut analysis = crate::variant::write::AnalyzeData::default();
+            let mut analysis = roastedduck_types::parquet_variant::encode::AnalyzeData::default();
             for row in rows.iter().flatten() {
                 analysis.analyze(row.as_ref(), 0)?;
             }
@@ -627,7 +627,7 @@ fn transform_variant_columns(
         }
         let struct_type = writer.transformed_type().clone();
         for ((vectors, count), chunk_rows) in chunks.iter_mut().zip(&rows) {
-            let values = crate::variant::write::to_parquet_variant(
+            let values = roastedduck_types::parquet_variant::encode::to_parquet_variant(
                 chunk_rows,
                 writer.shredding.as_ref(),
                 &struct_type,

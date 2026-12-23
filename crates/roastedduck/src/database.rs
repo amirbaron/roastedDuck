@@ -24,19 +24,26 @@ use crate::{Config, MaterializedResult};
 mod active_query;
 mod appender;
 mod attach_aws;
+mod casts;
 mod connect;
 mod prepared_statement;
 mod registration;
 mod statement_preprocessor;
+mod statement_signature;
 pub(crate) mod verification;
 
 pub use active_query::{
-    ClientHandle, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
+    ClientHandle, FetchStep, PendingExecutionResult, PendingQuery, QueryId, QueryProgress, QueryResult,
     StreamQueryResult, Streaming,
 };
 pub(crate) use active_query::{PlanExecution, ResultCollector, RunMode, StatementRun};
 pub use appender::{Appender, ColumnDescription, TableDescription};
+pub use casts::ConnectionCasts;
 pub use prepared_statement::PreparedStatement;
+pub use statement_signature::{StatementParameter, StatementSignature};
+
+/// The values a client gives a statement's parameters, by identifier.
+pub type ParameterValues = CaseInsensitiveMap<Value, roastedduck_common::ByteString>;
 
 /// Outcome of loading an extension by name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +141,8 @@ pub(crate) struct DatabaseInstance {
     pub(crate) external_resource_types: crate::external_resources::ExternalResourceTypeRegistry,
     /// The registered external resources (DuckDB 2.0.1's `ExternalResourcesManager`).
     pub(crate) external_resources: crate::external_resources::ExternalResourcesManager,
+    /// Dropped last, which tells the instance cache that the database is closed.
+    open_marker: Arc<()>,
 }
 
 /// What the database's own functions reach through the client context (DuckDB's
@@ -2317,7 +2326,7 @@ pub(crate) struct QueryScope {
 #[derive(Clone, Debug)]
 pub struct Database {
     /// Dropped before the instance.
-    _open: Option<Arc<OpenHandle>>,
+    open: Option<Arc<OpenHandle>>,
     instance: Arc<DatabaseInstance>,
 }
 
@@ -2326,6 +2335,34 @@ pub struct Database {
 /// handle goes, not when the instance does.
 #[derive(Debug)]
 struct OpenHandle(std::sync::Weak<DatabaseInstance>);
+
+/// A database as the instance cache remembers it, without keeping it open.
+#[derive(Debug)]
+pub(crate) struct OpenDatabase {
+    open: std::sync::Weak<OpenHandle>,
+    instance: std::sync::Weak<DatabaseInstance>,
+    open_marker: std::sync::Weak<()>,
+}
+
+impl OpenDatabase {
+    pub(crate) fn upgrade(&self) -> Option<Database> {
+        let instance = self.instance.upgrade()?;
+        // A connection can outlive the handles of the user.
+        let open = self
+            .open
+            .upgrade()
+            .unwrap_or_else(|| Arc::new(OpenHandle(Arc::downgrade(&instance))));
+        Some(Database {
+            open: Some(open),
+            instance,
+        })
+    }
+
+    /// Whether the database is gone with all it held, its files included.
+    pub(crate) fn has_closed(&self) -> bool {
+        self.open_marker.strong_count() == 0
+    }
+}
 
 impl Drop for OpenHandle {
     fn drop(&mut self) {
@@ -2346,6 +2383,14 @@ impl Database {
     /// Opens (or creates) the database at `path`; `""` or `":memory:"` is in-memory.
     pub fn open(path: impl AsRef<[u8]>, config: &Config) -> Result<Self> {
         Self::open_configured(path.as_ref(), config, &[], &[])
+    }
+
+    pub(crate) fn open_handle(&self) -> OpenDatabase {
+        OpenDatabase {
+            open: self.open.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            instance: Arc::downgrade(&self.instance),
+            open_marker: Arc::downgrade(&self.instance.open_marker),
+        }
     }
 
     /// Reopens using the configuration and registered extension options retained
@@ -2488,6 +2533,7 @@ impl Database {
             replacement_scans: std::sync::RwLock::default(),
             external_resource_types: crate::external_resources::ExternalResourceTypeRegistry::default(),
             external_resources: crate::external_resources::ExternalResourcesManager::default(),
+            open_marker: Arc::default(),
         };
         for (option, value) in extensions {
             instance.add_extension_option(option.clone())?;
@@ -2537,7 +2583,7 @@ impl Database {
         }
         let instance = Arc::new(instance);
         let database = Self {
-            _open: Some(Arc::new(OpenHandle(Arc::downgrade(&instance)))),
+            open: Some(Arc::new(OpenHandle(Arc::downgrade(&instance)))),
             instance,
         };
         database
@@ -3024,6 +3070,7 @@ impl Database {
             planner_hook: None,
             base_deadline: None,
             shares_interrupt: false,
+            progress_bar_displays: crate::progress_bar::ProgressBarDisplays::default(),
             synced_globals: GlobalSettings::default(),
             local_overrides: std::collections::HashSet::new(),
             temp_catalog,
@@ -3038,12 +3085,12 @@ impl Database {
             transaction_attaches: Vec::new(),
             used_databases: Arc::default(),
             prepared_statements: CaseInsensitiveMap::default(),
+            casts: Arc::new(ConnectionCasts::new(self.clone(), Arc::clone(&function_client))),
             function_client,
             user_variables: CaseInsensitiveMap::default(),
             profiler,
             log_query_writer: None,
             extension_session: CaseInsensitiveMap::default(),
-            bound_casts: Mutex::default(),
             explicit_commit: None,
             verification_running: false,
             expansion_wrote: false,
@@ -3051,6 +3098,7 @@ impl Database {
             outside_local_transaction: false,
             active_query: None,
             result_collector: None,
+            result_format: None,
             next_query_id: 0,
             statement_stack: 0,
             client: Arc::default(),
@@ -3348,7 +3396,7 @@ impl Database {
     /// The database of an instance still open.
     pub(crate) fn from_instance(instance: &std::sync::Weak<DatabaseInstance>) -> Option<Self> {
         instance.upgrade().map(|instance| Self {
-            _open: None,
+            open: None,
             instance,
         })
     }
@@ -3385,6 +3433,13 @@ impl ParseSource<'_> {
             Self::Override(statements) => Ok(statements.next()),
         }
     }
+
+    fn has_more(&self) -> bool {
+        match self {
+            Self::Peg(cursor) => cursor.has_more_statements(),
+            Self::Override(statements) => statements.len() > 0,
+        }
+    }
 }
 
 /// A batch whose next statement is parsed after the caller executes the previous
@@ -3392,19 +3447,45 @@ impl ParseSource<'_> {
 #[derive(Debug)]
 pub struct StatementIterator<'a> {
     source: ParseSource<'a>,
+    /// Whether an error aborts the active transaction, as one of a statement that runs does.
+    aborts_transaction: bool,
 }
 
 impl StatementIterator<'_> {
     /// The next statement as written; submitting it expands it. Pass the same connection
     /// that created the iterator.
     pub fn next_statement(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
+        self.source.next(connection).inspect_err(|error| {
+            if self.aborts_transaction {
+                connection.apply_invalidation_policy(error);
+            }
+        })
+    }
+
+    /// [`Self::next_statement`] for a caller that runs it at once: the time it took to parse
+    /// is part of its profile (`StatementIterator::GetStatementForExecution`).
+    pub fn next_statement_to_run(&mut self, connection: &mut Connection) -> Result<Option<SqlStatement>> {
         let started = (std::time::Instant::now(), profiling::current_timestamp());
-        let statement = self
-            .source
-            .next(connection)
-            .inspect_err(|error| connection.apply_invalidation_policy(error))?;
+        let statement = self.next_statement(connection)?;
         connection.profiler.statement_parsed(started);
         Ok(statement)
+    }
+
+    /// Whether another statement follows, without parsing it: a statement may change how the
+    /// text after it parses (`StatementIterator::HasMore`).
+    pub fn has_more(&self) -> bool {
+        self.source.has_more()
+    }
+
+    /// The iterator with its own copy of the text.
+    pub fn into_owned(self) -> StatementIterator<'static> {
+        StatementIterator {
+            source: match self.source {
+                ParseSource::Peg(cursor) => ParseSource::Peg(cursor.into_owned()),
+                ParseSource::Override(statements) => ParseSource::Override(statements),
+            },
+            aborts_transaction: self.aborts_transaction,
+        }
     }
 }
 
@@ -3443,6 +3524,8 @@ pub struct Connection {
     base_deadline: Option<std::time::Instant>,
     /// Whether the interrupt flag is the client's this internal connection runs for.
     shares_interrupt: bool,
+    /// Where the progress of the connection's queries is printed (`ClientConfig::display_create_func`).
+    progress_bar_displays: crate::progress_bar::ProgressBarDisplays,
     database: Database,
     /// The global options as last applied to `settings`.
     synced_globals: GlobalSettings,
@@ -3485,14 +3568,14 @@ pub struct Connection {
     /// The session values of extension options (DuckDB's `ClientConfig::user_settings`
     /// for extension parameters).
     extension_session: CaseInsensitiveMap<Value>,
-    /// The database's casts bound for this connection, with the set they were made from
-    /// (only when extension casts depend on the connection's settings).
-    bound_casts: Mutex<Option<(Arc<CastFunctionSet>, Arc<CastFunctionSet>)>>,
+    casts: Arc<ConnectionCasts>,
     /// The query a pending or streaming result belongs to (DuckDB's `active_query`).
     active_query: Option<active_query::ActiveQuery>,
     /// Takes the rows of the next statement that returns any
     /// (`ClientConfig::get_result_collector`).
     result_collector: Option<Arc<dyn ResultCollector>>,
+    /// See [`Connection::with_result_format`].
+    result_format: Option<Arc<dyn roastedduck_execution::operators::result_unit::ResultFormat>>,
     /// The id of the last query made active.
     next_query_id: u64,
     /// The stack the statement being started needs, the most any of its steps measured
@@ -3625,6 +3708,18 @@ impl Connection {
             .set("enable_progress_bar_print", &Value::boolean(false))
     }
 
+    /// Shows the progress of this connection's queries, as in an interactive session: on `displays`
+    /// or, without them, on standard output.
+    pub fn show_query_progress(&mut self, displays: Option<crate::progress_bar::ProgressBarDisplays>) -> Result<()> {
+        self.progress_bar_displays = displays.unwrap_or_default();
+        self.settings.set("enable_progress_bar", &Value::boolean(true))
+    }
+
+    /// Refuses to show progress, which `reason` rules out, also when an option asks for it.
+    pub fn disable_query_progress(&mut self, reason: &'static str) {
+        self.settings.disable_progress_bar(reason);
+    }
+
     /// The current value of option `name` for this connection, or DuckDB's error for an
     /// unknown option (`ClientContext::TryGetCurrentSetting`).
     pub fn current_setting(&self, name: &str) -> Result<Value> {
@@ -3657,24 +3752,26 @@ impl Connection {
         self.profiler.metrics().live().bytes_written
     }
 
+    /// An empty collection of rows whose blocks count against the database's memory limit and spill
+    /// (`ColumnDataCollection(ClientContext &, types)`).
+    pub fn column_data_collection(&self, types: Vec<LogicalType>) -> Result<roastedduck_row::ColumnDataCollection> {
+        roastedduck_row::ColumnDataCollection::new(
+            self.database.instance().env.buffer_manager.clone(),
+            types,
+            roastedduck_buffer::MemoryTag::ColumnData,
+        )
+    }
+
     /// The database's casts as this connection binds them (DuckDB's
     /// `CastFunctionSet::Get(context)` with the context in `BindCastInput`): when
     /// extension casts read the connection's settings, they are bound for it.
-    fn casts(&self) -> Arc<CastFunctionSet> {
-        let instance = self.database.instance();
-        let casts = instance.casts();
-        if !instance.client_casts.load(std::sync::atomic::Ordering::Acquire) {
-            return casts;
-        }
-        let mut bound = self.bound_casts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((base, bound)) = bound.as_ref()
-            && Arc::ptr_eq(base, &casts)
-        {
-            return Arc::clone(bound);
-        }
-        let client_casts = Arc::new(casts.with_client(Arc::clone(&self.function_client)));
-        *bound = Some((casts, Arc::clone(&client_casts)));
-        client_casts
+    pub fn casts(&self) -> Arc<CastFunctionSet> {
+        self.casts.get()
+    }
+
+    /// [`Self::casts`] for other threads.
+    pub fn shared_casts(&self) -> Arc<ConnectionCasts> {
+        Arc::clone(&self.casts)
     }
 
     /// Whether the cast of `ty` to VARCHAR depends on the connection (an extension
@@ -3839,27 +3936,7 @@ impl Connection {
     /// The settings results are converted for clients with, such as their Arrow form
     /// (DuckDB's `ClientContext::GetClientProperties`).
     pub fn client_properties(&self) -> roastedduck_arrow::ClientProperties {
-        let settings = self.settings_snapshot();
-        let setting =
-            |name: &str| roastedduck_function::SettingsSource::current_setting(&*settings, name).ok();
-        let enabled = |name: &str| setting(name).and_then(|value| value.as_bool()).unwrap_or(false);
-        let mut properties = roastedduck_arrow::ClientProperties::default();
-        if let Some(time_zone) = setting("TimeZone").and_then(|value| value.to_varchar().ok()) {
-            properties.time_zone = time_zone;
-        }
-        if enabled("arrow_large_buffer_size") {
-            properties.arrow_offset_size = roastedduck_arrow::ArrowOffsetSize::Large;
-        }
-        properties.arrow_use_list_view = enabled("arrow_output_list_view");
-        properties.arrow_lossless_conversion = enabled("arrow_lossless_conversion");
-        properties.produce_arrow_string_view = enabled("produce_arrow_string_view");
-        if let Some(version) = setting("arrow_output_version")
-            .and_then(|value| value.to_varchar().ok())
-            .and_then(|version| roastedduck_arrow::ArrowFormatVersion::from_setting(&version))
-        {
-            properties.arrow_output_version = version;
-        }
-        properties
+        roastedduck_arrow::ClientProperties::of(&*self.settings_snapshot())
     }
 
     /// The connection's id (DuckDB's `ClientContext::GetConnectionId`).
@@ -3885,11 +3962,12 @@ impl Connection {
     }
 
     fn extract_statements_internal(&self, sql: &str) -> Result<Vec<SqlStatement>> {
-        self.extract_statements_internal_bytes(sql.as_bytes())
+        self.parse_query(sql.as_bytes())
     }
 
-    /// `Parser::ParseQuery` with the connection's parser options and extensions.
-    fn extract_statements_internal_bytes(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
+    /// `Parser::ParseQuery` with the connection's parser options and extensions. An error does
+    /// not show its place in the text, which a client may not have written.
+    pub fn parse_query(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         let mut source = self.parse_source(sql)?;
         let mut statements = Vec::new();
         while let Some(statement) = source.next(self)? {
@@ -3902,9 +3980,36 @@ impl Connection {
     /// Errors retain raw source ranges so callers can choose JSON or text rendering.
     pub fn iterate_statements<'a>(&mut self, sql: &'a [u8]) -> Result<StatementIterator<'a>> {
         self.verify_no_open_result()?;
-        let source = self.parse_source(sql)
-            .inspect_err(|error| self.apply_invalidation_policy(error))?;
-        Ok(StatementIterator { source })
+        self.parse_statements(sql, true)
+    }
+
+    /// [`Connection::iterate_statements`] for a client that parses while a result is open.
+    /// Unless `aborts_transaction`, an error leaves the active transaction as it was: the
+    /// client only looks at the statements.
+    pub fn parse_statements<'a>(
+        &mut self,
+        sql: &'a [u8],
+        aborts_transaction: bool,
+    ) -> Result<StatementIterator<'a>> {
+        let source = self.parse_source(sql).inspect_err(|error| {
+            if aborts_transaction {
+                self.apply_invalidation_policy(error);
+            }
+        })?;
+        Ok(StatementIterator {
+            source,
+            aborts_transaction,
+        })
+    }
+
+    /// `error`, which a client reports for a statement of `query` that did not run, as the
+    /// connection reports its own (`ClientContext::ProcessError`). It aborts an explicit
+    /// transaction as they do, if `aborts_transaction`.
+    pub fn statement_error(&mut self, error: Error, query: &[u8], aborts_transaction: bool) -> Error {
+        if aborts_transaction && !self.is_auto_commit() {
+            self.apply_invalidation_policy(&error);
+        }
+        self.process_error(error, query)
     }
 
     fn parse_source<'a>(&self, sql: &'a [u8]) -> Result<ParseSource<'a>> {
@@ -3941,7 +4046,7 @@ impl Connection {
 
     /// Native SQL ingress through the standard parser, with processed native errors.
     pub fn extract_statements_bytes(&self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
-        self.extract_statements_internal_bytes(sql)
+        self.parse_query(sql)
             .map_err(|error| self.process_error(error, sql).rethrown())
     }
 
@@ -3950,14 +4055,14 @@ impl Connection {
     pub fn extract_statements_to_run(&mut self, sql: &[u8]) -> Result<Vec<SqlStatement>> {
         self.verify_no_open_result()?;
         // The policy sees the error without its place in the query (`ErrorResult`).
-        self.extract_statements_internal_bytes(sql).map_err(|error| {
+        self.parse_query(sql).map_err(|error| {
             self.apply_invalidation_policy(&error);
             self.process_error(error, sql).rethrown()
         })
     }
 
     /// `ClientContext::ApplyInvalidationPolicy`: an error the connection reports before a
-    /// statement runs (parsing) invalidates the explicit transaction as the policy says.
+    /// statement runs (parsing) invalidates the active transaction as the policy says.
     fn apply_invalidation_policy(&mut self, error: &Error) {
         if self.is_connected() {
             return;
@@ -4024,7 +4129,7 @@ impl Connection {
         let mut statements = self.iterate_statements(sql)
             .map_err(|error| self.process_error(error, sql).rethrown())?;
         let mut result: Option<MaterializedResult> = None;
-        while let Some(statement) = statements.next_statement(self)
+        while let Some(statement) = statements.next_statement_to_run(self)
             .map_err(|error| self.process_error(error, sql).rethrown())?
         {
             let query = statement.query.clone();
@@ -4074,7 +4179,8 @@ impl Connection {
         memory_type: QueryResultMemoryType,
     ) -> Result<MaterializedResult> {
         let query = query.as_ref();
-        let submitted = self.submit_statement(query, statement, RunMode::Materialize(memory_type))?;
+        let submitted =
+            self.submit_statement(query, statement, ParameterValues::default(), RunMode::Materialize(memory_type))?;
         let outcome = submitted.started.and_then(StatementRun::into_materialized);
         self.end_query(&submitted.query, outcome)
             .map(|result| result.with_statement_type(submitted.statement_type))
@@ -5337,7 +5443,7 @@ impl Connection {
     }
 
     fn run_statement(&mut self, statement: SqlStatement) -> Result<MaterializedResult> {
-        self.start_statement(statement, RunMode::MATERIALIZE)
+        self.start_statement(statement, &ParameterValues::default(), RunMode::MATERIALIZE)
             .and_then(StatementRun::into_materialized)
     }
 
@@ -5348,7 +5454,12 @@ impl Connection {
     /// Binding, planning, optimizing, executing and dropping a statement recurse along its
     /// tree: a statement deeper than the caller's stack holds runs on a segment of the
     /// caller's stack that holds it ([`Connection::on_statement_stack`]).
-    pub(crate) fn start_statement(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
+    pub(crate) fn start_statement(
+        &mut self,
+        statement: SqlStatement,
+        values: &ParameterValues,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
         let mut depth = statement.depth;
         // `EXECUTE` binds the prepared statement again.
         if let roastedduck_ast::SqlStatementKind::Execute(execute) = &statement.kind
@@ -5357,7 +5468,7 @@ impl Connection {
             depth = depth.max(prepared.unbound_statement.depth);
         }
         self.on_statement_stack(depth, mode, |connection, mode| {
-            connection.start_statement_here(statement, mode)
+            connection.start_statement_here(statement, values, mode)
         })
     }
 
@@ -5408,15 +5519,20 @@ impl Connection {
         result
     }
 
-    fn start_statement_here(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
+    fn start_statement_here(
+        &mut self,
+        statement: SqlStatement,
+        values: &ParameterValues,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
         // `SubmitStatementInternal`: a statement run directly may use named parameters the
-        // user variables of their names fill (`$name`); any other parameter has no value.
+        // user variables of their names fill (`$name`); any other parameter needs a value.
         if !statement.named_param_map.is_empty()
             && !matches!(statement.kind, roastedduck_ast::SqlStatementKind::Prepare(_))
         {
             let variables = &self.user_variables;
             roastedduck_planner::verify_parameters_with_variables(
-                &CaseInsensitiveMap::<roastedduck_types::Value, roastedduck_common::ByteString>::default(),
+                values,
                 &statement.named_param_map,
                 |name| variables.get(name).is_some(),
             )?;
@@ -5472,7 +5588,7 @@ impl Connection {
             _ => None,
         };
         if vacuum_table.is_none() {
-            return self.start_planned(statement, mode);
+            return self.start_planned(statement, values, mode);
         }
         // The connection finishes these statements itself once their plan ran.
         let result = self.run_planned(statement)?;
@@ -6080,26 +6196,6 @@ impl Connection {
                 continue;
             }
             if catalog.is_empty() {
-                // The `temp` and `system` catalogs alone mean their `main` schema.
-                let name = schema.leaf();
-                if schema.is_named(roastedduck_catalog::TEMP_CATALOG) || schema.is_named("system") {
-                    resolved.push((name.to_ascii_lowercase(), roastedduck_ast::SchemaKey::main()));
-                    set_paths.push((name, roastedduck_ast::SchemaKey::main()));
-                    continue;
-                }
-                // A database name alone means its default schema.
-                if let Some(database) = instance.databases.get(&name)
-                    && let Some(main) = database.catalog.lookup_schema(
-                        &self.function_client,
-                        &transaction,
-                        &roastedduck_ast::SchemaKey::new(database.catalog.default_schema()),
-                    )?
-                {
-                    let main = roastedduck_ast::SchemaKey::new(main.name());
-                    resolved.push(((&*database.name()).into(), main.clone()));
-                    set_paths.push((name, main));
-                    continue;
-                }
                 // `GetDefaultCatalog(schema)`: the catalog of the search path entry naming the
                 // schema, else the default database.
                 let default = self
@@ -6110,31 +6206,43 @@ impl Connection {
                             && path_schema.eq_ignore_ascii_case(&schema)
                     })
                     .map_or_else(|| self.default_catalog(), |(path_catalog, _)| path_catalog.clone());
-                let database = instance.databases.get(&default).ok_or_else(not_found)?;
-                if let Some(found) =
-                    database
+                let found = match instance.databases.get(&default) {
+                    Some(database) => database
                         .catalog
                         .lookup_schema(&self.function_client, &transaction, &schema)?
-                {
-                    resolved.push((
-                        (&*database.name()).into(),
-                        roastedduck_ast::SchemaKey::new(found.name()),
-                    ));
-                } else {
-                    // `Catalog::GetSchema` without a catalog also finds the system schemas.
-                    let found = instance
-                        .system_catalog
-                        .schema(&transaction, &schema)
-                        .ok_or_else(not_found)?;
-                    resolved.push(("system".into(), roastedduck_ast::SchemaKey::new(found.name())));
+                        .map(|found| (roastedduck_common::ByteString::from(&*database.name()), found)),
+                    None => None,
+                };
+                // `Catalog::GetSchema` without a catalog also finds the system schemas.
+                let found = found.or_else(|| {
+                    let found = instance.system_catalog.schema(&transaction, &schema)?;
+                    Some(("system".into(), found))
+                });
+                if let Some((database, found)) = found {
+                    let set_catalog = set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &database);
+                    resolved.push((database, roastedduck_ast::SchemaKey::new(found.name())));
+                    set_paths.push((set_catalog, schema));
+                    continue;
                 }
-                let resolved_catalog = resolved
-                    .last()
-                    .map(|(catalog, _)| catalog.clone())
-                    .unwrap_or_default();
-                let set_catalog =
-                    set_catalog_for(set_paths.first().map(|(catalog, _)| catalog), &resolved_catalog);
-                set_paths.push((set_catalog, schema));
+                // The name of no schema may be that of a catalog, which means its default schema.
+                let name = schema.leaf();
+                if schema.is_named(roastedduck_catalog::TEMP_CATALOG) || schema.is_named("system") {
+                    resolved.push((name.to_ascii_lowercase(), roastedduck_ast::SchemaKey::main()));
+                    set_paths.push((name, roastedduck_ast::SchemaKey::main()));
+                    continue;
+                }
+                let database = instance.databases.get(&name).ok_or_else(not_found)?;
+                let main = database
+                    .catalog
+                    .lookup_schema(
+                        &self.function_client,
+                        &transaction,
+                        &roastedduck_ast::SchemaKey::new(database.catalog.default_schema()),
+                    )?
+                    .ok_or_else(not_found)?;
+                let main = roastedduck_ast::SchemaKey::new(main.name());
+                resolved.push(((&*database.name()).into(), main.clone()));
+                set_paths.push((name, main));
                 continue;
             }
             let database = instance.databases.get(&catalog).ok_or_else(not_found)?;
@@ -6291,19 +6399,24 @@ impl Connection {
     }
 
     fn run_planned(&mut self, statement: SqlStatement) -> Result<MaterializedResult> {
-        self.start_planned(statement, RunMode::MATERIALIZE)
+        self.start_planned(statement, &ParameterValues::default(), RunMode::MATERIALIZE)
             .and_then(StatementRun::into_materialized)
     }
 
     /// Binds and plans `statement` (`CreatePreparedStatementInternal`) and starts its plan.
-    fn start_planned(&mut self, statement: SqlStatement, mode: RunMode) -> Result<StatementRun> {
+    fn start_planned(
+        &mut self,
+        statement: SqlStatement,
+        values: &ParameterValues,
+        mode: RunMode,
+    ) -> Result<StatementRun> {
         let statement_type = statement.kind.statement_type();
         let transaction = self.transactions.current();
         let planner = Planner::new(self.client_context(transaction));
         // `CreatePreparedStatementInternal`: binding is all the planner does here.
         let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
         let binding_timer = profiling::start_timer(metric::PLANNER_BINDING_TIME);
-        let planned = planner.create_plan(statement);
+        let planned = planner.create_plan_with_values(statement, prepared_statement::bound_values(values));
         drop((binding_timer, planner_timer));
         let planned = planned?;
         if self.transactions.is_invalidated() && planned.properties.requires_valid_transaction {
@@ -6319,15 +6432,41 @@ impl Connection {
             names,
             types,
             properties,
+            parameters,
             ..
         } = planned;
         let plan = match plan {
             Some(plan) if properties.bound_all_parameters => plan,
             _ => return Err(Error::invalid_input("Not all parameters were bound")),
         };
+        self.verify_bound_parameters(values, &parameters, &properties)?;
         self.on_plan_stack(plan, mode, |connection, plan, mode| {
             connection.start_bound_plan(plan, names, types, &properties, statement_type, mode)
         })
+    }
+
+    /// `PreparedStatementData::Bind`: the values stand for the parameters of the statement's own
+    /// text. One that a replacement scan's text brought along has none, and stays in the plan
+    /// as a parameter unless a value of its name made it a constant.
+    fn verify_bound_parameters(
+        &self,
+        values: &ParameterValues,
+        unbound: &CaseInsensitiveMap<roastedduck_planner::expression::SharedParameterData, roastedduck_common::ByteString>,
+        properties: &roastedduck_planner::StatementProperties,
+    ) -> Result<()> {
+        if unbound.is_empty() {
+            return if values.is_empty() {
+                Ok(())
+            } else {
+                properties.check_parameter_count(values.len())
+            };
+        }
+        let mut expected = CaseInsensitiveMap::<u64, roastedduck_common::ByteString>::default();
+        for (position, (name, _)) in (0..).zip(unbound.iter_keys()) {
+            expected.insert(name.clone(), position);
+        }
+        let variables = &self.user_variables;
+        roastedduck_planner::verify_parameters_with_variables(values, &expected, |name| variables.get(name).is_some())
     }
 
     /// Starts the bound plan of a statement (`PendingPreparedStatementInternal`): the
@@ -7171,12 +7310,11 @@ impl Connection {
             let order = SinkOrder::of(physical.as_ref(), env.threads(), preserve_insertion_order);
             collector.collect(physical, &names, order)?
         } else if streaming {
-            Arc::new(PhysicalResultCollector::streaming(
-                physical,
-                env.threads(),
-                preserve_insertion_order,
-                usize::try_from(self.settings.streaming_buffer_size()).unwrap_or(usize::MAX),
-            ))
+            let buffer_size = usize::try_from(self.settings.streaming_buffer_size()).unwrap_or(usize::MAX);
+            Arc::new(
+                PhysicalResultCollector::streaming(physical, env.threads(), preserve_insertion_order, buffer_size)
+                    .with_format(self.result_format.take()),
+            )
         } else {
             Arc::new(
                 PhysicalResultCollector::for_plan(physical, env.threads(), preserve_insertion_order)

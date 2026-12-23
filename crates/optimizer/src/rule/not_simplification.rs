@@ -13,7 +13,7 @@ use crate::expression_rewriter::RuleContext;
 use crate::expression_util::can_throw;
 
 /// `NegateComparisonExpression`.
-const fn negate_comparison(expression_type: ExpressionType) -> Option<ExpressionType> {
+pub(super) const fn negate_comparison(expression_type: ExpressionType) -> Option<ExpressionType> {
     use ExpressionType as E;
     Some(match expression_type {
         E::CompareEqual => E::CompareNotequal,

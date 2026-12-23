@@ -1,0 +1,12 @@
+# name: conformance/regressions/derived_filter_order.test
+# description: The filters derived from an OR come in the order of the reference's hash map.
+# group: [regressions]
+
+statement ok
+CREATE TABLE f AS SELECT i a, i b, i c, i d, i e FROM range(10) t(i);
+
+query II
+EXPLAIN SELECT * FROM f
+WHERE (a=1 AND b=2 AND c=3 AND d=4 AND e=5) OR (a=6 AND b=7 AND c=8 AND d=9 AND e=1);
+----
+physical_plan	<REGEX>:.*a = 1.*b = 2.*d = 4.*c = 3.*e = 5.*

@@ -46,6 +46,19 @@ pub struct StatementProperties {
     pub reads_database: bool,
 }
 
+impl StatementProperties {
+    /// Checks the number of supplied values (DuckDB's `CheckParameterCount`).
+    pub fn check_parameter_count(&self, count: usize) -> Result<()> {
+        let required = self.parameter_count;
+        if count != required {
+            return Err(Error::binder(format!(
+                "Parameter/argument count mismatch for prepared statement. Expected {required}, got {count}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for StatementProperties {
     fn default() -> Self {
         Self {
@@ -112,13 +125,7 @@ impl PreparedStatementData {
 
     /// Checks the number of supplied values (DuckDB's `CheckParameterCount`).
     pub fn check_parameter_count(&self, count: usize) -> Result<()> {
-        let required = self.properties.parameter_count;
-        if count != required {
-            return Err(Error::binder(format!(
-                "Parameter/argument count mismatch for prepared statement. Expected {required}, got {count}"
-            )));
-        }
-        Ok(())
+        self.properties.check_parameter_count(count)
     }
 
     /// The type a parameter was resolved to, if any.

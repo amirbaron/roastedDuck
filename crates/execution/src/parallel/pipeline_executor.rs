@@ -749,12 +749,16 @@ impl PipelineExecutor {
             self.pipeline.early_exit();
         }
         if self.required_partition_info.batch_index
-            && (self.pipeline.buffered_output.is_some()
+            && (self.exhausted_source
+                || self.pipeline.buffered_output.is_some()
                 || self.pipeline.buffered_input.is_some()
                 || !self.direct_consumers.is_empty())
         {
             // A source may report Finished together with its last nonempty
             // chunk, or an early LIMIT may skip the next fetch altogether.
+            // The batches of others would wait for this one forever. With rows
+            // left in the source a worker may still start, at the lowest
+            // batch, so then this one stays where it is.
             self.move_to_batch(self.pipeline.base_batch_index + BATCH_INCREMENT - 1, Vec::new())?;
         }
         if let Some((exchange, index)) = &self.pipeline.buffered_input {

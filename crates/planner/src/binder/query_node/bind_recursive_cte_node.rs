@@ -120,15 +120,8 @@ fn bind_keys(
             ));
         }
         let qualified = &call.qualified_name;
-        let mut catalog = qualified.catalog().clone();
-        let mut schema = qualified.schema_key();
-        if catalog.is_empty()
-            && !schema.is_empty()
-            && !schema.is_nested()
-            && context.catalog(schema.leaf()).is_some()
-        {
-            catalog = std::mem::take(&mut schema).leaf();
-        }
+        let (catalog, schema) =
+            context.bind_schema_or_catalog(qualified.catalog(), &qualified.schema_key())?;
         let Some(entry) = context.get_entry(
             &catalog,
             &schema,

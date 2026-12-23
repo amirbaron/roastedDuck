@@ -652,7 +652,19 @@ pub fn verify_parameters_with_variables<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
     expected: &roastedduck_common::CaseInsensitiveMap<u64, L>,
     has_variable: impl Fn(&[u8]) -> bool,
 ) -> Result<()> {
-    // The missing parameters in the order the statement declares them.
+    let mut excess: Vec<_> = provided
+        .iter_keys()
+        .filter(|(name, _)| !expected.contains_key(name.as_ref()))
+        .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
+        .collect();
+    if !excess.is_empty() {
+        excess.sort_unstable();
+        excess.dedup();
+        return Err(Error::invalid_input(roastedduck_common::byte_format!(
+            "Parameter argument/count mismatch, identifiers of the excess parameters: {}",
+            roastedduck_common::ByteString::join(&excess, b", ")
+        )));
+    }
     let mut missing: Vec<_> = expected
         .iter_keys()
         .filter(|(name, _)| !provided.contains_key(name.as_ref()))
@@ -661,26 +673,14 @@ pub fn verify_parameters_with_variables<V, K: AsRef<[u8]>, L: AsRef<[u8]>>(
         })
         .map(|(name, &position)| (position, roastedduck_common::ByteString::from(name.as_ref())))
         .collect();
-    if expected.len() >= provided.len() {
-        if !missing.is_empty() {
-            missing.sort_by_key(|(position, _)| *position);
-            let names: Vec<_> = missing.into_iter().map(|(_, name)| name).collect();
-            return Err(Error::invalid_input(roastedduck_common::byte_format!(
-                "Values were not provided for the following parameters: {}",
-                roastedduck_common::ByteString::join(&names, b", ")
-            )));
-        }
+    if missing.is_empty() {
         return Ok(());
     }
-    let mut names: Vec<_> = provided
-        .iter_keys()
-        .filter(|(name, _)| !expected.contains_key(name.as_ref()))
-        .map(|(name, _)| roastedduck_common::ByteString::from(name.as_ref()))
-        .collect();
-    names.sort_unstable();
-    names.dedup();
+    // In the order the statement declares them.
+    missing.sort_by_key(|(position, _)| *position);
+    let names: Vec<_> = missing.into_iter().map(|(_, name)| name).collect();
     Err(Error::invalid_input(roastedduck_common::byte_format!(
-        "Parameter argument/count mismatch, identifiers of the excess parameters: {}",
+        "Values were not provided for the following parameters: {}",
         roastedduck_common::ByteString::join(&names, b", ")
     )))
 }

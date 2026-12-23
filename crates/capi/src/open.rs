@@ -1,11 +1,9 @@
 //! Databases, connections and the database instance cache (DuckDB's `capi/duckdb-c.cpp`).
 
-use std::collections::HashMap;
 use std::ffi::c_char;
-use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use roastedduck::{ClientHandle, Config, Connection, Database, LogicalType, Value};
+use roastedduck::{ClientHandle, Connection, Database, InstanceCache, LogicalType, Value};
 use roastedduck_function::FunctionClient;
 
 use crate::config::{DuckdbConfig, capi_config};
@@ -105,94 +103,8 @@ pub(crate) unsafe fn client_context_ref<'a>(context: DuckdbClientContext) -> Opt
 /// `duckdb_client_context`
 pub type DuckdbClientContext = *mut ClientContextWrapper;
 
-/// The databases opened through an instance cache, by canonical path (DuckDB's
-/// `DBInstanceCache`).
-#[derive(Debug, Default)]
-pub struct InstanceCacheWrapper {
-    instances: Mutex<HashMap<roastedduck_common::ByteString, (Weak<Database>, Config)>>,
-}
-
 /// `duckdb_instance_cache`
-pub type DuckdbInstanceCache = *mut InstanceCacheWrapper;
-
-impl InstanceCacheWrapper {
-    /// The database at `path`, opened before with the same configuration and still open,
-    /// or opened now (`DBInstanceCache::GetOrCreateInstance`). Unnamed in-memory databases
-    /// are never shared.
-    fn get_or_create(&self, path: &[u8], config: &Config) -> roastedduck::Result<Arc<Database>> {
-        let key = cache_key(path);
-        let mut instances = self.instances.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(key) = &key
-            && let Some((database, existing)) = instances.get(key)
-            && let Some(database) = database.upgrade()
-        {
-            if existing != config {
-                return Err(roastedduck::Error::new(
-                    roastedduck::ErrorKind::Connection,
-                    "Can't open a connection to same database file with a different configuration than \
-                     existing connections",
-                ));
-            }
-            return Ok(database);
-        }
-        // A named in-memory database (`:memory:name`) is an in-memory instance the cache
-        // shares; opened directly, the path would name a file.
-        let instance_path = if path.starts_with(b":memory:") {
-            b":memory:".as_slice()
-        } else {
-            path
-        };
-        let database = Arc::new(Database::open(instance_path, config)?);
-        if let Some(key) = key {
-            instances.insert(key, (Arc::downgrade(&database), config.clone()));
-        }
-        Ok(database)
-    }
-}
-
-/// The cache key of a database path (`GetCacheKey`): the canonical absolute path,
-/// lower-cased on Apple platforms and Windows; `None` for an unnamed in-memory database.
-fn cache_key(path: &[u8]) -> Option<roastedduck_common::ByteString> {
-    if path.is_empty() || path == b":memory:" {
-        return None;
-    }
-    if path.starts_with(b":memory:") {
-        return Some(if cfg!(any(target_vendor = "apple", windows)) {
-            roastedduck_common::ByteString::from(path).to_ascii_lowercase()
-        } else {
-            path.into()
-        });
-    }
-    let expanded = if let Some(rest) = path.strip_prefix(b"~/") {
-        match std::env::var_os("HOME") {
-            Some(home) => Path::new(&home).join(roastedduck_common::native_file_path(rest).ok()?),
-            None => roastedduck_common::native_file_path(path).ok()?,
-        }
-    } else {
-        roastedduck_common::native_file_path(path).ok()?
-    };
-    let absolute = if expanded.is_absolute() {
-        expanded
-    } else {
-        std::env::current_dir().unwrap_or_default().join(expanded)
-    };
-    let mut canonical = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                canonical.pop();
-            }
-            other => canonical.push(other),
-        }
-    }
-    let key = roastedduck_common::ByteString::from(canonical.as_os_str().as_encoded_bytes());
-    Some(if cfg!(any(target_vendor = "apple", windows)) {
-        key.to_ascii_lowercase()
-    } else {
-        key
-    })
-}
+pub type DuckdbInstanceCache = *mut InstanceCache;
 
 /// `duckdb_instance_cache duckdb_create_instance_cache()` (capi/duckdb-c.cpp)
 #[unsafe(no_mangle)]
@@ -222,7 +134,7 @@ pub unsafe extern "C" fn duckdb_destroy_instance_cache(instance_cache: *mut Duck
 /// `path` must be NULL or a C string; `out` must be writable; `config` NULL or a live
 /// configuration; `out_error` NULL or writable.
 unsafe fn open_internal(
-    cache: Option<&InstanceCacheWrapper>,
+    cache: Option<&InstanceCache>,
     path: *const c_char,
     out: *mut DuckdbDatabase,
     config: DuckdbConfig,
@@ -240,14 +152,18 @@ unsafe fn open_internal(
     // SAFETY: `path` is NULL or a C string.
     let path = unsafe { crate::helper::opt_bytes(path) }.unwrap_or_default();
     let opened = catch(|| match cache {
-        Some(cache) => cache.get_or_create(path, config),
-        None => Database::open(path, config).map(Arc::new),
+        Some(cache) => cache.get_or_create(path, &config.clone().into(), |_| Ok(())),
+        None => Database::open(path, config),
     });
     match opened {
         Ok(database) => {
             if !out.is_null() {
                 // SAFETY: `out` is writable per the API contract.
-                unsafe { *out = Box::into_raw(Box::new(DatabaseWrapper { database })) };
+                unsafe {
+                    *out = Box::into_raw(Box::new(DatabaseWrapper {
+                        database: Arc::new(database),
+                    }));
+                }
             }
             DuckdbState::DuckDBSuccess
         }

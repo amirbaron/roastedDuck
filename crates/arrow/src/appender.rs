@@ -14,7 +14,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{
     Interval, ListEntry, LogicalType, LogicalTypeId, NativeType, PhysicalType, Sel, SelectionVector, StringT,
-    TimeTz, Uuid, ValidityMask, Vector, VectorKind,
+    TimeTz, Uuid, ValidityMask, Vector, VectorKind, copy_string,
 };
 
 use crate::client_properties::{ArrowFormatVersion, ArrowOffsetSize, ClientProperties};
@@ -43,6 +43,9 @@ impl Default for ArrowBuffer {
         }
     }
 }
+
+// SAFETY: the buffer owns its memory.
+unsafe impl Send for ArrowBuffer {}
 
 impl Drop for ArrowBuffer {
     fn drop(&mut self) {
@@ -105,6 +108,35 @@ impl ArrowBuffer {
         self.write(index, value);
     }
 
+    /// Appends the values of `rows` made by `op`.
+    fn extend<T: Copy>(&mut self, rows: std::ops::Range<usize>, mut op: impl FnMut(usize) -> T) {
+        let start = self.count;
+        let bytes = rows.len() * size_of::<T>();
+        self.reserve(start + bytes);
+        // SAFETY: `reserve` made room for `bytes` more bytes after the first `start`.
+        let target = unsafe { self.data.add(start) }.cast::<T>();
+        for (index, row) in rows.enumerate() {
+            let value = op(row);
+            // SAFETY: `index` is less than the number of values there is room for.
+            unsafe { target.add(index).write_unaligned(value) };
+        }
+        self.count = start + bytes;
+    }
+
+    /// Appends the bytes of a string, for which there is room.
+    fn push_string(&mut self, string: &[u8]) {
+        let start = self.count;
+        assert!(
+            string.len() <= self.capacity - start,
+            "ArrowBuffer write out of bounds"
+        );
+        // SAFETY: the bytes lie within the allocation (checked above), and any value is a `u8`
+        // that was never read before.
+        let target = unsafe { std::slice::from_raw_parts_mut(self.data.add(start), string.len()) };
+        copy_string(target, string);
+        self.count = start + string.len();
+    }
+
     fn len(&self) -> usize {
         self.count
     }
@@ -147,7 +179,7 @@ impl ArrowBuffer {
 }
 
 /// An Arrow `month_day_nano` interval (DuckDB's `ArrowInterval`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 struct ArrowInterval {
     months: i32,
@@ -223,8 +255,6 @@ pub(crate) struct ArrowAppendData {
     child_arrays: Vec<ArrowArray>,
     dictionary: ArrowArray,
     options: ClientProperties,
-    /// Where the next long string goes in the data buffer of a string view.
-    offset: usize,
     /// Validity, main, auxiliary and (for string views) buffer-size buffers.
     arrow_buffers: [ArrowBuffer; 4],
 }
@@ -300,6 +330,15 @@ impl ArrowAppender {
         }
         self.row_count += to - from;
         Ok(())
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// The bytes of the buffers so far (`ByteSize`).
+    pub fn byte_size(&self) -> usize {
+        self.root_data.iter().map(ArrowAppendData::byte_size).sum()
     }
 
     /// The struct array of the appended rows; releasing it frees every buffer
@@ -490,6 +529,9 @@ fn list_child_type(ty: &LogicalType) -> Result<&LogicalType> {
         .ok_or_else(|| Error::internal("LIST type without a child type"))
 }
 
+// SAFETY: the pointers lead to the buffers, children and arrays the data owns.
+unsafe impl Send for ArrowAppendData {}
+
 impl ArrowAppendData {
     fn new(kind: AppendKind, options: ClientProperties) -> Self {
         Self {
@@ -503,7 +545,6 @@ impl ArrowAppendData {
             child_arrays: Vec::new(),
             dictionary: ArrowArray::empty(),
             options,
-            offset: 0,
             arrow_buffers: Default::default(),
         }
     }
@@ -529,6 +570,11 @@ impl ArrowAppendData {
         result.initialize(array_type, capacity)?;
         result.extension_data = extension;
         Ok(result)
+    }
+
+    fn byte_size(&self) -> usize {
+        let buffers = self.arrow_buffers.iter().map(ArrowBuffer::len);
+        buffers.chain(self.child_data.iter().map(Self::byte_size)).sum()
     }
 
     fn validity(&mut self) -> &mut ArrowBuffer {
@@ -669,6 +715,19 @@ impl ArrowAppendData {
         if validity.is_all_valid() {
             return;
         }
+        if let (Sel::Identity, Some(words)) = (sel, validity.words())
+            && from.is_multiple_of(8)
+            && row_count.is_multiple_of(8)
+        {
+            let bitmap = &mut self.validity().bytes_mut()[row_count / 8..];
+            for (byte, row) in bitmap.iter_mut().zip((from..to).step_by(8)) {
+                let word = words.get(row / 64).copied().unwrap_or(u64::MAX);
+                let past_the_end = if to - row < 8 { 0xFF << (to - row) } else { 0 };
+                *byte = (word >> (row % 64)) as u8 | past_the_end;
+            }
+            self.null_count += to - from - validity.count_valid(from..to);
+            return;
+        }
         for row in from..to {
             if !validity.is_valid(sel.slot(row)) {
                 self.set_null(row_count + row - from);
@@ -685,16 +744,16 @@ impl ArrowAppendData {
             AppendKind::Scalar(op) => self.append_scalar_op(op, input, from, to, input_size)?,
             AppendKind::Enum => self.append_scalar_op(ScalarOp::Copy, input, from, to, input_size)?,
             AppendKind::Varchar { large: true } => {
-                self.append_varchar::<i64>(input, from, to, input_size, false)?;
+                self.append_varchar::<i64>(input, from, to, input_size)?;
             }
             AppendKind::Varchar { large: false } => {
-                self.append_varchar::<i32>(input, from, to, input_size, false)?;
+                self.append_varchar::<i32>(input, from, to, input_size)?;
             }
             AppendKind::UuidText { large: true } => {
-                self.append_varchar::<i64>(input, from, to, input_size, true)?;
+                self.append_uuid_text::<i64>(input, from, to, input_size)?;
             }
             AppendKind::UuidText { large: false } => {
-                self.append_varchar::<i32>(input, from, to, input_size, true)?;
+                self.append_uuid_text::<i32>(input, from, to, input_size)?;
             }
             AppendKind::StringView => self.append_string_view(input, from, to, input_size),
             AppendKind::Struct => self.append_struct(input, from, to, input_size)?,
@@ -794,7 +853,7 @@ impl ArrowAppendData {
 
     /// `ArrowScalarBaseData::Append`: the values of rows `from..to` converted by `op`;
     /// with `skip_nulls` the slots of NULL rows are left zeroed.
-    fn append_scalar<S: NativeType, T: Copy>(
+    fn append_scalar<S: NativeType, T: Copy + Default>(
         &mut self,
         input: &Vector,
         from: usize,
@@ -804,76 +863,83 @@ impl ArrowAppendData {
     ) {
         let format = input.unified::<S>();
         self.append_validity(format.validity, format.sel, from, to);
-        let row_count = self.row_count;
-        let size = to - from;
+        let values = format.values;
         let main_buffer = self.main_buffer();
-        main_buffer.resize(main_buffer.len() + size_of::<T>() * size);
-        for row in from..to {
-            let slot = format.sel.slot(row);
-            if skip_nulls && !format.validity.is_valid(slot) {
-                continue;
+        match (format.sel, skip_nulls && !format.validity.is_all_valid()) {
+            (Sel::Identity, false) => {
+                let values = &values[from..to];
+                main_buffer.extend(0..values.len(), |index| op(values[index]));
             }
-            main_buffer.write(row_count + row - from, op(format.values[slot]));
+            (sel, false) => main_buffer.extend(from..to, |row| op(values[sel.slot(row)])),
+            (sel, true) => main_buffer.extend(from..to, |row| {
+                let slot = sel.slot(row);
+                if format.validity.is_valid(slot) {
+                    op(values[slot])
+                } else {
+                    T::default()
+                }
+            }),
         }
-        self.row_count += size;
+        self.row_count += to - from;
     }
 
-    /// `ArrowVarcharData::Append`: offsets of type `O` into the concatenated strings (or
-    /// UUIDs as text).
+    /// `ArrowVarcharData::Append`: offsets of type `O` into the concatenated strings.
     fn append_varchar<O: OffsetType>(
         &mut self,
         input: &Vector,
         from: usize,
         to: usize,
         input_size: usize,
-        uuid: bool,
     ) -> Result<()> {
         let input = readable(input, input_size);
-        let input = input.as_ref();
-        let sel = input.sel();
-        let validity = input.validity();
-        let row_count = self.row_count;
-        let size = to - from;
-        Self::resize_bitmap(self.validity(), row_count + size);
-        let main_buffer = self.main_buffer();
-        main_buffer.resize(main_buffer.len() + size_of::<O>() * (size + 1));
-        if row_count == 0 {
-            main_buffer.write(0, O::from_usize(0));
+        let format = input.unified::<StringT>();
+        self.append_validity(format.validity, format.sel, from, to);
+        let [_, offsets, strings, _] = &mut self.arrow_buffers;
+        if self.row_count == 0 {
+            offsets.push(O::from_usize(0));
         }
-        let mut last_offset = self.main_buffer().read::<O>(row_count).to_usize();
-        let mut uuid_text = Vec::with_capacity(Uuid::STRING_SIZE);
+        let mut end = strings.len();
+        offsets.reserve(offsets.len() + (to - from) * size_of::<O>());
         for row in from..to {
-            let slot = sel.slot(row);
-            let offset_index = row_count + row + 1 - from;
-            if !validity.is_valid(slot) {
-                self.set_null(row_count + row - from);
-                self.main_buffer().write(offset_index, O::from_usize(last_offset));
-                continue;
-            }
-            let bytes: &[u8] = if uuid {
-                uuid_text.clear();
-                Uuid(input.values::<i128>()[slot]).write_to(&mut uuid_text);
-                &uuid_text
-            } else {
-                input.string_value(&input.values::<StringT>()[slot])
-            };
-            let current_offset = last_offset + bytes.len();
-            if !O::LARGE && current_offset > i32::MAX as usize {
-                return Err(Error::invalid_input(format!(
-                    "Arrow Appender: The maximum total string size for regular string buffers is {} but the \
-                     offset of {current_offset} exceeds this.\n* SET arrow_large_buffer_size=true to use large \
-                     string buffers",
-                    i32::MAX
-                )));
-            }
-            self.main_buffer()
-                .write(offset_index, O::from_usize(current_offset));
-            let aux_buffer = self.aux_buffer();
-            aux_buffer.resize(current_offset);
-            aux_buffer.bytes_mut()[last_offset..current_offset].copy_from_slice(bytes);
-            last_offset = current_offset;
+            end += format.get(row).map_or(0, |string| string.len());
+            check_offset::<O>(end)?;
         }
-        self.row_count += size;
+        strings.reserve(end);
+        offsets.extend(from..to, |row| {
+            if let Some(string) = format.get(row) {
+                strings.push_string(input.string_value(&string));
+            }
+            O::from_usize(strings.len())
+        });
+        self.row_count += to - from;
+        Ok(())
+    }
+
+    /// UUIDs as strings, laid out as [`ArrowAppendData::append_varchar`] does.
+    fn append_uuid_text<O: OffsetType>(
+        &mut self,
+        input: &Vector,
+        from: usize,
+        to: usize,
+        input_size: usize,
+    ) -> Result<()> {
+        let input = readable(input, input_size);
+        let format = input.unified::<Uuid>();
+        self.append_validity(format.validity, format.sel, from, to);
+        let [_, offsets, strings, _] = &mut self.arrow_buffers;
+        if self.row_count == 0 {
+            offsets.push(O::from_usize(0));
+        }
+        let end = strings.len() + (to - from) * Uuid::STRING_SIZE;
+        check_offset::<O>(end)?;
+        strings.reserve(end);
+        offsets.extend(from..to, |row| {
+            if let Some(uuid) = format.get(row) {
+                strings.push(uuid.to_text());
+            }
+            O::from_usize(strings.len())
+        });
+        self.row_count += to - from;
         Ok(())
     }
 
@@ -882,41 +948,30 @@ impl ArrowAppendData {
     fn append_string_view(&mut self, input: &Vector, from: usize, to: usize, input_size: usize) {
         const MAX_INLINED_BYTES: usize = 12;
         let input = readable(input, input_size);
-        let input = input.as_ref();
-        let sel = input.sel();
-        let validity = input.validity();
-        let row_count = self.row_count;
-        let size = to - from;
-        Self::resize_bitmap(self.validity(), row_count + size);
-        let main_buffer = self.main_buffer();
-        main_buffer.resize(main_buffer.len() + 16 * size);
-        for row in from..to {
-            let result_index = row_count + row - from;
-            let slot = sel.slot(row);
+        let format = input.unified::<StringT>();
+        self.append_validity(format.validity, format.sel, from, to);
+        let [_, views, strings, _] = &mut self.arrow_buffers;
+        views.extend(from..to, |row| {
             // A NULL row has an all-zero view.
             let mut view = [0u8; 16];
-            if validity.is_valid(slot) {
-                let bytes = input.string_value(&input.values::<StringT>()[slot]);
-                view[..4].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
-                if bytes.len() <= MAX_INLINED_BYTES {
-                    // | length | data (zero-padded) |
-                    view[4..4 + bytes.len()].copy_from_slice(bytes);
-                } else {
-                    // | length | prefix | buffer index (0) | offset |
-                    view[4..8].copy_from_slice(&bytes[..4]);
-                    view[12..].copy_from_slice(&(self.offset as i32).to_le_bytes());
-                    let current_offset = self.offset + bytes.len();
-                    let aux_buffer = self.aux_buffer();
-                    aux_buffer.resize(current_offset);
-                    aux_buffer.bytes_mut()[current_offset - bytes.len()..].copy_from_slice(bytes);
-                    self.offset = current_offset;
-                }
+            let Some(string) = format.get(row) else {
+                return view;
+            };
+            let bytes = input.string_value(&string);
+            view[..4].copy_from_slice(&(bytes.len() as i32).to_le_bytes());
+            if bytes.len() <= MAX_INLINED_BYTES {
+                // | length | data (zero-padded) |
+                view[4..4 + bytes.len()].copy_from_slice(bytes);
             } else {
-                self.set_null(result_index);
+                // | length | prefix | buffer index (0) | offset |
+                view[4..8].copy_from_slice(&bytes[..4]);
+                view[12..].copy_from_slice(&(strings.len() as i32).to_le_bytes());
+                strings.reserve(strings.len() + bytes.len());
+                strings.push_string(bytes);
             }
-            self.main_buffer().write(result_index, view);
-        }
-        self.row_count += size;
+            view
+        });
+        self.row_count += to - from;
     }
 
     /// `ArrowEnumData::EnumAppendVector`: the enum's values as the strings of the
@@ -1170,6 +1225,10 @@ impl ArrowAppendData {
     /// Sets the buffers and children of the finalized array (the `finalize` of each
     /// append data).
     fn finalize(&mut self, ty: &LogicalType, result: &mut ArrowArray) -> Result<()> {
+        let extension = self.extension_data.clone();
+        let ty = extension
+            .as_ref()
+            .map_or(ty, |extension| extension.internal_type());
         match self.kind {
             AppendKind::Null => result.n_buffers = 0,
             AppendKind::Bool | AppendKind::Scalar(_) => {
@@ -1196,9 +1255,10 @@ impl ArrowAppendData {
                 result.n_buffers = 4;
                 self.buffers[1] = self.arrow_buffers[1].data();
                 self.buffers[2] = self.arrow_buffers[2].data();
+                let strings = self.aux_buffer().len();
                 let sizes = &mut self.arrow_buffers[3];
                 sizes.resize(size_of::<i64>());
-                sizes.write(0, self.offset as i64);
+                sizes.write(0, strings as i64);
                 self.buffers[3] = sizes.data();
             }
             AppendKind::Struct => {
@@ -1244,6 +1304,19 @@ impl ArrowAppendData {
         }
         Ok(())
     }
+}
+
+/// Refuses strings past what an offset of 32 bits reaches.
+#[inline]
+fn check_offset<O: OffsetType>(offset: usize) -> Result<()> {
+    if O::LARGE || i32::try_from(offset).is_ok() {
+        return Ok(());
+    }
+    Err(Error::invalid_input(format!(
+        "Arrow Appender: The maximum total string size for regular string buffers is {} but the offset of {offset} \
+         exceeds this.\n* SET arrow_large_buffer_size=true to use large string buffers",
+        i32::MAX
+    )))
 }
 
 /// The error of a list whose offsets exceed 32 bits.

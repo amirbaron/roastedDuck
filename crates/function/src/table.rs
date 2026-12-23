@@ -27,6 +27,8 @@ pub struct TableFunctionBindInput<'a> {
     /// The binder's client context (the planner's `ClientContext`), for functions that
     /// read the catalog.
     pub binder: Option<&'a dyn std::any::Any>,
+    /// What a client attached to the call it built (DuckDB's `TableFunctionRef::bind_info`).
+    pub bind_info: Option<&'a (dyn std::any::Any + Send + Sync)>,
 }
 
 /// The columns a table function call produces, and its bind data.
@@ -159,6 +161,17 @@ pub enum TablePartitionInfo {
 /// `table_function_get_partition_info_t`).
 pub type TableFunctionPartitionInfo =
     Arc<dyn Fn(Option<&dyn FunctionData>, &[u64]) -> TablePartitionInfo + Send + Sync>;
+
+/// Offers the filters above a scan, a `Vec` of the planner's `Expression`, to the function, which
+/// takes out those it applies itself (DuckDB's `table_function_pushdown_complex_filter_t`). The
+/// slice has the scanned columns, which column references give the positions of. The result is the
+/// bind data that applies the filters taken, if any. The optimizer may ask more than once, each
+/// time with the filters still in the plan.
+pub type TableFunctionPushdownComplexFilter = Arc<
+    dyn Fn(&dyn FunctionData, &[u64], &mut dyn std::any::Any) -> Result<Option<Arc<dyn FunctionData>>>
+        + Send
+        + Sync,
+>;
 
 /// Filter pushdown into the file list of a multi-file scan whose paths determine column
 /// values: hive partitions and the `filename` column (DuckDB's `pushdown_complex_filter`
@@ -450,6 +463,8 @@ pub struct TableFunction {
     /// Whether the rows of a scan with this bind data come in no particular order (DuckDB's
     /// `order_preservation_type` as a bind sets it); otherwise they keep their order.
     pub is_unordered: Option<fn(Option<&dyn FunctionData>) -> bool>,
+    /// Offers whole filter expressions to the function (`pushdown_complex_filter`).
+    pub pushdown_complex_filter: Option<TableFunctionPushdownComplexFilter>,
     /// Filter pushdown into the scanned files (`pushdown_complex_filter`).
     pub file_filter_pushdown: Option<FileFilterPushdown>,
     /// The (virtual) columns that identify a row, for late materialization
@@ -526,6 +541,7 @@ impl TableFunction {
             parallel_scan: None,
             scan_wait: None,
             is_unordered: None,
+            pushdown_complex_filter: None,
             file_filter_pushdown: None,
             get_row_id_columns: None,
             projected_output: false,

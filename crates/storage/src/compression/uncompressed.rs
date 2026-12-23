@@ -755,17 +755,18 @@ fn scan_strings(
     let offset_count = start + count - first;
     // SAFETY: offsets of published rows are immutable.
     let offset_bytes = unsafe { buffer.bytes(DICTIONARY_HEADER_SIZE + first * 4, offset_count * 4)? };
-    let offsets: Vec<i32> = offset_bytes
+    let mut offsets = offset_bytes
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|chunk| i32::from_le_bytes(*chunk))
-        .collect();
-    let mut previous = if start > 0 { offsets[0] } else { 0 };
-    let skip = usize::from(start > 0);
+        .map(|chunk| i32::from_le_bytes(*chunk));
+    let mut previous = if start > 0 { offsets.next().unwrap_or(0) } else { 0 };
     let mut overflow_pins = Vec::new();
-    let mut strings = Vec::with_capacity(count);
-    for &current in &offsets[skip..skip + count] {
+    let strings = result
+        .values_mut::<StringT>()
+        .get_mut(result_offset..result_offset + count)
+        .ok_or_else(|| Error::internal("scan target vector too small"))?;
+    for (string, current) in strings.iter_mut().zip(offsets) {
         let length = (current.unsigned_abs() - previous.unsigned_abs()) as usize;
         previous = current;
         if current >= 0 {
@@ -774,9 +775,9 @@ fn scan_strings(
             // `buffer` is kept alive in the result vector below.
             let bytes = unsafe { buffer.bytes(position, length)? };
             // SAFETY: the bytes live in the pinned block kept alive by `result`.
-            strings.push(unsafe { StringT::from_raw(bytes) });
+            *string = unsafe { StringT::from_raw(bytes) };
         } else if length == 0 {
-            strings.push(StringT::default());
+            *string = StringT::default();
         } else {
             let position = dictionary_end - current.unsigned_abs() as usize;
             // SAFETY: published markers are immutable.
@@ -788,15 +789,10 @@ fn scan_strings(
             // in the result vector below.
             let bytes = unsafe { pin.bytes(string_start, string_length)? };
             // SAFETY: as above.
-            strings.push(unsafe { StringT::from_raw(bytes) });
+            *string = unsafe { StringT::from_raw(bytes) };
             overflow_pins.push(pin);
         }
     }
-    let values = result.values_mut::<StringT>();
-    values
-        .get_mut(result_offset..result_offset + count)
-        .ok_or_else(|| Error::internal("scan target vector too small"))?
-        .copy_from_slice(&strings);
     buffer.keep_alive_in(result);
     for pin in &overflow_pins {
         pin.keep_alive_in(result);

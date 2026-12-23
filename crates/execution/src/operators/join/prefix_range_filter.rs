@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use roastedduck_common::{ByteString, Result};
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatsData};
 use roastedduck_storage::table_filter::ExpressionFilter;
-use roastedduck_types::{LogicalType, PhysicalType, StringT, Vector, VectorKind};
+use roastedduck_types::{LogicalType, PhysicalType, Sel, StringT, Vector, VectorKind};
 
 const WORD_SHIFT: u32 = 6;
 const WORD_MASK: u64 = 63;
@@ -106,6 +106,11 @@ fn numeric_i128(value: NumericValue) -> Option<i128> {
 pub(super) enum PrefixBounds {
     Integer(i128, i128),
     Bytes(Vec<u8>, Vec<u8>),
+}
+
+#[inline]
+fn has_bit(bitmap: &[AtomicU64], bit: u64) -> bool {
+    (bitmap[(bit >> WORD_SHIFT) as usize].load(Ordering::Relaxed) >> (bit & WORD_MASK)) & 1 == 1
 }
 
 /// DuckDB's `PrefixRangeFilter` with its `PrefixRangeBitmap`.
@@ -204,7 +209,7 @@ impl PrefixRangeFilter {
 
     #[inline]
     fn has_bit(&self, bit: u64) -> bool {
-        (self.bitmap[(bit >> WORD_SHIFT) as usize].load(Ordering::Relaxed) >> (bit & WORD_MASK)) & 1 == 1
+        has_bit(&self.bitmap, bit)
     }
 
     /// Whether a comparable may be a key (`LookupOne`).
@@ -381,8 +386,7 @@ impl ExpressionFilter for PrefixRangeTableFilter {
             }
             return Ok(());
         }
-        let _ = count;
-        filter.retain(vector, sel);
+        filter.retain(vector, count, sel);
         Ok(())
     }
 
@@ -436,7 +440,15 @@ impl ExpressionFilter for PrefixRangeTableFilter {
 impl PrefixRangeFilter {
     /// Keeps the selected rows whose key may be in the build side, with a branchless
     /// compaction (`LookupKeys` with a selection); NULL keys are dropped.
-    fn retain(&self, keys: &Vector, sel: &mut Vec<u32>) {
+    fn retain(&self, keys: &Vector, count: usize, sel: &mut Vec<u32>) {
+        // Read once: the compiler cannot keep the fields of a shared filter in registers.
+        let (kind, min, span, shift) = (self.kind, self.min, self.span, self.shift);
+        let mask = kind.mask();
+        let (dense, bitmap) = (self.dense.load(Ordering::Relaxed), &*self.bitmap);
+        let contains = |comparable: u64| {
+            let offset = comparable.wrapping_sub(min) & mask;
+            offset <= span && (dense || has_bit(bitmap, offset >> shift))
+        };
         macro_rules! retain {
             ($values:expr, $comparable:expr) => {{
                 let values = $values;
@@ -445,7 +457,7 @@ impl PrefixRangeFilter {
                     let row = sel[index];
                     let found = values
                         .get(row as usize)
-                        .is_some_and(|value| self.contains($comparable(value)));
+                        .is_some_and(|value| contains($comparable(value)));
                     sel[kept] = row;
                     kept += usize::from(found);
                 }
@@ -453,11 +465,20 @@ impl PrefixRangeFilter {
             }};
         }
         macro_rules! integers {
-            ($native:ty) => {
-                retain!(keys.unified::<$native>(), |value: $native| self
-                    .kind
-                    .integer_comparable(i128::from(value)))
-            };
+            ($native:ty) => {{
+                let values = keys.unified::<$native>();
+                let comparable = |value: $native| kind.integer_comparable(i128::from(value));
+                if let Sel::Identity = values.sel {
+                    // Most vectors of a large table have no key of a small build side. A look at
+                    // all of them at once is much faster than one per row.
+                    let within = |found, value: &$native| found | (comparable(*value).wrapping_sub(min) & mask <= span);
+                    if !values.values[..count].iter().fold(false, within) {
+                        sel.clear();
+                        return;
+                    }
+                }
+                retain!(values, comparable)
+            }};
         }
         match self.kind {
             KeyKind::Integer { physical, .. } => match physical {

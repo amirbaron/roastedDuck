@@ -911,6 +911,13 @@ impl ColumnDataCollection {
         }
     }
 
+    /// Drops the rows; later ones go to blocks of their own (`Reset`).
+    pub fn reset(&mut self) {
+        self.count = 0;
+        self.segments.clear();
+        self.allocator = Arc::new(self.allocator.with_no_blocks());
+    }
+
     pub fn types(&self) -> &[LogicalType] {
         &self.types
     }

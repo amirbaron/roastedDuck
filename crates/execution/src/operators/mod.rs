@@ -38,6 +38,8 @@ mod radix_sink;
 mod remote_insert;
 mod remote_modify;
 mod result_collector;
+mod scan_batches;
+pub mod result_unit;
 mod sample;
 mod seq_scan;
 mod streaming_window;

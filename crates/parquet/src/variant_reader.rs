@@ -7,7 +7,8 @@ use roastedduck_types::variant::{VariantData, unshredded_type};
 use roastedduck_types::variant_value::append_value;
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, Vector};
 
-use super::{VariantMetadata, VariantValue, decode};
+use roastedduck_types::parquet_variant::{VariantMetadata, decode};
+use roastedduck_types::variant_value::VariantValue;
 
 /// The `value` and `typed_value` vectors of a variant group.
 struct Group<'a> {

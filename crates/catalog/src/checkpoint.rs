@@ -106,6 +106,7 @@ fn entry_info(
     // A copy of the entry's set iterates as it does.
     info.dependencies.set.clone_from(&entry.logical_dependencies);
     info.comment.clone_from(&entry.comment);
+    info.tags.clone_from(&entry.tags);
     info
 }
 
@@ -311,6 +312,7 @@ pub fn entry_from_create_info(catalog: &Catalog, info: &CreateInfo) -> Result<Ca
     entry.dependencies =
         crate::dependencies::manager_dependencies(info.catalog_type(), &info.dependencies.set);
     entry.comment.clone_from(&info.comment);
+    entry.tags.clone_from(&info.tags);
     Ok(entry)
 }
 
@@ -900,6 +902,7 @@ fn write_checkpoint_data(
                             CreateInfoKind::Schema(roastedduck_ast::CreateSchemaInfo::default()),
                         );
                         info.comment.clone_from(&entry.comment);
+                        info.tags.clone_from(&entry.tags);
                         write_create_info(serializer, 100, "schema", &info)?;
                     }
                     EntryKind::Type(ty) => {
@@ -1300,6 +1303,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                 let mut entry = catalog.new_entry(sequence.name.clone(), EntryKind::Sequence(sequence_entry));
                 entry.temporary = info.temporary;
                 entry.comment.clone_from(&info.comment);
+                entry.tags.clone_from(&info.tags);
                 catalog.create_entry_committed(&info.schema, entry)?;
             }
             AstCatalogType::TableEntry => {
@@ -1417,6 +1421,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     let mut catalog_entry = catalog.new_entry(create.table.clone(), EntryKind::Table(entry));
                     catalog_entry.temporary = info.temporary;
                     catalog_entry.comment.clone_from(&info.comment);
+                    catalog_entry.tags.clone_from(&info.tags);
                     // `DuckSchemaEntry::CreateTable`, as for a new table: the referenced tables of
                     // the foreign keys are dependencies and get the reference again.
                     let alters = crate::dependencies::foreign_key_alters(
@@ -1486,6 +1491,7 @@ pub fn load_checkpoint(catalog: &Catalog, storage: &StorageManager) -> Result<()
                     entry.dependencies =
                         crate::dependencies::manager_dependencies(ty, &info.dependencies.set);
                     entry.comment.clone_from(&info.comment);
+                    entry.tags.clone_from(&info.tags);
                     catalog.create_entry_committed(&info.schema, entry)
                 })?;
             }
@@ -1604,6 +1610,7 @@ fn load_index(
     // `ReadIndex` adds an `UnboundIndex`, which DuckDB binds when a statement uses it.
     storage.indexes().mark_stored(IndexId::Catalog(entry.oid));
     entry.comment.clone_from(&info.comment);
+    entry.tags.clone_from(&info.tags);
     catalog.create_entry_committed(&info.schema, entry)
 }
 

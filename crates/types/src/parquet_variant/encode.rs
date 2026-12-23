@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use roastedduck_common::libcxx::{UnorderedOrder, ci_hash};
 use roastedduck_common::{Error, Result};
-use roastedduck_types::variant::{VariantData, VariantLogicalType as V};
-use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
+
+use crate::variant::{VariantData, VariantLogicalType as V};
+use crate::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
 /// `CalculateByteLength`: the bytes needed for `value` (at least 1).
 fn byte_length(value: u64) -> usize {
@@ -785,7 +786,9 @@ pub fn check_shredding_type(ty: &LogicalType) -> Result<()> {
         _ if !ty.is_nested()
             && (ty.alias().is_some() || matches!(ty.id(), LogicalTypeId::Bit | LogicalTypeId::Bignum)) =>
         {
-            Err(Error::binder(format!("VARIANT cannot be shredded on type {ty} in Parquet")))
+            Err(Error::binder(format!(
+                "VARIANT cannot be shredded on type {ty} in Parquet"
+            )))
         }
         _ if !ty.is_nested() => Ok(()),
         _ => Err(Error::binder(format!(
@@ -805,11 +808,11 @@ pub fn is_decimal_physical(physical: PhysicalType) -> bool {
 #[cfg(test)]
 mod schema_reuse_tests {
     use super::*;
-    use roastedduck_types::variant_value::{VariantValue as VV, to_variant_data};
+    use crate::variant_value::{VariantValue as VV, to_variant_data};
 
     #[test]
     fn vector_input_matches_value_input_for_nested_selections_and_constants() {
-        use roastedduck_types::{SelectionVector, Vector};
+        use crate::{SelectionVector, Vector};
         let rows = to_variant_data(&[
             VV::Missing,
             VV::Primitive(Value::integer(7)),

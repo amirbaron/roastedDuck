@@ -429,7 +429,7 @@ impl RelationManager {
                 let LogicalKind::ChunkGet { collection, .. } = &op.kind else {
                     return Ok(false);
                 };
-                let cardinality = collection.iter().map(|chunk| chunk.len() as u64).sum();
+                let cardinality = collection.row_count() as u64;
                 let mut stats = uniform_stats(op, cardinality, cardinality, "column_data", "CHUNK_GET");
                 apply_wrappers(root, input_path, &path, &mut stats);
                 self.add_relation(root, input_path, stats);

@@ -13,9 +13,21 @@ use super::executor::{RowError, RowResult, addressable, cast_rows, try_map_strin
 use super::numeric::CastNumber;
 use super::parse::parse_decimal;
 
+/// A table, because casts need a power or two for every row.
+const POWERS_OF_TEN: [i128; 39] = {
+    let mut powers = [1; 39];
+    let mut exponent = 1;
+    while exponent < powers.len() {
+        powers[exponent] = powers[exponent - 1] * 10;
+        exponent += 1;
+    }
+    powers
+};
+
 /// `10^exponent` for DECIMAL arithmetic (`exponent <= 38`).
+#[inline]
 fn pow10(exponent: u8) -> i128 {
-    10i128.pow(u32::from(exponent))
+    POWERS_OF_TEN[usize::from(exponent)]
 }
 
 /// `NumericHelper::DOUBLE_POWERS_OF_TEN`: correctly rounded `1e0` .. `1e39`.
@@ -83,6 +95,7 @@ fn printf_f(value: f64) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cold]
 fn could_not_cast(value: &str, width: u8, scale: u8) -> RowError {
     RowError::Invalid(format!(
         "Could not cast value {value} to DECIMAL({width},{scale})"
@@ -108,6 +121,7 @@ impl ToDecimal for bool {
 macro_rules! integer_to_decimal {
     ($($ty:ty),*) => {$(
         impl ToDecimal for $ty {
+            #[inline]
             #[allow(unused_comparisons, clippy::cast_lossless)]
             fn to_decimal(self, width: u8, scale: u8) -> RowResult<i128> {
                 let value = self as i128;
@@ -285,6 +299,7 @@ fn from_decimal_kernel<D: FromDecimal>(source_type: &LogicalType) -> Option<Boun
 }
 
 /// `Casting value "1.5" to type DECIMAL(1,0) failed: value is out of range!`
+#[cold]
 fn rescale_error(value: i128, width: u8, scale: u8, target: &LogicalType) -> RowError {
     let mut text = Vec::new();
     format::write_decimal(value, width, scale, &mut text);
@@ -296,6 +311,7 @@ fn rescale_error(value: i128, width: u8, scale: u8, target: &LogicalType) -> Row
 
 /// DECIMAL -> DECIMAL (DuckDB's `DecimalDecimalCastSwitch`): scale up with a range check
 /// or scale down rounding half away from zero.
+#[inline]
 fn rescale(
     value: i128,
     (source_width, source_scale): (u8, u8),

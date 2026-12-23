@@ -98,6 +98,7 @@ impl Catalog {
             &info.dependencies.set,
         );
         entry.comment.clone_from(&info.comment);
+        entry.tags.clone_from(&info.tags);
         Ok(entry)
     }
 

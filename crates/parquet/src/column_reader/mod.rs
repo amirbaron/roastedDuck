@@ -143,7 +143,7 @@ impl VariantReader {
                 "The shredded Variant column did not contain the same amount of values for 'typed_value' and 'value'",
             ));
         }
-        crate::variant::read::convert_column(
+        crate::variant_reader::convert_column(
             &vectors[self.metadata_index],
             &vectors[self.value_index],
             typed_value,

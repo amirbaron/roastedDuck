@@ -38,6 +38,19 @@ fn invalid_reason(keys: &Vector, entry: ListEntry, scratch: &mut Vec<Value>) -> 
     }
 }
 
+/// Checks the keys of every valid row of a MAP that something else than a cast built.
+pub fn check_map_keys(keys: &Vector, entries: &[ListEntry], validity: &ValidityMask) -> Result<()> {
+    let mut scratch = Vec::new();
+    for (row, &entry) in entries.iter().enumerate() {
+        if validity.is_valid(row)
+            && let Some(reason) = invalid_reason(keys, entry, &mut scratch)
+        {
+            return Err(Error::invalid_input(reason));
+        }
+    }
+    Ok(())
+}
+
 /// Checks the keys of every valid row of a converted MAP. A plain cast fails on the first
 /// invalid map; `TRY_CAST` makes the invalid maps NULL and returns `false`.
 pub(super) fn verify(
@@ -63,4 +76,33 @@ pub(super) fn verify(
         all_valid = false;
     }
     Ok(all_valid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roastedduck_types::LogicalType;
+
+    #[test]
+    fn only_the_keys_of_valid_maps_are_checked() -> Result<()> {
+        let mut keys = Vector::flat(LogicalType::INTEGER, 5);
+        for (row, key) in [Some(1), Some(2), None, Some(3), Some(3)].into_iter().enumerate() {
+            keys.set_value(
+                row,
+                &key.map_or_else(|| Value::null(LogicalType::INTEGER), Value::integer),
+            )?;
+        }
+        let entry = |offset, length| ListEntry { offset, length };
+        let mut validity = ValidityMask::all_valid();
+        assert!(check_map_keys(&keys, &[entry(0, 2), entry(3, 1)], &validity).is_ok());
+        let entries = [entry(0, 2), entry(2, 1), entry(3, 2)];
+        let null = check_map_keys(&keys, &entries, &validity).unwrap_err();
+        assert!(null.to_string().contains("NULL"));
+        validity.set_invalid(1, entries.len());
+        let duplicate = check_map_keys(&keys, &entries, &validity).unwrap_err();
+        assert!(duplicate.to_string().contains("unique"));
+        validity.set_invalid(2, entries.len());
+        assert!(check_map_keys(&keys, &entries, &validity).is_ok());
+        Ok(())
+    }
 }

@@ -220,10 +220,12 @@ impl Time {
     }
 
     /// Appends DuckDB's text form, `HH:MM:SS[.ffffff]` with trailing fraction zeros removed
-    /// (`StringAsTime<false>`). DuckDB only produces values in `0..=24:00:00`; others are
-    /// written by magnitude.
-    pub fn write_to(self, out: &mut Vec<u8>) {
+    /// (`StringAsTime<false>`). DuckDB only produces values in `0..=24:00:00`; data taken over
+    /// unchecked can hold others, which fail unless two digits fit each part.
+    pub fn write_to(self, out: &mut Vec<u8>) -> Result<()> {
+        check_two_digits(self.0 / Interval::MICROS_PER_SEC)?;
         push_time_of_day(out, self.0.unsigned_abs(), 6);
+        Ok(())
     }
 }
 
@@ -248,8 +250,10 @@ impl TimeNs {
 
     /// Appends DuckDB's text form, `HH:MM:SS[.fffffffff]` with trailing fraction zeros removed
     /// (`StringAsTime<true>`).
-    pub fn write_to(self, out: &mut Vec<u8>) {
+    pub fn write_to(self, out: &mut Vec<u8>) -> Result<()> {
+        check_two_digits(self.0 / Interval::NANOS_PER_SEC)?;
         push_time_of_day(out, self.0.unsigned_abs(), 9);
+        Ok(())
     }
 }
 
@@ -336,8 +340,8 @@ impl TimeTz {
 
     /// Include minutes whenever seconds are present to avoid interpreting
     /// a seconds-only offset as a number of minutes.
-    pub fn write_to(self, out: &mut Vec<u8>) {
-        self.time().write_to(out);
+    pub fn write_to(self, out: &mut Vec<u8>) -> Result<()> {
+        self.time().write_to(out)?;
         let offset = self.offset();
         out.push(if offset < 0 { b'-' } else { b'+' });
         let seconds = u64::from(offset.unsigned_abs());
@@ -351,7 +355,22 @@ impl TimeTz {
             out.push(b':');
             push_padded(out, seconds % 60, 2);
         }
+        Ok(())
     }
+}
+
+/// `TimeToStringCast::FormatTwoDigits`: the hour, minute and second of a time of whole `seconds`
+/// have at most two digits and no sign.
+fn check_two_digits(seconds: i64) -> Result<()> {
+    for part in [seconds / 3600, seconds % 3600 / 60, seconds % 60] {
+        if !(0..=99).contains(&part) {
+            return Err(Error::internal(format!(
+                "FormatTwoDigits called with out-of-range value {}",
+                part as i32
+            )));
+        }
+    }
+    Ok(())
 }
 
 macro_rules! display_via_write_to {
@@ -359,7 +378,7 @@ macro_rules! display_via_write_to {
         impl fmt::Display for $ty {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 let mut buf = Vec::with_capacity(32);
-                self.write_to(&mut buf);
+                self.write_to(&mut buf).map_err(|_| fmt::Error)?;
                 f.write_str(&String::from_utf8_lossy(&buf))
             }
         }

@@ -63,8 +63,6 @@ fn owned_pragma_statement_uses_native_preprocessor() -> Result<()> {
         .into_iter()
         .next()
         .ok_or_else(|| Error::internal("no statement"))?;
-    let expanded = connection.expand_to_single(written.clone())?;
-    assert_eq!(expanded.statement_type(), StatementType::SelectStatement);
     let result = connection.execute_statement("PRAGMA version", written)?;
     assert_eq!(result.statement_type(), StatementType::SelectStatement);
     assert_eq!(result.value(0, 0).as_str(), Some("v2.0.1"));

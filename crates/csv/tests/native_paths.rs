@@ -13,7 +13,7 @@ use std::sync::Arc;
 #[test]
 fn hive_native_cpp_fixture() {
     for line in include_str!("data/native_hive_1.5.6.tsv").lines() {
-        hive::compare(line).unwrap();
+        hive::compare(line).unwrap_or_else(|error| panic!("{line}: {error}"));
     }
 }
 #[test]

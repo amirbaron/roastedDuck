@@ -221,6 +221,7 @@ impl DdlAction for CreateViewAction {
             &self.info.dependencies.set,
         );
         entry.temporary = self.info.temporary;
+        entry.tags.clone_from(&self.info.tags);
         self.catalog
             .create_entry(transaction, &self.info.schema, entry, self.info.on_conflict)?;
         Ok(())
