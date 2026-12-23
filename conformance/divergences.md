@@ -562,13 +562,14 @@ error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck retu
 - `OFFSET` skips a number of row groups. If another connection appends row groups between planning
   and the scan, it skips the wrong ones.
 
-## SEMI joins that DuckDB 2.0.1 counts too often
+## SEMI joins with a condition on one side
 
 A SEMI join whose condition refers to its right side only becomes a cross product with `LIMIT 1` of
-that side. If the right side is a join itself, DuckDB's join order optimizer can take its relations out
-from under the `LIMIT`, which is lost. A row then appears once for every match. roastedDuck keeps an
-operator that limits or removes rows, and what is below it, as one relation
-(`crates/roastedduck/tests/joins.rs`):
+that side. The join order optimizer of DuckDB 2.0.1 can take relations and filters out from under the
+`LIMIT`. If the right side is a join itself, the `LIMIT` is lost, and a row appears once for every
+match. If it is not, the condition is evaluated after the `LIMIT`, for one row that may not be the one
+that fulfills it. roastedDuck keeps an operator that limits or removes rows, and what is below it, as
+one relation (`crates/roastedduck/tests/joins.rs`):
 
 ```sql
 CREATE TABLE a AS SELECT i AS id FROM range(3) r(i);
@@ -576,6 +577,10 @@ CREATE TABLE b AS SELECT i AS id FROM range(4) r(i);
 CREATE TABLE d AS SELECT i AS id FROM range(5) r(i);
 SELECT count(*) FROM (SELECT id, count(*) c FROM a GROUP BY id) y
 SEMI JOIN (b CROSS JOIN d) ON b.id > 1 WHERE y.id <= y.c;  -- 2; DuckDB: 20
+
+CREATE TABLE h AS SELECT unnest([1, 2, 3, 4, 5, 6, 7, 8, 9, 9]) AS id;
+SELECT count(x.id) FROM a LEFT JOIN (a x SEMI JOIN (SELECT id, count(*) c FROM h GROUP BY id) y
+ON y.id = y.c + 7) ON a.id = x.id WHERE x.id < 2 OR a.id = a.id;  -- 3; DuckDB: 0
 ```
 
 ## Shell

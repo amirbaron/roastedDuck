@@ -250,3 +250,15 @@ fn limit_of_a_one_sided_semi_join_stays_below_the_join_tree() {
         "5",
     );
 }
+
+#[test]
+fn condition_of_a_one_sided_semi_join_stays_below_its_limit() {
+    // Only one of the groups has the right count, and it is not the first.
+    expect(
+        "WITH b AS (SELECT i FROM range(3) t(i)), h AS (SELECT least(i, 9) AS k FROM range(1, 11) t(i)) \
+         SELECT count(y.i) FROM b x LEFT JOIN (b y SEMI JOIN \
+         (SELECT k, count(*) c FROM h GROUP BY k) g ON g.k = g.c + 7) ON x.i = y.i \
+         WHERE y.i < 2 OR x.i = x.i",
+        "3",
+    );
+}

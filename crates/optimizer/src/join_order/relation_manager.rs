@@ -204,10 +204,10 @@ impl RelationManager {
         }
         if let Some(limit) = row_changing
             && !position.path.is_empty()
-            && is_join_tree(op)
+            && (is_join_tree(op) || self.filter_operators.len() > first_filter)
         {
-            // Relations below a LIMIT that is itself inside the join tree cannot be joined with
-            // those outside: DuckDB does, and drops the LIMIT.
+            // Relations and filters below a LIMIT that is itself inside the join tree cannot
+            // leave it: DuckDB drops the LIMIT, or evaluates the filter after it.
             self.filter_operators.truncate(first_filter);
             let limit = node_mut(input, &limit[position.path.len()..]);
             let stats = single_input_stats(optimizer, limit)?;
