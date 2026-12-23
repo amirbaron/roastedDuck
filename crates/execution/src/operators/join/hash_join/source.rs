@@ -9,8 +9,7 @@
 //! that fails meanwhile drops it instead of waiting for it.
 
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState, TupleDataCollection};
@@ -23,7 +22,7 @@ use crate::join_hashtable::{
     FullOuterScanState, JoinHashTable, ProbeState, ScanStructure, flatten_sequences,
 };
 use crate::operator::SinkState;
-use crate::parallel::InterruptState;
+use crate::parallel::ParkedTasks;
 use crate::{ExecutionContext, ExpressionExecutor, Source, SourceResult};
 
 /// Build chunks one task inserts (DuckDB's `HashJoinFinalizeEvent::CHUNKS_PER_TASK`).
@@ -63,21 +62,15 @@ struct Progress {
     full_outer_count: usize,
     full_outer_done: usize,
     full_outer_per_task: usize,
-    /// The tasks that found no work in the current stage (`StateWithBlockableTasks`).
-    blocked: Vec<InterruptState>,
 }
-
-/// How long a thread that cannot park its task waits before it checks for interruption.
-const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 /// The shared source state (DuckDB's `HashJoinGlobalSourceState`).
 #[derive(Debug)]
 pub struct HashJoinGlobalSourceState {
     sink: SinkState,
     progress: Mutex<Progress>,
-    /// Signalled when a stage's progress changes, waking threads without work that run
-    /// the source outside a task (which cannot block).
-    changed: Condvar,
+    /// The tasks that found no work in the current stage.
+    parked: ParkedTasks,
     threads: usize,
     /// `verify_parallelism`: one chunk per build task and per probe thread.
     verify_parallelism: bool,
@@ -127,16 +120,6 @@ fn release_round(chunk: &mut DataChunk, local: &mut HashJoinLocalSourceState) {
     local.round = None;
 }
 
-/// Wakes every thread and task waiting for the stage to change (`UnblockTasks`).
-fn unblock_tasks(global: &HashJoinGlobalSourceState, mut progress: MutexGuard<'_, Progress>) {
-    let blocked = std::mem::take(&mut progress.blocked);
-    drop(progress);
-    global.changed.notify_all();
-    for task in blocked {
-        task.callback();
-    }
-}
-
 impl HashJoinGlobalSourceState {
     fn sink(&self) -> Result<&HashJoinGlobalSinkState> {
         super::super::sink_state::<HashJoinGlobalSinkState>(&self.sink, "hash join")
@@ -160,7 +143,8 @@ impl PhysicalHashJoin {
         progress.probe_count = 0;
         progress.probe_done = 0;
         self.try_prepare_next_stage(ctx, global, &mut progress)?;
-        unblock_tasks(global, progress);
+        drop(progress);
+        global.parked.unblock();
         Ok(())
     }
 
@@ -372,7 +356,6 @@ impl PhysicalHashJoin {
                     }
                 }
                 lock(&global.progress).build_done += len;
-                global.changed.notify_all();
             }
             Some(Task::Probe) => {
                 let table = sink.hash_table.read().unwrap_or_else(PoisonError::into_inner);
@@ -381,7 +364,6 @@ impl PhysicalHashJoin {
                 } else {
                     drop(table);
                     lock(&global.progress).probe_done += 1;
-                    global.changed.notify_all();
                 }
             }
             Some(Task::ScanHt(mut scan, chunks)) => {
@@ -391,7 +373,6 @@ impl PhysicalHashJoin {
                 }
                 if chunk.is_empty() {
                     lock(&global.progress).full_outer_done += chunks;
-                    global.changed.notify_all();
                 } else {
                     local.task = Some(Task::ScanHt(scan, chunks));
                 }
@@ -491,9 +472,8 @@ impl Source for PhysicalHashJoin {
                 full_outer_count: 0,
                 full_outer_done: 0,
                 full_outer_per_task: 1,
-                blocked: Vec::new(),
             }),
-            changed: Condvar::new(),
+            parked: ParkedTasks::default(),
             threads: ctx.env.threads().max(1),
             verify_parallelism: ctx.verify_parallelism(),
         })
@@ -558,7 +538,8 @@ impl Source for PhysicalHashJoin {
                 break;
             }
             if self.try_prepare_next_stage(ctx, global, &mut progress)? || progress.stage == Stage::Done {
-                unblock_tasks(global, progress);
+                drop(progress);
+                global.parked.unblock();
                 continue;
             }
             if !sink.external.load(std::sync::atomic::Ordering::Acquire) && progress.stage == Stage::ScanHt {
@@ -569,17 +550,9 @@ impl Source for PhysicalHashJoin {
             }
             // Other tasks still work on this stage: park this one until the stage changes
             // (`BlockSource`). A failing query drops parked tasks.
-            if ctx.interrupt_state.can_block() {
-                progress.blocked.push(ctx.interrupt_state.clone());
+            if global.parked.park(&ctx.interrupt_state, progress) {
                 return Ok(SourceResult::Blocked);
             }
-            // Run outside a task: wait on the thread, checking for interruption.
-            drop(
-                global
-                    .changed
-                    .wait_timeout(progress, WAIT_INTERVAL)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
         }
         Ok(if chunk.is_empty() {
             SourceResult::Finished
@@ -604,7 +577,11 @@ impl Source for PhysicalHashJoin {
         } else {
             return 1;
         };
-        let chunks = if global.verify_parallelism { 1 } else { PARALLEL_SCAN_CHUNK_COUNT };
+        let chunks = if global.verify_parallelism {
+            1
+        } else {
+            PARALLEL_SCAN_CHUNK_COUNT
+        };
         (count / (STANDARD_VECTOR_SIZE * chunks)).max(1)
     }
 }

@@ -13,8 +13,7 @@
 
 use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
@@ -30,13 +29,11 @@ use super::range_join::{
 };
 use super::{empty_result_if_rhs_is_empty, is_left_outer_join, null_columns, propagates_build_side};
 use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState};
+use crate::parallel::{InterruptState, NextTask, ParkedTasks};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// Bits of the bit array summarized by one bloom filter bit (`BLOOM_CHUNK_BITS`).
 const BLOOM_CHUNK_BITS: usize = 1024;
-
-/// How long a thread without a task waits before checking for an interrupt again.
-const WAIT_INTERVAL: Duration = Duration::from_millis(10);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -349,8 +346,8 @@ pub struct IEJoinSourceState {
     total_tasks: usize,
     /// The next task to hand out; its lock serializes stage changes.
     next_task: Mutex<usize>,
-    /// Signalled when a stage completes or a task fails.
-    changed: Condvar,
+    /// The tasks without work in the current stage.
+    parked: ParkedTasks,
     started: AtomicUsize,
     finished: AtomicUsize,
     stopped: AtomicBool,
@@ -410,25 +407,49 @@ impl IEJoinSourceState {
         true
     }
 
-    /// Counts a task of `stage` as completed and wakes the threads waiting for the stage.
+    /// Counts a task of `stage` as completed and wakes the tasks waiting for the stage.
     fn finish_task(&self, stage: Stage) {
         self.completed[stage as usize].fetch_add(1, Ordering::AcqRel);
         self.finished.fetch_add(1, Ordering::AcqRel);
-        let _guard = lock(&self.next_task);
-        if self.try_prepare_next_stage() {
-            self.changed.notify_all();
+        let guard = lock(&self.next_task);
+        let advanced = self.try_prepare_next_stage();
+        drop(guard);
+        if advanced {
+            self.parked.unblock();
         }
     }
 
-    /// The next task of the current stage, if any (`TryNextTask`).
-    fn try_next_task(&self) -> Option<IEJoinSourceTask> {
+    /// The next task. Without one, the calling task is parked under the lock of the failed
+    /// search, or no one might wake it.
+    fn next_task(&self, interrupt: &InterruptState) -> NextTask<IEJoinSourceTask> {
         let mut next_task = lock(&self.next_task);
+        let stage = self.stage();
+        let task = self.try_next_task(&mut next_task);
+        let has_more_tasks = self.has_more_tasks();
+        if task.is_none() && has_more_tasks && self.stage() == stage {
+            return if self.parked.park(interrupt, next_task) {
+                NextTask::Parked
+            } else {
+                NextTask::Retry
+            };
+        }
+        drop(next_task);
+        if !has_more_tasks || self.stage() != stage {
+            self.parked.unblock();
+        }
+        match task {
+            Some(task) => NextTask::Task(task),
+            None if has_more_tasks => NextTask::Retry,
+            None => NextTask::Finished,
+        }
+    }
+
+    /// The next task of the current stage, if any (`TryNextTaskLocked`).
+    fn try_next_task(&self, next_task: &mut usize) -> Option<IEJoinSourceTask> {
         if !self.has_more_tasks() {
             return None;
         }
-        if self.try_prepare_next_stage() {
-            self.changed.notify_all();
-        }
+        self.try_prepare_next_stage();
         if *next_task >= self.task_count() {
             return None;
         }
@@ -790,20 +811,13 @@ fn iterator_state<'a>(
 }
 
 impl PhysicalIEJoin {
-    /// Takes the next task, counting the previous one as completed (`TryAssignTask`).
-    fn try_assign_task(
+    /// Sets up the state for `task` (`InitializeTask`).
+    fn initialize_task(
         &self,
         gsource: &IEJoinSourceState,
         local: &mut IEJoinLocalSourceState,
-    ) -> Result<bool> {
-        // Because downstream operators may be using our internal buffers, we can't
-        // "finish" a task until we are about to get the next one.
-        if let Some(task) = local.task.take() {
-            gsource.finish_task(task.stage);
-        }
-        let Some(task) = gsource.try_next_task() else {
-            return Ok(false);
-        };
+        task: IEJoinSourceTask,
+    ) -> Result<()> {
         local.task = Some(task);
         match task.stage {
             Stage::Inner => {
@@ -825,7 +839,7 @@ impl PhysicalIEJoin {
             }
             _ => {}
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Runs (a step of) the current task (`ExecuteTask`).
@@ -1178,7 +1192,7 @@ impl Source for PhysicalIEJoin {
             stage_begin,
             total_tasks: begin,
             next_task: Mutex::new(0),
-            changed: Condvar::new(),
+            parked: ParkedTasks::default(),
             started: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
@@ -1224,7 +1238,7 @@ impl Source for PhysicalIEJoin {
     }
 
     /// Any call must produce rows unless the operator is done, so this loops until it has
-    /// rows, waiting for stages other threads are still working on (`GetDataInternal`).
+    /// rows, or parks the task until others complete their stage (`GetDataInternal`).
     fn get_data(
         &self,
         ctx: &ExecutionContext,
@@ -1236,41 +1250,26 @@ impl Source for PhysicalIEJoin {
         chunk.set_columns(Vec::new(), 0);
         while gsource.stage() != Stage::Done && chunk.is_empty() {
             ctx.check_interrupted()?;
-            if gsource.stopped.load(Ordering::Acquire) {
-                return Ok(SourceResult::Finished);
-            }
             let step = if local.task_finished() {
-                self.try_assign_task(gsource, local)
+                // Because downstream operators may be using our internal buffers, we can't
+                // "finish" a task until we are about to get the next one.
+                if let Some(task) = local.task.take() {
+                    gsource.finish_task(task.stage);
+                }
+                match gsource.next_task(&ctx.interrupt_state) {
+                    NextTask::Task(task) => self.initialize_task(gsource, local, task),
+                    NextTask::Retry => continue,
+                    NextTask::Parked => return Ok(SourceResult::Blocked),
+                    NextTask::Finished => return Ok(SourceResult::Finished),
+                }
             } else {
-                Ok(true)
+                Ok(())
+            };
+            if let Err(error) = step.and_then(|()| self.execute_task(gsource, local, chunk)) {
+                gsource.stopped.store(true, Ordering::Release);
+                gsource.parked.unblock();
+                return Err(error);
             }
-            .and_then(|assigned| {
-                if assigned {
-                    self.execute_task(gsource, local, chunk)?;
-                }
-                Ok(assigned)
-            });
-            match step {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    gsource.stopped.store(true, Ordering::Release);
-                    gsource.changed.notify_all();
-                    return Err(error);
-                }
-            }
-            let guard = lock(&gsource.next_task);
-            if gsource.try_prepare_next_stage() || gsource.stage() == Stage::Done {
-                gsource.changed.notify_all();
-                continue;
-            }
-            // Other threads still work on this stage: wait for them.
-            drop(
-                gsource
-                    .changed
-                    .wait_timeout(guard, WAIT_INTERVAL)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
         }
         if chunk.is_empty() {
             return Ok(SourceResult::Finished);

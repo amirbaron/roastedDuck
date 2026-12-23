@@ -18,6 +18,7 @@ mod task_scheduler;
 pub(crate) use executor::RecursiveExecution;
 pub use executor::{ExecutionStep, Executor, ProgressData, QueryExecution, QueryOptions};
 pub use interrupt::InterruptState;
+pub(crate) use interrupt::{NextTask, ParkedTasks};
 pub use progress::ProgressVerification;
 pub use task_executor::TaskExecutor;
 pub use task_scheduler::TaskScheduler;
