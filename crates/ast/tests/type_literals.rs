@@ -1,4 +1,4 @@
-//! SQL reconstruction of TYPE values uses a typed NULL as the argument of get_type.
+//! SQL reconstruction of TYPE values uses a typed NULL as the argument of `get_type`.
 use roastedduck_ast::{ParsedExpression, ParsedExpressionKind};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 

@@ -72,7 +72,7 @@ impl Streams {
         next
     }
 
-    /// DuckDB 2.0.1 calls row_stop after each parent row. Advance short
+    /// DuckDB 2.0.1 calls `row_stop` after each parent row. Advance short
     /// streams to their scheduled boundary, including the child return table.
     pub(crate) fn row_stop(&mut self, mut table: usize) {
         use super::stream_draws::DRAWS;

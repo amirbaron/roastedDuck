@@ -264,7 +264,7 @@ fn matched_by(parse_result: &ParseResult, rule: &str) -> bool {
     }
     match &parse_result.kind {
         ParseResultKind::Choice { result, .. } => matched_by(result, rule),
-        ParseResultKind::List(children) if children.len() == 1 => matched_by(&children[0], rule),
+        ParseResultKind::List(children) if children.len() == 1 => matched_by(children[0], rule),
         _ => false,
     }
 }

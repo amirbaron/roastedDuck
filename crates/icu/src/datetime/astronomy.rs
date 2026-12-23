@@ -5,6 +5,11 @@
 //! only accurate to a few minutes, but the calendars round to whole days, and every
 //! implementation has to agree on the approximation for the dates to line up.
 
+#![allow(
+    clippy::unreadable_literal,
+    reason = "the numbers as their source prints them"
+)]
+
 use std::f64::consts::PI;
 
 use super::grego::{MILLIS_PER_DAY, MILLIS_PER_MINUTE};

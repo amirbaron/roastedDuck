@@ -2,6 +2,8 @@
 //! `CONNECT`, and a server under attack or shut down in the middle of its work. The interplay
 //! with DuckDB's own client and server is the business of `scripts/quack-interop.py`.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;

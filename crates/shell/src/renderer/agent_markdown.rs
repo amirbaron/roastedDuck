@@ -177,9 +177,7 @@ impl ShellRenderer for AgentMarkdown {
                 }
             }
         };
-        let hint = if let Some(hint) = hint {
-            hint
-        } else {
+        let Some(hint) = hint else {
             for line in &head {
                 out.print_bytes(line);
             }

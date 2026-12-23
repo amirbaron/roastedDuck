@@ -82,7 +82,7 @@ pub struct Collator {
 }
 
 impl Collator {
-    /// The collator of a collation such as "de" or "fr_ca"; the root collation if there is
+    /// The collator of a collation such as `de` or `fr_ca`; the root collation if there is
     /// none with the name.
     pub fn new(collation: &str) -> Result<Self> {
         let locale = find_locale(&collation.to_ascii_lowercase());
@@ -324,15 +324,9 @@ fn find_locale(collation: &str) -> Option<&'static Locale> {
 fn apply_keywords(tag: &str, extension: &[&str], settings: &mut Settings) -> Result<()> {
     let mut keys = Vec::new();
     let is_key = |subtag: &&str| subtag.len() == 2;
-    let mut rest = &extension[extension
-        .iter()
-        .position(|subtag| is_key(subtag))
-        .unwrap_or(extension.len())..];
+    let mut rest = &extension[extension.iter().position(is_key).unwrap_or(extension.len())..];
     while let [key, tail @ ..] = rest {
-        let end = tail
-            .iter()
-            .position(|subtag| is_key(subtag))
-            .unwrap_or(tail.len());
+        let end = tail.iter().position(is_key).unwrap_or(tail.len());
         let (value, tail) = tail.split_at(end);
         // The first value of a repeated key counts.
         if !keys.contains(key) {

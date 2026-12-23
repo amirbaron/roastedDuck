@@ -8,7 +8,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use roastedduck_common::{ByteString, Error, Result};
-use roastedduck_csv::multi_file::{FileList, MultiFileBindData, MultiFileOptions, dynamic_to_string, hive_parse};
+use roastedduck_csv::multi_file::{
+    FileList, MultiFileBindData, MultiFileOptions, dynamic_to_string, hive_parse,
+};
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_function::{
     FunctionData, ParallelScanGlobal, ParallelScanLocal, ParallelTableScan, ScanMetrics, TableScanState,
@@ -217,9 +219,9 @@ impl Projection {
             && data.file_options.schema.is_empty();
         Self {
             sources,
-            feature_properties,
             names,
             types,
+            feature_properties,
             error_unknown_key,
         }
     }
@@ -386,7 +388,14 @@ fn convert_features(
         let types: Vec<_> = indices.iter().map(|&i| projection.types[i].clone()).collect();
         let values: Vec<_>;
         let objects = if properties {
-            values = batch.values.iter().map(|v| v.filter(|&v|doc.is_obj(v)).and_then(|v|doc.obj_getn(v,b"properties"))).collect();
+            values = batch
+                .values
+                .iter()
+                .map(|v| {
+                    v.filter(|&v| doc.is_obj(v))
+                        .and_then(|v| doc.obj_getn(v, b"properties"))
+                })
+                .collect();
             &values
         } else {
             &batch.values

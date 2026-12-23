@@ -205,7 +205,7 @@ impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> Aggregate
         _: AggregateInput<'_>,
         result: &mut Vector,
     ) -> Result<()> {
-        K::export(states, result, |state| state.as_ref())
+        K::export(states, result, std::option::Option::as_ref)
     }
 
     fn import_states(

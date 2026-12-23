@@ -819,7 +819,7 @@ impl OperatorProfiler {
     ) {
         let before = self.operators[position].1.time;
         self.record(position, started, output);
-        let elapsed = self.operators[position].1.time - before;
+        let elapsed = self.operators[position].1.time.saturating_sub(before);
         self.operators[parent].1.nested += elapsed;
     }
 

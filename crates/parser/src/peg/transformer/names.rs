@@ -11,7 +11,7 @@ pub(super) fn name_text(parse_result: &ParseResult) -> Result<String> {
         ParseResultKind::Identifier(text) | ParseResultKind::String { text, .. } => Ok(text.to_string()),
         ParseResultKind::Keyword(text) => Ok((*text).to_owned()),
         ParseResultKind::Choice { result, .. } => name_text(result),
-        ParseResultKind::List(children) if children.len() == 1 => name_text(&children[0]),
+        ParseResultKind::List(children) if children.len() == 1 => name_text(children[0]),
         _ => Err(Error::internal(format!(
             "Expected a name, found {} for rule {}",
             parse_result.result_type().name(),

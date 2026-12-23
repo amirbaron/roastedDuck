@@ -1,6 +1,12 @@
-//! DuckDB 2.0.1 dbgen text_pool_checkpoints.h, generated upstream by
-//! generate_text_checkpoints.py. Each entry gives the start and RNG seed
+//! DuckDB 2.0.1 dbgen `text_pool_checkpoints.h`, generated upstream by
+//! `generate_text_checkpoints.py`. Each entry gives the start and RNG seed
 //! of the sentence covering the corresponding 256 KiB boundary.
+
+#![allow(
+    clippy::unreadable_literal,
+    reason = "the numbers as their source prints them"
+)]
+
 #[rustfmt::skip]
 pub(super) const CHECKPOINTS: [(u32, u32); 1201] = [
     (0, 933588178), (262123, 889213480), (524232, 237762931), (786403, 684048297),

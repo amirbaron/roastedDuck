@@ -349,19 +349,18 @@ pub fn order_row_groups(
         if remaining.is_empty() {
             return Ok(());
         }
-        match options.row_limit {
-            Some(row_limit) => add_row_groups(
+        if let Some(row_limit) = options.row_limit {
+            add_row_groups(
                 remaining,
                 ordered,
                 row_limit,
                 options.column_type,
                 options.order_by,
                 transaction,
-            ),
-            None => {
-                ordered.extend(remaining.iter().map(|entry| entry.position));
-                Ok(())
-            }
+            )
+        } else {
+            ordered.extend(remaining.iter().map(|entry| entry.position));
+            Ok(())
         }
     };
     if options.null_order == NullOrder::NullsFirst {

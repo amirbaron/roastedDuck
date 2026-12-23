@@ -178,8 +178,8 @@ pub(crate) fn collations() -> Vec<(String, ScalarFunction)> {
         .collect()
 }
 
-/// `ICUSortKeyBind`: the collator is a language and a country such as "de_DE", or a
-/// language tag such as "en-u-ka-shifted".
+/// `ICUSortKeyBind`: the collator is a language and a country such as `de_DE`, or a
+/// language tag such as `en-u-ka-shifted`.
 fn icu_sort_key_bind(_: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Option<Arc<dyn FunctionData>>> {
     let collator = roastedduck_functions::constant_argument(input, 1, "collator", "icu_sort_key", false)?
         .to_varchar()?;

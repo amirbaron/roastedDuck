@@ -1,4 +1,4 @@
-//! DuckDB's MonotonePreimageRule. Turn a predicate such as year(d) = 2020
+//! DuckDB's `MonotonePreimageRule`. Turn a predicate such as year(d) = 2020
 //! into bounds on d so the scan can prune row groups using column statistics.
 
 use std::cmp::Ordering;

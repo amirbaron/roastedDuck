@@ -239,7 +239,7 @@ fn child_column(child: &ExportedChild, index: usize, plain: bool) -> ParsedExpre
 /// `SetChildScope`: the FROM clause of `select` reads the child, merging a plain scope.
 fn set_child_scope(select: &mut SelectNode, child: ExportedChild, plain: bool) {
     if !plain {
-        select.from_table = Box::new(create_subquery(child));
+        *select.from_table = create_subquery(child);
         return;
     }
     let QueryNodeKind::Select(source) = child.relation.query.kind else {
@@ -627,7 +627,7 @@ impl<'a> ExportContext<'a> {
                 }
                 if op.children.len() == 1 {
                     // Retain the UNION boundary when optimization removed every other arm.
-                    children.push(self.export_constant_source(&fields, false)?.query);
+                    children.push(Self::export_constant_source(&fields, false)?.query);
                 }
                 let setop_type = match operator_type {
                     LogicalOperatorType::LogicalUnion => SetOperationType::Union,
@@ -710,11 +710,11 @@ impl<'a> ExportContext<'a> {
             } => self.export_chunk_get(op, column_ids, collection),
             LogicalKind::DummyScan { .. } => {
                 let fields = Self::create_fields(op)?;
-                self.export_constant_source(&fields, true)
+                Self::export_constant_source(&fields, true)
             }
             LogicalKind::EmptyResult { .. } => {
                 let fields = Self::create_fields(op)?;
-                self.export_constant_source(&fields, false)
+                Self::export_constant_source(&fields, false)
             }
             LogicalKind::DelimGet { .. } => Err(unsupported_source("logical_source", "delim_get")),
             _ => Err(unsupported_operator()),
@@ -722,7 +722,7 @@ impl<'a> ExportContext<'a> {
     }
 
     /// `ExportConstantSource`: typed NULLs, without rows for an empty result.
-    fn export_constant_source(&mut self, fields: &[ExportField], has_rows: bool) -> ExportResult<ExportRelation> {
+    fn export_constant_source(fields: &[ExportField], has_rows: bool) -> ExportResult<ExportRelation> {
         let mut select = empty_select();
         for (index, field) in fields.iter().enumerate() {
             let value = export_constant(&field.ty, &Value::null(field.ty.clone()))?;
@@ -1163,7 +1163,7 @@ impl<'a> ExportContext<'a> {
                 select.select_list.push(exported.with_alias(field_identifier(ordinal)));
             }
         }
-        select.group_sets = aggregate.grouping_sets.clone();
+        select.group_sets.clone_from(&aggregate.grouping_sets);
         if select.group_sets.is_empty() && !aggregate.groups.is_empty() {
             select.group_sets.push((0..aggregate.groups.len() as u64).collect());
         }
@@ -1792,7 +1792,7 @@ impl<'a> ExportContext<'a> {
         let fields = Self::create_fields(op)?;
         let count = collection.row_count();
         if count == 0 {
-            return self.export_constant_source(&fields, false);
+            return Self::export_constant_source(&fields, false);
         }
         let alias = self.next_alias(b"");
         let mut values = Vec::with_capacity(count);

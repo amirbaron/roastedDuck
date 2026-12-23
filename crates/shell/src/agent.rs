@@ -133,7 +133,7 @@ impl ShellState {
 }
 
 /// Shell errors are plain text. The database already provides a JSON object
-/// when errors_as_json is enabled. Its message includes the candidate list.
+/// when `errors_as_json` is enabled. Its message includes the candidate list.
 pub fn json_error(text: &[u8]) -> Vec<u8> {
     // Errors rethrown across a statement boundary can carry a type prefix
     // in front of the serialized exception.
@@ -176,7 +176,7 @@ pub fn json_error(text: &[u8]) -> Vec<u8> {
         .to_bytes()
 }
 
-/// DuckDB's PrintQueryEstimate. Planning errors belong to normal execution.
+/// DuckDB's `PrintQueryEstimate`. Planning errors belong to normal execution.
 /// No query is executed to obtain an estimate.
 pub fn estimate(
     state: &ShellState,
@@ -227,7 +227,7 @@ pub fn estimate(
     }
     let mut line = format!("estimate: ~{total} rows read ({})", items.join(", "));
     if kind == S::SelectStatement {
-        line.push_str(&format!(", ~{} rows returned", plan.estimate_cardinality()));
+        line += &format!(", ~{} rows returned", plan.estimate_cardinality());
     }
     state.print_err(format!("{line}\n"));
 }

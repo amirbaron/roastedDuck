@@ -39,6 +39,19 @@ cast_possible_wrap = "allow"
 cast_sign_loss = "allow"
 cast_precision_loss = "allow"
 cast_lossless = "allow"
+# Flags, signatures and matches that follow DuckDB's.
+struct_excessive_bools = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+option_option = "allow"
+match_same_arms = "allow"
+# A matter of taste.
+items_after_statements = "allow"
+single_match_else = "allow"
+large_enum_variant = "allow"
+verbose_bit_mask = "allow"
+default_trait_access = "allow"
+needless_pass_by_value = "allow"
 
 [profile.release]
 lto = "fat"

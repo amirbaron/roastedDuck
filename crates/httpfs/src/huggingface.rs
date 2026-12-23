@@ -95,7 +95,9 @@ impl<'a> Parsed<'a> {
             separator = '&';
         }
         if limit > 0 {
-            url.push_str(&format!("{separator}limit={limit}"));
+            url.push(separator);
+            url.push_str("limit=");
+            url.push_str(&limit.to_string());
         }
         url
     }

@@ -30,20 +30,19 @@ fn as_bigint(value: &Value) -> Result<Option<i64>> {
 
 /// The function and constant sides of an equality (`ComparisonExpressionMatcher` with
 /// the UNORDERED policy: the function on the left is tried first).
-fn split_equality<'a>(
-    expression: &'a mut Expression,
+fn split_equality(
+    expression: &mut Expression,
     matches: impl Fn(&Expression) -> bool,
     constant_type: LogicalTypeId,
-) -> Option<(&'a mut Expression, Value)> {
+) -> Option<(&mut Expression, Value)> {
     if expression.expression_type != ExpressionType::CompareEqual {
         return None;
     }
     let ExpressionKind::Comparison(comparison) = &mut expression.kind else {
         return None;
     };
-    let is_constant = |side: &Expression| {
-        constant_value(side).is_some() && side.return_type.id() == constant_type
-    };
+    let is_constant =
+        |side: &Expression| constant_value(side).is_some() && side.return_type.id() == constant_type;
     let comparison = &mut **comparison;
     if matches(&comparison.left) && is_constant(&comparison.right) {
         let constant = constant_value(&comparison.right)?.clone();
@@ -91,7 +90,9 @@ pub fn string_prefix(context: &RuleContext<'_>, expression: &mut Expression, _: 
         return Ok(RuleOutcome::Unchanged);
     };
     let null = || -> Result<RuleOutcome> {
-        Ok(RuleOutcome::Replaced(Expression::constant(Value::null(comparison_type.clone()))))
+        Ok(RuleOutcome::Replaced(Expression::constant(Value::null(
+            comparison_type.clone(),
+        ))))
     };
     if constant.is_null() {
         return null();
@@ -198,7 +199,14 @@ pub fn string_prefix(context: &RuleContext<'_>, expression: &mut Expression, _: 
 pub fn instr_prefix(context: &RuleContext<'_>, expression: &mut Expression, _: bool) -> Result<RuleOutcome> {
     let Some((call, position)) = split_equality(
         expression,
-        |side| is_call(side, &[b"instr", b"position", b"strpos"], LogicalTypeId::BigInt, true),
+        |side| {
+            is_call(
+                side,
+                &[b"instr", b"position", b"strpos"],
+                LogicalTypeId::BigInt,
+                true,
+            )
+        },
         LogicalTypeId::BigInt,
     ) else {
         return Ok(RuleOutcome::Unchanged);

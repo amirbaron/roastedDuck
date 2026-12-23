@@ -90,7 +90,7 @@ impl ExternalExtensionState {
         self.loaded
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(record.loaded_name().to_ascii_lowercase().into(), record);
+            .insert(record.loaded_name().to_ascii_lowercase(), record);
     }
 }
 

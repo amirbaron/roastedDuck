@@ -152,20 +152,20 @@ impl<'a> Column<'a> {
             Values::Boolean(values) => self.put(values, row, out, |value, out| out.push(u8::from(value)))?,
             Values::Int8(values) => self.put(values, row, out, |value, out| write_long(value.into(), out))?,
             Values::Int16(values) => {
-                self.put(values, row, out, |value, out| write_long(value.into(), out))?
+                self.put(values, row, out, |value, out| write_long(value.into(), out))?;
             }
             Values::Int32(values) => {
-                self.put(values, row, out, |value, out| write_long(value.into(), out))?
+                self.put(values, row, out, |value, out| write_long(value.into(), out))?;
             }
             Values::Int64(values) => self.put(values, row, out, write_long)?,
             Values::UInt8(values) => {
-                self.put(values, row, out, |value, out| write_long(value.into(), out))?
+                self.put(values, row, out, |value, out| write_long(value.into(), out))?;
             }
             Values::UInt16(values) => {
-                self.put(values, row, out, |value, out| write_long(value.into(), out))?
+                self.put(values, row, out, |value, out| write_long(value.into(), out))?;
             }
             Values::UInt32(values) => {
-                self.put(values, row, out, |value, out| write_long(value.into(), out))?
+                self.put(values, row, out, |value, out| write_long(value.into(), out))?;
             }
             Values::Scaled(values, unit) => {
                 if let Some(value) = self.begin(values.get(row), out)? {
@@ -188,7 +188,7 @@ impl<'a> Column<'a> {
             }
             Values::Uuid(values) => {
                 self.put(values, row, out, |value, out| {
-                    out.extend(value.to_u128().to_be_bytes())
+                    out.extend(value.to_u128().to_be_bytes());
                 })?;
             }
             Values::Bytes(vector, values) => {

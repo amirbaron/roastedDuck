@@ -340,7 +340,7 @@ pub struct BoundWindowExpression {
     pub bind_info: Option<Arc<dyn FunctionData>>,
     pub children: Vec<Expression>,
     /// Statistics at the window input. Ancestors may narrow the same
-    /// bindings before TopNWindowElimination builds its grouped aggregate.
+    /// bindings before `TopNWindowElimination` builds its grouped aggregate.
     pub partition_stats: Vec<Option<roastedduck_storage::statistics::BaseStatistics>>,
     pub partitions: Vec<Expression>,
     pub orders: Vec<BoundOrderByNode>,

@@ -965,7 +965,6 @@ impl Settings {
                 *name == "active_grammar_extensions" && shell_grammar_active(value)
             }),
             max_expression_depth: self.planner.max_expression_depth,
-            ..roastedduck_parser::ParserOptions::default()
         }
     }
 

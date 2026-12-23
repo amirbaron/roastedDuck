@@ -1,4 +1,4 @@
-//! DuckDB's ProjectionPullup. A projection below a join can hide another
+//! DuckDB's `ProjectionPullup`. A projection below a join can hide another
 //! join from the enumerator. Remove aliases and lift independent expressions
 //! to the top of a contiguous region of filters and joins.
 

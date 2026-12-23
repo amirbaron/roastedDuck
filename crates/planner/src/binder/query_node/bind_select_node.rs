@@ -133,13 +133,11 @@ pub fn bind_select_node(
                     normalize_filter_stars(scope, &mut order.expression)?;
                 }
             }
-            _ => {}
+            roastedduck_ast::ResultModifier::Limit(_) => {}
         }
     }
-    for clause in [&mut statement.having, &mut statement.qualify] {
-        if let Some(clause) = clause {
-            normalize_filter_stars(scope, clause)?;
-        }
+    for clause in [&mut statement.having, &mut statement.qualify].into_iter().flatten() {
+        normalize_filter_stars(scope, clause)?;
     }
 
     // Expand `*` in the select list.

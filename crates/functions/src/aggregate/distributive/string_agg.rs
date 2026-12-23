@@ -151,7 +151,7 @@ impl Aggregate for StringAgg {
         _: AggregateInput<'_>,
         result: &mut Vector,
     ) -> Result<()> {
-        Bytes::export(states, result, |state| state.as_ref())
+        Bytes::export(states, result, std::option::Option::as_ref)
     }
 
     fn import_states(

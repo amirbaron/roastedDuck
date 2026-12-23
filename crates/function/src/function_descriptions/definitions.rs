@@ -1,5 +1,5 @@
 //! The function list entries of DuckDB 1.5.6 (generated from the `function_list.cpp` files
-//! and the function headers), with the regexp_extract overloads and the functions of 2.0.1
+//! and the function headers), with the `regexp_extract` overloads and the functions of 2.0.1
 //! and its extensions that their sources describe.
 
 use super::StaticFunctionDefinition;

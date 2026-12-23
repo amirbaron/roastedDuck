@@ -66,6 +66,7 @@ impl TimeZone {
     }
 
     /// Coordinated universal time.
+    #[allow(clippy::expect_used, reason = "the database is part of the program")]
     pub fn utc() -> Self {
         Self::try_create("UTC").expect("UTC is a zone of the database")
     }
@@ -144,6 +145,7 @@ enum TimeMode {
 
 /// How the day of a rule is selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names, reason = "the names of ICU")]
 enum DayMode {
     DayOfMonth,
     DayOfWeekInMonth,

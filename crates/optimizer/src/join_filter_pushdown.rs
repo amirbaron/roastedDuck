@@ -399,7 +399,7 @@ fn generate_join_filters(op: &mut LogicalOperator, context: &ClientContext) {
                 casts::CastPath::StorageOnly if null_safe => continue,
                 casts::CastPath::StorageOnly => None,
                 casts::CastPath::Identity => Some(Vec::new()),
-                path => {
+                path @ casts::CastPath::Steps(_) => {
                     let range = value_range(context, get, column.binding);
                     let Some(steps) = path.bind(&context.casts, &storage_type, range, comparison) else {
                         continue;

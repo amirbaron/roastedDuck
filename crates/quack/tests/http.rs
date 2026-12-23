@@ -1,6 +1,8 @@
 //! The HTTP server and client against each other, and the server against peers that do not
 //! behave.
 
+#![allow(clippy::unwrap_used)]
+
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -90,7 +92,7 @@ fn messages_come_back_over_one_connection() {
     large.resize(33 << 20, 7);
     for message in [b"a".as_slice(), b"", &large, b"b"] {
         // A second connection would be refused.
-        assert!(client.post(message, LIMITS).unwrap() == message);
+        assert_eq!(client.post(message, LIMITS).unwrap(), message);
     }
     server.close();
     assert!(client.post(b"a", LIMITS).is_err());
@@ -380,7 +382,7 @@ fn https_trusts_the_pinned_certificate_only() {
     let mut large = b"known".to_vec();
     large.resize(3 << 20, 7);
     for message in [b"a".as_slice(), &large, b"b"] {
-        assert!(trusting.post(message, LIMITS).unwrap() == message);
+        assert_eq!(trusting.post(message, LIMITS).unwrap(), message);
     }
     uri.set_fingerprint(&"0".repeat(64)).unwrap();
     let error = client(&uri).post(b"a", LIMITS).unwrap_err();

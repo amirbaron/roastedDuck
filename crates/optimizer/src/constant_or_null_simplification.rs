@@ -1,4 +1,4 @@
-//! DuckDB 2.0.1's ConstantOrNullSimplification pass runs after the expression
+//! DuckDB 2.0.1's `ConstantOrNullSimplification` pass runs after the expression
 //! rewriter. Only a filter can discard an always-true predicate or become empty.
 
 use roastedduck_ast::ExpressionType;

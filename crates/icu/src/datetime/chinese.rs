@@ -226,9 +226,10 @@ impl Observatory {
                 // if one of the two months is a leap month, the year starts a month later
                 let has_leap_month = months_between(new_moon1, new_moon11) == 12
                     && (self.has_no_major_solar_term(new_moon1) || self.has_no_major_solar_term(new_moon2));
-                Some(match has_leap_month {
-                    true => self.next_new_moon(new_moon2),
-                    false => new_moon2,
+                Some(if has_leap_month {
+                    self.next_new_moon(new_moon2)
+                } else {
+                    new_moon2
                 })
             })
         })

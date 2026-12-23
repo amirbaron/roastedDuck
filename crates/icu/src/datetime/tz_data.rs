@@ -2,12 +2,16 @@
 //! recurring rules, decompressed the first time it is needed. The block also maps the Windows
 //! time zone names, which only `TryCreateWindowsDefault` needs.
 
+#![allow(clippy::expect_used, reason = "the block is part of the program")]
+
 use std::ops::Range;
 use std::sync::OnceLock;
 
 /// DuckDB 2.0.1's block, generated from the IANA release 2026f.
 const TZ_COMPRESSED: &[u8] = include_bytes!("../../data/tz_data.zst");
 const TZ_UNCOMPRESSED_SIZE: usize = 210_013;
+/// How many values a rule is stored as.
+const RULE_FIELD_COUNT: usize = 11;
 
 /// A pair of offsets, in seconds, that is in effect over some interval of a zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +134,7 @@ impl<'a> BlockReader<'a> {
     }
 }
 
-fn read_rule(values: &[i32]) -> Rule {
+fn read_rule(values: &[i32; RULE_FIELD_COUNT]) -> Rule {
     let boundary = |values: &[i32]| RuleBoundary {
         month: values[0],
         day: values[1],
@@ -171,9 +175,6 @@ fn read_zone(block: &[u8], position: usize, rules: &[Rule]) -> ZoneData {
 
 /// Decompresses and reads the block (`Decompress`).
 fn read_block() -> TzData {
-    /// How many values a rule is stored as.
-    const RULE_FIELD_COUNT: usize = 11;
-
     let mut block = vec![0; TZ_UNCOMPRESSED_SIZE];
     let size = roastedduck_zstd::decompress(&mut block, TZ_COMPRESSED);
     assert_eq!(size, Ok(TZ_UNCOMPRESSED_SIZE), "the time zone data decompresses");
@@ -192,7 +193,9 @@ fn read_block() -> TzData {
     let name_offsets = reader.array(zone_count, u32::from_le_bytes);
     let rules: Vec<Rule> = reader
         .array(rule_count * RULE_FIELD_COUNT, i32::from_le_bytes)
-        .chunks_exact(RULE_FIELD_COUNT)
+        .as_chunks::<RULE_FIELD_COUNT>()
+        .0
+        .iter()
         .map(read_rule)
         .collect();
     reader.bytes(windows_zone_count * 3 * size_of::<u32>());

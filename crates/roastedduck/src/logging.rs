@@ -1192,7 +1192,7 @@ impl LogManager {
         true
     }
 
-    /// TransactionLogType::ConstructLogMessage at WALStartCheckpoint, including
+    /// `TransactionLogType::ConstructLogMessage` at `WALStartCheckpoint`, including
     /// the final checkpoint when there is no longer a connection logger.
     pub(crate) fn log_checkpoint_start(&self, database: &[u8], id: u64) {
         if !self.global_should_log("Transaction", LogLevel::Debug) {

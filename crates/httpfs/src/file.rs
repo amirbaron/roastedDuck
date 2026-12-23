@@ -517,7 +517,7 @@ impl RemoteFile {
             .ok_or_else(|| io_error("Full HTTP download requires a database buffer manager"))?;
         let mut data = None;
         let mut receive = |response: &Response, body: &mut dyn Read| {
-            if self.is_condition_failure(&self.config, response) {
+            if Self::is_condition_failure(&self.config, response) {
                 return Ok(());
             }
             if response.status >= 400 {
@@ -562,7 +562,7 @@ impl RemoteFile {
     }
 
     /// Whether the server refused a request because the file changed.
-    fn is_condition_failure(&self, config: &ReadConfig, response: &Response) -> bool {
+    fn is_condition_failure(config: &ReadConfig, response: &Response) -> bool {
         response.status == 412 && config.condition.is_some()
     }
 
@@ -665,7 +665,7 @@ impl RemoteFile {
         let mut unsupported = false;
         let mut filled = 0;
         let mut receive = |response: &Response, body: &mut dyn Read| {
-            if self.is_condition_failure(config, response) {
+            if Self::is_condition_failure(config, response) {
                 return Ok(());
             }
             if response.status >= 400 {
@@ -688,22 +688,19 @@ impl RemoteFile {
                 self.state.set_ranges(true);
             }
             filled = 0;
-            let excess = match &mut buffer {
-                Some(buffer) => {
-                    while filled < buffer.len() {
-                        let count = body.read(&mut buffer[filled..]).map_err(io_error)?;
-                        if count == 0 {
-                            break;
-                        }
-                        filled += count;
+            let excess = if let Some(buffer) = &mut buffer {
+                while filled < buffer.len() {
+                    let count = body.read(&mut buffer[filled..]).map_err(io_error)?;
+                    if count == 0 {
+                        break;
                     }
-                    // Reading on to the end also lets the connection be used again.
-                    body.read(&mut [0]).map_err(io_error)? != 0
+                    filled += count;
                 }
-                None => {
-                    std::io::copy(body, &mut std::io::sink()).map_err(io_error)?;
-                    false
-                }
+                // Reading on to the end also lets the connection be used again.
+                body.read(&mut [0]).map_err(io_error)? != 0
+            } else {
+                std::io::copy(body, &mut std::io::sink()).map_err(io_error)?;
+                false
             };
             if excess {
                 return Err(Error::new(

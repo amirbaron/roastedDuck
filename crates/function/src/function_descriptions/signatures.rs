@@ -1,7 +1,7 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
 //! pragma overload, recorded from the catalog of DuckDB 2.0.1 with FTS, ICU, JSON, Parquet
 //! and VSS loaded (`FunctionSignature`), `getenv` of its shell and the table functions of its
-//! quack, aws and postgres_scanner extensions.
+//! quack, aws and `postgres_scanner` extensions.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can

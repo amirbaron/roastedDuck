@@ -1,4 +1,4 @@
-//! DuckDB's index_key debug function. Resolve a real index at bind time,
+//! DuckDB's `index_key` debug function. Resolve a real index at bind time,
 //! cast to its key types and use the storage engine's ART encoder.
 use std::any::Any;
 use std::sync::Arc;

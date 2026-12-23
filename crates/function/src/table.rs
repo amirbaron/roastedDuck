@@ -494,7 +494,7 @@ pub struct TableFunction {
     pub catalog_name: Arc<[u8]>,
     pub schema_name: Arc<[u8]>,
     /// Whether the planner can round-trip this scan and expose it through
-    /// json_serialize_plan. A legacy wire reader does not imply support.
+    /// `json_serialize_plan`. A legacy wire reader does not imply support.
     pub verify_serialization: bool,
     /// For how many executions a prepared statement binds the call once.
     pub bind_reuse: BindReuse,

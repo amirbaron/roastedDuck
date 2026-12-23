@@ -256,7 +256,7 @@ impl FieldIds {
         };
         let mut ids = HashMap::new();
         for (name, value) in entries {
-            let name = ByteString::from(name.to_ascii_lowercase());
+            let name = name.to_ascii_lowercase();
             if matches!(name.as_bytes(), FIELD_ID | NULLABLE) {
                 continue;
             }
@@ -551,7 +551,7 @@ impl SchemaBuilder {
 /// `MinBytesRequiredForDecimal`: the bytes of a signed number of `width` digits.
 pub(super) fn decimal_size(width: u8) -> usize {
     let largest = 10u128.pow(u32::from(width)) - 1;
-    let bits = u128::BITS - largest.leading_zeros() + 1;
+    let bits = largest.bit_width() + 1;
     bits.div_ceil(8) as usize
 }
 

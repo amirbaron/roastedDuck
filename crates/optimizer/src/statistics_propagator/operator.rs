@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::Result;
+use roastedduck_function::NullHandling;
 use roastedduck_planner::operator::ExpressionTableFilter;
 use roastedduck_planner::{
     BoundLimitNode, ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator,
     LogicalOperatorType,
 };
-use roastedduck_function::NullHandling;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
 use roastedduck_types::compare::CompareOp;
@@ -254,7 +254,11 @@ impl StatisticsPropagator<'_> {
         };
         let column_can_have_null: Vec<Option<bool>> = bindings
             .iter()
-            .map(|binding| self.statistics_map.get(binding).map(BaseStatistics::can_have_null))
+            .map(|binding| {
+                self.statistics_map
+                    .get(binding)
+                    .map(BaseStatistics::can_have_null)
+            })
             .collect();
         if let Some(bind_data) = propagate(copy.bind_data.as_ref(), &column_can_have_null) {
             copy.bind_data = bind_data;
@@ -499,7 +503,8 @@ impl StatisticsPropagator<'_> {
         for (index, column) in get.column_ids.iter().enumerate() {
             // A table function's statistics callback can fail (corrupt file statistics); the
             // error fails the query, as in C++.
-            let stats = if get.is_native_table() || column.index == roastedduck_planner::operator::COLUMN_IDENTIFIER_ROW_ID
+            let stats = if get.is_native_table()
+                || column.index == roastedduck_planner::operator::COLUMN_IDENTIFIER_ROW_ID
             {
                 table_column_statistics(self.optimizer.context(), get, column)
             } else {
@@ -613,21 +618,20 @@ impl StatisticsPropagator<'_> {
         {
             // What the statistics of the full column say about the predicate, before it
             // narrows them: its own bounds cannot justify removing the filter.
-            let checked = if table_filter.expression.contains_barrier()
-                || !table_filter.expression.is_consistent()
-            {
-                FilterPropagateResult::NoPruningPossible
-            } else {
-                match super::check_scan_filter(
-                    &table_filter.expression,
-                    std::slice::from_ref(stats),
-                    super::DivisionSettings::from_client(self.optimizer.context()),
-                ) {
-                    // Functions that check statistics themselves, such as `&&`.
-                    FilterPropagateResult::NoPruningPossible => expression_filter.check_statistics(stats),
-                    result => result,
-                }
-            };
+            let checked =
+                if table_filter.expression.contains_barrier() || !table_filter.expression.is_consistent() {
+                    FilterPropagateResult::NoPruningPossible
+                } else {
+                    match super::check_scan_filter(
+                        &table_filter.expression,
+                        std::slice::from_ref(stats),
+                        super::DivisionSettings::from_client(self.optimizer.context()),
+                    ) {
+                        // Functions that check statistics themselves, such as `&&`.
+                        FilterPropagateResult::NoPruningPossible => expression_filter.check_statistics(stats),
+                        result => result,
+                    }
+                };
             if checked == FilterPropagateResult::FilterAlwaysFalse {
                 return Ok(checked);
             }
@@ -1018,7 +1022,10 @@ impl StatisticsPropagator<'_> {
         };
         // Joins that can emit a row of a side several times invalidate that side's additive
         // statistics.
-        let duplicates_left = matches!(join_type, JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer);
+        let duplicates_left = matches!(
+            join_type,
+            JoinType::Inner | JoinType::Left | JoinType::Right | JoinType::Outer
+        );
         let duplicates_right = duplicates_left || join_type == JoinType::Single;
         if duplicates_left {
             self.reset_additive_statistics(&node.children[0].column_bindings());
@@ -1030,15 +1037,15 @@ impl StatisticsPropagator<'_> {
             // 2.0.1: every condition is evaluated over the candidate pairs of the inputs, so
             // its verification statistics come from the input statistics, before any
             // condition narrows them; the narrowing pass below attaches none.
-            if self.optimizer.config.verify_stats {
-                if let LogicalKind::ComparisonJoin(join) = &mut node.kind {
-                    for condition in &mut join.conditions {
-                        self.propagate_expression(&mut condition.left)?;
-                        self.propagate_expression(&mut condition.right)?;
-                    }
-                    if let Some(predicate) = &mut join.predicate {
-                        self.propagate_expression(predicate)?;
-                    }
+            if self.optimizer.config.verify_stats
+                && let LogicalKind::ComparisonJoin(join) = &mut node.kind
+            {
+                for condition in &mut join.conditions {
+                    self.propagate_expression(&mut condition.left)?;
+                    self.propagate_expression(&mut condition.right)?;
+                }
+                if let Some(predicate) = &mut join.predicate {
+                    self.propagate_expression(predicate)?;
                 }
             }
             let attach = std::mem::replace(&mut self.attach_verification_stats, false);
@@ -1439,7 +1446,10 @@ fn column_filter_result(filter: &TableFilter, stats: &BaseStatistics) -> FilterP
 /// column, and those that also are NULL for its NULLs if another conjunct rejects those (in
 /// 2.0.1 such a conjunct becomes a `constant_or_null`, which the conjunction then loses).
 /// The result is `NoPruningPossible` unless it holds for all that is left.
-fn drop_redundant_conjuncts(conjuncts: &mut Vec<TableFilter>, stats: &BaseStatistics) -> FilterPropagateResult {
+fn drop_redundant_conjuncts(
+    conjuncts: &mut Vec<TableFilter>,
+    stats: &BaseStatistics,
+) -> FilterPropagateResult {
     conjuncts.retain(|conjunct| {
         conjunct.has_dynamic_filter()
             || column_filter_result(conjunct, stats) != FilterPropagateResult::FilterAlwaysTrue
@@ -1455,10 +1465,9 @@ fn drop_redundant_conjuncts(conjuncts: &mut Vec<TableFilter>, stats: &BaseStatis
     if conjuncts.iter().all(only_rejects_null) {
         return FilterPropagateResult::FilterTrueOrNull;
     }
-    if conjuncts
-        .iter()
-        .any(|conjunct| !only_rejects_null(conjunct) && roastedduck_planner::operator::table_filter_rejects_null(conjunct))
-    {
+    if conjuncts.iter().any(|conjunct| {
+        !only_rejects_null(conjunct) && roastedduck_planner::operator::table_filter_rejects_null(conjunct)
+    }) {
         conjuncts.retain(|conjunct| !only_rejects_null(conjunct));
     }
     FilterPropagateResult::NoPruningPossible

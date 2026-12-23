@@ -1,4 +1,4 @@
-//! DuckDB 2.0.1's ListComprehensionRewriteRule. Filter the input before
+//! DuckDB 2.0.1's `ListComprehensionRewriteRule`. Filter the input before
 //! computing the result when neither its position nor volatility forbids it.
 
 use std::sync::Arc;
@@ -39,7 +39,7 @@ fn transform(expr: &Expression) -> Option<&BoundFunctionExpression> {
 }
 
 /// A projection of a field of the current element, optionally coerced to
-/// BOOLEAN by list_filter. TRY_CAST has different failure semantics.
+/// BOOLEAN by `list_filter`. `TRY_CAST` has different failure semantics.
 fn projects(expr: &Expression, field: &[u8], allow_cast: bool) -> bool {
     let base = match &expr.kind {
         ExpressionKind::Cast(cast)

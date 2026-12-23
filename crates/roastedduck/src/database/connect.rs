@@ -57,7 +57,7 @@ impl Connection {
             return Some((&*database.name()).into());
         }
         let server = database.catalog.backend().and_then(|backend| backend.server());
-        server.map(|server| server.display_name())
+        server.map(roastedduck_catalog::backend::RemoteServer::display_name)
     }
 
     /// `CONNECT`

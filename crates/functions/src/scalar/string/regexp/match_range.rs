@@ -46,7 +46,7 @@ impl Automaton {
                 } if !at_start => active.push(id),
                 State::Look { look: Look::End, .. } => active.push(id),
                 State::ByteRange { .. } | State::Sparse(_) | State::Dense(_) | State::Match { .. } => {
-                    active.push(id)
+                    active.push(id);
                 }
                 state => successors(state, &mut pending),
             }

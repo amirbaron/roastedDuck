@@ -188,20 +188,20 @@ impl PhysicalOperator for PhysicalTableScan {
                     .then(|| self.explain.projection_name(index))
                     .flatten()
             };
-            let names: Vec<&[u8]> = if !self.function.filter_prune {
-                (0..self.explain.column_names.len()).filter_map(name).collect()
-            } else {
+            let names: Vec<&[u8]> = if self.function.filter_prune {
                 self.projection.iter().filter_map(|&index| name(index)).collect()
+            } else {
+                (0..self.explain.column_names.len()).filter_map(name).collect()
             };
             result.insert(
                 "Projections".to_owned(),
                 roastedduck_common::ByteString::join(&names, b"\n"),
             );
         }
-        if self.function.filter_pushdown {
-            if let Some(filters) = &self.filters {
-                result.insert("Filters".to_owned(), self.explain.filter_info(filters));
-            }
+        if self.function.filter_pushdown
+            && let Some(filters) = &self.filters
+        {
+            result.insert("Filters".to_owned(), self.explain.filter_info(filters));
         }
         for (key, value) in &self.explain.file_filters {
             result.insert(key.clone(), value.clone());

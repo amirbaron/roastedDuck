@@ -348,10 +348,11 @@ impl Session {
         let permit = self.transports.admit(client.as_deref())?;
         let agent = self.transports.agent(&parameters.route, request.url)?;
         let mut headers = request.headers.clone();
-        if !request.body.is_empty() || matches!(request.method, Method::POST | Method::PUT) {
-            if !has_header(&headers, "Content-Type") && matches!(self.statistics, Statistics::Http) {
-                headers.push(("Content-Type".into(), "application/octet-stream".into()));
-            }
+        if (!request.body.is_empty() || matches!(request.method, Method::POST | Method::PUT))
+            && !has_header(&headers, "Content-Type")
+            && matches!(self.statistics, Statistics::Http)
+        {
+            headers.push(("Content-Type".into(), "application/octet-stream".into()));
         }
         if let Some(client) = &client {
             let (method, length) = (request.method.as_str(), request.body.len() as u64);

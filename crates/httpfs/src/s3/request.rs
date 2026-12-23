@@ -488,7 +488,9 @@ fn error_of(operation: Operation, auth: &Auth, display_url: &str, response: &Res
             details.push_str(&failure.message);
         }
         if failure.code == "InvalidAccessKeyId" && !failure.access_key_id.is_empty() {
-            details.push_str(&format!("\nInvalid Access Key: \"{}\"", failure.access_key_id));
+            details.push_str("\nInvalid Access Key: \"");
+            details.push_str(&failure.access_key_id);
+            details.push('"');
         }
     }
     match response.status {
@@ -776,7 +778,7 @@ impl Signer<'_> {
             .join(";");
         let lines: String = signed
             .iter()
-            .map(|(name, value)| format!("{name}:{value}\n"))
+            .flat_map(|(name, value)| [name.as_str(), ":", value.as_str(), "\n"])
             .collect();
         let request = format!(
             "{}\n{}\n{}\n{lines}\n{names}\n{}",

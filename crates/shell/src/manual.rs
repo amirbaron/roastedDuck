@@ -135,7 +135,7 @@ fn references(numbers: &[usize]) -> String {
 }
 
 /// Preserve the first appearance of each distinct description or example list.
-fn groups<'a>(entries: &'a [Overload], examples: bool) -> Vec<(&'a [String], Vec<usize>)> {
+fn groups(entries: &[Overload], examples: bool) -> Vec<(&[String], Vec<usize>)> {
     let mut groups: Vec<(&[String], Vec<usize>)> = Vec::new();
     for (i, item) in entries.iter().enumerate() {
         let content = if examples {
@@ -186,7 +186,7 @@ fn body(page: &mut String, content: &str, width: usize, marker: Option<usize>, e
             }
         }
         page.push('\n');
-        prefix = "        ".to_owned();
+        "        ".clone_into(&mut prefix);
     }
     page.push('\n');
 }

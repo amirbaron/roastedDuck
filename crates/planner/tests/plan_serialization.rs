@@ -1,4 +1,6 @@
 //! Plans produced and deserialized independently by tools/plan-oracle.
+#![allow(clippy::expect_used)]
+
 use roastedduck_function::cast::CastFunctionSet;
 use roastedduck_planner::{logical_plan_verifier, plan_serialization::deserialize_plan};
 use roastedduck_serde::{SerializationOptions, binary::BinarySerializer};

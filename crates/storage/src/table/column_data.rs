@@ -888,7 +888,7 @@ impl ColumnData {
             ColumnKind::Validity => {}
             // `GeoColumnData::GetColumnSegmentInfo`: the base column's, at the same path.
             ColumnKind::Geometry { base, .. } => {
-                base.column_segment_info(row_group_index, col_path, out, options)?
+                base.column_segment_info(row_group_index, col_path, out, options)?;
             }
             ColumnKind::Standard { validity } => {
                 col_path.push(0);

@@ -291,7 +291,7 @@ impl ExtraInfo {
 /// exception's JSON: the JSON object, with `exception_type` and `exception_message`
 /// first, is parsed directly into one map in DuckDB 2.0's `ParseJSONMap`. Its
 /// entries except the type and message make the new extra info. The intermediate
-/// ComplexJSON map used by 1.5 changed the observable key order.
+/// `ComplexJSON` map used by 1.5 changed the observable key order.
 fn round_trip<'a>(
     entries: &[(&'a str, &'a [u8])],
 ) -> (

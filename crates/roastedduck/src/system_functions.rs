@@ -794,7 +794,7 @@ fn column_rows(
                     None => bind_view(context, entry, view, &found.0, found.1).ok(),
                 };
                 let Some(columns) = columns else {
-                    rows.push(unbound_view_row(catalog, schema, &entry)?);
+                    rows.push(unbound_view_row(catalog, schema, entry)?);
                     return Ok(());
                 };
                 let mut names = columns.names.clone();

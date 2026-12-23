@@ -4713,7 +4713,7 @@ impl Connection {
         self.apply_enable_legacy_parser(name, &target_value)?;
         crate::postgres::pool::validate_setting(&self.function_client, name, &target_value, scope)?;
         if option.deprecated {
-            self.log_warning(&crate::settings::deprecation_text(&option.name))?;
+            self.log_warning(crate::settings::deprecation_text(&option.name))?;
         }
         self.apply_postgres_pool_limit(name, &target_value);
         self.apply_postgres_cache_setting(name);

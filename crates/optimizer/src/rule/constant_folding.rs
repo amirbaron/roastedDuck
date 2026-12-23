@@ -100,7 +100,7 @@ pub fn constant_order_normalization(
 }
 
 /// DuckDB's `StructExtractStructPackFoldingRule`. A bracket subscript uses
-/// array_extract. Read the bound index so foldable keys work like literal keys.
+/// `array_extract`. Read the bound index so foldable keys work like literal keys.
 pub fn struct_extract_struct_pack(
     context: &RuleContext<'_>,
     expression: &mut Expression,

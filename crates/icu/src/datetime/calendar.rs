@@ -1244,9 +1244,10 @@ impl Calendar {
             F::WEEK_OF_MONTH | F::WEEK_OF_YEAR => {
                 // the last week of a month or year contains the first day of the week, and the
                 // first week contains the last day of the week
-                let dow = match is_minimum {
-                    true => (self.first_day_of_week + 5) % 7 + 1,
-                    false => self.first_day_of_week,
+                let dow = if is_minimum {
+                    (self.first_day_of_week + 5) % 7 + 1
+                } else {
+                    self.first_day_of_week
                 };
                 self.set(F::DAY_OF_WEEK, dow);
             }
@@ -1530,7 +1531,7 @@ fn approximate_field_length(field: usize) -> Option<f64> {
     Some(match field {
         F::ERA => return None,
         F::YEAR | F::YEAR_WOY | F::EXTENDED_YEAR => 365.2425 * DAY,
-        F::MONTH | F::ORDINAL_MONTH => 30.436875 * DAY,
+        F::MONTH | F::ORDINAL_MONTH => 30.436_875 * DAY,
         F::WEEK_OF_YEAR | F::WEEK_OF_MONTH | F::DAY_OF_WEEK_IN_MONTH => MILLIS_PER_WEEK as f64,
         F::DATE | F::DAY_OF_YEAR | F::DAY_OF_WEEK | F::DOW_LOCAL | F::JULIAN_DAY => DAY,
         F::AM_PM => 12.0 * MILLIS_PER_HOUR as f64,

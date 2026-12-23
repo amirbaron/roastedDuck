@@ -1385,7 +1385,7 @@ fn try_pushdown_temporal_cast_filter(
         return FilterPushdownResult::NoPushdown;
     }
     let source_type = &cast.child.return_type;
-    let target_type = if std::ptr::eq(constant, &comparison.right) {
+    let target_type = if std::ptr::eq(constant, &raw const comparison.right) {
         &comparison.left.return_type
     } else {
         &comparison.right.return_type

@@ -134,7 +134,7 @@ impl ParsedGrammar {
         Ok(grammar)
     }
 
-    /// ShellGrammarExtension::GetChanges. A bare expression is the final
+    /// `ShellGrammarExtension::GetChanges`. A bare expression is the final
     /// alternative, so ordinary SQL statements always take priority.
     pub(super) fn create_shell() -> Result<Self> {
         use super::peg_parser::{PegExpression, PegExpressionType};

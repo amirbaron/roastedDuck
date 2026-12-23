@@ -93,7 +93,7 @@ fn expand(state: &ShellState, template: &ByteString) -> Option<ByteString> {
         };
         if let Some(value) = argument {
             if in_string {
-                result.push_bytes(&quote(value));
+                result.push_bytes(quote(value));
             } else {
                 result.push_bytes(value);
             }

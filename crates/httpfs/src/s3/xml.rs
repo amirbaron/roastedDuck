@@ -181,7 +181,7 @@ struct Node<'a> {
     children: Vec<Self>,
 }
 
-impl<'a> Node<'a> {
+impl Node<'_> {
     /// The children in the namespace of this node.
     fn own_children(&self) -> impl Iterator<Item = &Self> {
         self.children

@@ -2241,34 +2241,31 @@ impl PlanGenerator {
                     let mut random = roastedduck_function::random::RandomEngine::default();
                     sample_options.seed = Some(u64::from(random.next_random_integer()));
                 }
-                match sample_options.method {
-                    roastedduck_ast::SampleMethod::ReservoirSample => {
-                        Arc::new(PhysicalReservoirSample::new(types, *sample_options, child))
+                if sample_options.method == roastedduck_ast::SampleMethod::ReservoirSample {
+                    Arc::new(PhysicalReservoirSample::new(types, *sample_options, child))
+                } else {
+                    if !sample_options.is_percentage && system_rows.is_none() {
+                        return Err(Error::parser(
+                            "Sample method Bernoulli cannot be used with a discrete sample count, either switch \
+                             to reservoir sampling or use a sample_size",
+                        ));
                     }
-                    _ => {
-                        if !sample_options.is_percentage && system_rows.is_none() {
-                            return Err(Error::parser(
-                                "Sample method Bernoulli cannot be used with a discrete sample count, either switch \
-                                 to reservoir sampling or use a sample_size",
-                            ));
-                        }
-                        let sample: PhysicalRef = Arc::new(PhysicalStreamingSample::new(
-                            types.clone(),
-                            &sample_options,
-                            child,
-                            system_rows,
-                        )?);
-                        if let Some(rows) = system_rows {
-                            self.record_estimate(&sample, estimated_cardinality.unwrap_or(0));
-                            self.plan_limit(
-                                types,
-                                BoundLimitNode::ConstantValue(rows),
-                                BoundLimitNode::Unset,
-                                sample,
-                            )?
-                        } else {
-                            sample
-                        }
+                    let sample: PhysicalRef = Arc::new(PhysicalStreamingSample::new(
+                        types.clone(),
+                        &sample_options,
+                        child,
+                        system_rows,
+                    )?);
+                    if let Some(rows) = system_rows {
+                        self.record_estimate(&sample, estimated_cardinality.unwrap_or(0));
+                        self.plan_limit(
+                            types,
+                            BoundLimitNode::ConstantValue(rows),
+                            BoundLimitNode::Unset,
+                            sample,
+                        )?
+                    } else {
+                        sample
                     }
                 }
             }

@@ -288,7 +288,7 @@ enum Matched {
 }
 
 fn statement_offset(list: &parse_result::List<'_>) -> Option<usize> {
-    list.optional(0).ok().flatten().and_then(|statement| statement.offset())
+    list.optional(0).ok().flatten().and_then(parse_result::ParseResult::offset)
 }
 
 /// Tokenizes normalized SQL once. The grammar and transformer see the current parser
@@ -345,7 +345,7 @@ impl<'a> StatementCursor<'a> {
             };
             let start = std::mem::replace(&mut self.offset, end);
             match matched {
-                Matched::Statement(None) => continue,
+                Matched::Statement(None) => {}
                 Matched::Deep(_) => return Err(Error::internal("a deep statement was not transformed")),
                 Matched::Statement(Some(mut statement)) => {
                     self.set_text(&mut statement, start..end);
