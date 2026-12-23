@@ -65,7 +65,7 @@ fn build_object(pairs: &Vector, count: usize) -> Result<Value> {
         }
         fields.push((key, value.clone()));
     }
-    roastedduck_types::variant::encode_object(fields)
+    roastedduck_types::variant::encode_object(&fields)
 }
 
 struct VariantGroupObject;

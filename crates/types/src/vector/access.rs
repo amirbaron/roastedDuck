@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::{Aux, Repr, StringHeap, Vector};
 use crate::buffer::{KeepAlive, RawBuffer};
-use crate::{LogicalType, TypeInfo};
+use crate::{ListEntry, LogicalType, NativeType, TypeInfo};
 
 impl Vector {
     /// A flat STRUCT vector of `capacity` rows whose fields are `children`, or a flat ARRAY
@@ -30,6 +30,23 @@ impl Vector {
             }
             _ => debug_assert!(false, "a STRUCT with its fields or an ARRAY with its elements"),
         }
+        vector
+    }
+
+    /// A flat vector of the slot values `values`, all valid. `ty` has the physical type `T`.
+    pub fn flat_from_slice<T: NativeType>(ty: LogicalType, values: &[T]) -> Self {
+        let mut vector = Self::flat_for_overwrite(ty, values.len().max(1));
+        vector.values_mut::<T>()[..values.len()].copy_from_slice(values);
+        vector
+    }
+
+    /// A flat LIST vector whose rows have the elements `entries` of `child`, of which the first
+    /// `child_count` are in use.
+    pub fn flat_list(ty: LogicalType, entries: &[ListEntry], child: Self, child_count: usize) -> Self {
+        let mut vector = Self::flat(ty, 0);
+        vector.resize(entries.len().max(1));
+        vector.values_mut::<ListEntry>()[..entries.len()].copy_from_slice(entries);
+        vector.set_list_child(child, child_count);
         vector
     }
 
@@ -204,7 +221,7 @@ impl Vector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ListEntry, LogicalType, StringT, Value};
+    use crate::{StringT, Value};
 
     #[test]
     fn resize_keeps_values_and_grows_struct_children() {

@@ -183,6 +183,32 @@ impl ValidityMask {
     }
 }
 
+/// Collects the NULL rows of a vector that is built row by row.
+#[derive(Debug, Default)]
+pub(crate) struct NullRows {
+    /// The words of the mask up to the last NULL row.
+    words: Vec<u64>,
+}
+
+impl NullRows {
+    /// Makes row `row`, which is not before the last one, NULL.
+    #[inline]
+    pub(crate) fn push(&mut self, row: usize) {
+        if self.words.len() <= row / 64 {
+            self.words.resize(row / 64 + 1, u64::MAX);
+        }
+        self.words[row / 64] &= !(1 << (row % 64));
+    }
+
+    pub(crate) fn finish(self) -> ValidityMask {
+        if self.words.is_empty() {
+            ValidityMask::all_valid()
+        } else {
+            ValidityMask::from_words(self.words)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ValidityMask;

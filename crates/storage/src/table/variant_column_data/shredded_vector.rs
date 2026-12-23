@@ -4,30 +4,38 @@
 use std::sync::Arc;
 
 use roastedduck_common::Result;
-use roastedduck_types::variant::{VariantData, VariantPathComponent};
-use roastedduck_types::{LogicalType, LogicalTypeId, SelectionVector, ShreddedVariant, Vector};
+use roastedduck_types::variant::VariantPathComponent;
+use roastedduck_types::variant_shredding::{typed_vector, unshred_vector};
+use roastedduck_types::variant_vector::{self, VariantVectorView};
+use roastedduck_types::{LogicalType, SelectionVector, ShreddedVariant, TypedVariants, Vector};
 
-use super::{ShreddingAnalysis, primitive_to_variant, reads_as_variant, shred_rows, unshred_rows};
+use super::{ShreddingAnalysis, shred_rows};
 
 #[derive(Debug)]
 struct Shredded {
     // One pool per row. The indices in the typed tree refer to this row only.
     pool: Vector,
     tree: Vector,
+    values: Values,
+}
+
+/// The values of the two components.
+#[derive(Debug)]
+enum Values {
+    /// All of them are typed.
+    Typed(TypedVariants),
     // Generic vector access is infallible. Resolve and validate the pair
     // while errors can still be reported by the originating scan.
-    resolved: Vector,
+    Resolved(Vector),
 }
 
 /// Construct a vector from DuckDB's unshredded pool and typed tree.
 pub fn from_shredded_columns(pool: Vector, tree: Vector, count: usize) -> Result<Vector> {
-    let ty = LogicalType::variant();
-    let resolved = if reads_as_variant(tree.logical_type()) {
-        primitive_to_variant(&tree, count, &ty)?
-    } else {
-        unshred_rows(&pool, &tree, count, &ty)?
+    let values = match typed_vector(&tree, count) {
+        Some(typed) => Values::Typed(TypedVariants::new(typed, count)?),
+        None => Values::Resolved(unshred_vector(&pool, &tree, count, &LogicalType::variant())?),
     };
-    Ok(Vector::shredded(Arc::new(Shredded { pool, tree, resolved })))
+    Ok(Vector::shredded(Arc::new(Shredded { pool, tree, values })))
 }
 
 /// `DebugShred` derives a schema from row zero and keeps overlay indices at
@@ -38,54 +46,31 @@ pub fn debug_shred(input: &mut Vector, count: usize) -> Result<()> {
     }
     input.flatten(count);
     let mut analysis = ShreddingAnalysis::new();
-    if let Some(first) = VariantData::from_vector(input, 0)? {
+    if let Some(first) = VariantVectorView::new(input)?.row(0) {
         analysis.update(&first)?;
     }
     let Some(schema) = analysis.shredded_type_of(0, None, true)? else {
         return Ok(());
     };
-    let rows = (0..count)
-        .map(|row| VariantData::from_vector(input, row))
-        .collect::<Result<Vec<_>>>()?;
-    let (pool, tree) = shred_rows(&rows, &schema)?;
+    let (pool, tree) = shred_rows(input, count, &schema)?;
     *input = from_shredded_columns(pool, tree, count)?;
     Ok(())
 }
 
-impl Shredded {
-    /// `TryShreddedExtractRecursive` references only fully typed primitive
-    /// fields reached by key. Lists and partially shredded objects use the
-    /// resolved layout, where a key may live in either component.
-    fn project(&self, path: &[VariantPathComponent]) -> Option<&Vector> {
-        if !self.pool.is_constant() || !self.pool.is_null(0) {
-            return None;
-        }
-        let mut node = &self.tree;
-        for part in path {
-            let VariantPathComponent::Key(key) = part else {
-                return None;
-            };
-            let typed = node.struct_children()?.first()?;
-            let field = typed
-                .logical_type()
-                .struct_children()?
-                .iter()
-                .position(|(name, _)| name == key)?;
-            node = typed.struct_children()?.get(field)?;
-        }
-        (!node.logical_type().is_nested()).then_some(node)
-    }
-}
-
 impl ShreddedVariant for Shredded {
     fn resolved(&self) -> &Vector {
-        &self.resolved
+        match &self.values {
+            Values::Typed(typed) => typed.resolved(),
+            Values::Resolved(resolved) => resolved,
+        }
     }
 
     fn retained_buffer_bytes(&self) -> usize {
-        self.pool.retained_buffer_bytes()
-            + self.tree.retained_buffer_bytes()
-            + self.resolved.retained_buffer_bytes()
+        let values = match &self.values {
+            Values::Typed(typed) => typed.retained_buffer_bytes(),
+            Values::Resolved(resolved) => resolved.retained_buffer_bytes(),
+        };
+        self.pool.retained_buffer_bytes() + self.tree.retained_buffer_bytes() + values
     }
 
     fn slice(&self, sel: &SelectionVector) -> Vector {
@@ -97,15 +82,18 @@ impl ShreddedVariant for Shredded {
                 gather(&self.pool)
             },
             tree: gather(&self.tree),
-            resolved: gather(&self.resolved),
+            values: match &self.values {
+                Values::Typed(typed) => Values::Typed(typed.select(sel)),
+                Values::Resolved(resolved) => Values::Resolved(gather(resolved)),
+            },
         }))
     }
 
     fn extract(&self, path: &[VariantPathComponent], count: usize) -> Result<Vector> {
-        if let Some(tree) = self.project(path) {
-            return from_shredded_columns(self.pool.clone(), tree.clone(), count);
+        match &self.values {
+            Values::Typed(typed) => typed.extract(path, count),
+            Values::Resolved(resolved) => variant_vector::extract(resolved, path, count),
         }
-        roastedduck_types::variant_vector::extract(&self.resolved, path, count)
     }
 
     fn components(&self) -> Option<(&Vector, &Vector)> {
@@ -113,14 +101,9 @@ impl ShreddedVariant for Shredded {
     }
 
     fn primitive(&self) -> Option<&Vector> {
-        if self.tree.logical_type().id() != LogicalTypeId::Struct {
-            return Some(&self.tree);
+        match &self.values {
+            Values::Typed(typed) => typed.primitive(),
+            Values::Resolved(_) => None,
         }
-        let fields = self.tree.struct_children()?;
-        let typed = fields.first()?;
-        if typed.logical_type().is_nested() || fields.len() > 1 {
-            return None;
-        }
-        Some(typed)
     }
 }

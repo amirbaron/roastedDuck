@@ -9,6 +9,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 
 use crate::format::{self, NestedQuoting};
+use crate::variant::{VariantAccess, VariantData};
 use crate::{
     Date, Interval, LogicalType, LogicalTypeId, PhysicalType, StringT, Time, TimeNs, TimeTz, Timestamp, Uuid,
     Vector,
@@ -162,7 +163,7 @@ impl Value {
                 };
                 argument_types.push(ty.clone());
                 if !constant.is_null()
-                    && let Some(variant) = crate::variant::VariantData::from_value(constant)?
+                    && let Some(variant) = VariantData::from_value(constant)?
                 {
                     // The constant as it was bound (not cast to the declared argument type),
                     // `VariantValue::GetValue`.
@@ -396,6 +397,24 @@ impl Value {
     pub fn reinterpret(mut self, ty: LogicalType) -> Self {
         self.ty = ty;
         self
+    }
+
+    /// The same value as type `ty`, which is its type but for the case of the names of fields, on
+    /// every level.
+    pub(crate) fn with_names_of(self, ty: &LogicalType) -> Self {
+        let Some(children) = self.children() else {
+            return self.reinterpret(ty.clone());
+        };
+        let fields = ty.struct_children();
+        let children = children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| {
+                let child_type = fields.map_or_else(|| ty.child_type(), |fields| Some(&fields.get(index)?.1));
+                child_type.map_or_else(|| child.clone(), |ty| child.clone().with_names_of(ty))
+            })
+            .collect();
+        Self::from_children(ty.clone(), children)
     }
 
     /// The value as a signed 128-bit integer, for any integral or decimal (unscaled) value.
@@ -703,7 +722,7 @@ impl Value {
             (Payload::Nested(fields), L::Struct | L::Tuple) => self.write_struct(fields, out)?,
             (Payload::Nested(_), L::Variant) => {
                 // VARIANT -> VARCHAR: the converted value's text (`CastFromVARIANT`).
-                let data = crate::variant::VariantData::from_value(self)?
+                let data = VariantData::from_value(self)?
                     .ok_or_else(|| Error::internal("VARIANT value without data"))?;
                 let value = data.to_sql_value(0)?;
                 if value.is_null() {
@@ -752,7 +771,7 @@ impl Value {
         // Mirror NestedToVarcharCast::WrapChildCast for materialized values.
         // A VARIANT's physical layout is nested even when it holds a scalar.
         if self.ty.id() == LogicalTypeId::Variant {
-            let data = crate::variant::VariantData::from_value(self)?
+            let data = VariantData::from_value(self)?
                 .ok_or_else(|| Error::internal("VARIANT value without data"))?;
             let value = data.to_sql_value(0)?;
             return value.write_element(Self::child_quoting(Some(value.logical_type())), out);

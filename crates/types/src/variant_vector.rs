@@ -1,220 +1,284 @@
-//! VARIANT vectors read and extracted in place (DuckDB's `UnifiedVariantVectorData` and
-//! `VariantUtils::VariantExtract`), without unpacking rows into [`VariantData`]s.
+//! VARIANT vectors read, extracted and built in place (DuckDB's `UnifiedVariantVectorData`,
+//! `VariantUtils::VariantExtract` and `VariantBuilder`), without a copy of each row.
+#![allow(
+    clippy::inline_always,
+    reason = "called several times for each value; the callers' loops need them inlined"
+)]
 
 use roastedduck_common::{Error, Result};
 
-use crate::variant::{VariantData, VariantLogicalType, VariantNested, VariantPathComponent, varint_decode};
-use crate::{ListEntry, LogicalType, Sel, SelectionVector, Vector, VectorKind};
+use crate::variant::{
+    VariantAccess, VariantChild, VariantData, VariantEntry, VariantLogicalType, VariantPathComponent,
+    decimal_size, malformed_vector, varint_encode,
+};
+use crate::{
+    ListEntry, LogicalType, NativeType, Sel, SelectionVector, StringHeap, StringT, Unified, ValidityMask,
+    Vector,
+};
 
-/// A VARIANT vector (or a vector with the VARIANT layout), read row by row in place
-/// (DuckDB's `UnifiedVariantVectorData`). Every value is addressed by its row's slot in
-/// the vector's storage and its index in the row's `values`.
+/// The values of a field or of the elements of a LIST field.
+#[derive(Clone, Copy, Debug)]
+struct Elements<'a, T> {
+    /// The values, if they are stored one after the other without NULLs, as they mostly are.
+    plain: Option<&'a [T]>,
+    /// The slots of the STRUCT the values are a field of; all of them for other elements.
+    parent: Sel<'a>,
+    values: Unified<'a, T>,
+}
+
+impl<'a, T: NativeType> Elements<'a, T> {
+    fn new(parent: Sel<'a>, vector: &'a Vector) -> Self {
+        let values = vector.unified();
+        let is_plain =
+            matches!((parent, values.sel), (Sel::Identity, Sel::Identity)) && values.validity.is_all_valid();
+        Self {
+            plain: is_plain.then_some(values.values),
+            parent,
+            values,
+        }
+    }
+
+    /// Field `index` of the STRUCT elements `vector`.
+    fn field(vector: &'a Vector, index: usize) -> Result<Self> {
+        let field = vector
+            .struct_children()
+            .and_then(|fields| fields.get(index))
+            .ok_or_else(malformed_vector)?;
+        Ok(Self::new(vector.sel(), field))
+    }
+
+    /// Where the value of element `index` is in the storage; `None` for NULL.
+    #[inline(always)]
+    fn position(&self, index: usize) -> Option<usize> {
+        if self.plain.is_some() {
+            return Some(index);
+        }
+        let slot = self.values.slot(self.parent.slot(index));
+        self.values.validity.is_valid(slot).then_some(slot)
+    }
+
+    /// The value of element `index`; `None` for NULL.
+    #[inline(always)]
+    fn get(&self, index: usize) -> Option<T> {
+        match self.plain {
+            Some(values) => Some(values[index]),
+            None => self.values.get(self.parent.slot(index)),
+        }
+    }
+}
+
+/// The rows and the elements of the LIST field `list`.
+fn list_field(list: &Vector) -> Result<(Elements<'_, ListEntry>, &Vector)> {
+    let (child, _) = list.list_child().ok_or_else(malformed_vector)?;
+    Ok((Elements::new(Sel::Identity, list), child))
+}
+
+/// A VARIANT vector, or one with the layout of a VARIANT, read row by row in place whatever
+/// its representation (DuckDB's `UnifiedVariantVectorData`).
 #[derive(Clone, Copy, Debug)]
 pub struct VariantVectorView<'a> {
-    vector: &'a Vector,
-    key_entries: &'a [ListEntry],
+    rows: Sel<'a>,
+    validity: &'a ValidityMask,
+    key_lists: Elements<'a, ListEntry>,
+    keys: Elements<'a, StringT>,
     key_strings: &'a Vector,
-    children_entries: &'a [ListEntry],
-    child_keys_index: &'a Vector,
-    child_values_index: &'a [u32],
-    values_entries: &'a [ListEntry],
-    type_ids: &'a [u8],
-    byte_offsets: &'a [u32],
-    data: &'a Vector,
-}
-
-/// The flat LIST vector `index` of a flat STRUCT's fields, with its flat element vector.
-fn flat_list(fields: &[Vector], index: usize) -> Option<(&Vector, &Vector)> {
-    let list = fields.get(index)?;
-    let (child, _) = list.list_child()?;
-    (list.kind() == VectorKind::Flat && child.kind() == VectorKind::Flat).then_some((list, child))
-}
-
-/// The flat fields of a flat STRUCT element vector.
-fn flat_fields(vector: &Vector) -> Option<&[Vector]> {
-    let fields = vector.struct_children()?;
-    fields
-        .iter()
-        .all(|field| field.kind() == VectorKind::Flat)
-        .then_some(fields)
+    child_lists: Elements<'a, ListEntry>,
+    child_keys: Elements<'a, u32>,
+    child_values: Elements<'a, u32>,
+    value_lists: Elements<'a, ListEntry>,
+    type_ids: Elements<'a, u8>,
+    byte_offsets: Elements<'a, u32>,
+    data: Elements<'a, StringT>,
+    data_strings: &'a Vector,
 }
 
 impl<'a> VariantVectorView<'a> {
-    /// A view of `vector`, whose storage must be flat below its own selection (as scans
-    /// and the VARIANT functions produce); `None` otherwise.
-    pub fn new(vector: &'a Vector) -> Option<Self> {
-        if vector.kind() == VectorKind::Sequence {
-            return None;
-        }
-        let fields = vector.struct_children()?;
-        if fields.len() != 4 || fields.iter().any(|field| field.kind() != VectorKind::Flat) {
-            return None;
-        }
-        let (keys, key_strings) = flat_list(fields, 0)?;
-        let (children, child_entries) = flat_list(fields, 1)?;
-        let (values, value_entries) = flat_list(fields, 2)?;
-        let [child_keys_index, child_values_index] = flat_fields(child_entries)? else {
-            return None;
+    pub fn new(vector: &'a Vector) -> Result<Self> {
+        let [keys, children, values, data] = vector.struct_children().ok_or_else(malformed_vector)? else {
+            return Err(malformed_vector());
         };
-        let [type_ids, byte_offsets] = flat_fields(value_entries)? else {
-            return None;
-        };
-        Some(Self {
-            vector,
-            key_entries: keys.values::<ListEntry>(),
+        let (key_lists, key_strings) = list_field(keys)?;
+        let (child_lists, children) = list_field(children)?;
+        let (value_lists, values) = list_field(values)?;
+        Ok(Self {
+            rows: vector.sel(),
+            validity: vector.validity(),
+            key_lists,
+            keys: Elements::new(Sel::Identity, key_strings),
             key_strings,
-            children_entries: children.values::<ListEntry>(),
-            child_keys_index,
-            child_values_index: child_values_index.values::<u32>(),
-            values_entries: values.values::<ListEntry>(),
-            type_ids: type_ids.values::<u8>(),
-            byte_offsets: byte_offsets.values::<u32>(),
-            data: &fields[3],
+            child_lists,
+            child_keys: Elements::field(children, 0)?,
+            child_values: Elements::field(children, 1)?,
+            value_lists,
+            type_ids: Elements::field(values, 0)?,
+            byte_offsets: Elements::field(values, 1)?,
+            data: Elements::new(Sel::Identity, data),
+            data_strings: data,
         })
     }
 
-    /// The storage slot of row `row`.
+    /// The VARIANT in row `row`; `None` for NULL.
     #[inline]
-    pub fn slot(&self, row: usize) -> usize {
-        self.vector.sel().slot(row)
+    pub fn row(&'a self, row: usize) -> Option<VariantRow<'a>> {
+        let slot = self.rows.slot(row);
+        self.validity.is_valid(slot).then(|| self.slot(slot))
     }
 
-    /// Whether row `row` is not NULL.
+    /// Whether row `row` is NULL.
     #[inline]
-    pub fn is_valid(&self, row: usize) -> bool {
-        !self.vector.is_null(row)
+    pub fn is_null(&self, row: usize) -> bool {
+        !self.validity.is_valid(self.rows.slot(row))
     }
 
-    /// The position in the `values` entries of value `value_index` of slot `slot`.
+    /// The key at `position` of the keys of all rows.
     #[inline]
-    fn value_position(&self, slot: usize, value_index: u32) -> Result<usize> {
-        let entry = self
-            .values_entries
-            .get(slot)
-            .ok_or_else(|| Error::internal("VARIANT row out of range"))?;
-        if u64::from(value_index) >= entry.length {
-            return Err(Error::internal("VARIANT value index out of range"));
+    fn key_string(&self, position: usize) -> &'a [u8] {
+        let keys = &self.keys.values;
+        self.key_strings.string_value(&keys.values[keys.slot(position)])
+    }
+
+    /// The VARIANT in slot `slot` of the vector's storage, which must not be NULL.
+    #[inline]
+    fn slot(&'a self, slot: usize) -> VariantRow<'a> {
+        VariantRow {
+            vector: self,
+            slot,
+            values: self.value_lists.get(slot).unwrap_or_default(),
         }
-        Ok((entry.offset + u64::from(value_index)) as usize)
     }
+}
 
-    /// The type of value `value_index` of slot `slot`.
+/// One VARIANT of a [`VariantVectorView`].
+#[derive(Clone, Copy, Debug)]
+pub struct VariantRow<'a> {
+    vector: &'a VariantVectorView<'a>,
+    slot: usize,
+    values: ListEntry,
+}
+
+/// The position in its child vector of element `index` of a list.
+#[inline]
+fn element(list: ListEntry, index: u32) -> Option<usize> {
+    (u64::from(index) < list.length).then(|| (list.offset + u64::from(index)) as usize)
+}
+
+impl<'a> VariantRow<'a> {
     #[inline]
-    pub fn type_id(&self, slot: usize, value_index: u32) -> Result<VariantLogicalType> {
-        VariantLogicalType::from_u8(self.type_ids[self.value_position(slot, value_index)?])
+    fn key_list(&self) -> ListEntry {
+        self.vector.key_lists.get(self.slot).unwrap_or_default()
     }
 
-    /// The `data` blob of slot `slot`.
     #[inline]
-    pub fn data(&self, slot: usize) -> &'a [u8] {
-        if self.data.is_null(slot) {
-            return &[];
-        }
-        self.data.string_bytes(slot)
+    fn child_list(&self) -> ListEntry {
+        self.vector.child_lists.get(self.slot).unwrap_or_default()
     }
 
-    /// The payload bytes of value `value_index` of slot `slot` (to the end of the blob).
-    #[inline]
-    pub fn payload(&self, slot: usize, value_index: u32) -> Result<&'a [u8]> {
-        let offset = self.byte_offsets[self.value_position(slot, value_index)?] as usize;
-        self.data(slot)
-            .get(offset..)
-            .ok_or_else(|| Error::internal("VARIANT byte offset out of range"))
-    }
-
-    /// The count and first child of an OBJECT or ARRAY value (`DecodeNestedData`).
-    pub fn nested(&self, slot: usize, value_index: u32) -> Result<VariantNested> {
-        let data = self.payload(slot, value_index)?;
-        let mut pos = 0;
-        let child_count = u32::try_from(varint_decode(data, &mut pos)?)
-            .map_err(|_| Error::internal("VARIANT child count out of range"))?;
-        let children_idx = if child_count == 0 {
-            0
-        } else {
-            u32::try_from(varint_decode(data, &mut pos)?)
-                .map_err(|_| Error::internal("VARIANT children index out of range"))?
-        };
-        Ok(VariantNested {
-            child_count,
-            children_idx,
+    /// The payloads of the values.
+    #[inline(always)]
+    fn payloads(&self) -> &'a [u8] {
+        let position = self.vector.data.position(self.slot);
+        position.map_or(&[], |position| {
+            self.vector
+                .data_strings
+                .string_value(&self.vector.data.values.values[position])
         })
     }
 
-    /// The `values` index and key of child `index` of slot `slot`'s `children`.
-    fn child(&self, slot: usize, index: u32) -> Result<(u32, Option<&'a [u8]>)> {
-        let entry = self
-            .children_entries
-            .get(slot)
-            .ok_or_else(|| Error::internal("VARIANT row out of range"))?;
-        if u64::from(index) >= entry.length {
-            return Err(Error::internal("VARIANT child index out of range"));
-        }
-        let position = (entry.offset + u64::from(index)) as usize;
-        let values_index = self.child_values_index[position];
-        if self.child_keys_index.is_null(position) {
-            return Ok((values_index, None));
-        }
-        let keys_index = self.child_keys_index.values::<u32>()[position];
-        let keys = self.key_entries[slot];
-        if u64::from(keys_index) >= keys.length {
-            return Err(Error::internal("VARIANT key index out of range"));
-        }
-        let key = self
-            .key_strings
-            .string_bytes((keys.offset + u64::from(keys_index)) as usize);
-        Ok((values_index, Some(key)))
+    /// The keys, whether children use them or not.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &'a [u8]> + Clone + use<'a> {
+        let vector = self.vector;
+        self.key_list()
+            .range()
+            .map(|position| vector.key_string(position))
     }
 
-    /// The child value of an OBJECT by key, or of an ARRAY by 0-based index
-    /// (`VariantUtils::FindChildValues`).
-    pub fn find_child(
-        &self,
-        slot: usize,
-        nested: VariantNested,
-        component: &VariantPathComponent,
-    ) -> Result<Option<u32>> {
-        match component {
-            VariantPathComponent::Index(index) => {
-                if *index >= nested.child_count {
-                    return Ok(None);
-                }
-                Ok(Some(self.child(slot, nested.children_idx + index)?.0))
-            }
-            VariantPathComponent::Key(key) => {
-                for index in 0..nested.child_count {
-                    let (values_index, child_key) = self.child(slot, nested.children_idx + index)?;
-                    if child_key == Some(key.as_bytes()) {
-                        return Ok(Some(values_index));
-                    }
-                }
-                Ok(None)
-            }
-        }
+    /// Entry `index` of the keys.
+    #[inline]
+    pub fn key_bytes(&self, index: u32) -> Result<&'a [u8]> {
+        element(self.key_list(), index)
+            .map(|position| self.vector.key_string(position))
+            .ok_or_else(|| Error::internal("VARIANT key index out of range"))
     }
 
-    /// The value `path` leads to from the root of slot `slot`, if every level is an
-    /// OBJECT (ARRAY for an index) with that child and the value is not a VARIANT NULL
-    /// (the lookups of `VariantUtils::VariantExtract`).
-    pub fn find_path(&self, slot: usize, path: &[VariantPathComponent]) -> Result<Option<u32>> {
-        let mut value_index = 0;
-        for component in path {
-            let expected = match component {
-                VariantPathComponent::Index(_) => VariantLogicalType::Array,
-                VariantPathComponent::Key(_) => VariantLogicalType::Object,
-            };
-            if self.type_id(slot, value_index)? != expected {
-                return Ok(None);
-            }
-            let nested = self.nested(slot, value_index)?;
-            let Some(child) = self.find_child(slot, nested, component)? else {
-                return Ok(None);
-            };
-            if self.type_id(slot, child)? == VariantLogicalType::VariantNull {
-                return Ok(None);
-            }
-            value_index = child;
-        }
-        Ok(Some(value_index))
+    /// The number of entries in `children`.
+    pub fn child_count(&self) -> u32 {
+        self.child_list().length as u32
+    }
+
+    /// The position of value `index` in the values of all rows.
+    #[inline(always)]
+    fn value_position(&self, index: u32) -> Result<usize> {
+        element(self.values, index).ok_or_else(|| Error::internal("VARIANT value index out of range"))
+    }
+
+    /// A copy of the row.
+    pub fn to_data(&self) -> Result<VariantData> {
+        Ok(VariantData {
+            keys: self.keys().map(Into::into).collect(),
+            children: (0..self.child_count())
+                .map(|index| self.child_at(index))
+                .collect::<Result<_>>()?,
+            values: (0..self.value_count())
+                .map(|index| {
+                    Ok(VariantEntry {
+                        type_id: self.type_tag(index)?,
+                        byte_offset: self.byte_offset(index)?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+            data: self.payloads().to_vec(),
+        })
+    }
+}
+
+impl VariantAccess for VariantRow<'_> {
+    #[inline(always)]
+    fn type_tag(&self, value_index: u32) -> Result<u8> {
+        let position = self.value_position(value_index)?;
+        self.vector.type_ids.get(position).ok_or_else(malformed_vector)
+    }
+
+    #[inline(always)]
+    fn byte_offset(&self, value_index: u32) -> Result<u32> {
+        let position = self.value_position(value_index)?;
+        self.vector
+            .byte_offsets
+            .get(position)
+            .ok_or_else(malformed_vector)
+    }
+
+    #[inline]
+    fn child_at(&self, index: u32) -> Result<VariantChild> {
+        let position = element(self.child_list(), index)
+            .ok_or_else(|| Error::internal("VARIANT child index out of range"))?;
+        Ok(VariantChild {
+            keys_index: self.vector.child_keys.get(position),
+            values_index: self
+                .vector
+                .child_values
+                .get(position)
+                .ok_or_else(malformed_vector)?,
+        })
+    }
+
+    #[inline]
+    fn key(&self, index: u32) -> Result<&[u8]> {
+        self.key_bytes(index)
+    }
+
+    #[inline]
+    fn data(&self) -> &[u8] {
+        self.payloads()
+    }
+
+    #[inline]
+    fn key_count(&self) -> u32 {
+        self.key_list().length as u32
+    }
+
+    #[inline]
+    fn value_count(&self) -> u32 {
+        self.values.length as u32
     }
 }
 
@@ -226,67 +290,21 @@ pub fn extract(input: &Vector, path: &[VariantPathComponent], count: usize) -> R
     if let Some(shredded) = input.shredded_data() {
         return shredded.extract(path, count);
     }
-    let Some(view) = VariantVectorView::new(input) else {
-        return extract_rows(input, path, count);
-    };
-    let Some(fields) = input.struct_children() else {
-        return Err(Error::internal("VARIANT vector without its fields"));
-    };
+    let view = VariantVectorView::new(input)?;
     let rows = if input.is_constant() { count.min(1) } else { count };
+    let slots = (0..rows).map(|row| view.rows.slot(row) + 1).max().unwrap_or(0);
     // The value each referenced slot is rooted at; `None` for NULL results.
-    let slots = fields[2].capacity();
     let mut roots: Vec<Option<u32>> = vec![None; slots];
     for row in 0..rows {
-        if !view.is_valid(row) {
-            continue;
-        }
-        let slot = view.slot(row);
-        if slot < slots {
-            roots[slot] = view.find_path(slot, path)?;
+        if let Some(variant) = view.row(row) {
+            roots[view.rows.slot(row)] = variant.find_path(path)?;
         }
     }
-    // The `values` entry of each row's root, and of the value it becomes.
-    let positions: Vec<(usize, usize)> = roots
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, root)| {
-            let root = (*root)?;
-            if root == 0 {
-                return None;
-            }
-            let entry = view.values_entries.get(slot)?;
-            Some((entry.offset as usize, (entry.offset + u64::from(root)) as usize))
-        })
-        .collect();
-    let mut values = fields[2].clone();
-    if !positions.is_empty() {
-        let entries = values
-            .list_child_mut()
-            .and_then(Vector::struct_children_mut)
-            .ok_or_else(|| Error::internal("VARIANT values without entries"))?;
-        {
-            let type_ids = entries[0].values_mut::<u8>();
-            for &(root, value) in &positions {
-                type_ids[root] = type_ids[value];
-            }
-        }
-        let byte_offsets = entries[1].values_mut::<u32>();
-        for &(root, value) in &positions {
-            byte_offsets[root] = byte_offsets[value];
-        }
-    }
-    let mut result = Vector::flat(LogicalType::variant(), slots.max(1));
-    if let Some(result_fields) = result.struct_children_mut() {
-        result_fields[0] = fields[0].clone();
-        result_fields[1] = fields[1].clone();
-        result_fields[2] = values;
-        result_fields[3] = fields[3].clone();
-    }
-    for (slot, root) in roots.iter().enumerate() {
-        if root.is_none() {
-            result.set_null(slot);
-        }
-    }
+    let mut fields = input.struct_children().ok_or_else(malformed_vector)?.to_vec();
+    root_values(&mut fields[2], &roots)?;
+    let mut result = Vector::flat_with_children(LogicalType::variant(), fields, slots.max(1));
+    let nulls: Vec<usize> = (0..slots).filter(|&slot| roots[slot].is_none()).collect();
+    result.set_rows_null(&nulls);
     Ok(match input.sel() {
         Sel::Identity => result,
         Sel::Constant => {
@@ -297,237 +315,346 @@ pub fn extract(input: &Vector, path: &[VariantPathComponent], count: usize) -> R
     })
 }
 
-/// [`extract`] row by row through [`VariantData`], for vectors whose storage is not flat.
-fn extract_rows(input: &Vector, path: &[VariantPathComponent], count: usize) -> Result<Vector> {
-    let rows = if input.is_constant() { count.min(1) } else { count };
-    let mut result = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let mut current = VariantData::from_vector(input, row)?;
-        for component in path {
-            let Some(data) = current.take() else {
-                break;
-            };
-            let expected = match component {
-                VariantPathComponent::Index(_) => VariantLogicalType::Array,
-                VariantPathComponent::Key(_) => VariantLogicalType::Object,
-            };
-            if data.type_id(0)? != expected {
-                break;
-            }
-            let Some(child) = data.find_child(data.nested(0)?, component)? else {
-                break;
-            };
-            if data.type_id(child)? == VariantLogicalType::VariantNull {
-                break;
-            }
-            current = Some(data.rooted_at(child));
-        }
-        result.push(current);
+/// Makes the values `roots` the first of their rows in `values`, the `values` field of a VARIANT
+/// vector.
+fn root_values(values: &mut Vector, roots: &[Option<u32>]) -> Result<()> {
+    if roots.iter().flatten().all(|&root| root == 0) {
+        return Ok(());
     }
-    let mut vector = VariantData::write_vector(&result, &LogicalType::variant())?;
-    if input.is_constant() {
-        vector.make_constant();
+    values.flatten(roots.len());
+    let positions: Vec<(usize, usize)> = values
+        .values::<ListEntry>()
+        .iter()
+        .zip(roots)
+        .filter_map(|(&entry, &root)| Some((entry.offset as usize, element(entry, root?)?)))
+        .collect();
+    let (_, count) = values.list_child().ok_or_else(malformed_vector)?;
+    let entries = values.list_child_mut().ok_or_else(malformed_vector)?;
+    entries.flatten(count);
+    let [type_ids, byte_offsets] = entries.struct_children_mut().ok_or_else(malformed_vector)? else {
+        return Err(malformed_vector());
+    };
+    type_ids.flatten(count);
+    byte_offsets.flatten(count);
+    let type_ids = type_ids.values_mut::<u8>();
+    let byte_offsets = byte_offsets.values_mut::<u32>();
+    for (root, value) in positions {
+        type_ids[root] = type_ids[value];
+        byte_offsets[root] = byte_offsets[value];
     }
-    Ok(vector)
+    Ok(())
 }
 
-/// Builds a vector with the VARIANT layout row by row, in the layout
-/// [`VariantData::write_vector`] produces, without unpacking rows into [`VariantData`]s.
+/// The `keys_index` of a child of an ARRAY, which has no key (`VARIANT_INVALID_KEY`).
+pub const ARRAY_CHILD: u32 = u32::MAX;
+
+/// How many keys, children, values and data bytes a VARIANT has.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowSizes {
+    pub(crate) keys: u32,
+    pub(crate) children: u32,
+    pub(crate) values: u32,
+    pub(crate) data: u32,
+}
+
+/// Where a row begins in the lists of a [`VariantVectorBuilder`]. It ends where the next one
+/// begins.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RowStart {
+    pub(crate) keys: usize,
+    pub(crate) children: usize,
+    pub(crate) values: usize,
+    pub(crate) data: usize,
+    pub(crate) null: bool,
+}
+
+/// Builds a vector with the VARIANT layout. Its lists hold the rows one after the other, so
+/// rows cost no allocations of their own.
+///
+/// Indexes and offsets are those stored in a VARIANT: they count from the start of the row.
 #[derive(Debug, Default)]
 pub struct VariantVectorBuilder {
-    valid: Vec<bool>,
-    key_entries: Vec<ListEntry>,
-    /// The bytes of all keys, and each key's span in them.
-    key_bytes: Vec<u8>,
-    key_spans: Vec<(usize, usize)>,
-    children_entries: Vec<ListEntry>,
-    child_keys_index: Vec<Option<u32>>,
-    child_values_index: Vec<u32>,
-    values_entries: Vec<ListEntry>,
-    type_ids: Vec<u8>,
-    byte_offsets: Vec<u32>,
-    /// The data blobs of all rows, and each row's span in them.
-    data_bytes: Vec<u8>,
-    data_spans: Vec<(usize, usize)>,
-    /// Where the current row's keys, children, values and data start.
-    row_start: (usize, usize, usize, usize),
+    pub(crate) rows: Vec<RowStart>,
+    pub(crate) keys: Vec<StringT>,
+    /// The bytes of the keys.
+    pub(crate) key_heap: StringHeap,
+    /// The keys of the children, [`ARRAY_CHILD`] for those without one.
+    pub(crate) child_keys: Vec<u32>,
+    pub(crate) child_values: Vec<u32>,
+    pub(crate) type_ids: Vec<u8>,
+    pub(crate) byte_offsets: Vec<u32>,
+    pub(crate) data: Vec<u8>,
 }
 
 impl VariantVectorBuilder {
+    /// A builder for about `rows` rows.
     pub fn with_capacity(rows: usize) -> Self {
         Self {
-            valid: Vec::with_capacity(rows),
-            key_entries: Vec::with_capacity(rows),
-            children_entries: Vec::with_capacity(rows),
-            values_entries: Vec::with_capacity(rows),
-            data_spans: Vec::with_capacity(rows),
+            rows: Vec::with_capacity(rows),
+            type_ids: Vec::with_capacity(rows),
+            byte_offsets: Vec::with_capacity(rows),
             ..Self::default()
         }
     }
 
-    /// A NULL row.
-    pub fn push_null(&mut self) {
-        self.valid.push(false);
-        self.key_entries.push(ListEntry::new(self.key_spans.len(), 0));
-        self.children_entries
-            .push(ListEntry::new(self.child_values_index.len(), 0));
-        self.values_entries.push(ListEntry::new(self.type_ids.len(), 0));
-        self.data_spans.push((self.data_bytes.len(), 0));
+    /// A builder that has all its rows already, with sizes `sizes`, to be written by index.
+    pub(crate) fn with_rows(sizes: &[RowSizes]) -> Self {
+        let mut end = RowStart::default();
+        let rows = sizes
+            .iter()
+            .map(|size| {
+                let start = end;
+                end.keys += size.keys as usize;
+                end.children += size.children as usize;
+                end.values += size.values as usize;
+                end.data += size.data as usize;
+                start
+            })
+            .collect();
+        Self {
+            rows,
+            keys: vec![StringT::default(); end.keys],
+            key_heap: StringHeap::default(),
+            child_keys: vec![0; end.children],
+            child_values: vec![0; end.children],
+            type_ids: vec![0; end.values],
+            byte_offsets: vec![0; end.values],
+            data: vec![0; end.data],
+        }
     }
 
-    /// Starts a non-NULL row.
+    /// Where the last row begins.
+    fn row(&self) -> RowStart {
+        self.rows.last().copied().unwrap_or_default()
+    }
+
+    /// Begins a row, which ends the one before it.
     pub fn start_row(&mut self) {
-        self.row_start = (
-            self.key_spans.len(),
-            self.child_values_index.len(),
-            self.type_ids.len(),
-            self.data_bytes.len(),
-        );
+        self.rows.push(RowStart {
+            keys: self.keys.len(),
+            children: self.child_values.len(),
+            values: self.type_ids.len(),
+            data: self.data.len(),
+            null: false,
+        });
     }
 
-    /// Appends a key to the current row.
-    pub fn push_key(&mut self, key: &[u8]) {
-        self.key_spans.push((self.key_bytes.len(), key.len()));
-        self.key_bytes.extend_from_slice(key);
+    /// Adds a NULL row.
+    pub fn push_null(&mut self) {
+        self.start_row();
+        if let Some(row) = self.rows.last_mut() {
+            row.null = true;
+        }
     }
 
-    /// Appends a child entry to the current row.
-    pub fn push_child(&mut self, keys_index: Option<u32>, values_index: u32) {
-        self.child_keys_index.push(keys_index);
-        self.child_values_index.push(values_index);
+    /// Makes the last row NULL and drops what it has so far.
+    pub fn clear_row(&mut self) {
+        let row = self.row();
+        self.rows.pop();
+        self.keys.truncate(row.keys);
+        self.child_keys.truncate(row.children);
+        self.child_values.truncate(row.children);
+        self.type_ids.truncate(row.values);
+        self.byte_offsets.truncate(row.values);
+        self.data.truncate(row.data);
+        self.push_null();
     }
 
-    /// Appends a value of `type_id` whose payload starts at the current end of the row's
-    /// data.
-    pub fn push_value(&mut self, type_id: VariantLogicalType) -> Result<()> {
-        let offset = u32::try_from(self.data_bytes.len() - self.row_start.3)
-            .map_err(|_| Error::internal("VARIANT exceeds 4 GiB"))?;
+    /// The number of values of the last row.
+    pub fn value_count(&self) -> Result<u32> {
+        u32_of(self.type_ids.len() - self.row().values)
+    }
+
+    /// Adds a key to the last row; returns its index.
+    pub fn push_key(&mut self, key: &[u8]) -> Result<u32> {
+        let key = self.key_heap.add(key);
+        self.push_key_string(key)
+    }
+
+    fn push_key_string(&mut self, key: StringT) -> Result<u32> {
+        let index = u32_of(self.keys.len() - self.row().keys)?;
+        self.keys.push(key);
+        Ok(index)
+    }
+
+    /// Adds `count` empty keys to the last row, to be set with [`Self::set_key`]; returns the
+    /// index of the first.
+    pub(crate) fn push_empty_keys(&mut self, count: usize) -> Result<u32> {
+        let end = self.keys.len();
+        let index = u32_of(end - self.row().keys)?;
+        u32_of(index as usize + count)?;
+        self.keys.resize(end + count, StringT::default());
+        Ok(index)
+    }
+
+    /// Makes `key` key `index` of the last row.
+    pub(crate) fn set_key(&mut self, index: u32, key: &[u8]) {
+        let position = self.row().keys + index as usize;
+        self.keys[position] = self.key_heap.add(key);
+    }
+
+    /// Adds `count` children to the last row; returns the index of the first.
+    fn push_children(&mut self, count: usize) -> Result<u32> {
+        let end = self.child_values.len();
+        let index = u32_of(end - self.row().children)?;
+        u32_of(index as usize + count)?;
+        self.child_values.resize(end + count, 0);
+        self.child_keys.resize(end + count, ARRAY_CHILD);
+        Ok(index)
+    }
+
+    /// Makes child `index` of the last row point at the key and value.
+    pub fn set_child(&mut self, index: u32, child: VariantChild) {
+        let position = self.row().children + index as usize;
+        self.child_keys[position] = child.keys_index.unwrap_or(ARRAY_CHILD);
+        self.child_values[position] = child.values_index;
+    }
+
+    /// Adds a value of `type_id` to the last row, whose data is appended next.
+    fn push_value(&mut self, type_id: VariantLogicalType) -> Result<()> {
+        self.byte_offsets.push(u32_of(self.data.len() - self.row().data)?);
         self.type_ids.push(type_id as u8);
-        self.byte_offsets.push(offset);
         Ok(())
     }
 
-    /// The data of all rows, to append the current row's payloads to.
-    pub fn data_mut(&mut self) -> &mut Vec<u8> {
-        &mut self.data_bytes
+    /// Adds a scalar with the data `payload` to the last row.
+    pub fn push_scalar(&mut self, type_id: VariantLogicalType, payload: &[u8]) -> Result<()> {
+        self.push_value(type_id)?;
+        self.data.extend_from_slice(payload);
+        Ok(())
     }
 
-    /// Ends the current row.
-    pub fn finish_row(&mut self) {
-        let (keys, children, values, data) = self.row_start;
-        self.valid.push(true);
-        self.key_entries
-            .push(ListEntry::new(keys, self.key_spans.len() - keys));
-        self.children_entries
-            .push(ListEntry::new(children, self.child_values_index.len() - children));
-        self.values_entries
-            .push(ListEntry::new(values, self.type_ids.len() - values));
-        self.data_spans.push((data, self.data_bytes.len() - data));
+    /// Adds a scalar that is stored as its length and its bytes, like a VARCHAR, to the last row.
+    pub fn push_string(&mut self, type_id: VariantLogicalType, bytes: &[u8]) -> Result<()> {
+        self.push_value(type_id)?;
+        varint_encode(bytes.len() as u64, &mut self.data);
+        self.data.extend_from_slice(bytes);
+        Ok(())
     }
 
-    /// Appends an unpacked VARIANT value (`None` for NULL).
-    pub fn push_data(&mut self, row: Option<&VariantData>) {
+    /// Adds a DECIMAL to the last row, whose unscaled value is stored in as many of the
+    /// little-endian bytes `unscaled` as its width needs.
+    pub fn push_decimal(&mut self, width: u8, scale: u8, unscaled: &[u8]) -> Result<()> {
+        self.push_value(VariantLogicalType::Decimal)?;
+        self.data.extend_from_slice(&[width, scale]);
+        self.data
+            .extend_from_slice(&unscaled[..decimal_size(width.into())?]);
+        Ok(())
+    }
+
+    /// Adds an OBJECT or ARRAY to the last row with `count` children, to be set with
+    /// [`Self::set_child`]; returns the index of the first.
+    pub fn push_container(&mut self, type_id: VariantLogicalType, count: usize) -> Result<u32> {
+        self.push_value(type_id)?;
+        varint_encode(count as u64, &mut self.data);
+        let first_child = self.push_children(count)?;
+        if count > 0 {
+            varint_encode(first_child.into(), &mut self.data);
+        }
+        Ok(first_child)
+    }
+
+    /// Adds a copy of a VARIANT (`None` for NULL).
+    pub fn push_variant(&mut self, row: Option<&VariantData>) {
         let Some(row) = row else {
             self.push_null();
             return;
         };
         self.start_row();
         for key in &row.keys {
-            self.push_key(key.as_bytes());
+            let key = self.key_heap.add(key.as_bytes());
+            self.keys.push(key);
         }
         for child in &row.children {
-            self.push_child(child.keys_index, child.values_index);
+            self.child_keys.push(child.keys_index.unwrap_or(ARRAY_CHILD));
+            self.child_values.push(child.values_index);
         }
         for value in &row.values {
             self.type_ids.push(value.type_id);
             self.byte_offsets.push(value.byte_offset);
         }
-        self.data_bytes.extend_from_slice(&row.data);
-        self.finish_row();
+        self.data.extend_from_slice(&row.data);
     }
 
-    /// The vector of type `ty` (VARIANT, or its unshredded STRUCT) with the rows.
+    /// The rows as a flat vector of type `ty`, a VARIANT or its unshredded STRUCT.
     pub fn finish(self, ty: &LogicalType) -> Vector {
-        let count = self.valid.len();
-        let field_type = |index: usize| -> LogicalType {
+        let count = self.rows.len();
+        let field_type = |index: usize| {
             ty.struct_children()
                 .and_then(|fields| fields.get(index))
                 .map_or(LogicalType::INVALID, |(_, field)| field.clone())
         };
-        let list_vector = |list_type: LogicalType, entries: &[ListEntry], child: Vector, size: usize| {
-            let mut list = Vector::flat(list_type, count.max(1));
-            list.values_mut::<ListEntry>()[..entries.len()].copy_from_slice(entries);
-            list.set_list_child(child, size);
-            list
+        let entries = |start: fn(&RowStart) -> usize, end: usize| -> Vec<ListEntry> {
+            let ends = self.rows.iter().skip(1).map(start).chain([end]);
+            self.rows
+                .iter()
+                .zip(ends)
+                .map(|(row, end)| ListEntry::new(start(row), end - start(row)))
+                .collect()
         };
-        let struct_vector = |struct_type: LogicalType, fields: Vec<Vector>, rows: usize| {
-            let mut vector = Vector::flat(struct_type, rows.max(1));
-            if let Some(children) = vector.struct_children_mut() {
-                for (child, field) in children.iter_mut().zip(fields) {
-                    *child = field;
-                }
-            }
-            vector
+        // A LIST field of STRUCTs of two fields.
+        let pairs = |index: usize, entries: &[ListEntry], fields: Vec<Vector>, count: usize| {
+            let list = field_type(index);
+            let element = list.child_type().cloned().unwrap_or_default();
+            let elements = Vector::flat_with_children(element, fields, count.max(1));
+            Vector::flat_list(list, entries, elements, count)
         };
 
-        let mut key_vector = Vector::flat(LogicalType::VARCHAR, self.key_spans.len().max(1));
-        for (index, &(start, length)) in self.key_spans.iter().enumerate() {
-            let string = key_vector.add_string(&self.key_bytes[start..start + length]);
-            key_vector.values_mut::<crate::StringT>()[index] = string;
-        }
-        let keys = list_vector(field_type(0), &self.key_entries, key_vector, self.key_spans.len());
+        let mut keys = Vector::flat_from_slice(LogicalType::VARCHAR, &self.keys);
+        keys.add_heap(self.key_heap);
+        let key_entries = entries(|row| row.keys, self.keys.len());
+        let keys = Vector::flat_list(field_type(0), &key_entries, keys, self.keys.len());
 
-        let child_type = field_type(1).child_type().cloned().unwrap_or_default();
-        let total_children = self.child_values_index.len();
-        let mut keys_index = Vector::flat(LogicalType::UINTEGER, total_children.max(1));
-        let mut nulls = Vec::new();
-        {
-            let slots = keys_index.values_mut::<u32>();
-            for (index, key) in self.child_keys_index.iter().enumerate() {
-                match key {
-                    Some(key) => slots[index] = *key,
-                    None => nulls.push(index),
-                }
-            }
+        let mut keys_index = Vector::flat_from_slice(LogicalType::UINTEGER, &self.child_keys);
+        let is_array_child = |&key: &u32| key == ARRAY_CHILD;
+        if self.child_keys.iter().any(is_array_child) {
+            let words = self
+                .child_keys
+                .chunks(64)
+                .map(|keys| {
+                    keys.iter().enumerate().fold(0, |word, (bit, key)| {
+                        word | u64::from(!is_array_child(key)) << bit
+                    })
+                })
+                .collect();
+            keys_index.set_validity(ValidityMask::from_words(words));
         }
-        for index in nulls {
-            keys_index.set_null(index);
-        }
-        let mut values_index = Vector::flat(LogicalType::UINTEGER, total_children.max(1));
-        values_index.values_mut::<u32>()[..total_children].copy_from_slice(&self.child_values_index);
-        let children = list_vector(
-            field_type(1),
-            &self.children_entries,
-            struct_vector(child_type, vec![keys_index, values_index], total_children),
-            total_children,
+        let values_index = Vector::flat_from_slice(LogicalType::UINTEGER, &self.child_values);
+        let child_entries = entries(|row| row.children, self.child_values.len());
+        let children = pairs(
+            1,
+            &child_entries,
+            vec![keys_index, values_index],
+            self.child_values.len(),
         );
 
-        let entry_type = field_type(2).child_type().cloned().unwrap_or_default();
-        let total_values = self.type_ids.len();
-        let mut type_ids = Vector::flat(LogicalType::UTINYINT, total_values.max(1));
-        type_ids.values_mut::<u8>()[..total_values].copy_from_slice(&self.type_ids);
-        let mut byte_offsets = Vector::flat(LogicalType::UINTEGER, total_values.max(1));
-        byte_offsets.values_mut::<u32>()[..total_values].copy_from_slice(&self.byte_offsets);
-        let values = list_vector(
-            field_type(2),
-            &self.values_entries,
-            struct_vector(entry_type, vec![type_ids, byte_offsets], total_values),
-            total_values,
+        let type_ids = Vector::flat_from_slice(LogicalType::UTINYINT, &self.type_ids);
+        let byte_offsets = Vector::flat_from_slice(LogicalType::UINTEGER, &self.byte_offsets);
+        let value_entries = entries(|row| row.values, self.type_ids.len());
+        let values = pairs(
+            2,
+            &value_entries,
+            vec![type_ids, byte_offsets],
+            self.type_ids.len(),
         );
 
-        let mut data = Vector::flat(LogicalType::BLOB, count.max(1));
-        for (index, (&(start, length), &valid)) in self.data_spans.iter().zip(&self.valid).enumerate() {
-            if valid {
-                let string = data.add_string(&self.data_bytes[start..start + length]);
-                data.values_mut::<crate::StringT>()[index] = string;
-            }
-        }
-        let mut result = struct_vector(ty.clone(), vec![keys, children, values, data], count);
-        for (index, &valid) in self.valid.iter().enumerate() {
-            if !valid {
-                result.set_null(index);
-            }
-        }
+        let data_entries = entries(|row| row.data, self.data.len());
+        let heap = StringHeap::from_bytes(self.data);
+        let strings: Vec<StringT> = data_entries
+            .iter()
+            .map(|entry| heap.string_at(entry.offset as usize, entry.length as usize))
+            .collect();
+        let mut data = Vector::flat_from_slice(field_type(3), &strings);
+        data.add_heap(heap);
+
+        let mut result =
+            Vector::flat_with_children(ty.clone(), vec![keys, children, values, data], count.max(1));
+        let nulls: Vec<usize> = (0..count).filter(|&row| self.rows[row].null).collect();
+        result.set_rows_null(&nulls);
         result
     }
+}
+
+fn u32_of(value: usize) -> Result<u32> {
+    u32::try_from(value).map_err(|_| Error::internal("VARIANT exceeds 4 GiB"))
 }

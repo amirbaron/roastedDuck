@@ -1,5 +1,6 @@
 //! Values as SQL literals.
 
+use crate::variant::{VariantAccess, VariantData};
 use crate::{LogicalTypeId, Value};
 use roastedduck_common::{ByteString, Result, byte_format as format};
 
@@ -115,7 +116,7 @@ impl Value {
                 format!("union_value({name} := {})::{ty}", member.try_to_sql_string()?)
             }
             LogicalTypeId::Variant => {
-                let data = crate::variant::VariantData::from_value(self)?
+                let data = VariantData::from_value(self)?
                     .ok_or_else(|| roastedduck_common::Error::internal("VARIANT value without data"))?;
                 data.to_sql_value(0)?.variant_payload_sql()?
             }

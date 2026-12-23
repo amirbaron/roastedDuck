@@ -10,11 +10,12 @@ use std::sync::Arc;
 
 use roastedduck_common::{ByteString, Error, Result};
 use roastedduck_function::{BindInput, FunctionData, ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::variant::{VariantData, VariantLogicalType};
+use roastedduck_types::variant::{VariantAccess, VariantLogicalType};
+use roastedduck_types::variant_vector::{VariantRow, VariantVectorView};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value, Vector};
 
 /// A resolved path: the VARIANT and the index of the value the path leads to.
-pub type PathNode<'a> = Option<(&'a VariantData, u32)>;
+pub type PathNode<'a> = Option<(&'a VariantRow<'a>, u32)>;
 
 /// Writes the result of one path for one row (the `write_fn` of `VariantPathFunction::Execute`).
 pub type PathWriter = Arc<dyn Fn(PathNode<'_>) -> Result<Value> + Send + Sync>;
@@ -99,22 +100,13 @@ fn bind_path(function: &mut ScalarFunction, input: &BindInput<'_>) -> Result<Opt
 
 /// `VariantPathFunction::ResolvePath`: walks the keys of `path` through OBJECTs (the first child
 /// of a key wins); `None` when the path is missing.
-fn resolve_path<'a>(data: &'a VariantData, path: &[ByteString]) -> Result<PathNode<'a>> {
+fn resolve_path<'a>(data: &'a VariantRow<'a>, path: &[ByteString]) -> Result<PathNode<'a>> {
     let mut index = 0;
     for key in path {
         if data.type_id(index)? != VariantLogicalType::Object {
             return Ok(None);
         }
-        let nested = data.nested(index)?;
-        let mut found = None;
-        for child in 0..nested.child_count {
-            let child = data.child(nested, child)?;
-            if data.child_key(child)? == key {
-                found = Some(child.values_index);
-                break;
-            }
-        }
-        match found {
+        match data.find_key(data.nested(index)?, key.as_bytes())? {
             Some(child) => index = child,
             None => return Ok(None),
         }
@@ -131,9 +123,10 @@ fn execute(
     write: &PathWriter,
 ) -> Result<Vector> {
     let rows = if input.is_constant() { count.min(1) } else { count };
+    let view = VariantVectorView::new(input)?;
     let mut out = Vector::flat(result_type.clone(), rows.max(1));
     for row in 0..rows {
-        let Some(data) = VariantData::from_vector(input, row)? else {
+        let Some(data) = view.row(row) else {
             out.set_null(row);
             continue;
         };
@@ -244,7 +237,7 @@ pub fn variant_keys_functions() -> ScalarFunctionSet {
             let mut keys = Vec::new();
             if data.type_id(index)? == VariantLogicalType::Object {
                 for child in data.sorted_object_children(data.nested(index)?)? {
-                    keys.push(Value::bytes(LogicalType::VARCHAR, data.child_key(child)?.as_bytes()));
+                    keys.push(Value::bytes(LogicalType::VARCHAR, data.child_key(child)?));
                 }
             }
             Ok(Value::list(LogicalType::VARCHAR, keys))

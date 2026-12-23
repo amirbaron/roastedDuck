@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{BindInput, FunctionData, NullHandling, ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::variant::{VariantData, VariantLogicalType, VariantPathComponent};
-use roastedduck_types::{LogicalType, LogicalTypeId, Value, Vector};
+use roastedduck_types::variant::{VariantAccess, VariantLogicalType, VariantPathComponent};
+use roastedduck_types::variant_normalizer::VariantNormalizer;
+use roastedduck_types::variant_vector::VariantVectorView;
+use roastedduck_types::{LogicalType, LogicalTypeId, StringVectorBuilder};
 
 /// The path step of a `variant_extract` call (DuckDB's `VariantExtractBindData`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,33 +18,6 @@ impl FunctionData for ExtractPath {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
-}
-
-/// Applies `kernel` to every row of a VARIANT column, producing a vector of `ty`; NULL
-/// rows stay NULL unless `kernel` handles them.
-fn map_rows(
-    input: &Vector,
-    count: usize,
-    ty: &LogicalType,
-    mut kernel: impl FnMut(Option<VariantData>) -> Result<Option<Value>>,
-) -> Result<Vector> {
-    let rows = if input.is_constant() { count.min(1) } else { count };
-    let mut out = Vector::flat(ty.clone(), rows.max(1));
-    for row in 0..rows {
-        match kernel(VariantData::from_vector(input, row)?)? {
-            Some(value) if !value.is_null() => out.set_value(row, &value)?,
-            _ => out.set_null(row),
-        }
-    }
-    if input.is_constant() {
-        let value = out.get_value(0);
-        return if value.is_null() {
-            Ok(Vector::constant_null(ty.clone()))
-        } else {
-            Vector::constant(&value)
-        };
-    }
-    Ok(out)
 }
 
 /// `VariantExtractBind`: the path must be a constant VARCHAR (field) or integer of any type
@@ -127,19 +102,23 @@ pub fn variant_typeof_functions() -> ScalarFunctionSet {
         |args, _, result| {
             let input = args.column(0);
             let rows = if input.is_constant() { args.len().min(1) } else { args.len() };
-            let mut out = Vector::flat(LogicalType::VARCHAR, rows.max(1));
-            let mut name = Vec::new();
+            let view = VariantVectorView::new(input)?;
+            let mut names = StringVectorBuilder::default();
             for row in 0..rows {
-                name.clear();
-                match VariantData::from_vector(input, row)? {
-                    Some(data) => data.write_type_name(0, &mut name)?,
-                    None => name.extend_from_slice(VariantLogicalType::VariantNull.name().as_bytes()),
+                let start = names.buffer().len();
+                match view.row(row) {
+                    Some(variant) => variant.write_type_name(0, names.buffer())?,
+                    None => names
+                        .buffer()
+                        .extend_from_slice(VariantLogicalType::VariantNull.name().as_bytes()),
                 }
                 // The C++ kernel adds type_str.c_str() to its VARCHAR vector.
-                let text = name.split(|byte| *byte == 0).next().unwrap_or_default();
-                let string = out.add_string(text);
-                out.values_mut::<roastedduck_types::StringT>()[row] = string;
+                if let Some(end) = names.buffer()[start..].iter().position(|&byte| byte == 0) {
+                    names.buffer().truncate(start + end);
+                }
+                names.finish_row();
             }
+            let mut out = names.finish(LogicalType::VARCHAR);
             if input.is_constant() {
                 out.make_constant();
             }
@@ -161,10 +140,23 @@ pub fn variant_normalize_functions() -> ScalarFunctionSet {
         vec![LogicalType::variant()],
         LogicalType::variant(),
         |args, _, result| {
-            let ty = result.logical_type().clone();
-            *result = map_rows(args.column(0), args.len(), &ty, |data| {
-                data.map(|data| Ok(data.normalize()?.to_value())).transpose()
-            })?;
+            let input = args.column(0);
+            let rows = if input.is_constant() { args.len().min(1) } else { args.len() };
+            let view = VariantVectorView::new(input)?;
+            let mut out = VariantNormalizer::with_capacity(rows);
+            for row in 0..rows {
+                match view.row(row) {
+                    Some(variant) => {
+                        out.start_row();
+                        out.visit(&variant, 0)?;
+                    }
+                    None => out.push_null(),
+                }
+            }
+            *result = out.finish(&LogicalType::variant());
+            if input.is_constant() {
+                result.make_constant();
+            }
             Ok(())
         },
     );

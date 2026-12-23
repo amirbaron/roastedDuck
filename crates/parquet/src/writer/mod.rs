@@ -597,7 +597,8 @@ fn transform_variant_columns(
     columns: &mut [ColumnWriter],
     chunks: &mut [(Vec<Vector>, usize)],
 ) -> Result<()> {
-    use roastedduck_types::variant::VariantData;
+    use roastedduck_types::parquet_variant::encode::{AnalyzeData, to_parquet_variant};
+    use roastedduck_types::variant_vector::VariantVectorView;
     for (index, column) in columns.iter_mut().enumerate() {
         if !column.has_transform()? {
             continue;
@@ -605,20 +606,17 @@ fn transform_variant_columns(
         let ColumnWriter::Variant(writer) = column else {
             continue;
         };
-        let mut rows: Vec<Vec<Option<VariantData>>> = Vec::with_capacity(chunks.len());
-        for (vectors, count) in chunks.iter() {
-            let vector = &vectors[index];
-            let mut chunk_rows = Vec::with_capacity(*count);
-            for row in 0..*count {
-                chunk_rows.push(VariantData::from_vector(vector, row)?);
-            }
-            rows.push(chunk_rows);
-        }
         if writer.child_count() == 2 && !writer.analyzed {
             // `AnalyzeSchema` over the first row group.
-            let mut analysis = roastedduck_types::parquet_variant::encode::AnalyzeData::default();
-            for row in rows.iter().flatten() {
-                analysis.analyze(row.as_ref(), 0)?;
+            let mut analysis = AnalyzeData::default();
+            for (vectors, count) in chunks.iter() {
+                let view = VariantVectorView::new(&vectors[index])?;
+                for row in 0..*count {
+                    match view.row(row) {
+                        Some(variant) => analysis.analyze(&variant, 0)?,
+                        None => analysis.analyze_null(),
+                    }
+                }
             }
             writer.analyzed = true;
             if let Some(shredded) = analysis.shredded_type() {
@@ -626,22 +624,13 @@ fn transform_variant_columns(
             }
         }
         let struct_type = writer.transformed_type().clone();
-        for ((vectors, count), chunk_rows) in chunks.iter_mut().zip(&rows) {
-            let values = roastedduck_types::parquet_variant::encode::to_parquet_variant(
-                chunk_rows,
-                writer.shredding.as_ref(),
-                &struct_type,
-            )?;
-            let mut vector = Vector::flat(struct_type.clone(), (*count).max(1));
-            for (row, value) in values.iter().enumerate() {
-                // The SQL conversion function returns an encoded null. COPY
-                // preserves SQL NULL on the enclosing optional Parquet group.
-                if chunk_rows[row].is_none() {
-                    vector.set_null(row);
-                } else {
-                    vector.set_value(row, value)?;
-                }
-            }
+        for (vectors, count) in chunks.iter_mut() {
+            let source = &vectors[index];
+            let mut vector = to_parquet_variant(source, *count, writer.shredding.as_ref(), &struct_type)?;
+            // The SQL conversion function returns an encoded null. COPY preserves SQL NULL on the
+            // enclosing optional Parquet group.
+            let nulls: Vec<usize> = (0..*count).filter(|&row| source.is_null(row)).collect();
+            vector.set_rows_null(&nulls);
             vectors[index] = vector;
         }
     }

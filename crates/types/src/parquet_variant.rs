@@ -4,13 +4,11 @@
 
 pub mod encode;
 
-use std::collections::BTreeMap;
-
 use roastedduck_common::{Error, ErrorKind, Result};
 
-use crate::variant::VariantData;
-use crate::variant_value::{VariantValue, to_variant};
-use crate::{LogicalType, Value, Vector};
+use crate::variant::{VariantChild, VariantLogicalType as V};
+use crate::variant_vector::VariantVectorBuilder;
+use crate::{Interval, LogicalType, Vector};
 
 fn io_error(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, message.into())
@@ -20,38 +18,47 @@ fn corrupt_value() -> Error {
     io_error("Corrupted VARIANT 'value' buffer")
 }
 
-/// `ReadVariableLengthLittleEndian`.
-fn read_le(length_in_bytes: usize, data: &[u8], offset: &mut usize) -> Result<usize> {
-    if length_in_bytes > 8 {
-        return Err(Error::not_implemented(format!(
-            "Can't read little-endian value of {length_in_bytes} bytes"
-        )));
-    }
-    let end = offset
-        .checked_add(length_in_bytes)
-        .filter(|&end| end <= data.len());
-    let Some(end) = end else {
-        return Err(io_error(format!(
-            "Data corruption detected, read of length_in_bytes ({length_in_bytes}) would exceed buffer capacity"
-        )));
-    };
-    let mut buffer = [0u8; 8];
-    buffer[..length_in_bytes].copy_from_slice(&data[*offset..end]);
-    *offset = end;
+/// The `size` bytes at `offset`, or DuckDB's error if they are not all in `data`
+/// (`CheckBinaryRead`).
+fn read(data: &[u8], offset: usize, size: usize) -> Result<&[u8]> {
+    data.get(offset..)
+        .and_then(|data| data.get(..size))
+        .ok_or_else(|| {
+            io_error(format!(
+                "Data corruption detected, read of length_in_bytes ({size}) would exceed buffer capacity"
+            ))
+        })
+}
+
+/// `LoadChecked`: the `N` bytes at `offset`.
+fn fixed<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    bytes.copy_from_slice(read(data, offset, N)?);
+    Ok(bytes)
+}
+
+/// `ReadVariableLengthLittleEndian`: the number of 1 to 4 bytes at `offset`, which moves behind it.
+fn read_le(width: usize, data: &[u8], offset: &mut usize) -> Result<usize> {
+    let mut buffer = [0; 8];
+    buffer[..width].copy_from_slice(read(data, *offset, width)?);
+    *offset += width;
     Ok(u64::from_le_bytes(buffer) as usize)
 }
 
-/// The dictionary of a variant `metadata` buffer (`VariantMetadata`).
-#[derive(Debug)]
-pub struct VariantMetadata {
-    pub strings: Vec<roastedduck_common::ByteString>,
-    /// The length of the metadata in its buffer (`total_size`).
-    pub total_size: usize,
+/// The dictionary of a variant `metadata` buffer (`VariantMetadata`), read in place.
+#[derive(Clone, Copy, Debug)]
+pub struct VariantMetadata<'a> {
+    /// The buffer up to the end of the last key.
+    data: &'a [u8],
+    key_count: usize,
+    offset_width: usize,
+    /// Where the keys begin, which their offsets count from.
+    keys: usize,
 }
 
-impl VariantMetadata {
-    /// Parses a `metadata` buffer.
-    pub fn new(metadata: &[u8]) -> Result<Self> {
+impl<'a> VariantMetadata<'a> {
+    /// Reads the metadata at the start of `metadata`, and checks all its keys.
+    pub fn new(metadata: &'a [u8]) -> Result<Self> {
         let Some(&header) = metadata.first() else {
             return Err(io_error("Corrupted VARIANT 'metadata' buffer, empty or nullptr"));
         };
@@ -61,145 +68,125 @@ impl VariantMetadata {
                 "Only version 1 of the Variant encoding scheme is supported, found version: {version}"
             )));
         }
-        let offset_size = usize::from((header >> 6) & 0x3) + 1;
+        let offset_width = usize::from((header >> 6) & 0x3) + 1;
         let mut position = 1;
-        let dictionary_size = read_le(offset_size, metadata, &mut position)?;
-        let data_start = dictionary_size
+        let key_count = read_le(offset_width, metadata, &mut position)?;
+        let keys = key_count
             .checked_add(1)
-            .and_then(|count| count.checked_mul(offset_size))
+            .and_then(|count| count.checked_mul(offset_width))
             .and_then(|size| size.checked_add(position))
             .ok_or_else(|| io_error("Corrupted VARIANT 'metadata' buffer"))?;
-        let mut last_offset = read_le(offset_size, metadata, &mut position)?;
-        let mut strings = Vec::with_capacity(dictionary_size.min(metadata.len()));
-        for _ in 0..dictionary_size {
-            let next_offset = read_le(offset_size, metadata, &mut position)?;
+        let mut last_offset = read_le(offset_width, metadata, &mut position)?;
+        for _ in 0..key_count {
+            let next_offset = read_le(offset_width, metadata, &mut position)?;
             if next_offset < last_offset {
                 return Err(io_error(
                     "Corrupted VARIANT 'metadata' buffer, the next dictionary offset is smaller than the last offset",
                 ));
             }
-            let start = data_start.checked_add(last_offset);
-            let end = data_start.checked_add(next_offset);
-            let Some(bytes) = start.zip(end).and_then(|(start, end)| metadata.get(start..end)) else {
+            let start = keys.checked_add(last_offset);
+            let end = keys.checked_add(next_offset);
+            let Some(key) = start.zip(end).and_then(|(start, end)| metadata.get(start..end)) else {
                 return Err(io_error("Corrupted VARIANT 'metadata' buffer"));
             };
-            if std::str::from_utf8(bytes).is_err() {
+            if std::str::from_utf8(key).is_err() {
                 return Err(io_error(
                     "Corrupted VARIANT 'metadata' buffer, a dictionary key isn't valid UTF8",
                 ));
             }
-            strings.push(bytes.into());
             last_offset = next_offset;
         }
         Ok(Self {
-            strings,
-            total_size: position + last_offset,
+            data: &metadata[..(keys + last_offset).min(metadata.len())],
+            key_count,
+            offset_width,
+            keys,
         })
     }
-}
 
-/// The value of `bytes[offset..offset + N]` as an array.
-fn fixed<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N]> {
-    offset
-        .checked_add(N)
-        .and_then(|end| data.get(offset..end))
-        .and_then(|bytes| bytes.try_into().ok())
-        .ok_or_else(corrupt_value)
-}
-
-/// The number of decimal digits of `value` (`floor(log10(|value|)) + 1`), 1 for 0.
-fn decimal_digits(value: i64) -> u8 {
-    let mut magnitude = value.unsigned_abs();
-    let mut digits = 0;
-    while magnitude > 0 {
-        magnitude /= 10;
-        digits += 1;
-    }
-    digits.max(1)
-}
-
-fn checked_string(bytes: &[u8]) -> Result<Value> {
-    if std::str::from_utf8(bytes).is_err() {
-        return Err(io_error(
-            "Can't decode Variant short-string, string isn't valid UTF8",
-        ));
-    }
-    Ok(Value::bytes(crate::LogicalType::VARCHAR, bytes))
-}
-
-/// `VariantBinaryDecoder::PrimitiveTypeDecode`.
-fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<VariantValue> {
-    use crate::{Date, Time, Timestamp, Uuid};
-    let value = match primitive_type {
-        0 => return Ok(VariantValue::null()),
-        1 => Value::boolean(true),
-        2 => Value::boolean(false),
-        3 => Value::tinyint(i8::from_le_bytes(fixed(data, offset)?)),
-        4 => Value::smallint(i16::from_le_bytes(fixed(data, offset)?)),
-        5 => Value::integer(i32::from_le_bytes(fixed(data, offset)?)),
-        6 => Value::bigint(i64::from_le_bytes(fixed(data, offset)?)),
-        7 => Value::double(f64::from_le_bytes(fixed(data, offset)?)),
-        8..=10 => {
-            let scale = *data.get(offset).ok_or_else(corrupt_value)?;
-            if scale > 38 {
-                return Err(io_error(format!(
-                    "Corrupted VARIANT 'value' buffer, decimal scale {scale} exceeds the maximum of 38"
-                )));
-            }
-            let (unscaled, width) = match primitive_type {
-                8 => {
-                    let n = i32::from_le_bytes(fixed(data, offset + 1)?);
-                    (i128::from(n), decimal_digits(i64::from(n)))
-                }
-                9 => {
-                    let n = i64::from_le_bytes(fixed(data, offset + 1)?);
-                    (i128::from(n), decimal_digits(n))
-                }
-                _ => {
-                    let n = i128::from_le_bytes(fixed(data, offset + 1)?);
-                    if n.unsigned_abs() >= 10u128.pow(38) {
-                        return Err(io_error(
-                            "Corrupted VARIANT 'value' buffer, DECIMAL16 value exceeds the maximum width of 38",
-                        ));
-                    }
-                    (n, 38)
-                }
-            };
-            Value::decimal(unscaled, width.max(scale), scale)
+    /// Entry `id` of the dictionary.
+    pub fn key(&self, id: usize) -> Result<&'a [u8]> {
+        if id >= self.key_count {
+            return Err(corrupt_value());
         }
-        11 => Value::date(Date(i32::from_le_bytes(fixed(data, offset)?))),
-        12 => Value::timestamp_tz(Timestamp(i64::from_le_bytes(fixed(data, offset)?))),
-        13 => Value::timestamp(Timestamp(i64::from_le_bytes(fixed(data, offset)?))),
-        14 => Value::float(f32::from_le_bytes(fixed(data, offset)?)),
+        let mut position = 1 + (id + 1) * self.offset_width;
+        let start = read_le(self.offset_width, self.data, &mut position)?;
+        let end = read_le(self.offset_width, self.data, &mut position)?;
+        self.data
+            .get(self.keys + start..self.keys + end)
+            .ok_or_else(corrupt_value)
+    }
+
+    /// The size of the metadata in its buffer (`total_size`).
+    pub fn size(&self) -> usize {
+        self.data.len()
+    }
+}
+
+/// `ComputeDecimalWidth`: the number of digits of `value`. The logarithm of a value with 15 or more
+/// digits can round up to the next power of ten, which gives one more, like in DuckDB.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "the logarithm is between 0 and 19"
+)]
+fn decimal_width(value: i64) -> u8 {
+    if value == 0 {
+        return 1;
+    }
+    (value.unsigned_abs() as f64).log10().floor() as u8 + 1
+}
+
+/// `VariantBinaryDecoder::PrimitiveTypeDecode`: adds the scalar at `offset` to the last row of
+/// `out`.
+fn decode_primitive(
+    primitive_type: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut VariantVectorBuilder,
+) -> Result<()> {
+    let fixed_type = match primitive_type {
+        0 => V::VariantNull,
+        1 => V::BoolTrue,
+        2 => V::BoolFalse,
+        3 => V::Int8,
+        4 => V::Int16,
+        5 => V::Int32,
+        6 => V::Int64,
+        7 => V::Double,
+        8..=10 => return decode_decimal(primitive_type, data, offset, out),
+        11 => V::Date,
+        12 => V::TimestampMicrosTz,
+        13 => V::TimestampMicros,
+        14 => V::Float,
         15 | 16 => {
             let size = u32::from_le_bytes(fixed(data, offset)?) as usize;
-            let start = offset + 4;
-            let bytes = start
-                .checked_add(size)
-                .and_then(|end| data.get(start..end))
-                .ok_or_else(corrupt_value)?;
+            let bytes = read(data, offset + 4, size)?;
             if primitive_type == 15 {
-                Value::blob(bytes)
-            } else {
-                checked_string(bytes)?
+                return out.push_string(V::Blob, bytes);
             }
+            if std::str::from_utf8(bytes).is_err() {
+                return Err(io_error("Can't decode Variant string, it isn't valid UTF8"));
+            }
+            return out.push_string(V::Varchar, bytes);
         }
         17 => {
             let micros = i64::from_le_bytes(fixed(data, offset)?);
-            if !(0..=crate::Interval::MICROS_PER_DAY).contains(&micros) {
+            if !(0..=Interval::MICROS_PER_DAY).contains(&micros) {
                 return Err(io_error(format!(
                     "Corrupted VARIANT 'value' buffer, TIME value ({micros}) is out of range"
                 )));
             }
-            Value::time(Time(micros))
+            V::TimeMicros
         }
         // 2.0.1 keeps the nanoseconds (`TIMESTAMP_NANOS_TZ`).
-        18 => Value::timestamp_tz_ns(i64::from_le_bytes(fixed(data, offset)?)),
-        19 => Value::timestamp_ns(i64::from_le_bytes(fixed(data, offset)?)),
+        18 => V::TimestampNanosTz,
+        19 => V::TimestampNanos,
         20 => {
-            let bytes: [u8; 16] = fixed(data, offset)?;
             // `ReadParquetUUID`: big-endian bytes with the sign bit flipped.
-            Value::uuid(Uuid((u128::from_be_bytes(bytes) ^ (1u128 << 127)) as i128))
+            let uuid = u128::from_be_bytes(fixed(data, offset)?) ^ (1 << 127);
+            return out.push_scalar(V::Uuid, &uuid.to_le_bytes());
         }
         other => {
             return Err(Error::not_implemented(format!(
@@ -207,138 +194,193 @@ fn decode_primitive(primitive_type: u8, data: &[u8], offset: usize) -> Result<Va
             )));
         }
     };
-    Ok(VariantValue::Primitive(value))
+    // Both encodings store the other scalars the same way.
+    let size = fixed_type.fixed_size().unwrap_or_default();
+    out.push_scalar(fixed_type, read(data, offset, size)?)
 }
 
-/// One unfinished Parquet container. Offsets are relative to the start of
-/// the payload, after the optional object field ids and the offset table.
-struct DecodeFrame {
-    value: VariantValue,
-    remaining: usize,
-    id_width: usize,
-    ids: usize,
-    offset_width: usize,
-    offsets: usize,
-    payload: usize,
-    next: usize,
-}
-
-impl DecodeFrame {
-    fn new(data: &[u8], offset: usize, header: u8) -> Result<Self> {
-        let object = header & 3 == 2;
-        let id_width = if object {
-            usize::from((header >> 4) & 3) + 1
-        } else {
-            0
-        };
-        let offset_width = usize::from((header >> 2) & 3) + 1;
-        let large = header & (if object { 0x40 } else { 0x10 }) != 0;
-        let (count, ids) = element_count(data, offset, large)?;
-        let mut offsets = count
-            .checked_mul(id_width)
-            .and_then(|size| ids.checked_add(size))
-            .ok_or_else(corrupt_value)?;
-        let payload = count
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(offset_width))
-            .and_then(|size| offsets.checked_add(size))
-            .ok_or_else(corrupt_value)?;
-        let next = read_le(offset_width, data, &mut offsets)?;
-        let value = if object {
-            VariantValue::Object(BTreeMap::new())
-        } else {
-            VariantValue::Array(Vec::with_capacity(count.min(data.len())))
-        };
-        Ok(Self {
-            value,
-            remaining: count,
-            id_width,
-            ids,
-            offset_width,
-            offsets,
-            payload,
-            next,
-        })
+fn decode_decimal(
+    primitive_type: u8,
+    data: &[u8],
+    offset: usize,
+    out: &mut VariantVectorBuilder,
+) -> Result<()> {
+    let [scale] = fixed(data, offset)?;
+    if scale > 38 {
+        return Err(io_error(format!(
+            "Corrupted VARIANT 'value' buffer, decimal scale {scale} exceeds the maximum of 38"
+        )));
     }
-
-    fn next_child(&mut self, data: &[u8]) -> Result<Option<usize>> {
-        if self.remaining == 0 {
-            return Ok(None);
+    let (unscaled, width) = match primitive_type {
+        8 => {
+            let n = i32::from_le_bytes(fixed(data, offset + 1)?);
+            (i128::from(n), decimal_width(n.into()))
         }
-        self.remaining -= 1;
-        let offset = self.payload.checked_add(self.next).ok_or_else(corrupt_value)?;
-        self.next = read_le(self.offset_width, data, &mut self.offsets)?;
-        Ok(Some(offset))
-    }
-
-    fn append(&mut self, metadata: &VariantMetadata, data: &[u8], child: VariantValue) -> Result<()> {
-        match &mut self.value {
-            VariantValue::Object(fields) => {
-                let id = read_le(self.id_width, data, &mut self.ids)?;
-                let key = metadata.strings.get(id).ok_or_else(corrupt_value)?;
-                // Field IDs may alias the same dictionary text. Uniqueness
-                // applies to decoded keys within this object only.
-                if fields.insert(key.clone(), child).is_some() {
-                    return Err(Error::new_bytes(
-                        ErrorKind::InvalidInput,
-                        roastedduck_common::byte_format!(
-                            "Invalid VARIANT: object contains the key \"{key}\" more than once"
-                        )
-                        .into_bytes(),
-                    ));
-                }
-            }
-            VariantValue::Array(items) => items.push(child),
-            _ => return Err(corrupt_value()),
+        9 => {
+            let n = i64::from_le_bytes(fixed(data, offset + 1)?);
+            (i128::from(n), decimal_width(n))
         }
-        Ok(())
-    }
+        _ => {
+            let n = i128::from_le_bytes(fixed(data, offset + 1)?);
+            if n.unsigned_abs() >= 10u128.pow(38) {
+                return Err(io_error(
+                    "Corrupted VARIANT 'value' buffer, DECIMAL16 value exceeds the maximum width of 38",
+                ));
+            }
+            (n, 38)
+        }
+    };
+    out.push_decimal(width.max(scale), scale, &unscaled.to_le_bytes())
 }
 
-/// `VariantBinaryDecoder::Decode`: decode depth first without using a call
-/// frame for each nested value. Close parents as their last children finish.
-pub fn decode(metadata: &VariantMetadata, data: &[u8], mut offset: usize) -> Result<VariantValue> {
-    let mut stack = Vec::new();
-    'visit: loop {
-        let header = *data.get(offset).ok_or_else(corrupt_value)?;
-        offset += 1;
-        let mut value = match header & 3 {
-            0 => decode_primitive(header >> 2, data, offset)?,
-            1 => {
-                let size = usize::from(header >> 2);
-                let bytes = data.get(offset..offset + size).ok_or_else(corrupt_value)?;
-                VariantValue::Primitive(checked_string(bytes)?)
-            }
-            _ => {
-                let mut frame = DecodeFrame::new(data, offset, header)?;
-                if let Some(child) = frame.next_child(data)? {
-                    stack.push(frame);
-                    offset = child;
-                    continue;
-                }
-                frame.value
-            }
-        };
-        while let Some(mut frame) = stack.pop() {
-            frame.append(metadata, data, value)?;
-            if let Some(child) = frame.next_child(data)? {
-                stack.push(frame);
-                offset = child;
-                continue 'visit;
-            }
-            value = frame.value;
-        }
-        return Ok(value);
-    }
+/// Whether the value at the start of `data` is an OBJECT.
+pub fn is_object(data: &[u8]) -> Result<bool> {
+    Ok(read(data, 0, 1)?[0] & 3 == 2)
 }
 
-/// The element count of an OBJECT or ARRAY: 1 or 4 bytes.
-fn element_count(data: &[u8], offset: usize, is_large: bool) -> Result<(usize, usize)> {
-    if is_large {
-        Ok((u32::from_le_bytes(fixed(data, offset)?) as usize, offset + 4))
+/// Whether the value at the start of `data` is a VARIANT null.
+pub fn is_null(data: &[u8]) -> bool {
+    data.first() == Some(&0)
+}
+
+/// A child of an OBJECT or ARRAY that is not decoded yet.
+#[derive(Clone, Copy, Debug)]
+struct Child<'a> {
+    /// The key of a field.
+    key: Option<&'a [u8]>,
+    /// Where it is in the buffer.
+    offset: usize,
+}
+
+/// Appends the children of the OBJECT or ARRAY with the header `header`, whose contents are at
+/// `offset`, to `children`: the fields of an OBJECT in the order of their keys.
+fn read_children<'a>(
+    metadata: &VariantMetadata<'a>,
+    data: &[u8],
+    header: u8,
+    offset: usize,
+    children: &mut Vec<Child<'a>>,
+) -> Result<()> {
+    let is_object = header & 3 == 2;
+    let (id_width, is_large) = if is_object {
+        (usize::from((header >> 4) & 3) + 1, header & 0x40 != 0)
     } else {
-        let count = *data.get(offset).ok_or_else(corrupt_value)?;
-        Ok((usize::from(count), offset + 1))
+        (0, header & 0x10 != 0)
+    };
+    let offset_width = usize::from((header >> 2) & 3) + 1;
+    // The number of children takes 1 or 4 bytes. Their field ids come next, then the offsets of
+    // their values and the end of the last one, then the values.
+    let mut ids = offset;
+    let count = read_le(if is_large { 4 } else { 1 }, data, &mut ids)?;
+    let mut offsets = ids + count * id_width;
+    let values = offsets + (count + 1) * offset_width;
+    let first = children.len();
+    let mut is_sorted = true;
+    for _ in 0..count {
+        let key = if is_object {
+            let key = metadata.key(read_le(id_width, data, &mut ids)?)?;
+            is_sorted &= children[first..].last().is_none_or(|last| last.key < Some(key));
+            Some(key)
+        } else {
+            None
+        };
+        let offset = values + read_le(offset_width, data, &mut offsets)?;
+        // DuckDB looks at the headers of all fields first, and at an element's when it gets there.
+        // An element cannot be there if the list of offsets is cut off.
+        if is_object || values > data.len() {
+            read(data, offset, 1)?;
+        }
+        children.push(Child { key, offset });
+    }
+    if is_object && !is_sorted {
+        let fields = &mut children[first..];
+        fields.sort_by_key(|field| field.key);
+        // Field ids may alias the same dictionary text. Uniqueness applies to the keys within
+        // this object only.
+        if let Some([field, _]) = fields.array_windows().find(|[a, b]| a.key == b.key) {
+            let mut message = b"Invalid VARIANT: object contains the key \"".to_vec();
+            message.extend_from_slice(field.key.unwrap_or_default());
+            message.extend_from_slice(b"\" more than once");
+            return Err(Error::new_bytes(ErrorKind::InvalidInput, message));
+        }
+    }
+    Ok(())
+}
+
+/// Calls `field` with the key and the offset of each field of the OBJECT at the start of `data`,
+/// in the order of the keys.
+pub fn for_each_field<'a>(
+    metadata: &VariantMetadata<'a>,
+    data: &[u8],
+    mut field: impl FnMut(&'a [u8], usize),
+) -> Result<()> {
+    let [header] = fixed(data, 0)?;
+    let mut fields = Vec::new();
+    read_children(metadata, data, header, 1, &mut fields)?;
+    for child in fields {
+        field(child.key.unwrap_or_default(), child.offset);
+    }
+    Ok(())
+}
+
+/// Decodes binary values (`VariantBinaryDecoder`), depth first but without a call per level:
+/// values can be tens of thousands of levels deep.
+#[derive(Debug, Default)]
+pub struct ValueDecoder<'a> {
+    /// The children still to decode with their entries in the row, the next one last.
+    pending: Vec<(u32, Child<'a>)>,
+    children: Vec<Child<'a>>,
+}
+
+impl<'a> ValueDecoder<'a> {
+    /// Adds the value at `offset` of `data` to the last row of `out`, laid out like
+    /// `VariantBuilder` does: the values in the order it visits them, with OBJECTs sorted by key.
+    pub fn decode(
+        &mut self,
+        metadata: &VariantMetadata<'a>,
+        data: &[u8],
+        mut offset: usize,
+        out: &mut VariantVectorBuilder,
+    ) -> Result<()> {
+        self.pending.clear();
+        loop {
+            let [header] = fixed(data, offset)?;
+            offset += 1;
+            match header & 3 {
+                0 => decode_primitive(header >> 2, data, offset, out)?,
+                1 => {
+                    let bytes = read(data, offset, usize::from(header >> 2))?;
+                    if std::str::from_utf8(bytes).is_err() {
+                        return Err(io_error(
+                            "Can't decode Variant short-string, string isn't valid UTF8",
+                        ));
+                    }
+                    out.push_string(V::Varchar, bytes)?;
+                }
+                kind => {
+                    self.children.clear();
+                    read_children(metadata, data, header, offset, &mut self.children)?;
+                    let type_id = if kind == 2 { V::Object } else { V::Array };
+                    let first = out.push_container(type_id, self.children.len())?;
+                    let entries = first..first + self.children.len() as u32;
+                    self.pending
+                        .extend(entries.zip(self.children.iter().copied()).rev());
+                }
+            }
+            let Some((entry, child)) = self.pending.pop() else {
+                return Ok(());
+            };
+            let keys_index = child.key.map(|key| out.push_key(key)).transpose()?;
+            let values_index = out.value_count()?;
+            out.set_child(
+                entry,
+                VariantChild {
+                    keys_index,
+                    values_index,
+                },
+            );
+            offset = child.offset;
+        }
     }
 }
 
@@ -353,34 +395,27 @@ pub fn storage_type() -> LogicalType {
 /// `ToParquetVariant` without shredding: `count` VARIANT rows as [`storage_type`]. A NULL row is a
 /// VARIANT null.
 pub fn encode_vector(source: &Vector, count: usize) -> Result<Vector> {
-    let rows = (0..count)
-        .map(|row| VariantData::from_vector(source, row))
-        .collect::<Result<Vec<_>>>()?;
-    let ty = storage_type();
-    let values = encode::to_parquet_variant(&rows, None, &ty)?;
-    let mut result = Vector::flat(ty, count.max(1));
-    for (row, value) in values.iter().enumerate() {
-        result.set_value(row, value)?;
-    }
-    Ok(result)
+    encode::to_parquet_variant(source, count, None, &storage_type())
 }
 
 /// `ConvertBinary`: VARIANT rows of `count` blobs that hold the metadata and then the value.
 pub fn decode_vector(source: &Vector, count: usize) -> Result<Vector> {
-    let mut values = Vec::with_capacity(count);
+    let mut decoder = ValueDecoder::default();
+    let mut out = VariantVectorBuilder::with_capacity(count);
     for row in 0..count {
         if source.is_null(row) {
-            values.push(VariantValue::Missing);
+            out.push_null();
             continue;
         }
         let bytes = source.string_bytes(row);
         let metadata = VariantMetadata::new(bytes)?;
-        values.push(decode(&metadata, bytes, metadata.total_size)?);
+        let value = &bytes[metadata.size()..];
+        if is_null(value) {
+            out.push_null();
+        } else {
+            out.start_row();
+            decoder.decode(&metadata, value, 0, &mut out)?;
+        }
     }
-    let mut result = Vector::flat(LogicalType::variant(), count.max(1));
-    for (row, variant) in to_variant(&values)?.into_iter().enumerate() {
-        let value = variant.unwrap_or_else(|| Value::null(LogicalType::variant()));
-        result.set_value(row, &value)?;
-    }
-    Ok(result)
+    Ok(out.finish(&LogicalType::variant()))
 }

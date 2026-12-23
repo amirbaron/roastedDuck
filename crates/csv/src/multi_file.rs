@@ -541,7 +541,8 @@ impl FileEntry {
                 options: None,
             }),
             LogicalTypeId::Variant => {
-                let Some(variant) = roastedduck_types::variant::VariantData::from_value(input)? else {
+                use roastedduck_types::variant::{VariantAccess, VariantData};
+                let Some(variant) = VariantData::from_value(input)? else {
                     return Err(Error::parser(format!(
                         "\"{name}\" reader cannot take NULL input as parameter"
                     )));

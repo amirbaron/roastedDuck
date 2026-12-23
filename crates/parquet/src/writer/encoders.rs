@@ -28,30 +28,21 @@ pub fn bit_pack(values: &[u64], width: u8, out: &mut Vec<u8>) {
     if width == 0 {
         return;
     }
-    let start = out.len();
-    out.resize(start + values.len() * width / 8, 0);
-    let packed = &mut out[start..];
-    let mask = if width == 64 {
-        u64::MAX
-    } else {
-        (1u64 << width) - 1
-    };
-    let mut bit = 0usize;
+    out.reserve(values.len() * width / 8);
+    let mask = u64::MAX >> (64 - width);
+    // The bits that do not make up a whole word yet.
+    let (mut pending, mut bits) = (0u128, 0);
     for &value in values {
-        let mut value = value & mask;
-        let mut remaining = width;
-        let mut position = bit;
-        while remaining > 0 {
-            let byte = position / 8;
-            let shift = position % 8;
-            let take = (8 - shift).min(remaining);
-            packed[byte] |= ((value & ((1u64 << take) - 1)) << shift) as u8;
-            value = if take == 64 { 0 } else { value >> take };
-            remaining -= take;
-            position += take;
+        pending |= u128::from(value & mask) << bits;
+        bits += width;
+        if bits >= 64 {
+            out.extend_from_slice(&(pending as u64).to_le_bytes());
+            pending >>= 64;
+            bits -= 64;
         }
-        bit += width;
     }
+    // Groups of 32 values end at a multiple of 4 bytes.
+    out.extend_from_slice(&pending.to_le_bytes()[..bits / 8]);
 }
 
 /// `BitpackingPrimitives::MinimumBitWidth` of unsigned values, with DuckDB's rounding of
@@ -144,6 +135,29 @@ impl RleBpEncoder {
         }
         self.rle_value = value;
         self.rle_count += count;
+    }
+
+    /// `WriteValue` for each of `levels`, a run or the rest of a bit-packed block at a time.
+    pub fn write_levels(&mut self, out: &mut Vec<u8>, mut levels: &[u16]) {
+        while let Some(&level) = levels.first() {
+            let count = if self.bp_block_count == 0 {
+                let count = levels.iter().take_while(|&&next| next == level).count();
+                self.write_many(out, level.into(), count as u64);
+                count
+            } else {
+                let block = &mut self.bp_block[self.bp_block_count..];
+                let count = block.len().min(levels.len());
+                for (slot, &level) in block.iter_mut().zip(levels) {
+                    *slot = level.into();
+                }
+                self.bp_block_count += count;
+                if self.bp_block_count == Self::BP_BLOCK_SIZE {
+                    self.write_run(out);
+                }
+                count
+            };
+            levels = &levels[count..];
+        }
     }
 
     /// `FinishWrite`.
@@ -354,6 +368,50 @@ mod tests {
         let mut decoded = vec![0u32; values.len()];
         decoder.get_batch(&mut decoded).unwrap();
         assert_eq!(decoded, values);
+    }
+
+    #[test]
+    fn levels_are_written_like_single_values() {
+        // Runs of all lengths around the RLE minimum and the block size, and no runs at all.
+        let mut levels: Vec<u16> = Vec::new();
+        for length in [1, 2, 3, 4, 5, 3, 300, 1, 1, 256, 7, 600, 2, 255] {
+            levels.extend(std::iter::repeat_n(levels.len() as u16 % 3, length));
+            levels.extend((0..length as u16).map(|index| index % 2));
+        }
+        for end in [0, 1, 5, 40, 700, levels.len()] {
+            let mut expected = Vec::new();
+            let mut encoder = RleBpEncoder::new(2);
+            encoder.begin_write();
+            for &level in &levels[..end] {
+                encoder.write_value(&mut expected, level.into());
+            }
+            encoder.finish_write(&mut expected);
+            let mut out = Vec::new();
+            let mut encoder = RleBpEncoder::new(2);
+            encoder.begin_write();
+            encoder.write_levels(&mut out, &levels[..end]);
+            encoder.finish_write(&mut out);
+            assert_eq!(out, expected, "{end} levels");
+        }
+    }
+
+    #[test]
+    fn bit_packing_handles_every_width() {
+        let values: Vec<u64> = (0..64u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        for width in 1..=64u8 {
+            let mut out = Vec::new();
+            bit_pack(&values[..32], width, &mut out);
+            assert_eq!(out.len(), 4 * usize::from(width));
+            for (index, &value) in values[..32].iter().enumerate() {
+                for bit in 0..usize::from(width) {
+                    let position = index * usize::from(width) + bit;
+                    let packed = out[position / 8] >> (position % 8) & 1;
+                    assert_eq!(u64::from(packed), value >> bit & 1, "width {width}");
+                }
+            }
+        }
     }
 
     #[test]

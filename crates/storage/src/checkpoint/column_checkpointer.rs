@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use roastedduck_buffer::BlockId;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
-use roastedduck_types::variant::VariantData;
+use roastedduck_types::variant_vector::VariantVectorView;
 use roastedduck_types::{GeometryStorageType, LogicalType, LogicalTypeId, PhysicalType, Vector, geometry};
 
 use super::pointers::{BlockPointer, DataPointer, PersistentColumnData};
@@ -158,12 +158,12 @@ pub(crate) fn checkpoint_column(
     }
 }
 
-/// Calls `callback` with the values of every vector of rows `0..count` of a VARIANT
-/// column (`None` for NULL rows), as `VariantColumnData::Checkpoint` scans them.
+/// Calls `callback` with every vector of rows `0..count` of a VARIANT column and its number of
+/// rows, as `VariantColumnData::Checkpoint` scans them.
 fn scan_variant_rows(
     column: &ColumnData,
     count: u64,
-    mut callback: impl FnMut(&[Option<VariantData>]) -> Result<()>,
+    mut callback: impl FnMut(&Vector, usize) -> Result<()>,
 ) -> Result<()> {
     let mut state = ColumnScanState::for_type(column.logical_type());
     column.initialize_scan(&mut state);
@@ -172,10 +172,7 @@ fn scan_variant_rows(
     while row < count {
         let rows = (count - row).min(STANDARD_VECTOR_SIZE as u64) as usize;
         column.checkpoint_scan(&mut state, row, rows, &mut vector)?;
-        let values = (0..rows)
-            .map(|index| VariantData::from_vector(&vector, index))
-            .collect::<Result<Vec<_>>>()?;
-        callback(&values)?;
+        callback(&vector, rows)?;
         row += rows as u64;
     }
     Ok(())
@@ -185,9 +182,10 @@ fn scan_variant_rows(
 /// shredding on.
 fn variant_shredded_type(column: &ColumnData, count: u64) -> Result<Option<LogicalType>> {
     let mut analysis = ShreddingAnalysis::new();
-    scan_variant_rows(column, count, |rows| {
-        for data in rows.iter().flatten() {
-            analysis.update(data)?;
+    scan_variant_rows(column, count, |vector, rows| {
+        let view = VariantVectorView::new(vector)?;
+        for data in (0..rows).filter_map(|row| view.row(row)) {
+            analysis.update(&data)?;
         }
         Ok(())
     })?;
@@ -216,10 +214,10 @@ fn write_shredded_data(
     );
     let mut unshredded_append = unshredded.initialize_append()?;
     let mut shredded_append = shredded.initialize_append()?;
-    scan_variant_rows(column, count, |rows| {
-        let (unshredded_vector, shredded_vector) = shred_rows(rows, shredded_type)?;
-        unshredded.append(&mut unshredded_append, &unshredded_vector, rows.len())?;
-        shredded.append(&mut shredded_append, &shredded_vector, rows.len())?;
+    scan_variant_rows(column, count, |vector, rows| {
+        let (unshredded_vector, shredded_vector) = shred_rows(vector, rows, shredded_type)?;
+        unshredded.append(&mut unshredded_append, &unshredded_vector, rows)?;
+        shredded.append(&mut shredded_append, &shredded_vector, rows)?;
         Ok(())
     })?;
     Ok((unshredded, shredded))

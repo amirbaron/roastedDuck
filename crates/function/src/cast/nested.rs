@@ -9,6 +9,8 @@ use std::borrow::Cow;
 
 use roastedduck_common::{Error, Result};
 use roastedduck_types::format::{NestedQuoting, write_nested_string};
+use roastedduck_types::variant::VariantAccess;
+use roastedduck_types::variant_vector::VariantVectorView;
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, ValidityMask, Vector, VectorKind};
 
 use super::executor::cast_rows_to_string;
@@ -135,22 +137,18 @@ fn union_unquoted_rows(source: &Vector, count: usize) -> Result<Vec<bool>> {
 /// OBJECTs and ARRAYs).
 fn variant_unquoted_rows(source: &Vector, count: usize) -> Result<Vec<bool>> {
     use roastedduck_types::variant::VariantLogicalType as V;
-    let nested_or_null = |type_id: V| matches!(type_id, V::VariantNull | V::Object | V::Array);
-    let mut unquoted = vec![true; count];
-    if let Some(view) = roastedduck_types::variant_vector::VariantVectorView::new(source) {
-        for (row, flag) in unquoted.iter_mut().enumerate() {
-            if view.is_valid(row) {
-                *flag = nested_or_null(view.type_id(view.slot(row), 0)?);
-            }
-        }
-    } else {
-        for (row, flag) in unquoted.iter_mut().enumerate() {
-            if let Some(data) = roastedduck_types::variant::VariantData::from_vector(source, row)? {
-                *flag = nested_or_null(data.type_id(0)?);
-            }
-        }
-    }
-    Ok(unquoted)
+    let view = VariantVectorView::new(source)?;
+    (0..count)
+        .map(|row| {
+            let Some(variant) = view.row(row) else {
+                return Ok(true);
+            };
+            Ok(matches!(
+                variant.type_id(0)?,
+                V::VariantNull | V::Object | V::Array
+            ))
+        })
+        .collect()
 }
 
 /// Appends row `row` of the VARCHAR vector `text` as an element of a nested value's text.
