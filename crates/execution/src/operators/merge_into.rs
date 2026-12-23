@@ -369,6 +369,12 @@ impl PhysicalOperator for PhysicalMergeInto {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    fn parallel_sink(&self) -> bool {
+        !self.return_chunk
+            && (self.actions.iter())
+                .filter_map(|action| action.op.as_ref())
+                .all(|op| op.parallel_sink())
+    }
 }
 
 /// The shared state of a merge: the sink states of the actions' operators.

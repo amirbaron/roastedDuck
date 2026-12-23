@@ -148,6 +148,11 @@ impl PhysicalOperator for PhysicalDelete {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    /// Rows fetched to be returned must still be there: another thread may have deleted a
+    /// row that a join produces twice.
+    fn parallel_sink(&self) -> bool {
+        !self.return_chunk || !self.return_columns.is_empty()
+    }
 }
 
 /// The shared state of a delete.

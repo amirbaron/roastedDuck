@@ -115,6 +115,12 @@ impl PhysicalOperator for PhysicalUpdate {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    /// Every thread changes its rows in place. Rows that are deleted and inserted again
+    /// stay in the order of the input, so that whether a unique index finds a conflict
+    /// doesn't depend on which thread comes first.
+    fn parallel_sink(&self) -> bool {
+        !self.del_and_insert
+    }
 }
 
 /// The shared state of an update.

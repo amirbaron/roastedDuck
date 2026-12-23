@@ -623,11 +623,7 @@ impl PlanGenerator {
             &storage,
             &insert.bound_constraints,
         )?;
-        let refers_to_itself = constraints
-            .foreign_keys
-            .iter()
-            .any(|foreign_key| Arc::ptr_eq(&foreign_key.other, &storage));
-        let parallel_ok = !insert.return_chunk && !refers_to_itself;
+        let parallel_ok = !insert.return_chunk && !refers_to_itself(&constraints, &storage);
         Ok(insert_operator(
             context,
             child,
@@ -812,6 +808,22 @@ impl PlanGenerator {
             &merge.bound_constraints,
         )?;
         let append = SharedAppend::default();
+        // Threads append in parallel unless several actions append to the table, or its rows may
+        // refer to each other (see `insert_operator`).
+        let appending_actions = merge
+            .actions
+            .iter()
+            .flat_map(|(_, actions)| actions)
+            .filter(|action| match action.action_type {
+                MergeActionType::MergeInsert => true,
+                MergeActionType::MergeUpdate => action.update_is_del_and_insert,
+                _ => false,
+            })
+            .count();
+        let parallel_insert = appending_actions == 1
+            && !merge.return_chunk
+            && context.threads > 1
+            && !refers_to_itself(&constraints, &storage);
         let input_types = child.types().to_vec();
         let row_id = Expression::reference("", LogicalType::BIGINT, merge.row_id_start as u64);
         let mut actions = Vec::with_capacity(merge.actions.len());
@@ -901,16 +913,18 @@ impl PlanGenerator {
                             source(input_types.clone()),
                         ));
                         operator.expressions = expressions;
-                        operator.op = Some(Arc::new(
-                            PhysicalInsert::new(
-                                input,
-                                InsertTarget::Table(Arc::clone(&storage)),
-                                Arc::clone(&context.transaction),
-                                constraints.clone(),
-                                merge.return_chunk,
-                            )
-                            .with_shared_append(Arc::clone(&append)),
-                        ));
+                        let insert = PhysicalInsert::new(
+                            input,
+                            InsertTarget::Table(Arc::clone(&storage)),
+                            Arc::clone(&context.transaction),
+                            constraints.clone(),
+                            merge.return_chunk,
+                        );
+                        operator.op = Some(Arc::new(if parallel_insert {
+                            insert.with_parallel(true)
+                        } else {
+                            insert.with_shared_append(Arc::clone(&append))
+                        }));
                     }
                     MergeActionType::MergeError => operator.expressions = action.expressions,
                     MergeActionType::MergeDoNothing => {}
@@ -2993,6 +3007,14 @@ fn remote_insert(
         client: Arc::clone(&context.client.function_client),
         transaction: Arc::clone(&context.transaction),
     }))
+}
+
+/// Whether a table has a foreign key to itself.
+fn refers_to_itself(constraints: &TableConstraints, table: &Arc<DataTable>) -> bool {
+    constraints
+        .foreign_keys
+        .iter()
+        .any(|foreign_key| Arc::ptr_eq(&foreign_key.other, table))
 }
 
 /// The insert DuckDB plans for `child` (`DuckCatalog::PlanInsert`, `PlanCreateTableAs`): a
