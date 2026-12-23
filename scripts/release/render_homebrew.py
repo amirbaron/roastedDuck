@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Render the tap formula from qualified native SDK archive checksums."""
 import argparse
+import json
 from pathlib import Path
 import re
 
+COMPATIBILITY = json.loads((Path(__file__).resolve().parents[2] / 'release.json').read_text())['compatibility_version']
+
 
 def render(version, sums):
-    if not re.fullmatch(r'1\.5\.6(?:\.post[1-9][0-9]*)?', version):
-        raise ValueError('Expected a DuckDB 1.5.6-family release version')
+    if not re.fullmatch(re.escape(COMPATIBILITY) + r'(?:\.post[1-9][0-9]*)?', version):
+        raise ValueError(f'Expected a release version for DuckDB {COMPATIBILITY}')
     def archive(platform):
         name = f'roastedduck-{version}-{platform}.tar.gz'
         digest = sums[name]
@@ -49,9 +52,9 @@ class Roastedduck < Formula
 
   def caveats
     <<~EOS
-      httpfs, aws, azure, icu, postgres_scanner, fts, vss, excel and avro are bundled.
+      httpfs, aws, azure, icu, postgres_scanner, fts, vss, excel, avro and quack are bundled.
       Load them by name, for example LOAD httpfs; or LOAD postgres;.
-      This preview targets DuckDB 1.5.6. It is independently maintained.
+      This preview targets DuckDB {COMPATIBILITY}. It is independently maintained.
     EOS
   end
 
@@ -82,12 +85,13 @@ class Roastedduck < Formula
       LOAD azure;
       LOAD icu;
       LOAD postgres_scanner;
+      LOAD quack;
       INSTALL excel;
       LOAD excel;
       COPY (SELECT 42 AS id) TO 'brew-test.xlsx' (FORMAT XLSX, HEADER true);
       SELECT CASE WHEN max(id)=42 AND count(*)=1 AND excel_text(1234.5, '#,##0.00')='1,234.50'
         THEN 'excel-ok' ELSE error('Excel failure') END FROM 'brew-test.xlsx';
-      SELECT CASE WHEN count(*)=5 THEN 'extensions-ok' ELSE error('extension load failure') END FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs','aws','azure','icu','postgres_scanner');
+      SELECT CASE WHEN count(*)=6 THEN 'extensions-ok' ELSE error('extension load failure') END FROM duckdb_extensions() WHERE loaded AND extension_name IN ('httpfs','aws','azure','icu','postgres_scanner','quack');
       SELECT CASE WHEN 'a' COLLATE en < 'B' AND (TIMESTAMPTZ '2024-01-01 00:00:00+00' AT TIME ZONE 'Asia/Tokyo')::VARCHAR = '2024-01-01 09:00:00' THEN 'icu-ok' ELSE error('ICU failure') END;
       CREATE SECRET brew_s3 (TYPE s3, KEY_ID 'test', SECRET 'test', REGION 'eu-west-1');
       SELECT CASE WHEN count(*)=1 THEN 'secret-ok' ELSE error('secret failure') END FROM duckdb_secrets() WHERE name='brew_s3' AND type='s3';

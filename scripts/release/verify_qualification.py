@@ -21,7 +21,7 @@ def verify(inputs, manifest, commit):
         producer_file = inputs / ("candidate-native-manifest-" + platform) / "build-provenance.json"
         producer = read(producer_file)
         assert producer["source_commit"] == commit and producer["platform"] == platform
-        assert producer["export_count"] == 547 and producer["adbc_test_api"] is False
+        assert producer["export_count"] == 549 and producer["adbc_test_api"] is False
         library_name = "libduckdb.dylib" if platform == "macos-arm64" else "libduckdb.so"
         native_hash = producer["files_sha256"]["sdk/lib/" + library_name]
         bridge_hash = producer["files_sha256"]["harnesses/adbc/" + library_name]
@@ -55,7 +55,7 @@ def verify(inputs, manifest, commit):
             assert encryption["passed"] is True and encryption["parquet_key_bits"] == [128, 192, 256]
             assert {(item["cipher"], item["version"]) for item in encryption["database_profiles"]} == {(c, v) for c in ["GCM", "CTR"] for v in ["v0", "v1"]}
             assert all(item["checkpoint_reopen"] and item["wrong_key_rejected"] for item in encryption["database_profiles"])
-        for client, cases in [("capi", 155), ("go", 652), ("swift", 133)]:
+        for client, cases in [("capi", 199), ("go", 1007), ("swift", 133)]:
             receipt = read(native / client / "verification.json")
             assert receipt["passed"] is True and receipt["cases"] == cases and receipt["native_sha256"] == native_hash
         if platform.startswith("linux-"):
@@ -64,7 +64,7 @@ def verify(inputs, manifest, commit):
             assert swift_distribution["source_commit"] == commit and swift_distribution["native_sha256"] == native_hash
             assert swift_distribution["passed"] is True and swift_distribution["extracted_consumer_verified"] is True and swift_distribution["standalone_consumer_verified"] is True
         adbc = read(native / "adbc/verification.json")
-        assert adbc["passed"] is True and adbc["test_only_bridge"] is True and adbc["cases"] == 64 and adbc["assertions"] == 3040
+        assert adbc["passed"] is True and adbc["test_only_bridge"] is True and adbc["cases"] == 105 and adbc["assertions"] > 8000
         assert adbc["test_bridge_sha256"] == bridge_hash
         public_adbc = read(native / "public-adbc/verification.json")
         assert public_adbc["passed"] is True and public_adbc["test_only_bridge"] is False

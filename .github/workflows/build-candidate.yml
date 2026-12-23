@@ -326,26 +326,26 @@ jobs:
           library="$PWD/native/sdk/lib/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["sdk/lib/"+p.name])' "$library")
-          python scripts/release/qualify_capi.py --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/capi-qualification"
+          python scripts/release/qualify_capi.py --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/capi-qualification"
       - name: Qualify the complete ADBC suite with the isolated test bridge
         run: |
           library="$PWD/native/harnesses/adbc/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/harnesses/adbc/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["harnesses/adbc/"+p.name])' "$library")
-          python scripts/release/qualify_adbc.py --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/adbc-qualification"
+          python scripts/release/qualify_adbc.py --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/adbc-qualification"
       - name: Qualify the complete Swift client suite
         run: |
           library="$PWD/native/sdk/lib/libduckdb.so"
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["sdk/lib/"+p.name])' "$library")
           if [ "$RUNNER_OS" = macOS ]; then
-            python scripts/release/qualify_swift.py --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
+            python scripts/release/qualify_swift.py --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
           else
             docker run --rm -v "$PWD:$PWD" -v "$RUNNER_TEMP:$RUNNER_TEMP" -w "$PWD" \
               -e RUNNER_TEMP -e PLATFORM="${{ matrix.platform }}" -e NATIVE_SHA="$digest" \
               swift:6.2.1-noble@sha256:0e4716bd34384d22963a63afbdbc93be3129dfd0753185aa1ded27755abdcae8 \
-              bash -c 'apt-get update -qq && apt-get install -y -qq python3 binutils && python3 scripts/release/qualify_swift.py "$@" && python3 scripts/release/qualify_swift_package.py --source "$PWD/upstream-native/duckdb-1.5.6" --sdk "$PWD/native/sdk" --expected-sha256 "$NATIVE_SHA" --platform "$PLATFORM" --out "$RUNNER_TEMP/swift-package-qualification"' bash \
-              --source "$PWD/upstream-native/duckdb-1.5.6" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
+              bash -c 'apt-get update -qq && apt-get install -y -qq python3 binutils && python3 scripts/release/qualify_swift.py "$@" && python3 scripts/release/qualify_swift_package.py --source "$PWD/upstream-native/duckdb" --sdk "$PWD/native/sdk" --expected-sha256 "$NATIVE_SHA" --platform "$PLATFORM" --out "$RUNNER_TEMP/swift-package-qualification"' bash \
+              --source "$PWD/upstream-native/duckdb" --library "$library" --expected-sha256 "$digest" --out "$RUNNER_TEMP/swift-qualification"
           fi
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'

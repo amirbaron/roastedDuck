@@ -39,8 +39,7 @@ with (args.out / "build-run.log").open("w") as log:
     run = subprocess.run(["bash", str(ROOT / "scripts/capi-tests/run.sh"), "--lib", "rust", "--no-build"],
                          env=env, stdout=log, stderr=subprocess.STDOUT)
 assert run.returncode == 0, "C API harness failed; see build-run.log"
-v2_source = (args.source / "test/api/capi/v1").is_dir()
-expected_binaries, expected_cases = (32, 199) if v2_source else (30, 155)
+expected_binaries, expected_cases = 32, 199
 records = []
 for path in sorted((args.out / "bin").glob("*.log")):
     if path.name.endswith((".link.log", ".build.log")):
@@ -49,7 +48,7 @@ for path in sorted((args.out / "bin").glob("*.log")):
     match = re.search(r"All tests passed \((\d+) assertions? in (\d+) test cases?\)", text)
     assert match and text.count("Verified selected DuckDB image: " + str(args.library)) == 2, path
     binary = path.with_suffix("")
-    cases = subprocess.run([str(binary), "--list-test-names-only", *(["*"] if v2_source else [])], cwd=args.source, env=env,
+    cases = subprocess.run([str(binary), "--list-test-names-only", "*"], cwd=args.source, env=env,
                            capture_output=True, text=True)
     ids = cases.stdout.strip().splitlines()
     assert len(ids) == len(set(ids)) == int(match[2])

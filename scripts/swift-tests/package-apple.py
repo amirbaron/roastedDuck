@@ -123,7 +123,7 @@ def main():
         assert info['architecture'] == architecture and info['platform'] == platform, (name, info)
         symbols = subprocess.check_output(['nm', '-gjU', str(library)], text=True).splitlines()
         duckdb_symbols = sorted(symbol for symbol in symbols if symbol.startswith('_duckdb_'))
-        assert len(duckdb_symbols) == 547, (name, len(duckdb_symbols))
+        assert len(duckdb_symbols) == 549, (name, len(duckdb_symbols))
         assert not any('adbc' in symbol.lower() and 'test' in symbol.lower()
                        for symbol in symbols), 'test bridge in shipping slice'
         if exports is None:

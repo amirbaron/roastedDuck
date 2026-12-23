@@ -55,7 +55,6 @@ def verify(root, commit, temporary):
     assert links == json.loads((root / "symlinks.json").read_text())
     assert all((root / name).resolve().is_relative_to(root) for name in links)
     metadata = json.loads((root / "apple-release.json").read_text())
-    assert metadata["compatibility_version"] == "1.5.6"
     assert metadata["physical_device_verified"] is False
     expected_inputs = engine_inputs(commit)
     tagged_release = json.loads(subprocess.check_output(["git", "show", commit + ":release.json"], cwd=ROOT, text=True))

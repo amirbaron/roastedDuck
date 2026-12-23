@@ -16,7 +16,7 @@ root = args.native.resolve()
 build = json.loads(args.build_inputs.read_text())
 provenance = json.loads((root / "build-provenance.json").read_text())
 assert build["commit"] == provenance["source_commit"] == args.expected_commit
-assert provenance["export_count"] == 547 and provenance["adbc_test_api"] is False
+assert provenance["export_count"] == 549 and provenance["adbc_test_api"] is False
 actual_files = {str(file.relative_to(root)) for file in root.rglob("*") if file.is_file() and not file.is_symlink()}
 assert actual_files == set(provenance["files_sha256"]) | {"build-provenance.json"}, "Native artifact file set changed"
 for name, expected in provenance["files_sha256"].items():
