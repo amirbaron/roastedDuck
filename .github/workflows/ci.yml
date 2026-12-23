@@ -104,6 +104,12 @@ jobs:
         run: cargo build --locked --release -p slt -p roastedduck-cli -j 2
       - name: Answers that depend on the platform
         run: python3 -I scripts/platform-answers.py --binary target/release/roastedDuck --out platform-answers
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-answers-${{ matrix.os }}
+          path: platform-answers/*.txt
+          retention-days: 14
       - name: SQL corpus
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
@@ -117,7 +123,6 @@ jobs:
           path: |
             corpus.jsonl
             corpus.log
-            platform-answers/*.txt
           retention-days: 14
   packaging:
     runs-on: ubuntu-24.04
