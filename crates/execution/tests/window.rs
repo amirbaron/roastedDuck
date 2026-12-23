@@ -11,8 +11,8 @@ use roastedduck_common::Result;
 use roastedduck_execution::operators::{CollectedResult, PhysicalResultCollector};
 use roastedduck_execution::{Executor, PhysicalRef, create_physical_plan};
 use roastedduck_function::aggregate::{
-    AggregateFunction, AggregateInput, OrderDependence, Unary, UnaryAggregate, WindowAggregate, WindowFrame,
-    WindowPartitionInput,
+    AggregateFunction, AggregateInput, OrderDependence, Unary, UnaryAggregate, WindowAggregate, WindowFrames,
+    WindowPartitionInput, WindowStates,
 };
 use roastedduck_function::{AggregateOps, StatePtr};
 use roastedduck_planner::expression::{BoundOrderByNode, BoundWindowExpression};
@@ -353,41 +353,24 @@ impl AggregateOps for FrameRows {
 }
 
 impl WindowAggregate for FrameRows {
-    fn has_window_init(&self) -> bool {
-        true
-    }
-
-    unsafe fn window_init(
+    fn evaluate(
         &self,
         _: AggregateInput<'_>,
         partition: &WindowPartitionInput<'_>,
-        global: StatePtr,
-    ) -> Result<()> {
-        // SAFETY: the state is an initialised u64.
-        unsafe { global.as_ptr().cast::<u64>().write(partition.count as u64) };
-        Ok(())
-    }
-
-    unsafe fn window(
-        &self,
-        _: AggregateInput<'_>,
-        _: &WindowPartitionInput<'_>,
-        global: Option<StatePtr>,
-        _: StatePtr,
-        frames: &[WindowFrame],
+        _: WindowStates<'_>,
+        frames: &WindowFrames,
         result: &mut Vector,
-        row: usize,
     ) -> Result<()> {
-        // SAFETY: the shared state is an initialised u64.
-        let partition = global.map_or(0, |state| unsafe { state.as_ptr().cast::<u64>().read() });
-        let width: usize = frames.iter().map(|frame| frame.end - frame.start).sum();
-        result.values_mut::<i64>()[row] = (partition * 1000 + width as u64) as i64;
+        for (value, frames) in result.values_mut::<i64>().iter_mut().zip(frames.rows()) {
+            let width: usize = frames.iter().map(|frame| frame.rows().len()).sum();
+            *value = (partition.count * 1000 + width) as i64;
+        }
         Ok(())
     }
 }
 
 #[test]
-fn custom_window_callbacks_see_frames_and_partition() {
+fn custom_window_evaluations_see_frames_and_partition() {
     let plan = window_plan(
         table(10, |i| Some(i as f64)),
         vec![window(

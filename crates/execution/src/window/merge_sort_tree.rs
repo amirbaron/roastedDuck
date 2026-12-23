@@ -14,13 +14,13 @@ use std::fmt::Debug;
 
 use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::WindowFrame;
 use roastedduck_planner::expression::BoundOrderByNode;
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType as SortOrder, Sort, SortColumn, SortConfig,
 };
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
-use super::boundaries_state::FrameBounds;
 use super::collection::delta_flags;
 use super::order_modifiers;
 use crate::ExecutionContext;
@@ -368,7 +368,7 @@ impl<E: TreeIndex, O: TreeIndex> MergeSortTree<E, O> {
     /// a top-down traversal. Returns `(position, 0)`, or `(_, overflow)` when there are not
     /// enough elements (DuckDB's `SelectNth`).
     #[allow(clippy::too_many_lines, reason = "a direct port of DuckDB's SelectNth")]
-    pub(crate) fn select_nth(&self, frames: &[FrameBounds], mut n: usize) -> (usize, usize) {
+    pub(crate) fn select_nth(&self, frames: &[WindowFrame], mut n: usize) -> (usize, usize) {
         let in_frames = |value: usize| {
             frames
                 .iter()
@@ -694,7 +694,7 @@ impl WindowMergeSortTree {
 
     /// The `n`th row of `frames` in the tree's order: `(row, 0)` or `(_, overflow)`
     /// (DuckDB's `WindowIndexTree::SelectNth`).
-    pub(crate) fn select_nth(&self, frames: &[FrameBounds], n: usize) -> (usize, usize) {
+    pub(crate) fn select_nth(&self, frames: &[WindowFrame], n: usize) -> (usize, usize) {
         match &self.tree {
             IndexTree::U32(tree) => {
                 let nth = tree.select_nth(frames, n);
@@ -834,7 +834,7 @@ mod tests {
         // Leaves are row numbers in a secondary order; select the n-th visible one.
         let values: Vec<u32> = (0..5000u32).map(|i| (i * 7919) % 5000).collect();
         let tree = tree_of(&values)?;
-        let frames = [FrameBounds::new(100, 3000)];
+        let frames = [WindowFrame::new(100, 3000)];
         for n in [0, 1, 17, 1000, 2899] {
             let expected = values
                 .iter()

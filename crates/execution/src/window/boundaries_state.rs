@@ -10,6 +10,7 @@ use std::ops::{Index, IndexMut};
 
 use roastedduck_ast::{OrderType, WindowBoundary, WindowExcludeMode};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::aggregate::WindowFrame;
 use roastedduck_planner::ExpressionType;
 use roastedduck_types::compare::SqlOrd;
 use roastedduck_types::{DataChunk, Interval, NativeType, PhysicalType, Vector, VectorKind};
@@ -47,19 +48,6 @@ impl WindowBoundsSet {
 
     pub(crate) const fn contains(self, bound: WindowBound) -> bool {
         self.0 & bound.bit() != 0
-    }
-}
-
-/// A half-open row range `[start, end)` of a hash group (DuckDB's `FrameBounds`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FrameBounds {
-    pub start: usize,
-    pub end: usize,
-}
-
-impl FrameBounds {
-    pub(crate) const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
     }
 }
 
@@ -249,7 +237,7 @@ fn find_typed_range_bound<T: RangeValue>(
     order_end: usize,
     range: WindowBoundary,
     value: T,
-    prev: FrameBounds,
+    prev: WindowFrame,
 ) -> Result<usize> {
     let comp = |lhs: T, rhs: T| if ascending { lhs.less(rhs) } else { rhs.less(lhs) };
     // Check that the value we are searching for is in range.
@@ -302,7 +290,7 @@ fn find_ordered_range_bound(
     range: WindowBoundary,
     boundary: &WindowInputExpression<'_>,
     row: usize,
-    prev: FrameBounds,
+    prev: WindowFrame,
 ) -> Result<usize> {
     let ascending = match sense {
         OrderType::Ascending => true,
@@ -519,7 +507,7 @@ pub(crate) struct WindowBoundariesState {
     peer_start: usize,
     valid_start: usize,
     valid_end: usize,
-    prev: FrameBounds,
+    prev: WindowFrame,
 }
 
 impl WindowBoundariesState {
@@ -542,7 +530,7 @@ impl WindowBoundariesState {
             peer_start: 0,
             valid_start: 0,
             valid_end: 0,
-            prev: FrameBounds::default(),
+            prev: WindowFrame::default(),
         })
     }
 
@@ -778,7 +766,7 @@ impl WindowBoundariesState {
 
         // Reset the previous range hints.
         let mut prev_partition = partition_begins[0];
-        self.prev = FrameBounds::new(valid_begins[0], valid_ends[0]);
+        self.prev = WindowFrame::new(valid_begins[0], valid_ends[0]);
 
         let mut clamp = true;
         match self.start_boundary {
@@ -926,7 +914,7 @@ impl WindowBoundariesState {
 
         // Reset the previous range hints.
         let mut prev_partition = partition_begins[0];
-        self.prev = FrameBounds::new(valid_begins[0], valid_ends[0]);
+        self.prev = WindowFrame::new(valid_begins[0], valid_ends[0]);
 
         let mut clamp = true;
         match self.end_boundary {

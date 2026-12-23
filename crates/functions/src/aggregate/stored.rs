@@ -11,14 +11,15 @@ use std::marker::PhantomData;
 
 use roastedduck_common::Result;
 use roastedduck_function::aggregate::{StateExport, StateImport};
+use roastedduck_row::hash::{HashNative, hash_bytes};
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType, SortKeyBuffer, create_sort_keys, decode_sort_key,
 };
 use roastedduck_types::compare::SqlOrd;
-use roastedduck_types::{Interval, NativeType, StringT, Unified, Vector};
+use roastedduck_types::{Interval, StringT, Unified, Vector};
 
 /// The SQL order of a fixed-width type (DuckDB's `LessThan`/`GreaterThan` operators).
-pub(crate) trait FixedOrd: NativeType {
+pub(crate) trait FixedOrd: HashNative {
     fn sql_cmp(self, other: Self) -> Ordering;
 
     #[inline]
@@ -136,6 +137,8 @@ pub(crate) trait StoredKind: Send + Sync + 'static {
     /// Whether values are fixed-size (DuckDB's templated states over `T`, as opposed to
     /// the string and sort-key states).
     const FIXED_SIZE: bool = false;
+    /// Whether [`Self::prepare`] takes no time, so that any row can be read at any time.
+    const READS_IN_PLACE: bool = true;
 
     /// The owned copy kept in a state.
     type Owned: Clone + Default + Send + 'static;
@@ -162,6 +165,9 @@ pub(crate) trait StoredKind: Send + Sync + 'static {
     /// The order used by MIN/MAX-like aggregates.
     fn cmp(left: Self::Ref<'_>, right: Self::Ref<'_>) -> Ordering;
 
+    /// A hash that is the same for values that [`Self::cmp`] finds equal.
+    fn hash(value: Self::Ref<'_>) -> u64;
+
     /// The C++ type's `operator<`: [`Self::cmp`] except for floats ([`FixedOrd::raw_less`]).
     fn raw_less(left: Self::Ref<'_>, right: Self::Ref<'_>) -> bool {
         Self::cmp(left, right).is_lt()
@@ -173,7 +179,12 @@ pub(crate) trait StoredKind: Send + Sync + 'static {
     }
 
     /// Writes `value` into row `row` of a flat `result`.
-    fn write(value: &Self::Owned, result: &mut Vector, row: usize) -> Result<()>;
+    fn write(value: &Self::Owned, result: &mut Vector, row: usize) -> Result<()> {
+        Self::write_ref(Self::borrow(value), result, row)
+    }
+
+    /// Like [`Self::write`], for a value that is not stored.
+    fn write_ref(value: Self::Ref<'_>, result: &mut Vector, row: usize) -> Result<()>;
 
     /// Writes `values` into the rows of a flat `result` from row `offset`.
     fn write_slice(values: &[Self::Owned], result: &mut Vector, offset: usize) -> Result<()> {
@@ -258,8 +269,13 @@ impl<T: FixedOrd> StoredKind for Fixed<T> {
         left.raw_eq(right)
     }
 
-    fn write(value: &T, result: &mut Vector, row: usize) -> Result<()> {
-        result.values_mut::<T>()[row] = *value;
+    #[inline]
+    fn hash(value: T) -> u64 {
+        value.hash_value()
+    }
+
+    fn write_ref(value: T, result: &mut Vector, row: usize) -> Result<()> {
+        result.values_mut::<T>()[row] = value;
         Ok(())
     }
 
@@ -333,7 +349,12 @@ impl StoredKind for Bytes {
         left.cmp(right)
     }
 
-    fn write(value: &Vec<u8>, result: &mut Vector, row: usize) -> Result<()> {
+    #[inline]
+    fn hash(value: &[u8]) -> u64 {
+        hash_bytes(value)
+    }
+
+    fn write_ref(value: &[u8], result: &mut Vector, row: usize) -> Result<()> {
         let string = result.add_string(value);
         result.values_mut::<StringT>()[row] = string;
         Ok(())
@@ -361,6 +382,8 @@ pub(crate) struct KeyInput<'a> {
 }
 
 impl<const DESC: bool> StoredKind for SortKey<DESC> {
+    const READS_IN_PLACE: bool = false;
+
     type Owned = Vec<u8>;
     type Ref<'a> = &'a [u8];
     type Input<'a> = KeyInput<'a>;
@@ -393,7 +416,11 @@ impl<const DESC: bool> StoredKind for SortKey<DESC> {
         left.cmp(right)
     }
 
-    fn write(value: &Vec<u8>, result: &mut Vector, row: usize) -> Result<()> {
+    fn hash(value: &[u8]) -> u64 {
+        hash_bytes(value)
+    }
+
+    fn write_ref(value: &[u8], result: &mut Vector, row: usize) -> Result<()> {
         decode_sort_key(value, std::slice::from_mut(result), row, &[Self::MODIFIERS]).map(|_| ())
     }
 }

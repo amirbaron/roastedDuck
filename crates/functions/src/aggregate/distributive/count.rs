@@ -2,9 +2,10 @@
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, RunUpdate, States, Typed, WindowAggregate, WindowFrame, WindowPartitionInput,
+    Aggregate, AggregateInput, RunUpdate, States, Typed, WindowAggregate, WindowFrames, WindowPartitionInput,
+    WindowStates,
 };
-use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling, StatePtr};
+use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling};
 use roastedduck_types::{LogicalType, Sel, Vector, VectorKind};
 
 /// Counts the non-NULL rows of its argument.
@@ -243,21 +244,20 @@ impl Aggregate for CountStar {
 
 impl WindowAggregate for CountStar {
     /// `CountStarFunction::Window`: the size of the frames, without the rows FILTER drops.
-    unsafe fn window(
+    fn evaluate(
         &self,
         _: AggregateInput<'_>,
         partition: &WindowPartitionInput<'_>,
-        _: Option<StatePtr>,
-        _: StatePtr,
-        frames: &[WindowFrame],
+        _: WindowStates<'_>,
+        frames: &WindowFrames,
         result: &mut Vector,
-        row: usize,
     ) -> Result<()> {
-        let total: usize = frames
-            .iter()
-            .map(|frame| partition.filter_mask.count_valid(frame.start..frame.end))
-            .sum();
-        result.values_mut::<i64>()[row] = total as i64;
+        for (count, frames) in result.values_mut::<i64>().iter_mut().zip(frames.rows()) {
+            let rows = frames
+                .iter()
+                .map(|frame| partition.filter_mask.count_valid(frame.rows()));
+            *count = rows.sum::<usize>() as i64;
+        }
         Ok(())
     }
 }

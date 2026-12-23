@@ -144,6 +144,26 @@ impl RowCollection {
         self.len == 0
     }
 
+    /// Copies the rows into one vector if many small segments make them slow to read, for a
+    /// state that is read again after every few rows (a running `list`).
+    pub(crate) fn compact(&mut self) -> Result<()> {
+        const MIN_SEGMENTS: usize = 32;
+        const MIN_ROWS_PER_SEGMENT: usize = 64;
+        let Some((vector, first)) = &self.first else {
+            return Ok(());
+        };
+        let segments = self.rest.len();
+        if segments < MIN_SEGMENTS || self.len - first.len() >= segments * MIN_ROWS_PER_SEGMENT {
+            return Ok(());
+        }
+        let mut rows = Vector::flat(vector.logical_type().clone(), self.len);
+        self.write_to(&mut rows, 0)?;
+        let count = self.len;
+        *self = Self::default();
+        self.push_all(&Arc::new(rows), count);
+        Ok(())
+    }
+
     /// Copies the rows into `target` (flat, of the collected type) starting at row `offset`;
     /// `target` grows as needed.
     pub(crate) fn write_to(&self, target: &mut Vector, offset: usize) -> Result<()> {

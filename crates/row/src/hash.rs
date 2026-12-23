@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, NativeType, PhysicalType, StringT, Vector, VectorKind};
+use roastedduck_types::{LogicalType, NativeType, PhysicalType, StringT, TimeTz, Vector, VectorKind};
 
 use crate::compare::Interval;
 use crate::format::{FormatKind, VectorFormat};
@@ -185,7 +185,7 @@ fn check_result(result: &Vector) -> Result<()> {
 
 /// A fixed-width value with DuckDB's per-type hash (`Hash<T>`), so that vector hashing
 /// can run a loop monomorphised per type.
-trait HashNative: NativeType {
+pub trait HashNative: NativeType {
     fn hash_value(self) -> u64;
 }
 
@@ -216,6 +216,11 @@ hash_native!(
     u128 => |value| murmur_hash64(value as u64) ^ murmur_hash64((value >> 64) as u64),
     f32 => |value| hash_fixed(PhysicalType::Float, &value.to_ne_bytes()),
     f64 => |value| hash_fixed(PhysicalType::Double, &value.to_ne_bytes()),
+    TimeTz => |value| murmur_hash64(value.sort_key()),
+    roastedduck_types::Interval => |value| {
+        let (months, days, micros) = value.normalized_parts();
+        murmur_hash64(days as u64) ^ murmur_hash64(months as u64) ^ murmur_hash64(micros as u64)
+    },
 );
 
 /// Stores `hash` in `target`, or combines it with the hash already there.

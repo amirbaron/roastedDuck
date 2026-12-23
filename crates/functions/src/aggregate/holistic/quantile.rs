@@ -4,16 +4,18 @@
 //!
 //! States collect every non-NULL value; finalize selects the order statistics with
 //! `select_nth_unstable` (DuckDB's `std::nth_element`) and interpolates between the floor
-//! and ceiling ranks for continuous quantiles.
+//! and ceiling ranks for continuous quantiles. Over the frames of a window, the order of the
+//! values is kept from row to row instead ([`super::frame`]).
 
+use std::any::Any;
 use std::cmp::Ordering;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
     Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
-    Typed,
+    Typed, WindowAggregate, WindowFrames, WindowPartitionInput, WindowStates,
 };
 use roastedduck_function::cast::numeric::{i128_to_f64, interpolate_f64, interpolate_i128};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
@@ -21,6 +23,7 @@ use roastedduck_types::{
     Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Timestamp, Value, Vector,
 };
 
+use super::frame::{FrameOrder, FrameValues, RankTree, SortedFrame, thread_state};
 use crate::aggregate::nested::list::{append_list, list_parts};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
 use crate::signature::type_id;
@@ -223,14 +226,67 @@ impl Interpolator {
             crn: index,
         })
     }
+}
 
-    /// Places the order statistics `frn` and `crn` of `values[begin..]` (in `cmp` order) at
-    /// their positions (`std::nth_element`).
-    fn select<T>(&self, values: &mut [T], begin: usize, cmp: &impl Fn(&T, &T) -> Ordering) {
-        values[begin..].select_nth_unstable_by(self.frn - begin, cmp);
-        if self.crn != self.frn {
-            values[self.frn..].select_nth_unstable_by(self.crn - self.frn, cmp);
+/// The values that a quantile is taken from.
+trait OrderedValues<K: StoredKind> {
+    /// The number of values, not 0.
+    fn len(&self) -> usize;
+
+    /// The value at `rank` of their order. Of a state, a quantile asks for its floor and then
+    /// for its ceiling, and quantiles follow each other in ascending order.
+    fn nth(&mut self, rank: usize) -> Result<K::Ref<'_>>;
+}
+
+/// The values of a state, which are partly put in order by looking for ranks
+/// (`std::nth_element`).
+struct StateValues<'a, K: StoredKind> {
+    values: &'a mut [K::Owned],
+    desc: bool,
+    /// The values that are not greater than any other one, the last of which is in its place.
+    /// A rank among them is that one or the one before, which is in its place as well.
+    placed: usize,
+}
+
+impl<'a, K: StoredKind> StateValues<'a, K> {
+    fn new(values: &'a mut [K::Owned], desc: bool) -> Self {
+        Self {
+            values,
+            desc,
+            placed: 0,
         }
+    }
+}
+
+impl<K: StoredKind> OrderedValues<K> for StateValues<'_, K> {
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn nth(&mut self, rank: usize) -> Result<K::Ref<'_>> {
+        if rank >= self.placed {
+            self.values[self.placed..]
+                .select_nth_unstable_by(rank - self.placed, compare::<K>(self.desc));
+            self.placed = rank + 1;
+        }
+        Ok(K::borrow(&self.values[rank]))
+    }
+}
+
+/// The values of a window frame.
+struct WindowValues<'a, 'p, K: StoredKind> {
+    values: FrameOrder<'a, 'p, K>,
+    desc: bool,
+}
+
+impl<K: StoredKind> OrderedValues<K> for WindowValues<'_, '_, K> {
+    fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn nth(&mut self, rank: usize) -> Result<K::Ref<'_>> {
+        let rank = if self.desc { self.values.len() - 1 - rank } else { rank };
+        self.values.nth(rank)
     }
 }
 
@@ -239,16 +295,13 @@ trait QuantileKind: Send + Sync + 'static {
     /// The stored values.
     type Stored: StoredKind;
 
-    /// Writes the quantile `q` of `values` into row `row` of `result`; `begin` is the first
-    /// index that may still need to move (for lists of increasing quantiles).
+    /// Writes the quantile `q` of `values` into row `row` of `result`.
     fn write(
-        values: &mut [<Self::Stored as StoredKind>::Owned],
+        values: &mut impl OrderedValues<Self::Stored>,
         q: &QuantileValue,
-        desc: bool,
-        begin: usize,
         result: &mut Vector,
         row: usize,
-    ) -> Result<usize>;
+    ) -> Result<()>;
 }
 
 /// The comparator of a quantile selection (DuckDB's `QuantileCompare`).
@@ -266,17 +319,13 @@ impl<K: StoredKind> QuantileKind for Discrete<K> {
     type Stored = K;
 
     fn write(
-        values: &mut [K::Owned],
+        values: &mut impl OrderedValues<K>,
         q: &QuantileValue,
-        desc: bool,
-        begin: usize,
         result: &mut Vector,
         row: usize,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let interpolator = Interpolator::discrete(q, values.len())?;
-        interpolator.select(values, begin, &compare::<K>(desc));
-        K::write(&values[interpolator.frn], result, row)?;
-        Ok(interpolator.frn)
+        K::write_ref(values.nth(interpolator.frn)?, result, row)
     }
 }
 
@@ -298,24 +347,21 @@ impl<C: Continuous> QuantileKind for ContinuousQuantile<C> {
     type Stored = Fixed<C::Input>;
 
     fn write(
-        values: &mut [C::Input],
+        values: &mut impl OrderedValues<Fixed<C::Input>>,
         q: &QuantileValue,
-        desc: bool,
-        begin: usize,
         result: &mut Vector,
         row: usize,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let interpolator = Interpolator::continuous(q, values.len());
-        interpolator.select(values, begin, &compare::<Fixed<C::Input>>(desc));
-        let lo = C::cast(values[interpolator.frn])?;
+        let lo = C::cast(values.nth(interpolator.frn)?)?;
         let value = if interpolator.crn == interpolator.frn {
             lo
         } else {
-            let hi = C::cast(values[interpolator.crn])?;
+            let hi = C::cast(values.nth(interpolator.crn)?)?;
             C::interpolate(lo, interpolator.rn - interpolator.frn as f64, hi)?
         };
         result.values_mut::<C::Output>()[row] = value;
-        Ok(interpolator.frn)
+        Ok(())
     }
 }
 
@@ -544,6 +590,31 @@ fn extend_charged<T: Clone>(buffer: &mut Vec<T>, values: &[T]) -> usize {
 /// The collected values of a quantile aggregate (DuckDB's `QuantileState::v`).
 struct Quantile<Q, const LIST: bool>(PhantomData<fn() -> Q>);
 
+impl<Q: QuantileKind, const LIST: bool> Quantile<Q, LIST> {
+    /// Writes the quantiles of `values`, of which there is at least one.
+    fn write(
+        values: &mut impl OrderedValues<Q::Stored>,
+        bind: &QuantileBindData,
+        result: &mut Vector,
+        row: usize,
+    ) -> Result<()> {
+        if !LIST {
+            return Q::write(values, &bind.quantiles[0], result, row);
+        }
+        append_list(
+            result,
+            row,
+            |child, offset| {
+                for &q in &bind.order {
+                    Q::write(values, &bind.quantiles[q], child, offset + q)?;
+                }
+                Ok(())
+            },
+            bind.quantiles.len(),
+        )
+    }
+}
+
 impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
     type State = Vec<<Q::Stored as StoredKind>::Owned>;
 
@@ -584,22 +655,11 @@ impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
             return Ok(());
         }
         let bind = input.bind_data::<QuantileBindData>()?;
-        if !LIST {
-            Q::write(state, &bind.quantiles[0], bind.desc, 0, result, row)?;
-            return Ok(());
-        }
-        append_list(
-            result,
-            row,
-            |child, offset| {
-                let mut lower = 0;
-                for &q in &bind.order {
-                    lower = Q::write(state, &bind.quantiles[q], bind.desc, lower, child, offset + q)?;
-                }
-                Ok(())
-            },
-            bind.quantiles.len(),
-        )
+        Self::write(&mut StateValues::new(state, bind.desc), bind, result, row)
+    }
+
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        Q::Stored::READS_IN_PLACE.then_some(self)
     }
 
     // 2.0.1 `QuantileStateLayout`: the buffered values as `LIST(argument 0)`, with the
@@ -715,6 +775,57 @@ fn import_buffered<K: StoredKind>(
         }
     }
     Ok(())
+}
+
+/// Calls `write` with the values of the frame of each row and its result. A frame without
+/// values has the result NULL.
+fn evaluate_frames<K: StoredKind>(
+    partition: &WindowPartitionInput<'_>,
+    states: WindowStates<'_>,
+    frames: &WindowFrames,
+    desc: bool,
+    result: &mut Vector,
+    mut write: impl FnMut(&mut WindowValues<'_, '_, K>, &mut Vector, usize) -> Result<()>,
+) -> Result<()> {
+    let sorted = thread_state::<SortedFrame>(states.thread)?;
+    let tree = states
+        .partition
+        .downcast_ref::<OnceLock<RankTree>>()
+        .ok_or_else(|| Error::internal("windowed quantile with the state of another aggregate"))?;
+    let partition = FrameValues::<K>::new(partition)?;
+    for (row, frames) in frames.rows().enumerate() {
+        let values = FrameOrder::new(&partition, frames, tree, sorted);
+        if values.len() == 0 {
+            result.set_null(row);
+        } else {
+            write(&mut WindowValues { values, desc }, result, row)?;
+        }
+    }
+    Ok(())
+}
+
+impl<Q: QuantileKind, const LIST: bool> WindowAggregate for Quantile<Q, LIST> {
+    fn partition_state(&self) -> Box<dyn Any + Send + Sync> {
+        Box::new(OnceLock::<RankTree>::new())
+    }
+
+    fn thread_state(&self) -> Box<dyn Any + Send> {
+        Box::new(SortedFrame::default())
+    }
+
+    fn evaluate(
+        &self,
+        input: AggregateInput<'_>,
+        partition: &WindowPartitionInput<'_>,
+        states: WindowStates<'_>,
+        frames: &WindowFrames,
+        result: &mut Vector,
+    ) -> Result<()> {
+        let bind = input.bind_data::<QuantileBindData>()?;
+        evaluate_frames::<Q::Stored>(partition, states, frames, bind.desc, result, |values, result, row| {
+            Self::write(values, bind, result, row)
+        })
+    }
 }
 
 fn quantile_ops<Q: QuantileKind>(list: bool) -> Arc<dyn AggregateOps> {
@@ -1245,6 +1356,57 @@ impl<const DATE: bool> MadKind for TemporalMad<DATE> {
 /// `mad(x)` (DuckDB's `MedianAbsoluteDeviationOperation`).
 struct Mad<M>(PhantomData<fn() -> M>);
 
+impl<M: MadKind> Mad<M> {
+    fn median(values: &mut impl OrderedValues<Fixed<M::Input>>, ranks: Interpolator) -> Result<M::Median> {
+        let lo = values.nth(ranks.frn)?;
+        let hi = values.nth(ranks.crn)?;
+        M::median(lo, ranks.rn - ranks.frn as f64, hi, ranks.frn == ranks.crn)
+    }
+
+    /// The median of the deviations, of which `nth` returns the one at a rank.
+    fn interpolate(ranks: Interpolator, mut nth: impl FnMut(usize) -> Result<M::Output>) -> Result<M::Output> {
+        let lo = nth(ranks.frn)?;
+        if ranks.frn == ranks.crn {
+            return Ok(lo);
+        }
+        M::interpolate(lo, ranks.rn - ranks.frn as f64, nth(ranks.crn)?)
+    }
+
+    /// The `rank`-th smallest deviation of the ordered `values` from `median`
+    /// (`SelectUnionNth`). Those of the values up to the median grow away from it, as do those
+    /// of the values above: this looks for how many of the former are among the smallest.
+    fn nth_deviation(
+        values: &mut impl OrderedValues<Fixed<M::Input>>,
+        median: M::Median,
+        rank: usize,
+    ) -> Result<M::Output> {
+        let lower = values.len().div_ceil(2);
+        let upper = values.len() - lower;
+        let mut deviation = |place: usize| M::deviation(values.nth(place)?, median);
+        let (mut least, mut most) = ((rank + 1).saturating_sub(upper), (rank + 1).min(lower));
+        while least < most {
+            let from_lower = least.midpoint(most);
+            let from_upper = rank + 1 - from_lower;
+            let next = deviation(lower - 1 - from_lower)?;
+            if next.sql_less(deviation(lower + from_upper - 1)?) {
+                least = from_lower + 1;
+            } else {
+                most = from_lower;
+            }
+        }
+        let from_upper = rank + 1 - least;
+        if least == 0 {
+            return deviation(lower + from_upper - 1);
+        }
+        let last = deviation(lower - least)?;
+        if from_upper == 0 {
+            return Ok(last);
+        }
+        let last_upper = deviation(lower + from_upper - 1)?;
+        Ok(if last_upper.sql_less(last) { last } else { last_upper })
+    }
+}
+
 impl<M: MadKind> Aggregate for Mad<M> {
     type State = Vec<M::Input>;
 
@@ -1285,24 +1447,20 @@ impl<M: MadKind> Aggregate for Mad<M> {
             return Ok(());
         }
         let bind = input.bind_data::<QuantileBindData>()?;
-        let interpolator = Interpolator::continuous(&bind.quantiles[0], state.len());
-        let d = interpolator.rn - interpolator.frn as f64;
-        interpolator.select(state, 0, &|a: &M::Input, b: &M::Input| a.sql_cmp(*b));
-        let exact = interpolator.frn == interpolator.crn;
-        let median = M::median(state[interpolator.frn], d, state[interpolator.crn], exact)?;
+        let ranks = Interpolator::continuous(&bind.quantiles[0], state.len());
+        let median = Self::median(&mut StateValues::<Fixed<M::Input>>::new(state, false), ranks)?;
         let mut deviations = state
             .iter()
             .map(|&value| M::deviation(value, median))
             .collect::<Result<Vec<_>>>()?;
-        interpolator.select(&mut deviations, 0, &|a: &M::Output, b: &M::Output| a.sql_cmp(*b));
-        let lo = deviations[interpolator.frn];
-        let value = if exact {
-            lo
-        } else {
-            M::interpolate(lo, d, deviations[interpolator.crn])?
-        };
+        let mut deviations = StateValues::<Fixed<M::Output>>::new(&mut deviations, false);
+        let value = Self::interpolate(ranks, |rank| deviations.nth(rank))?;
         result.values_mut::<M::Output>()[row] = value;
         Ok(())
+    }
+
+    fn window(&self) -> Option<&dyn WindowAggregate> {
+        Some(self)
     }
 
     // 2.0.1 `QuantileStateLayout` (mad has no quantile argument).
@@ -1326,6 +1484,34 @@ impl<M: MadKind> Aggregate for Mad<M> {
         values: &Vector,
     ) -> Result<()> {
         import_buffered::<Fixed<M::Input>>(states, values)
+    }
+}
+
+impl<M: MadKind> WindowAggregate for Mad<M> {
+    fn partition_state(&self) -> Box<dyn Any + Send + Sync> {
+        Box::new(OnceLock::<RankTree>::new())
+    }
+
+    fn thread_state(&self) -> Box<dyn Any + Send> {
+        Box::new(SortedFrame::default())
+    }
+
+    fn evaluate(
+        &self,
+        input: AggregateInput<'_>,
+        partition: &WindowPartitionInput<'_>,
+        states: WindowStates<'_>,
+        frames: &WindowFrames,
+        result: &mut Vector,
+    ) -> Result<()> {
+        let bind = input.bind_data::<QuantileBindData>()?;
+        evaluate_frames::<Fixed<M::Input>>(partition, states, frames, false, result, |values, result, row| {
+            let ranks = Interpolator::continuous(&bind.quantiles[0], values.len());
+            let median = Self::median(values, ranks)?;
+            let value = Self::interpolate(ranks, |rank| Self::nth_deviation(values, median, rank))?;
+            result.values_mut::<M::Output>()[row] = value;
+            Ok(())
+        })
     }
 }
 

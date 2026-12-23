@@ -9,7 +9,7 @@
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_buffer::{BufferManager, MemoryReservation};
 use roastedduck_function::StatePtr;
-use roastedduck_function::aggregate::StateMemory;
+use roastedduck_function::aggregate::{StateMemory, WindowFrame};
 use roastedduck_row::sort::{
     NullOrder, OrderModifiers, OrderType as SortOrder, Sort, SortColumn, SortConfig,
 };
@@ -17,7 +17,7 @@ use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::aggregate_states::{ScratchStates, WindowAggregateStates};
 use super::aggregator::{WindowAggregator, evaluate_subframes, init_subframes};
-use super::boundaries_state::{FrameBounds, WindowBounds};
+use super::boundaries_state::WindowBounds;
 use super::collection::delta_flags;
 use super::merge_sort_tree::{Level, MergeSortTree, reserve_window};
 use crate::ExecutionContext;
@@ -290,7 +290,7 @@ impl DistinctGlobalState {
 #[derive(Debug)]
 pub(crate) struct DistinctLocalState {
     states: ScratchStates,
-    frames: Vec<FrameBounds>,
+    frames: Vec<WindowFrame>,
     sources: Vec<StatePtr>,
     targets: Vec<StatePtr>,
 }

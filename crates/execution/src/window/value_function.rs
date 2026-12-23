@@ -7,6 +7,7 @@
 //! selection.
 
 use roastedduck_common::{Error, Result};
+use roastedduck_function::aggregate::WindowFrame;
 use roastedduck_function::cast::numeric::{interpolate_f64, interpolate_i128};
 use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::kernels::scatter;
@@ -14,7 +15,7 @@ use roastedduck_types::{DataChunk, LogicalTypeId, PhysicalType, SelectionVector,
 
 use super::WindowExpression;
 use super::aggregator::{evaluate_subframes, init_subframes};
-use super::boundaries_state::{FrameBounds, WindowBound, WindowBoundariesState, WindowInputExpression};
+use super::boundaries_state::{WindowBound, WindowBoundariesState, WindowInputExpression};
 use super::executor::EvaluateInput;
 use super::mask::{WindowMask, find_next_start, find_prev_start};
 use super::merge_sort_tree::WindowMergeSortTree;
@@ -64,7 +65,7 @@ pub(crate) struct ValueGlobalState {
 /// Per thread: the subframes for `EXCLUDE`.
 #[derive(Debug)]
 pub(crate) struct ValueLocalState {
-    frames: Vec<FrameBounds>,
+    frames: Vec<WindowFrame>,
 }
 
 /// Where each output row's value comes from.
@@ -340,7 +341,7 @@ impl ValueExecutor {
 
         if let (Some(row_tree), Some(value_tree)) = (&global.row_tree, &global.value_tree) {
             local.frames.truncate(1);
-            local.frames.resize(1, FrameBounds::default());
+            local.frames.resize(1, WindowFrame::default());
             for i in 0..count {
                 let row = row_idx + i;
                 let mut offset = 1;
@@ -353,7 +354,7 @@ impl ValueExecutor {
                 }
                 // (1) the ROW_NUMBER of the own row, (2) shifted by the offset,
                 // (3) the row at that position, (4) its value.
-                let frame = FrameBounds::new(frame_begins[i], frame_ends[i].max(frame_begins[i]));
+                let frame = WindowFrame::new(frame_begins[i], frame_ends[i].max(frame_begins[i]));
                 local.frames[0] = frame;
                 let own_row = row_tree.rank(frame.start, frame.end, row) - 1;
                 let mut value_idx = offset_row(lead, own_row as i64, offset);
@@ -468,7 +469,7 @@ impl ValueExecutor {
     }
 
     /// The total width of the subframes.
-    fn frame_width(frames: &[FrameBounds]) -> usize {
+    fn frame_width(frames: &[WindowFrame]) -> usize {
         frames.iter().map(|frame| frame.end - frame.start).sum()
     }
 
@@ -656,7 +657,7 @@ impl ValueExecutor {
                 .ok_or_else(|| Error::internal("FILL without ordering values"))?;
             let order_ok = |row: usize| fill_value_ok(order_column, row);
             local.frames.truncate(1);
-            local.frames.resize(1, FrameBounds::default());
+            local.frames.resize(1, WindowFrame::default());
             let mut i = 0;
             while i < count {
                 if !result.is_null(i) || !order_ok(row_idx) {
@@ -665,7 +666,7 @@ impl ValueExecutor {
                     continue;
                 }
                 // The frame is the entire partition.
-                let frame = FrameBounds::new(partition_begins[i], partition_ends[i]);
+                let frame = WindowFrame::new(partition_begins[i], partition_ends[i]);
                 local.frames[0] = frame;
                 let frames = &local.frames;
                 let frame_width = frame.end - frame.start;

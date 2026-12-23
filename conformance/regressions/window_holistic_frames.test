@@ -1,0 +1,122 @@
+# name: conformance/regressions/window_holistic_frames.test
+# description: The mode, quantiles and median absolute deviation of moving frames are those of the frame's rows.
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT x, (hash(x) % 5)::INTEGER i, 'value ' || (hash(x * 3) % 4) s,
+	((hash(x * 7) % 1000) / 10)::DOUBLE d, CASE WHEN hash(x) % 6 > 0 THEN (hash(x * 5) % 30)::INTEGER END n
+FROM range(3000) r(x);
+
+# the same frame as a list, whose first most frequent value is the mode
+query IIIIII
+SELECT count(*) FILTER (mode_i IS DISTINCT FROM list_aggregate(i, 'mode')),
+	count(*) FILTER (mode_s IS DISTINCT FROM list_aggregate(s, 'mode')),
+	count(*) FILTER (median_d IS DISTINCT FROM list_aggregate(d, 'median')),
+	count(*) FILTER (disc_s IS DISTINCT FROM list_aggregate(s, 'quantile_disc', 0.3)),
+	count(*) FILTER (conts IS DISTINCT FROM list_aggregate(n, 'quantile_cont', [0.1, 0.9, 0.5])),
+	count(*) FILTER (mad_n IS DISTINCT FROM list_aggregate(n, 'mad'))
+FROM (
+	SELECT mode(i) OVER w mode_i, mode(s) OVER w mode_s, median(d) OVER w median_d,
+		quantile_disc(s, 0.3) OVER w disc_s, quantile_cont(n, [0.1, 0.9, 0.5]) OVER w conts, mad(n) OVER w mad_n,
+		list(i) OVER w i, list(s) OVER w s, list(d) OVER w d, list(n) OVER w n
+	FROM t WINDOW w AS (ORDER BY x ROWS BETWEEN 7 PRECEDING AND 2 FOLLOWING)
+);
+----
+0	0	0	0	0	0
+
+# the same frame as a list, whose first most frequent value is the mode
+query IIIIII
+SELECT count(*) FILTER (mode_i IS DISTINCT FROM list_aggregate(i, 'mode')),
+	count(*) FILTER (mode_s IS DISTINCT FROM list_aggregate(s, 'mode')),
+	count(*) FILTER (median_d IS DISTINCT FROM list_aggregate(d, 'median')),
+	count(*) FILTER (disc_s IS DISTINCT FROM list_aggregate(s, 'quantile_disc', 0.3)),
+	count(*) FILTER (conts IS DISTINCT FROM list_aggregate(n, 'quantile_cont', [0.1, 0.9, 0.5])),
+	count(*) FILTER (mad_n IS DISTINCT FROM list_aggregate(n, 'mad'))
+FROM (
+	SELECT mode(i) OVER w mode_i, mode(s) OVER w mode_s, median(d) OVER w median_d,
+		quantile_disc(s, 0.3) OVER w disc_s, quantile_cont(n, [0.1, 0.9, 0.5]) OVER w conts, mad(n) OVER w mad_n,
+		list(i) OVER w i, list(s) OVER w s, list(d) OVER w d, list(n) OVER w n
+	FROM t WINDOW w AS (ORDER BY x ROWS BETWEEN 500 PRECEDING AND CURRENT ROW)
+);
+----
+0	0	0	0	0	0
+
+# the same frame as a list, whose first most frequent value is the mode
+query IIIIII
+SELECT count(*) FILTER (mode_i IS DISTINCT FROM list_aggregate(i, 'mode')),
+	count(*) FILTER (mode_s IS DISTINCT FROM list_aggregate(s, 'mode')),
+	count(*) FILTER (median_d IS DISTINCT FROM list_aggregate(d, 'median')),
+	count(*) FILTER (disc_s IS DISTINCT FROM list_aggregate(s, 'quantile_disc', 0.3)),
+	count(*) FILTER (conts IS DISTINCT FROM list_aggregate(n, 'quantile_cont', [0.1, 0.9, 0.5])),
+	count(*) FILTER (mad_n IS DISTINCT FROM list_aggregate(n, 'mad'))
+FROM (
+	SELECT mode(i) OVER w mode_i, mode(s) OVER w mode_s, median(d) OVER w median_d,
+		quantile_disc(s, 0.3) OVER w disc_s, quantile_cont(n, [0.1, 0.9, 0.5]) OVER w conts, mad(n) OVER w mad_n,
+		list(i) OVER w i, list(s) OVER w s, list(d) OVER w d, list(n) OVER w n
+	FROM t WINDOW w AS (ORDER BY x ROWS BETWEEN 3 PRECEDING AND 3 FOLLOWING EXCLUDE CURRENT ROW)
+);
+----
+0	0	0	0	0	0
+
+# the same frame as a list, whose first most frequent value is the mode
+query IIIIII
+SELECT count(*) FILTER (mode_i IS DISTINCT FROM list_aggregate(i, 'mode')),
+	count(*) FILTER (mode_s IS DISTINCT FROM list_aggregate(s, 'mode')),
+	count(*) FILTER (median_d IS DISTINCT FROM list_aggregate(d, 'median')),
+	count(*) FILTER (disc_s IS DISTINCT FROM list_aggregate(s, 'quantile_disc', 0.3)),
+	count(*) FILTER (conts IS DISTINCT FROM list_aggregate(n, 'quantile_cont', [0.1, 0.9, 0.5])),
+	count(*) FILTER (mad_n IS DISTINCT FROM list_aggregate(n, 'mad'))
+FROM (
+	SELECT mode(i) OVER w mode_i, mode(s) OVER w mode_s, median(d) OVER w median_d,
+		quantile_disc(s, 0.3) OVER w disc_s, quantile_cont(n, [0.1, 0.9, 0.5]) OVER w conts, mad(n) OVER w mad_n,
+		list(i) OVER w i, list(s) OVER w s, list(d) OVER w d, list(n) OVER w n
+	FROM t WINDOW w AS (ORDER BY x ROWS BETWEEN 20 PRECEDING AND 11 PRECEDING)
+);
+----
+0	0	0	0	0	0
+
+# the same frame as a list, whose first most frequent value is the mode
+query IIIIII
+SELECT count(*) FILTER (mode_i IS DISTINCT FROM list_aggregate(i, 'mode')),
+	count(*) FILTER (mode_s IS DISTINCT FROM list_aggregate(s, 'mode')),
+	count(*) FILTER (median_d IS DISTINCT FROM list_aggregate(d, 'median')),
+	count(*) FILTER (disc_s IS DISTINCT FROM list_aggregate(s, 'quantile_disc', 0.3)),
+	count(*) FILTER (conts IS DISTINCT FROM list_aggregate(n, 'quantile_cont', [0.1, 0.9, 0.5])),
+	count(*) FILTER (mad_n IS DISTINCT FROM list_aggregate(n, 'mad'))
+FROM (
+	SELECT mode(i) OVER w mode_i, mode(s) OVER w mode_s, median(d) OVER w median_d,
+		quantile_disc(s, 0.3) OVER w disc_s, quantile_cont(n, [0.1, 0.9, 0.5]) OVER w conts, mad(n) OVER w mad_n,
+		list(i) OVER w i, list(s) OVER w s, list(d) OVER w d, list(n) OVER w n
+	FROM t WINDOW w AS (ORDER BY x RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+);
+----
+0	0	0	0	0	0
+
+# the same frame as a list, whose first most frequent value is the mode
+query IIIIII
+SELECT count(*) FILTER (mode_i IS DISTINCT FROM list_aggregate(i, 'mode')),
+	count(*) FILTER (mode_s IS DISTINCT FROM list_aggregate(s, 'mode')),
+	count(*) FILTER (median_d IS DISTINCT FROM list_aggregate(d, 'median')),
+	count(*) FILTER (disc_s IS DISTINCT FROM list_aggregate(s, 'quantile_disc', 0.3)),
+	count(*) FILTER (conts IS DISTINCT FROM list_aggregate(n, 'quantile_cont', [0.1, 0.9, 0.5])),
+	count(*) FILTER (mad_n IS DISTINCT FROM list_aggregate(n, 'mad'))
+FROM (
+	SELECT mode(i) OVER w mode_i, mode(s) OVER w mode_s, median(d) OVER w median_d,
+		quantile_disc(s, 0.3) OVER w disc_s, quantile_cont(n, [0.1, 0.9, 0.5]) OVER w conts, mad(n) OVER w mad_n,
+		list(i) OVER w i, list(s) OVER w s, list(d) OVER w d, list(n) OVER w n
+	FROM t WINDOW w AS (ORDER BY x ROWS BETWEEN (x * 7919 % 100) PRECEDING AND (x * 104729 % 50) FOLLOWING)
+);
+----
+0	0	0	0	0	0
+
+# only the rows that pass the filter count
+query III
+SELECT count(*) FILTER (m IS DISTINCT FROM list_aggregate(list_filter(l, lambda v: v % 3 > 0), 'mode')),
+	count(*) FILTER (q IS DISTINCT FROM list_aggregate(list_filter(l, lambda v: v % 3 > 0), 'median')),
+	count(*) FILTER (q IS NULL) > 0
+FROM (
+	SELECT mode(n) FILTER (n % 3 > 0) OVER w m, median(n) FILTER (n % 3 > 0) OVER w q, list(n) OVER w l
+	FROM t WINDOW w AS (PARTITION BY i ORDER BY x ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+);
+----
+0	0	true

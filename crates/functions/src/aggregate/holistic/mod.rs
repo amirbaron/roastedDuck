@@ -3,6 +3,7 @@
 
 pub mod approx_quantile;
 pub mod approx_top_k;
+mod frame;
 pub mod lttb;
 pub mod mode;
 pub mod quantile;

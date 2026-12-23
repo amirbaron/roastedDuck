@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::aggregate::WindowFrame;
 use roastedduck_planner::expression::BoundOrderByNode;
 use roastedduck_row::sort::{Sort, SortColumn, SortConfig};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::aggregate_states::ScratchStates;
 use super::aggregator::{FlushBuffer, WindowAggregator, evaluate_subframes, init_subframes};
-use super::boundaries_state::{FrameBounds, WindowBounds};
+use super::boundaries_state::WindowBounds;
 use super::mask::WindowMask;
 use super::order_modifiers;
 use crate::ExecutionContext;
@@ -37,7 +38,7 @@ pub(crate) struct NaiveInputs<'a> {
 pub(crate) struct NaiveLocalState {
     states: ScratchStates,
     buffer: FlushBuffer,
-    frames: Vec<FrameBounds>,
+    frames: Vec<WindowFrame>,
     /// Sorts each frame by the `ORDER BY` arguments, producing row numbers.
     sort: Option<Sort>,
 }
@@ -85,7 +86,7 @@ impl NaiveLocalState {
     }
 
     /// The frame rows passing the filter, sorted by the `ORDER BY` arguments.
-    fn sorted_rows(sort: &Sort, input: &NaiveInputs<'_>, frames: &[FrameBounds]) -> Result<Vec<usize>> {
+    fn sorted_rows(sort: &Sort, input: &NaiveInputs<'_>, frames: &[WindowFrame]) -> Result<Vec<usize>> {
         let rows: Vec<u32> = frames
             .iter()
             .flat_map(|frame| frame.start..frame.end)

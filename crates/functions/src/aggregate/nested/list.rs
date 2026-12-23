@@ -70,6 +70,9 @@ impl Aggregate for List {
         result: &mut Vector,
         offset: usize,
     ) -> Result<()> {
+        if count == 1 {
+            states.get(0).compact()?;
+        }
         append_collections(
             result,
             (0..count).map(|index| (offset + index, index)),

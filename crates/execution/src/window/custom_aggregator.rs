@@ -1,60 +1,61 @@
 //! Aggregates with their own windowed evaluation (DuckDB's
 //! `window_custom_aggregator.cpp`), e.g. holistic aggregates like `quantile`.
 
+use std::any::Any;
+use std::fmt;
+
 use roastedduck_common::{Error, Result};
-use roastedduck_function::aggregate::{FrameDelta, WindowFrame, WindowPartitionInput};
+use roastedduck_function::aggregate::{
+    WindowAggregate, WindowFrame, WindowFrames, WindowPartitionInput, WindowStates,
+};
 use roastedduck_types::{ValidityMask, Vector};
 
-use super::aggregate_states::WindowAggregateStates;
 use super::aggregator::{WindowAggregator, evaluate_subframes, init_subframes};
-use super::boundaries_state::{FrameBounds, WindowBounds};
+use super::boundaries_state::WindowBounds;
 use super::collection::WindowCollection;
 use super::mask::WindowMask;
 
-/// Whether the aggregate has a custom window callback usable here (DuckDB's
-/// `CanAggregate`; the aggregation mode is always `WINDOW`).
+/// Whether the aggregate has a windowed evaluation usable here (DuckDB's `CanAggregate`; the
+/// aggregation mode is always `WINDOW`).
 pub(crate) fn can_aggregate(aggregator: &WindowAggregator, has_arg_orders: bool) -> bool {
     aggregator.function.ops.window().is_some() && !has_arg_orders && !aggregator.distinct
 }
 
+fn window(aggregator: &WindowAggregator) -> Result<&dyn WindowAggregate> {
+    aggregator
+        .function
+        .ops
+        .window()
+        .ok_or_else(|| Error::internal("custom window aggregate without a windowed evaluation"))
+}
+
 /// The partition data and shared state of a hash group.
-#[derive(Debug)]
 pub(crate) struct CustomGlobalState {
     /// The argument columns of the whole hash group.
     inputs: Vec<Vector>,
     count: usize,
-    all_valid: Vec<bool>,
     filter_packed: ValidityMask,
-    stats: [FrameDelta; 2],
-    /// The state built by `window_init`, if the function has one.
-    shared: Option<WindowAggregateStates>,
+    state: Box<dyn Any + Send + Sync>,
 }
 
-/// A thread's scratch state, shared by all of its evaluations.
-#[derive(Debug)]
+/// A thread's state, used for all of its evaluations.
 pub(crate) struct CustomLocalState {
-    state: WindowAggregateStates,
-    frames: Vec<FrameBounds>,
+    state: Box<dyn Any + Send>,
+    frames: Vec<WindowFrame>,
 }
 
 impl CustomGlobalState {
-    /// Collects the partition input and runs `window_init` (DuckDB's `Finalize`).
+    /// Collects the partition input (DuckDB's `Finalize`).
     pub(crate) fn new(
         aggregator: &WindowAggregator,
         collection: &WindowCollection,
         filter_mask: &WindowMask,
-        stats: [FrameDelta; 2],
     ) -> Result<Self> {
         let count = collection.size();
-        let inputs: Vec<Vector> = aggregator
+        let inputs = aggregator
             .child_idx
             .iter()
             .map(|&column| collection.column(column).clone())
-            .collect();
-        let all_valid = aggregator
-            .child_idx
-            .iter()
-            .map(|&column| collection.all_valid(column))
             .collect();
         let filter_packed = if filter_mask.is_all_valid() {
             ValidityMask::all_valid()
@@ -64,39 +65,15 @@ impl CustomGlobalState {
                 .collect();
             ValidityMask::from_words(words)
         };
-        let mut state = Self {
+        Ok(Self {
             inputs,
             count,
-            all_valid,
             filter_packed,
-            stats,
-            shared: None,
-        };
-        let window = aggregator
-            .function
-            .ops
-            .window()
-            .ok_or_else(|| Error::internal("custom window aggregate without a window callback"))?;
-        if window.has_window_init() {
-            let shared = WindowAggregateStates::new(aggregator.function.ops.clone(), 1)?;
-            // SAFETY: the state was just initialised and is owned here.
-            unsafe { window.window_init(aggregator.input(), &state.partition(), shared.state(0))? };
-            state.shared = Some(shared);
-        }
-        Ok(state)
+            state: window(aggregator)?.partition_state(),
+        })
     }
 
-    fn partition(&self) -> WindowPartitionInput<'_> {
-        WindowPartitionInput {
-            inputs: &self.inputs,
-            count: self.count,
-            all_valid: &self.all_valid,
-            filter_mask: &self.filter_packed,
-            stats: self.stats,
-        }
-    }
-
-    /// Calls the window callback for every row (DuckDB's `Evaluate`).
+    /// Evaluates the aggregate for every row (DuckDB's `Evaluate`).
     pub(crate) fn evaluate(
         &self,
         aggregator: &WindowAggregator,
@@ -105,42 +82,32 @@ impl CustomGlobalState {
         count: usize,
         row_idx: usize,
     ) -> Result<Vector> {
-        let window = aggregator
-            .function
-            .ops
-            .window()
-            .ok_or_else(|| Error::internal("custom window aggregate without a window callback"))?;
-        let partition = self.partition();
-        let shared = self.shared.as_ref().map(|shared| shared.state(0));
-        let state = local.state.state(0);
-        let mut result = Vector::flat(aggregator.result_type.clone(), count);
-        let mut frames = Vec::with_capacity(local.frames.len());
+        let mut frames = WindowFrames::with_capacity(count, local.frames.len());
         evaluate_subframes(
             bounds,
             aggregator.exclude_mode,
             count,
             row_idx,
             &mut local.frames,
-            |i, subframes| {
-                frames.clear();
-                frames.extend(subframes.iter().map(|frame| WindowFrame {
-                    start: frame.start,
-                    end: frame.end,
-                }));
-                // SAFETY: the local state is initialised and used by this thread only; the
-                // shared state is only read.
-                unsafe {
-                    window.window(
-                        aggregator.input(),
-                        &partition,
-                        shared,
-                        state,
-                        &frames,
-                        &mut result,
-                        i,
-                    )
-                }
+            |_, subframes| {
+                frames.push(subframes);
+                Ok(())
             },
+        )?;
+        let mut result = Vector::flat(aggregator.result_type.clone(), count);
+        window(aggregator)?.evaluate(
+            aggregator.input(),
+            &WindowPartitionInput {
+                inputs: &self.inputs,
+                count: self.count,
+                filter_mask: &self.filter_packed,
+            },
+            WindowStates {
+                partition: self.state.as_ref(),
+                thread: local.state.as_mut(),
+            },
+            &frames,
+            &mut result,
         )?;
         Ok(result)
     }
@@ -149,8 +116,22 @@ impl CustomGlobalState {
 impl CustomLocalState {
     pub(crate) fn new(aggregator: &WindowAggregator) -> Result<Self> {
         Ok(Self {
-            state: WindowAggregateStates::new(aggregator.function.ops.clone(), 1)?,
+            state: window(aggregator)?.thread_state(),
             frames: init_subframes(aggregator.exclude_mode),
         })
+    }
+}
+
+impl fmt::Debug for CustomGlobalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomGlobalState")
+            .field("count", &self.count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for CustomLocalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomLocalState").finish_non_exhaustive()
     }
 }

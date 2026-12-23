@@ -265,11 +265,6 @@ impl WindowCollection {
         &self.columns[index]
     }
 
-    /// Whether every value of column `index` is valid.
-    pub(crate) fn all_valid(&self, index: usize) -> bool {
-        self.all_valid[index]
-    }
-
     /// The NULL mask of column `index`, if it was requested and has NULLs.
     pub(crate) fn validity(&self, index: usize) -> Option<&WindowMask> {
         self.validities.get(index).and_then(Option::as_ref)
