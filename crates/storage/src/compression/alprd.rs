@@ -241,11 +241,11 @@ impl<T: RdFloat> AlpRdScanState<T> {
             (1u64 << T::BITS) - 1
         };
         let combine = |left: u16, right: u64| T::from_bits_u64(((u64::from(left) << right_bit_width) | right) & mask);
-        for row in 0..vector_size {
+        let parts = self.left[..vector_size].iter().zip(&self.right[..vector_size]);
+        self.decoded.extend(parts.map(|(&left, &right)| {
             // Left parts are at most 3 bits wide: always an index into the 8 entries.
-            let left = self.dictionary[(self.left[row] as usize) & (MAX_DICTIONARY_SIZE - 1)];
-            self.decoded.push(combine(left, self.right[row]));
-        }
+            combine(self.dictionary[(left as usize) & (MAX_DICTIONARY_SIZE - 1)], right)
+        }));
         for (exception, position) in exceptions.as_chunks::<2>().0.iter().zip(positions.as_chunks::<2>().0) {
             let left = u16::from_le_bytes(*exception);
             let position = usize::from(u16::from_le_bytes(*position));
