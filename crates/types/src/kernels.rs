@@ -296,7 +296,8 @@ where
 }
 
 /// Writes row `i` of `source` (for `i < positions.len()`) into row `positions[i]` of
-/// `target`, a flat vector of the same type (DuckDB's `FillSwitch`).
+/// `target`, a flat vector of the same type (DuckDB's `FillSwitch`). A written row is NULL if the
+/// row of `source` is, whatever it was before.
 pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Result<()> {
     fn typed<T: NativeType>(source: &Vector, target: &mut Vector, positions: &[u32]) {
         let src = source.unified::<T>();
@@ -309,13 +310,16 @@ pub fn scatter(source: &Vector, target: &mut Vector, positions: &[u32]) -> Resul
                 None => any_null = true,
             }
         }
-        if any_null {
-            // The NULLs in one pass over the words, not a copy-on-write check per row.
+        if any_null || !target.validity().is_all_valid() {
+            // The validity in one pass over the words, not a copy-on-write check per row.
             let words = target.validity_mut().ensure_writable(capacity);
             for (row, &position) in positions.iter().enumerate() {
-                if !src.is_valid(row) {
-                    let position = position as usize;
-                    words[position / 64] &= !(1 << (position % 64));
+                let position = position as usize;
+                let bit = 1 << (position % 64);
+                if src.is_valid(row) {
+                    words[position / 64] |= bit;
+                } else {
+                    words[position / 64] &= !bit;
                 }
             }
         }
@@ -491,6 +495,25 @@ mod tests {
         scatter(&sliced, &mut target, &[3, 2]).unwrap();
         let values: Vec<_> = (0..4).map(|row| target.get_value(row)).collect();
         assert_eq!(values, [rows[2].clone(), null.clone(), null, rows[2].clone()]);
+    }
+
+    /// The fields of a NULL struct are NULL. A value written over it has its own.
+    #[test]
+    fn scatter_over_a_null_struct_writes_its_fields() {
+        let ty = LogicalType::struct_type(vec![
+            ("a".into(), LogicalType::INTEGER),
+            ("b".into(), LogicalType::VARCHAR),
+        ]);
+        let value = |a, b| Value::struct_value(vec![("a".into(), a), ("b".into(), b)]);
+        let first = value(Value::integer(1), Value::null(LogicalType::VARCHAR));
+        let second = value(Value::null(LogicalType::INTEGER), Value::varchar("b"));
+        let mut source = Vector::flat(ty.clone(), 2);
+        source.set_value(0, &first).unwrap();
+        source.set_value(1, &second).unwrap();
+        let mut target = source.select_rows(&[None, None, Some(1)]);
+        scatter(&source, &mut target, &[0, 1]).unwrap();
+        let values: Vec<_> = (0..3).map(|row| target.get_value(row)).collect();
+        assert_eq!(values, [first, second.clone(), second]);
     }
 
     #[test]

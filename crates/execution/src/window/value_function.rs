@@ -108,13 +108,6 @@ impl Sources {
             };
             let defaults = vector.slice(&sel);
             scatter(&defaults, &mut result, &self.defaults)?;
-            // `scatter` only writes NULLs; the gathered rows were NULL before.
-            let validity = result.validity_mut();
-            for (row, &position) in self.defaults.iter().enumerate() {
-                if !defaults.is_null(row) {
-                    validity.set_valid(position as usize);
-                }
-            }
         }
         Ok(result)
     }

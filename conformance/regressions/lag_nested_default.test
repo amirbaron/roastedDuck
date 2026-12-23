@@ -1,0 +1,34 @@
+# name: conformance/regressions/lag_nested_default.test
+# description: LEAD and LAG write defaults of nested types, with their fields
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT i, {'a': i, 'b': 'text ' || i} s, 'a string that is not inline ' || i v FROM range(3) r(i)
+
+query II
+SELECT lag(s, 1, s) OVER (ORDER BY i), lead(s, 1, s) OVER (ORDER BY i) FROM t ORDER BY i
+----
+{'a': 0, 'b': text 0}	{'a': 1, 'b': text 1}
+{'a': 0, 'b': text 0}	{'a': 2, 'b': text 2}
+{'a': 1, 'b': text 1}	{'a': 2, 'b': text 2}
+
+query I
+SELECT lag({'a': 5}, 1, {'a': i}) OVER () FROM t
+----
+{'a': 0}
+{'a': 5}
+{'a': 5}
+
+query I
+SELECT lag({'x': {'v': v}}, 2, {'x': {'v': v}}) OVER (ORDER BY i) FROM t ORDER BY i
+----
+{'x': {'v': a string that is not inline 0}}
+{'x': {'v': a string that is not inline 1}}
+{'x': {'v': a string that is not inline 0}}
+
+query II
+SELECT lag(array_value(i, i), 1, array_value(i, 7)) OVER (ORDER BY i), lag(s::VARIANT, 1, s::VARIANT) OVER (ORDER BY i)::VARCHAR FROM t ORDER BY i
+----
+[0, 7]	{'a': 0, 'b': text 0}
+[0, 0]	{'a': 0, 'b': text 0}
+[1, 1]	{'a': 1, 'b': text 1}
