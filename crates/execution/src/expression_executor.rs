@@ -8,11 +8,14 @@
 //!   positions, and evaluates later conjuncts of an AND only on rows that still pass.
 //! - `CASE` and `COALESCE` evaluate each branch only on the rows routed to it.
 
+mod dictionary;
+
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
 use roastedduck_function::{FunctionState, NullHandling};
 
 use crate::operators::DebugVectorVerification;
+use dictionary::DictionaryResults;
 use roastedduck_planner::expression::{
     BoundBetweenExpression, BoundCaseExpression, BoundCastExpression, BoundFunctionExpression,
 };
@@ -33,6 +36,8 @@ struct ExpressionState {
     arguments: DataChunk,
     /// The vector of a constant, built on first use and shared by every result.
     constant: Option<Vector>,
+    /// The results for a dictionary's entries, if the expression may be evaluated on them.
+    dictionary: Option<DictionaryResults>,
 }
 
 impl ExpressionState {
@@ -55,6 +60,7 @@ impl ExpressionState {
                 .collect(),
             arguments: DataChunk::default(),
             constant: None,
+            dictionary: DictionaryResults::for_expression(expression),
         }
     }
 }
@@ -302,21 +308,30 @@ fn execute_expression(
             }
             Ok(compact(input.column(index).clone(), sel))
         }
-        ExpressionKind::Function(function) => execute_function(function, state, input, sel, count).map_err(|error| {
-            // `ThrowDivisionByZero` names the expression that divided by zero.
-            if error.raw_message_bytes() == roastedduck_function::DIVISION_BY_ZERO_MARKER.as_bytes() {
-                Error::invalid_input(roastedduck_function::division_by_zero_message(&expression.to_string()))
-            } else {
-                error
-            }
-        }),
+        ExpressionKind::Function(function) => {
+            execute_function(function, state, input, sel, count).map_err(|error| {
+                // `ThrowDivisionByZero` names the expression that divided by zero.
+                if error.raw_message_bytes() == roastedduck_function::DIVISION_BY_ZERO_MARKER.as_bytes() {
+                    Error::invalid_input(roastedduck_function::division_by_zero_message(
+                        &expression.to_string(),
+                    ))
+                } else {
+                    error
+                }
+            })
+        }
         ExpressionKind::Comparison(comparison) => {
             let [left_state, right_state] = &mut state.children[..] else {
                 return Err(Error::internal("comparison state must have two children"));
             };
             let left = execute(&comparison.left, left_state, input, sel, count)?;
             let right = execute(&comparison.right, right_state, input, sel, count)?;
-            compare_vectors(expression.expression_type, &left, &right, count)
+            let arguments = [left, right];
+            if let Some(result) = compare_dictionary(expression.expression_type, state, &arguments, count)? {
+                return Ok(result);
+            }
+            let [left, right] = &arguments;
+            compare_vectors(expression.expression_type, left, right, count)
         }
         ExpressionKind::Conjunction(conjunction) => {
             let mut result: Option<Vector> = None;
@@ -377,17 +392,35 @@ fn execute_function(
         }
         arguments.push(argument);
     }
-    state.arguments.set_columns(arguments, count);
     state.function.bind_data.clone_from(&function.bind_info);
+    if let Some(dictionary) = &mut state.dictionary {
+        let kernel_state = &mut state.function;
+        let result = dictionary.evaluate(&arguments, count, |arguments, count| {
+            call_kernel(function, &DataChunk::new(arguments.to_vec(), count), kernel_state)
+        })?;
+        if let Some(result) = result {
+            return Ok(result);
+        }
+    }
+    state.arguments.set_columns(arguments, count);
+    call_kernel(function, &state.arguments, &mut state.function)
+}
+
+/// Runs a function's kernel on evaluated arguments.
+fn call_kernel(
+    function: &BoundFunctionExpression,
+    arguments: &DataChunk,
+    state: &mut FunctionState,
+) -> Result<Vector> {
     let mut result = Vector::flat(function.function.return_type.clone(), 0);
-    (function.function.kernel)(&state.arguments, &mut state.function, &mut result)?;
+    (function.function.kernel)(arguments, state, &mut result)?;
     if roastedduck_function::verification::verify_functions() {
         roastedduck_function::verification::verify_scalar_nulls(
             function.function.name.as_bytes(),
             function.function.null_handling,
-            state.arguments.columns(),
+            arguments.columns(),
             &result,
-            count,
+            arguments.len(),
         )?;
     }
     Ok(result)
@@ -421,6 +454,17 @@ fn execute_cast(
     let constant = child.is_constant();
     if constant && child.is_null(0) && expression.return_type.id() != LogicalTypeId::Union {
         return Ok(Vector::constant_null(expression.return_type.clone()));
+    }
+    if let Some(dictionary) = &mut state.dictionary {
+        let result = dictionary.evaluate(std::slice::from_ref(&child), count, |arguments, count| {
+            let mut result = Vector::flat(expression.return_type.clone(), count);
+            cast.bound_cast
+                .execute(&arguments[0], &mut result, count, &mut parameters)?;
+            Ok(result)
+        })?;
+        if let Some(result) = result {
+            return Ok(result);
+        }
     }
     let count = if constant { 1 } else { count };
     let mut result = Vector::flat(expression.return_type.clone(), count);
@@ -716,8 +760,19 @@ fn select(
             };
             let left = execute(&comparison.left, left_state, input, sel, count)?;
             let right = execute(&comparison.right, right_state, input, sel, count)?;
+            let arguments = [left, right];
+            if let Some(result) = compare_dictionary(expression_type, state, &arguments, count)? {
+                return Ok(partition(
+                    &result.unified::<bool>(),
+                    sel,
+                    count,
+                    true_sel,
+                    false_sel,
+                ));
+            }
+            let [left, right] = &arguments;
             if left.logical_type().id() == LogicalTypeId::Variant {
-                let result = compare_vectors(expression_type, &left, &right, count)?;
+                let result = compare_vectors(expression_type, left, right, count)?;
                 return Ok(partition(
                     &result.unified::<bool>(),
                     sel,
@@ -728,7 +783,7 @@ fn select(
             }
             let op = simple_compare_op(expression_type)
                 .ok_or_else(|| Error::internal("comparison without an operator"))?;
-            roastedduck_types::compare::select(op, &left, &right, count, sel, true_sel, false_sel)
+            roastedduck_types::compare::select(op, left, right, count, sel, true_sel, false_sel)
         }
         _ => {
             let result = execute(expression, state, input, sel, count)?;
@@ -754,6 +809,23 @@ fn simple_compare_op(expression_type: ExpressionType) -> Option<CompareOp> {
         ExpressionType::CompareLessthanorequalto => CompareOp::LessThanOrEqual,
         ExpressionType::CompareGreaterthanorequalto => CompareOp::GreaterThanOrEqual,
         _ => return None,
+    })
+}
+
+/// The comparison evaluated once per entry of the dictionary one side comes from, if it can
+/// be.
+fn compare_dictionary(
+    expression_type: ExpressionType,
+    state: &mut ExpressionState,
+    arguments: &[Vector; 2],
+    count: usize,
+) -> Result<Option<Vector>> {
+    let Some(dictionary) = &mut state.dictionary else {
+        return Ok(None);
+    };
+    dictionary.evaluate(arguments, count, |arguments, count| match arguments {
+        [left, right] => compare_vectors(expression_type, left, right, count),
+        _ => Err(Error::internal("comparison must have two arguments")),
     })
 }
 
@@ -790,7 +862,7 @@ fn select_and(
             current.as_deref(),
             current_count,
             Some(&mut passing),
-            Some(&mut failing),
+            false_sel.is_some().then_some(&mut failing),
         )?;
         if let Some(false_sel) = false_sel.as_deref_mut() {
             false_sel.extend_from_slice(&failing);
@@ -819,20 +891,24 @@ fn select_or(
     let mut current: Option<Vec<u32>> = sel.map(<[u32]>::to_vec);
     let mut current_count = count;
     let mut passed_rows = Vec::new();
-    for (child, child_state) in children.iter().zip(&mut state.children) {
+    let mut result_count = 0;
+    for (index, (child, child_state)) in children.iter().zip(&mut state.children).enumerate() {
         let mut passing = Vec::new();
         let mut failing = Vec::with_capacity(current_count);
+        // No one reads the rows that fail the last child, unless the caller does.
+        let needs_failing = false_sel.is_some() || index + 1 < children.len();
         let passed = select(
             child,
             child_state,
             input,
             current.as_deref(),
             current_count,
-            Some(&mut passing),
-            Some(&mut failing),
+            true_sel.is_some().then_some(&mut passing),
+            needs_failing.then_some(&mut failing),
         )?;
         if passed > 0 {
-            passed_rows.extend_from_slice(&passing);
+            result_count += passed;
+            passed_rows = merge_sorted(passed_rows, passing);
             current_count -= passed;
             current = Some(failing);
         }
@@ -840,9 +916,7 @@ fn select_or(
             break;
         }
     }
-    let result_count = passed_rows.len();
     if let Some(true_sel) = true_sel {
-        passed_rows.sort_unstable();
         true_sel.extend_from_slice(&passed_rows);
     }
     if let Some(false_sel) = false_sel {
@@ -850,6 +924,28 @@ fn select_or(
         false_sel.extend_from_slice(&remaining[..current_count]);
     }
     Ok(result_count)
+}
+
+/// The rows of two sorted selections without common rows, sorted (`MergeSortedSelection`).
+fn merge_sorted(left: Vec<u32>, right: Vec<u32>) -> Vec<u32> {
+    if left.is_empty() {
+        return right;
+    }
+    if right.is_empty() {
+        return left;
+    }
+    let mut merged = Vec::with_capacity(left.len() + right.len());
+    let (mut l, mut r) = (0, 0);
+    while l < left.len() && r < right.len() {
+        let (left, right) = (left[l], right[r]);
+        let take_left = left < right;
+        merged.push(if take_left { left } else { right });
+        l += usize::from(take_left);
+        r += usize::from(!take_left);
+    }
+    merged.extend_from_slice(&left[l..]);
+    merged.extend_from_slice(&right[r..]);
+    merged
 }
 
 /// Compares two vectors row by row (DuckDB's `VectorOperations::Equals` and friends,

@@ -10,25 +10,29 @@
 //! (`NO_VALIDITY_REQUIRED`).
 
 use roastedduck_serde::StorageVersion;
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_types::{LogicalType, StringT, Vector};
+use roastedduck_types::{DictionaryInfo, LogicalType, SelectionVector, StringT, Vector};
 
 use super::bitpacking_primitives::{
     GROUP_SIZE, minimum_bit_width_unsigned, pack_buffer_u64, required_size, round_up_to_group,
     unpack_buffer_u32,
 };
 use super::libfsst::{FSST_DECODER_SIZE, FsstDecoder, FsstEncoder, FsstImport};
-use super::segment_reader::SegmentReader;
 use super::primitive::{
-    align8, load, set_invalid_where, take_string_stats, unified_strings, write_string_ranges,
+    align8, load, set_invalid_where, take_string_stats, unified_strings, write_string_ranges, write_strings,
 };
-use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
+use super::segment_reader::SegmentReader;
+use super::{
+    Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan, filter_dictionary, keep_passing_rows,
+};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::StringStatsWriter;
 use crate::table::ColumnSegment;
+use crate::table_filter::TableFilter;
 
 /// The size of `dict_fsst_compression_header_t` (`DICTIONARY_HEADER_SIZE`).
 pub(crate) const DICT_FSST_HEADER_SIZE: usize = 16;
@@ -48,16 +52,22 @@ mod dict_fsst_errors {
     use roastedduck_common::Error;
 
     pub(super) fn packed_values_out_of_bounds(context: &str) -> Error {
-        data_corruption(format!("Corrupted {context}: packed values exceed the available space"))
+        data_corruption(format!(
+            "Corrupted {context}: packed values exceed the available space"
+        ))
     }
     pub(super) fn invalid_mode(mode: u8) -> Error {
-        data_corruption(format!("Corrupted DICT_FSST segment: unrecognized compression mode {mode}"))
+        data_corruption(format!(
+            "Corrupted DICT_FSST segment: unrecognized compression mode {mode}"
+        ))
     }
     pub(super) fn invalid_dictionary_count() -> Error {
         data_corruption("Corrupted DICT_FSST segment: dictionary has no NULL entry")
     }
     pub(super) fn zero_width_dictionary_too_large() -> Error {
-        data_corruption("Corrupted DICT_FSST segment: zero-width lengths allow at most two dictionary entries")
+        data_corruption(
+            "Corrupted DICT_FSST segment: zero-width lengths allow at most two dictionary entries",
+        )
     }
     pub(super) fn index_out_of_bounds() -> Error {
         data_corruption("Corrupted DICT_FSST segment: dictionary index is out of range")
@@ -99,8 +109,14 @@ fn read_bitpacked_values(
     Ok((start, group_count * group_bytes))
 }
 
-/// A decoded dictionary, back to back, with the byte range of every entry.
-type DecodedDictionary = (Arc<Vec<u8>>, Vec<std::ops::Range<usize>>);
+/// A segment's whole dictionary as a vector (entry 0 is NULL), shared by the dictionary
+/// vectors scanned from the segment, with the owner of its strings.
+#[derive(Debug)]
+struct Dictionary {
+    vector: Arc<Vector>,
+    info: Arc<DictionaryInfo>,
+    strings: Arc<dyn Any + Send + Sync>,
+}
 
 /// The scan state of a `DICT_FSST` segment (DuckDB's `dict_fsst::CompressedStringScanState`
 /// with its validated `SegmentLayout`). A scan decodes the dictionary once (`Initialize`
@@ -120,8 +136,10 @@ pub(crate) struct DictFsstScanState {
     decoder: Option<FsstDecoder>,
     /// `all_values_inlined` (set by scans from the segment statistics).
     all_values_inlined: bool,
-    /// The decoded dictionary, back to back, with the range of every entry.
-    dictionary: Option<DecodedDictionary>,
+    dictionary: Option<Dictionary>,
+    /// `filter_result`: the filter last evaluated on the dictionary (by address) and
+    /// whether each entry passes it.
+    verdicts: Option<(usize, Vec<bool>)>,
     /// The sequential position of scans without a dictionary (`decompress_position`,
     /// `decompress_offset`).
     decompress_position: usize,
@@ -185,7 +203,12 @@ impl DictFsstScanState {
         reader.align(8)?;
         let lengths = read_bitpacked_values(&mut reader, dict_count, lengths_width, "DICT_FSST lengths")?;
         reader.align(8)?;
-        let indices = read_bitpacked_values(&mut reader, segment_count, indices_width, "DICT_FSST dictionary indices")?;
+        let indices = read_bitpacked_values(
+            &mut reader,
+            segment_count,
+            indices_width,
+            "DICT_FSST dictionary indices",
+        )?;
         // `Initialize`.
         let decoder = if mode == DictFsstMode::Dictionary {
             None
@@ -210,7 +233,10 @@ impl DictFsstScanState {
                 &mut string_lengths[group..group + GROUP_SIZE],
             );
             let end = (group + GROUP_SIZE).min(dict_count);
-            total_bytes += string_lengths[group..end].iter().map(|&length| u64::from(length)).sum::<u64>();
+            total_bytes += string_lengths[group..end]
+                .iter()
+                .map(|&length| u64::from(length))
+                .sum::<u64>();
             if total_bytes > dictionary_size as u64 {
                 return Err(dict_fsst_errors::string_lengths_out_of_bounds());
             }
@@ -229,19 +255,26 @@ impl DictFsstScanState {
             decoder,
             all_values_inlined: false,
             dictionary: None,
+            verdicts: None,
             decompress_position: 0,
             decompress_offset: 0,
             selection: Vec::new(),
         };
         if initialize_dictionary && mode != DictFsstMode::FsstOnly {
-            state.decode_dictionary()?;
+            state.decode_dictionary(segment)?;
         }
         Ok(state)
     }
 
     /// `FetchStringFromDict`: decodes entry `index` (stored at `offset` of the dictionary)
     /// onto `out`.
-    fn fetch_string(&self, dictionary: &SegmentReader<'_>, offset: usize, index: usize, out: &mut Vec<u8>) -> Result<()> {
+    fn fetch_string(
+        &self,
+        dictionary: &SegmentReader<'_>,
+        offset: usize,
+        index: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         if index == 0 {
             return Ok(());
         }
@@ -269,32 +302,34 @@ impl DictFsstScanState {
     }
 
     /// Decodes every dictionary entry (index 0 is NULL and stays empty).
-    fn decode_dictionary(&mut self) -> Result<()> {
+    fn decode_dictionary(&mut self, segment: &ColumnSegment) -> Result<()> {
         let reader = self.dictionary_reader();
-        let mut dictionary = Vec::new();
+        let mut strings = Vec::new();
         let mut entries = Vec::with_capacity(self.dict_count);
         let mut offset = 0;
         for index in 0..self.dict_count {
-            let begin = dictionary.len();
-            self.fetch_string(&reader, offset, index, &mut dictionary)?;
+            let begin = strings.len();
+            self.fetch_string(&reader, offset, index, &mut strings)?;
             offset += self.string_lengths[index] as usize;
-            entries.push(begin..dictionary.len());
+            entries.push(begin..strings.len());
         }
-        self.dictionary = Some((Arc::new(dictionary), entries));
+        let strings = Arc::new(strings);
+        let mut vector = Vector::flat(segment.logical_type().clone(), self.dict_count);
+        write_string_ranges(&mut vector, 0, &strings, entries)?;
+        vector.set_null(0);
+        self.dictionary = Some(Dictionary {
+            vector: Arc::new(vector),
+            info: Arc::new(DictionaryInfo::new(self.dict_count)),
+            strings,
+        });
         Ok(())
     }
 
     /// `GetSelVec`: the dictionary index of rows `start..start + count` (in
     /// `self.selection[..count]`), validated.
     fn unpack_selection(&mut self, start: usize, count: usize) -> Result<()> {
-        if self.mode == DictFsstMode::FsstOnly {
-            self.selection.clear();
-            self.selection.extend((start + 1..start + 1 + count).map(|row| row as u32));
-            return Ok(());
-        }
         let start_offset = start % GROUP_SIZE;
         let decompress_count = round_up_to_group(count + start_offset);
-        self.selection.clear();
         self.selection.resize(decompress_count, 0);
         let group_bytes = GROUP_SIZE * usize::from(self.indices_width) / 8;
         let source_offset = (start / GROUP_SIZE) * group_bytes;
@@ -306,61 +341,108 @@ impl DictFsstScanState {
         unpack_buffer_u32(src, decompress_count, self.indices_width, &mut self.selection);
         self.selection.copy_within(start_offset..start_offset + count, 0);
         self.selection.truncate(count);
-        if self.selection.iter().any(|&index| index as usize >= self.dict_count) {
+        // All of them, without an early exit, so that the loop vectorises.
+        let largest = self.selection.iter().copied().fold(0, u32::max);
+        if largest as usize >= self.dict_count {
             return Err(dict_fsst_errors::index_out_of_bounds());
         }
         Ok(())
     }
 
-    /// `ScanToFlatVector` / `Select` over rows `start..start + count`.
-    fn scan_rows(&mut self, start: usize, count: usize, result: &mut Vector, result_offset: usize) -> Result<()> {
-        self.unpack_selection(start, count)?;
-        if let Some((dictionary, entries)) = &self.dictionary {
-            let ranges: Vec<_> = self.selection.iter().map(|&index| entries[index as usize].clone()).collect();
-            write_string_ranges(result, result_offset, dictionary, ranges)?;
-        } else {
-            // Room for every selected string decoded (at most 8 bytes per code, plus the
-            // last word), so that `decoded` grows once.
-            let encoded: usize = self.selection[..count]
-                .iter()
-                .map(|&number| self.string_lengths.get(number as usize).map_or(0, |&length| length as usize))
-                .sum();
-            let mut decoded = Vec::with_capacity(encoded * 8 + 8);
-            let mut ranges = Vec::with_capacity(count);
-            let (mut position, mut offset) = (self.decompress_position, self.decompress_offset);
-            let reader = self.dictionary_reader();
-            for row in 0..count {
-                let number = self.selection[row] as usize;
-                let begin = decoded.len();
-                if number != 0 {
-                    if position > number {
-                        // A scan that restarts (DuckDB's scans only move forward).
-                        (position, offset) = (0, 0);
-                    }
-                    while position < number {
-                        offset += self.string_lengths[position] as usize;
-                        position += 1;
-                    }
-                    self.fetch_string(&reader, offset, number, &mut decoded)?;
-                }
-                ranges.push(begin..decoded.len());
-            }
-            (self.decompress_position, self.decompress_offset) = (position, offset);
-            write_string_ranges(result, result_offset, &Arc::new(decoded), ranges)?;
-        }
-        // Index 0 is NULL; an FSST-only segment has no NULL entry.
+    /// `ScanToFlatVector` / `Select`: rows `start + row` for every `row` of `rows`
+    /// (ascending, below `count`) into rows `result_offset + row` of `result`.
+    fn scan_rows(
+        &mut self,
+        start: usize,
+        count: usize,
+        rows: impl Iterator<Item = usize> + Clone,
+        result: &mut Vector,
+        result_offset: usize,
+    ) -> Result<()> {
         if self.mode != DictFsstMode::FsstOnly {
-            let selection = &self.selection;
-            set_invalid_where(result, result_offset, count, |row| selection[row] != 0);
+            self.unpack_selection(start, count)?;
+        }
+        let target_too_small = || Error::internal("scan target vector too small");
+        let Some(dictionary) = &self.dictionary else {
+            return self.decode_rows(start, rows, result, result_offset);
+        };
+        let entries = dictionary.vector.values::<StringT>();
+        let target = result
+            .values_mut::<StringT>()
+            .get_mut(result_offset..result_offset + count)
+            .ok_or_else(target_too_small)?;
+        for row in rows {
+            target[row] = entries[self.selection[row] as usize];
+        }
+        result.add_keep_alive(Arc::clone(&dictionary.strings));
+        let selection = &self.selection;
+        set_invalid_where(result, result_offset, count, |row| selection[row] != 0);
+        Ok(())
+    }
+
+    /// [`Self::scan_rows`] without a dictionary: decodes the strings of `rows`.
+    fn decode_rows(
+        &mut self,
+        start: usize,
+        rows: impl Iterator<Item = usize> + Clone,
+        result: &mut Vector,
+        result_offset: usize,
+    ) -> Result<()> {
+        // An FSST-only segment stores the string of row `i` as entry `i + 1`.
+        let selection = (self.mode != DictFsstMode::FsstOnly).then_some(&self.selection);
+        let entry = |row: usize| selection.map_or(start + row + 1, |selection| selection[row] as usize);
+        // Room for every selected string decoded (at most 8 bytes per code, plus the last
+        // word), so that `decoded` grows once.
+        let encoded: usize = rows
+            .clone()
+            .map(|row| {
+                self.string_lengths
+                    .get(entry(row))
+                    .map_or(0, |&length| length as usize)
+            })
+            .sum();
+        let mut decoded = Vec::with_capacity(encoded * 8 + 8);
+        let mut ranges = Vec::with_capacity(rows.size_hint().0);
+        let (mut position, mut offset) = (self.decompress_position, self.decompress_offset);
+        let reader = self.dictionary_reader();
+        for row in rows.clone() {
+            let number = entry(row);
+            let begin = decoded.len();
+            if number != 0 {
+                if position > number {
+                    // A scan that restarts (DuckDB's scans only move forward).
+                    (position, offset) = (0, 0);
+                }
+                let skipped = &self.string_lengths[position..number];
+                offset += skipped.iter().map(|&length| length as usize).sum::<usize>();
+                position = number;
+                self.fetch_string(&reader, offset, number, &mut decoded)?;
+            }
+            ranges.push(begin..decoded.len());
+        }
+        (self.decompress_position, self.decompress_offset) = (position, offset);
+        let nulls = rows.clone().filter(|&row| entry(row) == 0).collect::<Vec<_>>();
+        write_strings(
+            result,
+            rows.map(|row| result_offset + row).zip(ranges),
+            &Arc::new(decoded),
+        )?;
+        for row in nulls {
+            result.set_null(result_offset + row);
         }
         Ok(())
     }
 }
 
 /// `DictFSSTCompressionStorage::StringFetchRow`: the dictionary is not built.
-pub(crate) fn fetch_row(segment: &ColumnSegment, row: usize, result: &mut Vector, result_index: usize) -> Result<()> {
+pub(crate) fn fetch_row(
+    segment: &ColumnSegment,
+    row: usize,
+    result: &mut Vector,
+    result_index: usize,
+) -> Result<()> {
     let mut state = DictFsstScanState::initialize(segment, false)?;
-    state.scan_rows(row, 1, result, result_index)
+    state.scan_rows(row, 1, 0..1, result, result_index)
 }
 
 impl SegmentScan for DictFsstScanState {
@@ -373,7 +455,72 @@ impl SegmentScan for DictFsstScanState {
         result: &mut Vector,
         result_offset: usize,
     ) -> Result<()> {
-        self.scan_rows(start, count, result, result_offset)
+        self.scan_rows(start, count, 0..count, result, result_offset)
+    }
+
+    /// `DictFSSTSelect`: a segment with a dictionary is scanned as a dictionary vector
+    /// instead.
+    fn select(
+        &mut self,
+        _segment: &ColumnSegment,
+        start: usize,
+        count: usize,
+        result: &mut Vector,
+        sel: &[u32],
+    ) -> Result<bool> {
+        if self.dictionary.is_some() || !sel.is_sorted() {
+            return Ok(false);
+        }
+        self.scan_rows(start, count, sel.iter().map(|&row| row as usize), result, 0)?;
+        Ok(true)
+    }
+
+    fn has_dictionary(&self) -> bool {
+        self.dictionary.is_some()
+    }
+
+    /// `ScanToDictionaryVector`.
+    fn scan_dictionary(
+        &mut self,
+        _segment: &ColumnSegment,
+        start: usize,
+        count: usize,
+    ) -> Result<Option<Vector>> {
+        let Some((vector, info)) = self
+            .dictionary
+            .as_ref()
+            .map(|dictionary| (Arc::clone(&dictionary.vector), Arc::clone(&dictionary.info)))
+        else {
+            return Ok(None);
+        };
+        self.unpack_selection(start, count)?;
+        let selection = SelectionVector::new(self.selection.clone());
+        Ok(Some(Vector::storage_dictionary(vector, selection, info)))
+    }
+
+    /// `DictFSSTFilter`: evaluates `filter` once per dictionary entry.
+    fn filter(
+        &mut self,
+        _segment: &ColumnSegment,
+        start: usize,
+        count: usize,
+        result: &mut Vector,
+        sel: &mut Vec<u32>,
+        all_rows: bool,
+        filter: &TableFilter,
+        needs_values: bool,
+    ) -> Result<bool> {
+        let Some(dictionary) = &self.dictionary else {
+            return Ok(false);
+        };
+        filter_dictionary(&mut self.verdicts, filter, &dictionary.vector, self.dict_count)?;
+        self.unpack_selection(start, count)?;
+        let verdicts = self.verdicts.as_ref().map_or(&[][..], |(_, verdicts)| verdicts);
+        keep_passing_rows(sel, all_rows, &self.selection, verdicts);
+        if needs_values {
+            self.scan_rows(start, count, sel.iter().map(|&row| row as usize), result, 0)?;
+        }
+        Ok(true)
     }
 }
 

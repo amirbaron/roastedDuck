@@ -157,24 +157,42 @@ pub(crate) fn write_string_ranges<O>(
 where
     O: AsRef<[u8]> + Send + Sync + 'static,
 {
+    write_strings(result, (offset..).zip(ranges), owner)
+}
+
+/// [`write_string_ranges`] to chosen rows: `strings` holds each row with its range.
+pub(crate) fn write_strings<O>(
+    result: &mut Vector,
+    strings: impl IntoIterator<Item = (usize, Range<usize>)>,
+    owner: &Arc<O>,
+) -> Result<()>
+where
+    O: AsRef<[u8]> + Send + Sync + 'static,
+{
     let bytes = (**owner).as_ref();
-    let mut values = Vec::new();
-    for range in ranges {
+    let values = result.values_mut::<StringT>();
+    let mut written = Ok(());
+    for (row, range) in strings {
         let string = bytes
             .get(range)
-            .ok_or_else(|| corrupt("string out of range of its segment - corrupt database file"))?;
-        // SAFETY: the bytes belong to `owner`, which is immutable behind its `Arc` and is
-        // kept alive by `result` below for as long as the vector (and its copies) exist.
-        values.push(unsafe { StringT::from_raw(string) });
+            .ok_or_else(|| corrupt("string out of range of its segment - corrupt database file"));
+        let target = values
+            .get_mut(row)
+            .ok_or_else(|| Error::internal("scan target vector too small"));
+        match (string, target) {
+            // SAFETY: the bytes belong to `owner`, which is immutable behind its `Arc` and
+            // is kept alive by `result` below for as long as the vector (and its copies)
+            // exist, also when a later string fails.
+            (Ok(string), Ok(target)) => *target = unsafe { StringT::from_raw(string) },
+            (Err(error), _) | (_, Err(error)) => {
+                written = Err(error);
+                break;
+            }
+        }
     }
-    result
-        .values_mut::<StringT>()
-        .get_mut(offset..offset + values.len())
-        .ok_or_else(|| Error::internal("scan target vector too small"))?
-        .copy_from_slice(&values);
     let keep_alive: Arc<dyn Any + Send + Sync> = Arc::clone(owner) as Arc<dyn Any + Send + Sync>;
     result.add_keep_alive(keep_alive);
-    Ok(())
+    written
 }
 
 /// The rows `0..count` of a fixed-width vector as `(value, valid)` pairs (DuckDB's

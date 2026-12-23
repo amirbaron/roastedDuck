@@ -23,8 +23,8 @@ pub(crate) mod libfsst;
 pub(crate) mod patas;
 pub(crate) mod primitive;
 pub(crate) mod rle;
-pub(crate) mod segment_reader;
 pub(crate) mod roaring;
+pub(crate) mod segment_reader;
 pub(crate) mod uncompressed;
 pub(crate) mod zstd;
 
@@ -172,6 +172,11 @@ pub trait SegmentScan: fmt::Debug + Send + Sync {
         Ok(None)
     }
 
+    /// Whether [`SegmentScan::scan_dictionary`] returns dictionary vectors.
+    fn has_dictionary(&self) -> bool {
+        false
+    }
+
     /// Rows `start..start + count` (a whole vector) as a dictionary vector over the
     /// segment's dictionary, if the codec has one (DuckDB's `ScanToDictionaryVector`).
     fn scan_dictionary(
@@ -206,6 +211,52 @@ pub trait SegmentScan: fmt::Debug + Send + Sync {
     ) -> Result<bool> {
         let _ = (segment, start, count, result, sel, all_rows, filter, needs_values);
         Ok(false)
+    }
+}
+
+/// Evaluates `filter` on the `size` entries of a segment's `dictionary`, unless `verdicts`
+/// already holds its result: the filter (by address) and whether each entry passes.
+pub(crate) fn filter_dictionary(
+    verdicts: &mut Option<(usize, Vec<bool>)>,
+    filter: &TableFilter,
+    dictionary: &Vector,
+    size: usize,
+) -> Result<()> {
+    let key = std::ptr::from_ref(filter) as usize;
+    if verdicts.as_ref().is_some_and(|(cached, _)| *cached == key) {
+        return Ok(());
+    }
+    let mut passing: Vec<u32> = (0..size as u32).collect();
+    filter.select(dictionary, size, &mut passing)?;
+    let mut results = vec![false; size];
+    for &entry in &passing {
+        results[entry as usize] = true;
+    }
+    *verdicts = Some((key, results));
+    Ok(())
+}
+
+/// Keeps the rows of `sel` (every row if `all_rows`) whose dictionary entry, `codes[row]`,
+/// passes. Branch-free: every row is written, and kept if its entry passes.
+pub(crate) fn keep_passing_rows(sel: &mut Vec<u32>, all_rows: bool, codes: &[u32], verdicts: &[bool]) {
+    let mut kept = 0;
+    if all_rows {
+        sel.clear();
+        sel.reserve(codes.len());
+        let slots = sel.spare_capacity_mut();
+        for (row, &code) in codes.iter().enumerate() {
+            slots[kept].write(row as u32);
+            kept += usize::from(verdicts[code as usize]);
+        }
+        // SAFETY: the first `kept` slots were written above.
+        unsafe { sel.set_len(kept) };
+    } else {
+        for index in 0..sel.len() {
+            let row = sel[index];
+            sel[kept] = row;
+            kept += usize::from(verdicts[codes[row as usize] as usize]);
+        }
+        sel.truncate(kept);
     }
 }
 

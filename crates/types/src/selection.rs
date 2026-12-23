@@ -47,12 +47,10 @@ impl SelectionVector {
     /// The selection `self ∘ inner`: row `i` maps to `inner[self[i]]`.
     #[must_use]
     pub fn compose(&self, inner: &SelectionVector) -> Self {
-        Self::new(
-            self.indices
-                .iter()
-                .map(|&i| inner.indices[i as usize])
-                .collect::<Vec<_>>(),
-        )
+        let indices = self.indices.iter().map(|&i| inner.indices[i as usize]);
+        Self {
+            indices: indices.collect(),
+        }
     }
 }
 

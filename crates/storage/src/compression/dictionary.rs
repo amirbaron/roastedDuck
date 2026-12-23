@@ -20,7 +20,9 @@ use super::bitpacking_primitives::{
 use super::primitive::{take_string_stats, unified_strings};
 use super::segment_reader::SegmentReader;
 use super::uncompressed::string_block_limit;
-use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
+use super::{
+    Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan, filter_dictionary, keep_passing_rows,
+};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::statistics::StringStatsWriter;
 use crate::table::ColumnSegment;
@@ -122,7 +124,8 @@ impl DictionaryScanState {
             return Err(dictionary_errors::selection_out_of_range());
         }
         let selection_start = reader.position();
-        let selection = reader.read_sub_reader(index_buffer_offset - selection_start, "dictionary selections")?;
+        let selection =
+            reader.read_sub_reader(index_buffer_offset - selection_start, "dictionary selections")?;
         let row_count = segment.count() as usize;
         let group_count = row_count.div_ceil(GROUP_SIZE);
         let group_bytes = GROUP_SIZE * usize::from(expected_width) / 8;
@@ -130,7 +133,9 @@ impl DictionaryScanState {
             if selection.size() != 0 {
                 return Err(dictionary_errors::selection_out_of_range());
             }
-        } else if !selection.size().is_multiple_of(group_bytes) || selection.size() / group_bytes != group_count {
+        } else if !selection.size().is_multiple_of(group_bytes)
+            || selection.size() / group_bytes != group_count
+        {
             return Err(dictionary_errors::selection_out_of_range());
         }
         let index_bytes = reader.get_array::<u32>(index_buffer_offset, index_buffer_count)?;
@@ -193,7 +198,9 @@ impl DictionaryScanState {
     /// The `string_t` of every dictionary entry (the index buffer is validated).
     fn decode_dictionary(&mut self) -> &[StringT] {
         if self.strings.is_none() {
-            let strings = (0..self.index_buffer.len()).map(|index| self.string(index)).collect();
+            let strings = (0..self.index_buffer.len())
+                .map(|index| self.string(index))
+                .collect();
             self.strings = Some(strings);
         }
         self.strings.as_deref().unwrap_or_default()
@@ -264,7 +271,11 @@ impl DictionaryScanState {
                 }
             }
             has_error |= error;
-            strings.push(if error { StringT::default() } else { self.string(index) });
+            strings.push(if error {
+                StringT::default()
+            } else {
+                self.string(index)
+            });
         }
         if has_error {
             return Err(dictionary_errors::index_out_of_range());
@@ -282,12 +293,21 @@ impl DictionaryScanState {
 
 /// `DictionaryCompressionStorage::StringFetchRow`: the layout without the whole-buffer
 /// validation, and the row's entry checked on its own.
-pub(crate) fn fetch_row(segment: &ColumnSegment, row: usize, result: &mut Vector, result_index: usize) -> Result<()> {
+pub(crate) fn fetch_row(
+    segment: &ColumnSegment,
+    row: usize,
+    result: &mut Vector,
+    result_index: usize,
+) -> Result<()> {
     let mut state = DictionaryScanState::read_layout(segment)?;
     state.scan_to_flat(row, 1, result, result_index, true)
 }
 
 impl SegmentScan for DictionaryScanState {
+    fn has_dictionary(&self) -> bool {
+        true
+    }
+
     /// `ScanToDictionaryVector`: the dictionary is built into a vector once per segment.
     fn scan_dictionary(
         &mut self,
@@ -326,42 +346,14 @@ impl SegmentScan for DictionaryScanState {
     ) -> Result<bool> {
         let (dictionary, _) = self.build_dictionary(segment);
         let size = self.index_buffer.len();
-        let key = std::ptr::from_ref(filter) as usize;
-        if self.verdicts.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            let mut passing: Vec<u32> = (0..size as u32).collect();
-            filter.select(&dictionary, size, &mut passing)?;
-            let mut verdicts = vec![false; size];
-            for &entry in &passing {
-                verdicts[entry as usize] = true;
-            }
-            self.verdicts = Some((key, verdicts));
-        }
+        filter_dictionary(&mut self.verdicts, filter, &dictionary, size)?;
         let start_offset = self.unpack_selection(start, count)?;
         let codes = &self.selection[start_offset..start_offset + count];
         if codes.iter().any(|&code| code as usize >= size) {
             return Err(dictionary_errors::index_out_of_range());
         }
         let verdicts = self.verdicts.as_ref().map_or(&[][..], |(_, verdicts)| verdicts);
-        // Branch-free: every row is written, and kept if its entry passes.
-        let mut kept = 0;
-        if all_rows {
-            sel.clear();
-            sel.reserve(count);
-            let slots = sel.spare_capacity_mut();
-            for (row, &code) in codes.iter().enumerate() {
-                slots[kept].write(row as u32);
-                kept += usize::from(verdicts[code as usize]);
-            }
-            // SAFETY: the first `kept` slots were written above.
-            unsafe { sel.set_len(kept) };
-        } else {
-            for index in 0..sel.len() {
-                let row = sel[index];
-                sel[kept] = row;
-                kept += usize::from(verdicts[codes[row as usize] as usize]);
-            }
-        }
-        sel.truncate(kept);
+        keep_passing_rows(sel, all_rows, codes, verdicts);
         if needs_values {
             let strings = self.strings.as_deref().unwrap_or_default();
             let target = result
