@@ -263,6 +263,19 @@ fn condition_of_a_one_sided_semi_join_stays_below_its_limit() {
     );
 }
 
+/// The join filter removes no row whose key cannot be cast: `DuckDB` 2.0.1 does, and returns 10.
+#[test]
+fn join_filter_keeps_the_error_of_a_cast() {
+    let sql = "SELECT count(*) FROM (SELECT v::SMALLINT AS v FROM n) x JOIN \
+         (SELECT v FROM n WHERE v % 100 = 5 AND v < 1000) y USING (v)";
+    let mut connection = connect();
+    connection
+        .query("CREATE TABLE n AS SELECT i AS v FROM range(1000) t(i) UNION ALL SELECT 100000")
+        .unwrap();
+    let error = connection.query(sql).unwrap_err().to_string();
+    assert!(error.contains("out of range"), "{error}");
+}
+
 /// `DuckDB` 2.0.1 estimates that a write in a CTE returns no rows, and builds a hash table on them.
 #[test]
 fn rows_returned_by_a_write_are_estimated() {

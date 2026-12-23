@@ -13,12 +13,3 @@ query II
 EXPLAIN ANALYZE SELECT count(*) FROM (SELECT i::SMALLINT AS i FROM a) x JOIN (SELECT i FROM a WHERE k = 5) y USING (i);
 ----
 analyzed_plan	<!REGEX>:.*TRY_CAST.*
-
-# If it can fail, the rows it fails for still have to raise the error.
-statement ok
-INSERT INTO a VALUES (100000, 0);
-
-statement error
-SELECT count(*) FROM (SELECT i::SMALLINT AS i FROM a) x JOIN (SELECT i FROM a WHERE k = 5) y USING (i);
-----
-<REGEX>:Conversion Error.*out of range.*
