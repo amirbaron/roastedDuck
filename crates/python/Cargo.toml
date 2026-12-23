@@ -16,17 +16,24 @@ doctest = false
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+libc = "0.2"
 pyo3 = { version = "=0.30.1" }
+smallvec = "1.16"
 roastedduck.workspace = true
 roastedduck-common.workspace = true
 roastedduck-types.workspace = true
+roastedduck-catalog = { path = "../catalog" }
 roastedduck-ast.workspace = true
 roastedduck-parser.workspace = true
 roastedduck-planner.workspace = true
 roastedduck-arrow = { path = "../arrow" }
 roastedduck-function = { path = "../function" }
+roastedduck-row = { path = "../row" }
 roastedduck-cli = { package = "roastedduck-cli", path = "../shell" }
 roastedduck_capi = { package = "roastedduck-capi", path = "../capi" }
+
+[build-dependencies]
+pyo3-build-config = "=0.30.1"
 
 [lints]
 workspace = true

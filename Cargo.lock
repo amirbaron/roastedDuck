@@ -2494,17 +2494,22 @@ dependencies = [
 name = "roastedduck-python"
 version = "2.0.1"
 dependencies = [
+ "libc",
  "pyo3",
+ "pyo3-build-config",
  "roastedduck",
  "roastedduck-arrow",
  "roastedduck-ast",
  "roastedduck-capi",
+ "roastedduck-catalog",
  "roastedduck-cli",
  "roastedduck-common",
  "roastedduck-function",
  "roastedduck-parser",
  "roastedduck-planner",
+ "roastedduck-row",
  "roastedduck-types",
+ "smallvec",
 ]
 
 [[package]]

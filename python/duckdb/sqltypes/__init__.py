@@ -1,7 +1,5 @@
 """DuckDB's SQL types."""
 
-from _duckdb._sqltypes import _BIGNUM, _DECIMAL
-
 from _duckdb._sqltypes import (
     BIGINT,
     BIT,
