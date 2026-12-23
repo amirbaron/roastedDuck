@@ -113,8 +113,9 @@ pub fn grow<R>(work: impl FnOnce() -> R) -> R {
 pub const GROW_INTERVAL: usize = 16;
 
 /// The most stack one level of a recursion that uses [`grow_every`] may take: the
-/// [`GROW_INTERVAL`] levels between two checks fit in what a check keeps.
-pub const GROW_EVERY_LEVEL: usize = GROW_RED_ZONE / GROW_INTERVAL;
+/// [`GROW_INTERVAL`] levels between two checks fit in what a check keeps, and leave
+/// [`RED_ZONE`] for the next check and what the last level calls.
+pub const GROW_EVERY_LEVEL: usize = (GROW_RED_ZONE - RED_ZONE) / GROW_INTERVAL;
 
 /// [`grow`] for a recursion of many small levels (each takes at most [`GROW_EVERY_LEVEL`]
 /// bytes of stack), such as the walks of a JSON value, which run once per value of every
