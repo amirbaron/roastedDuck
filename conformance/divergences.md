@@ -452,6 +452,13 @@ for the next partition never does, and the threads it waits for wait for the flu
 In roastedDuck, the threads that are writing also hand in the rows of a thread that is waiting
 elsewhere. `crates/roastedduck/tests/partitioned_copy.rs` has a query for this.
 
+## CSV files after one whose column has no values
+
+With `files_to_sniff = 1`, DuckDB 2.0.1 takes the types from the first file only. If a column of
+that file has no values, DuckDB shows it as VARCHAR but expects type `"NULL"` in the other files and
+refuses them: `Column with name: "b" is expected to have type: "NULL" But has type: BIGINT`. We read
+the column of every file as VARCHAR, as DuckDB 1.5 did.
+
 ## SEMI joins with a condition on one side
 
 A SEMI join whose condition refers to its right side only becomes a cross product with `LIMIT 1` of

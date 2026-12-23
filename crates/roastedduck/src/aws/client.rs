@@ -151,28 +151,7 @@ pub(super) fn sweep<T: Send + 'static>(
         Err(error) => Ok(vec![failed(region, &error)]),
         Ok(rows) => Ok(rows),
     };
-    let client = function_client()?;
-    let Some(scheduler) = client.scheduler().filter(|_| regions.len() > 1) else {
-        return regions.iter().try_fold(Vec::new(), |mut rows, region| {
-            rows.extend(read(region)?);
-            Ok(rows)
-        });
-    };
-    let read = Arc::new(read);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let mut tasks = scheduler.task_group();
-    for (index, region) in regions.iter().enumerate() {
-        let (read, region, sender) = (Arc::clone(&read), region.clone(), sender.clone());
-        tasks.schedule(Box::new(move || {
-            let rows = read(&region)?;
-            // Nobody listens any more once another region was interrupted.
-            let _ = sender.send((index, rows));
-            Ok(())
-        }));
-    }
-    drop(sender);
-    tasks.work_on_tasks()?;
-    let mut regions: Vec<_> = receiver.try_iter().collect();
-    regions.sort_unstable_by_key(|(index, _)| *index);
-    Ok(regions.into_iter().flat_map(|(_, rows)| rows).collect())
+    let regions = regions.to_vec();
+    let rows = function_client()?.map_in_parallel(regions.len(), move |index| read(&regions[index]))?;
+    Ok(rows.into_iter().flatten().collect())
 }

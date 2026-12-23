@@ -317,6 +317,39 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 0);
     }
 
+    #[derive(Debug)]
+    struct Scheduled(TaskScheduler);
+
+    impl FunctionScheduler for Scheduled {
+        fn parallelism(&self) -> usize {
+            self.0.parallelism()
+        }
+
+        fn task_group(&self) -> Box<dyn TaskGroup> {
+            Box::new(group(&self.0))
+        }
+    }
+
+    #[test]
+    fn a_parallel_map_keeps_the_order_and_reports_the_first_failure() {
+        for threads in [1, 4] {
+            let client = Arc::new(roastedduck_function::FunctionClient::default());
+            client.set_scheduler(Arc::new(Scheduled(TaskScheduler::new(threads))));
+            assert!(client.map_in_parallel(0, Ok).unwrap().is_empty());
+            let expected: Vec<usize> = (0..500).map(|index| index * 2).collect();
+            assert_eq!(client.map_in_parallel(500, |index| Ok(index * 2)).unwrap(), expected);
+            for _ in 0..50 {
+                let result = client.map_in_parallel(500, |index| {
+                    if index % 100 == 77 {
+                        return Err(Error::invalid_input(format!("file {index}")));
+                    }
+                    Ok(roastedduck_function::file_system::opener().is_some())
+                });
+                assert_eq!(result.unwrap_err().raw_message(), "file 77");
+            }
+        }
+    }
+
     #[test]
     fn parallelism_is_bounded_by_the_workers() {
         let scheduler = TaskScheduler::new(3);

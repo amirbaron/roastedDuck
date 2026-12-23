@@ -576,11 +576,11 @@ fn read_parquet_bind(
         && !single
         && data.union_readers.is_empty()
         && data.files.files.len() as u64 <= limit
-        && let Ok(readers) = (0..data.files.files.len())
-            .map(|i| data.open_reader(i))
-            .collect::<Result<Vec<_>>>()
+        && !data.files.files.is_empty()
+        && let Ok(first) = data.open_reader(0)
+        && let Ok(others) = open_readers(&data.client, &data.files, &data.hints, &data.options, 1)
     {
-        data.union_readers = readers;
+        data.union_readers = std::iter::once(first).chain(others).collect();
     }
     data.display_paths = Some(paths);
     Ok(TableFunctionBindOutput {
@@ -651,8 +651,8 @@ fn bind_inputs(
         }
     } else if file_options.union_by_name {
         let mut union_names_map = HashMap::new();
-        for (index, path) in files.files.iter().enumerate() {
-            let reader = Arc::new(hints[index].open(path, file_options_reader.clone())?);
+        let readers = open_readers(client, &files, &hints, &file_options_reader, 0)?;
+        for (index, reader) in readers.into_iter().enumerate() {
             let file_names: Vec<roastedduck_common::ByteString> =
                 reader.columns.iter().map(|column| column.name.clone()).collect();
             let file_types: Vec<LogicalType> = reader
@@ -742,6 +742,23 @@ fn bind_inputs(
         client: Arc::clone(client),
         filters: None,
         initial_file_cardinality,
+    })
+}
+
+/// Opens the files from index `first` on, on the threads of the database
+/// (`UnionByName::ReadUnionData`).
+fn open_readers(
+    client: &Arc<FunctionClient>,
+    files: &FileList,
+    hints: &[FileHints],
+    options: &ParquetOptions,
+    first: usize,
+) -> Result<Vec<Arc<ParquetReader>>> {
+    let inputs: Vec<_> = files.files.iter().cloned().zip(hints.iter().cloned()).skip(first).collect();
+    let options = options.clone();
+    client.map_in_parallel(inputs.len(), move |index| {
+        let (path, hints) = &inputs[index];
+        hints.open(path, options.clone()).map(Arc::new)
     })
 }
 

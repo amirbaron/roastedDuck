@@ -41,6 +41,18 @@ impl CsvSchema {
         schema
     }
 
+    /// The schema of a file without any data.
+    pub fn empty_file() -> Self {
+        Self {
+            empty: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_empty_file(&self) -> bool {
+        self.empty
+    }
+
     /// `Initialize`.
     pub fn initialize(
         &mut self,

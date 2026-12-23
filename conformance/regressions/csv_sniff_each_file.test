@@ -1,0 +1,83 @@
+# name: conformance/regressions/csv_sniff_each_file.test
+# description: Every sampled file helps to determine the types, however many rows the first files have
+# group: [regressions]
+
+statement ok
+PRAGMA enable_verification
+
+statement ok
+COPY (SELECT i AS a, i AS b FROM range(30000) t(i)) TO '__TEST_DIR__/sniff_each_1.csv';
+
+statement ok
+COPY (SELECT i AS a, 'x' || i AS b FROM range(3) t(i)) TO '__TEST_DIR__/sniff_each_2.csv';
+
+statement ok
+COPY (SELECT i + 0.5 AS a, i AS b FROM range(3) t(i)) TO '__TEST_DIR__/sniff_each_3.csv';
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_csv('__TEST_DIR__/sniff_each_*.csv'));
+----
+a	DOUBLE
+b	VARCHAR
+
+query III
+SELECT count(*), sum(a), max(b) FROM read_csv('__TEST_DIR__/sniff_each_*.csv');
+----
+30006	449985007.5	x2
+
+# only the first file is looked at
+statement error
+SELECT count(*), sum(a), max(b) FROM read_csv('__TEST_DIR__/sniff_each_*.csv', files_to_sniff = 1);
+----
+Column with name: "b" is expected to have type: BIGINT But has type: VARCHAR
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_csv('__TEST_DIR__/sniff_each_*.csv', files_to_sniff = 2));
+----
+a	BIGINT
+b	VARCHAR
+
+# ten files are looked at unless "files_to_sniff" says otherwise
+statement ok
+SET threads = 4;
+
+loop i 10 21
+
+statement ok
+COPY (SELECT CASE WHEN {i} = 20 THEN 'text' ELSE '{i}' END AS a) TO '__TEST_DIR__/sniff_many_{i}.csv';
+
+endloop
+
+statement error
+SELECT count(a) FROM read_csv('__TEST_DIR__/sniff_many_*.csv');
+----
+Column with name: "a" is expected to have type: BIGINT But has type: VARCHAR
+
+query II
+SELECT count(a), max(a) FROM read_csv('__TEST_DIR__/sniff_many_*.csv', files_to_sniff = -1);
+----
+11	text
+
+query II
+SELECT count(a), any_value(typeof(a)) FROM read_csv('__TEST_DIR__/sniff_many_*.csv', union_by_name = true);
+----
+11	VARCHAR
+
+# a column without values in one file gets its type from another
+statement ok
+COPY (SELECT i AS a, NULL AS b FROM range(3) t(i)) TO '__TEST_DIR__/sniff_null_1.csv';
+
+statement ok
+COPY (SELECT i AS a, i AS b FROM range(3) t(i)) TO '__TEST_DIR__/sniff_null_2.csv';
+
+query II
+SELECT column_name, column_type FROM (DESCRIBE FROM read_csv('__TEST_DIR__/sniff_null_*.csv'));
+----
+a	BIGINT
+b	BIGINT
+
+# the first file that cannot be read is the one reported
+statement error
+SELECT * FROM read_csv(['__TEST_DIR__/sniff_null_1.csv', '__TEST_DIR__/sniff_missing_1.csv', '__TEST_DIR__/sniff_missing_2.csv']);
+----
+sniff_missing_1.csv

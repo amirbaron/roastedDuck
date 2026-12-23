@@ -23,7 +23,7 @@ use crate::multi_file::{
     FileExpandResult, FileList, MultiFileBindData, MultiFileOptions, bind_options, combine_union_types,
     dynamic_to_string, hive_parse, multi_file_parameters,
 };
-use crate::options::{CsvReaderOptions, MultiFileOptionsView, SNIFF_SIZE};
+use crate::options::{CsvReaderOptions, MultiFileOptionsView};
 use crate::scanner::boundary::CsvIterator;
 use crate::scanner::string_value::{CsvBufferUsage, StringValueScanner};
 use crate::schema::CsvSchema;
@@ -278,132 +278,134 @@ fn options_view(file_options: &MultiFileOptions) -> MultiFileOptionsView {
     }
 }
 
-/// `CSVSchemaDiscovery::SchemaDiscovery`: sniffs the first file(s) for the schema.
+/// Runs `work` with the index of every file, on the threads of the database if there is one.
+fn for_each_file<T: Send + 'static>(
+    count: usize,
+    work: impl Fn(usize) -> Result<T> + Send + Sync + 'static,
+) -> Result<Vec<T>> {
+    match roastedduck_function::file_system::opener() {
+        Some(client) => client.map_in_parallel(count, work),
+        None => (0..count).map(work).collect(),
+    }
+}
+
+/// What sniffing found out about one file (`ReadSingleCSVFileData` after its bind).
+struct SniffedFile {
+    schema: CsvSchema,
+    /// The options with the dialect of the file.
+    options: CsvReaderOptions,
+    buffer_manager: Arc<CsvBufferManager>,
+}
+
+/// `CSVSchemaDiscovery::SchemaDiscovery` of a single file. The type of a column without values
+/// stays NULL, so that other files can still determine it.
+fn sniff_file(
+    casts: &Arc<CastFunctionSet>,
+    mut options: CsvReaderOptions,
+    file_options: &MultiFileOptionsView,
+    path: &ByteString,
+) -> Result<SniffedFile> {
+    options.file_path.clone_from(path);
+    let buffer_manager = Arc::new(CsvBufferManager::new(&options, path)?);
+    let mut sniffer = CsvSniffer::new(
+        &mut options,
+        file_options,
+        Arc::clone(&buffer_manager),
+        Arc::clone(casts),
+        true,
+    );
+    let result = sniffer.sniff_csv(false)?;
+    let lines_sniffed = sniffer.lines_sniffed();
+    drop(sniffer);
+    if result.names.is_empty() && result.return_types.is_empty() {
+        return Err(no_columns_error());
+    }
+    let dialect = &options.dialect_options;
+    let rows_read =
+        lines_sniffed.wrapping_sub(dialect.skip_rows.value() + u64::from(dialect.header.value()));
+    let empty = buffer_manager
+        .get_buffer(0)?
+        .is_none_or(|buffer| buffer.actual_size() == 0);
+    Ok(SniffedFile {
+        schema: CsvSchema::new(&result.names, &result.return_types, path, rows_read, empty),
+        options,
+        buffer_manager,
+    })
+}
+
+fn no_columns_error() -> Error {
+    Error::invalid_input(
+        "No columns found in CSV files. Provide the columns option or ensure at least one file contains a header or data row.",
+    )
+}
+
+/// Sniffs the first `count` files, each on its own, and combines their schemas
+/// (`MultiFileReader::BindSampledReader` with `ReadSingleCSVFileCombineSchema`). The options
+/// found for the first file are the starting point for reading all of them.
 fn schema_discovery(
     casts: &Arc<CastFunctionSet>,
     options: &mut CsvReaderOptions,
     file_options: &MultiFileOptionsView,
-    return_types: &mut Vec<LogicalType>,
-    names: &mut Vec<roastedduck_common::ByteString>,
     files: &FileList,
+    count: usize,
 ) -> Result<(CsvSchema, Arc<CsvBufferManager>)> {
-    let mut schemas = Vec::new();
-    let option_og = options.clone();
-    let required_number_of_lines = SNIFF_SIZE.wrapping_mul(options.sample_size_chunks);
-    let mut total_number_of_rows: u64 = 0;
-    let mut current_file = 0;
-    let first = files.files[0].clone();
-    options.file_path.clone_from(&first);
-    let buffer_manager = Arc::new(CsvBufferManager::new(options, &first)?);
-    let mut only_header_or_empty_files = 0;
-    {
-        let mut sniffer = CsvSniffer::new(
-            options,
-            file_options,
-            Arc::clone(&buffer_manager),
-            Arc::clone(casts),
-            true,
-        );
-        let result = sniffer.sniff_csv(false)?;
-        let lines_sniffed = sniffer.lines_sniffed();
-        let empty_or_only_header = sniffer.empty_or_only_header();
-        drop(sniffer);
-        let rows_read = lines_sniffed.wrapping_sub(
-            options.dialect_options.skip_rows.value() + u64::from(options.dialect_options.header.value()),
-        );
-        let empty = buffer_manager
-            .get_buffer(0)?
-            .is_none_or(|buffer| buffer.actual_size() == 0);
-        schemas.push(CsvSchema::new(
-            &result.names,
-            &result.return_types,
-            &first,
-            rows_read,
-            empty,
-        ));
-        total_number_of_rows += lines_sniffed;
-        current_file += 1;
-        if empty_or_only_header {
-            only_header_or_empty_files += 1;
-        }
-    }
-    let max_files_to_sniff = if options.files_to_sniff == -1 {
-        usize::MAX
-    } else {
-        usize::try_from(options.files_to_sniff).unwrap_or(0)
+    let first = sniff_file(casts, options.clone(), file_options, &files.files[0])?;
+    let others = {
+        let (casts, options, file_options) = (Arc::clone(casts), options.clone(), file_options.clone());
+        let others = files.files[1..count.max(1)].to_vec();
+        for_each_file(others.len(), move |index| {
+            sniff_file(&casts, options.clone(), &file_options, &others[index]).map(|file| file.schema)
+        })?
     };
-    let files_to_sniff = files.files.len().min(max_files_to_sniff);
-    while total_number_of_rows < required_number_of_lines && current_file < files_to_sniff {
-        let mut option_copy = option_og.clone();
-        option_copy.file_path.clone_from(&files.files[current_file]);
-        let file_buffer_manager = Arc::new(CsvBufferManager::new(&option_copy, &files.files[current_file])?);
-        let path = option_copy.file_path.clone();
-        let mut sniffer = CsvSniffer::new(
-            &mut option_copy,
-            file_options,
-            Arc::clone(&file_buffer_manager),
-            Arc::clone(casts),
-            true,
-        );
-        let result = sniffer.sniff_csv(false)?;
-        let lines_sniffed = sniffer.lines_sniffed();
-        let empty_or_only_header = sniffer.empty_or_only_header();
-        drop(sniffer);
-        let rows_read = lines_sniffed.wrapping_sub(
-            option_copy.dialect_options.skip_rows.value()
-                + u64::from(option_copy.dialect_options.header.value()),
-        );
-        if file_buffer_manager
-            .get_buffer(0)?
-            .is_none_or(|buffer| buffer.actual_size() == 0)
-        {
-            schemas.push(CsvSchema::new(&[], &[], b"", 0, true));
-        } else {
-            schemas.push(CsvSchema::new(
-                &result.names,
-                &result.return_types,
-                &path,
-                rows_read,
-                false,
-            ));
-        }
-        total_number_of_rows += lines_sniffed;
-        if empty_or_only_header {
-            only_header_or_empty_files += 1;
-        }
-        current_file += 1;
-    }
-    let mut best_schema = CsvSchema::default();
-    for schema in &schemas {
-        if best_schema.is_empty() || best_schema.rows_read() == 0 {
-            best_schema = schema.clone();
-        } else if schema.rows_read() != 0 {
-            best_schema.merge_schemas(schema, options.null_padding);
+    *options = first.options;
+    let mut schema = first.schema;
+    for other in others {
+        // A file without any data adds no columns.
+        let other = if other.is_empty_file() { CsvSchema::empty_file() } else { other };
+        if schema.is_empty() || schema.rows_read() == 0 {
+            schema = other;
+        } else if other.rows_read() != 0 {
+            schema.merge_schemas(&other, options.null_padding);
         }
     }
-    best_schema.replace_null_with_varchar();
-    if names.is_empty() {
-        *names = best_schema.names();
-        *return_types = best_schema.types();
+    if schema.is_empty() {
+        return Err(no_columns_error());
     }
-    if names.is_empty() && return_types.is_empty() {
-        return Err(Error::invalid_input(
-            "No columns found in CSV files. Provide the columns option or ensure at least one file contains a header or data row.",
-        ));
+    schema.replace_null_with_varchar();
+    Ok((schema, first.buffer_manager))
+}
+
+/// The columns of one file of a scan that maps every file on its own, and the size of the file
+/// if it was `sniff`ed.
+fn bind_union_file(
+    casts: &Arc<CastFunctionSet>,
+    path: &ByteString,
+    index: usize,
+    options: &CsvReaderOptions,
+    view: &MultiFileOptionsView,
+    sniff: bool,
+) -> Result<(CsvUnionData, u64)> {
+    if !sniff {
+        let mut options = options.clone();
+        options.dialect_options.num_cols = options.name_list.len() as u64;
+        let file = CsvUnionData {
+            file: path.clone(),
+            names: options.name_list.clone(),
+            types: options.sql_type_list.clone(),
+            options,
+        };
+        return Ok((file, 0));
     }
-    if only_header_or_empty_files == current_file && !options.columns_set {
-        for i in 0..return_types.len() {
-            if options.sql_types_per_column.is_empty() {
-                if i < options.sql_type_list.len() {
-                    continue;
-                }
-            } else if options.sql_types_per_column.contains_key(&names[i]) {
-                continue;
-            }
-            return_types[i] = LogicalType::VARCHAR;
-        }
-    }
-    Ok((best_schema, buffer_manager))
+    let scan = CsvFileScan::sniffed(Arc::clone(casts), path, index as u64, options.clone(), view)?;
+    let mut options = scan.options.clone();
+    options.auto_detect = false;
+    let file = CsvUnionData {
+        file: path.clone(),
+        names: scan.names.clone(),
+        types: scan.types.clone(),
+        options,
+    };
+    Ok((file, scan.buffer_manager.estimated_file_size()))
 }
 
 /// `MultiFileBindInternal` with `CSVMultiFileInfo`: binds a read of `files`; for
@@ -441,41 +443,29 @@ pub fn bind_csv_files(
             names.push(field.name.clone());
             types.push(field.logical_type.clone());
         }
+        let sniff = file_options.union_by_name || options.auto_detect;
+        let bound = {
+            let (casts, view, options) = (Arc::clone(casts), view.clone(), options.clone());
+            let paths = files.files.clone();
+            for_each_file(paths.len(), move |index| {
+                bind_union_file(&casts, &paths[index], index, &options, &view, sniff)
+            })?
+        };
         let mut union_names_map = HashMap::new();
-        for (file_idx, file) in files.files.iter().enumerate() {
-            if !file_options.schema.is_empty() && !options.auto_detect {
-                let mut reader_options = options.clone();
-                reader_options.dialect_options.num_cols = options.name_list.len() as u64;
-                union_readers.push(CsvUnionData {
-                    file: file.clone(),
-                    names: options.name_list.clone(),
-                    types: options.sql_type_list.clone(),
-                    options: reader_options,
-                });
-                continue;
-            }
-            let scan =
-                CsvFileScan::sniffed(Arc::clone(casts), file, file_idx as u64, options.clone(), &view)?;
-            if file_idx == 0 && !scan.types.is_empty() {
-                rows_per_file = scan.buffer_manager.estimated_file_size() / (5 * scan.types.len() as u64);
+        for (index, (file, size)) in bound.into_iter().enumerate() {
+            if sniff && index == 0 && !file.types.is_empty() {
+                rows_per_file = size / (5 * file.types.len() as u64);
             }
             if file_options.union_by_name {
                 combine_union_types(
-                    &scan.names,
-                    &scan.types,
+                    &file.names,
+                    &file.types,
                     &mut types,
                     &mut names,
                     &mut union_names_map,
                 );
             }
-            let mut reader_options = scan.options.clone();
-            reader_options.auto_detect = false;
-            union_readers.push(CsvUnionData {
-                file: file.clone(),
-                names: scan.names.clone(),
-                types: scan.types.clone(),
-                options: reader_options,
-            });
+            union_readers.push(file);
         }
         reader_bind = bind_options(&file_options, &files, &mut types, &mut names)?;
         if file_options.union_by_name && !options.sql_types_per_column.is_empty() {
@@ -496,8 +486,15 @@ pub fn bind_csv_files(
         }
     } else {
         if options.auto_detect {
-            let (schema, buffer_manager) =
-                schema_discovery(casts, &mut options, &view, &mut types, &mut names, &files)?;
+            let sampled = match options.files_to_sniff {
+                // The columns are known (COPY).
+                _ if expected.is_some() => 1,
+                -1 => files.files.len(),
+                limit => usize::try_from(limit).unwrap_or(1).min(files.files.len()),
+            };
+            let (schema, buffer_manager) = schema_discovery(casts, &mut options, &view, &files, sampled)?;
+            names = schema.names();
+            types = schema.types();
             csv_schema = schema;
             if !types.is_empty() {
                 rows_per_file = buffer_manager.estimated_file_size() / (5 * types.len() as u64);

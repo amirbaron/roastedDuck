@@ -3,7 +3,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -930,6 +930,49 @@ impl FunctionClient {
     /// The database's task scheduler, if the connection belongs to a database.
     pub fn scheduler(&self) -> Option<Arc<dyn FunctionScheduler>> {
         self.scheduler.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Calls `work` with every index below `count` on the threads of the database, and returns
+    /// the results in order (DuckDB's `TaskExecutor` with one task per index). When several
+    /// calls fail, the error is that of the lowest index, as if they ran one after another.
+    pub fn map_in_parallel<T: Send + 'static>(
+        self: &Arc<Self>,
+        count: usize,
+        work: impl Fn(usize) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Vec<T>> {
+        let Some(scheduler) = self
+            .scheduler()
+            .filter(|scheduler| count > 1 && scheduler.parallelism() > 1)
+        else {
+            return (0..count).map(work).collect();
+        };
+        let results = Arc::new(Mutex::new(BTreeMap::new()));
+        let first_failure = Arc::new(AtomicUsize::new(usize::MAX));
+        let work = Arc::new(work);
+        let mut tasks = scheduler.task_group();
+        for index in 0..count {
+            let (client, work) = (Arc::clone(self), Arc::clone(&work));
+            let (results, first_failure) = (Arc::clone(&results), Arc::clone(&first_failure));
+            tasks.schedule(Box::new(move || {
+                // The results after a failure are not wanted; the ones before it can fail too.
+                if index > first_failure.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let _opener = crate::file_system::activate_opener(client);
+                let result = work(index);
+                if result.is_err() {
+                    first_failure.fetch_min(index, Ordering::AcqRel);
+                }
+                results
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(index, result);
+                Ok(())
+            }));
+        }
+        tasks.work_on_tasks()?;
+        let results = std::mem::take(&mut *results.lock().unwrap_or_else(PoisonError::into_inner));
+        results.into_values().collect()
     }
 
     /// Shares the database's external file cache with this connection.
