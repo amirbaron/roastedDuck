@@ -124,13 +124,28 @@ pub enum ResultMode {
     /// A materialized result (the default).
     #[default]
     Materialized,
-    /// A streaming result that is materialized after the query.
-    Streaming,
+    /// A streaming result.
+    Streaming {
+        /// Whether its chunks are dropped as they arrive instead of being materialized.
+        discard: bool,
+    },
     /// An Arrow result collector with the given batch size; the result is not checked.
     Arrow {
         /// Rows per Arrow batch.
         batch_size: u64,
     },
+    /// An Arrow stream whose arrays are dropped as they arrive; the result is not checked.
+    ArrowStream {
+        /// Rows per Arrow batch.
+        batch_size: u64,
+    },
+}
+
+impl ResultMode {
+    /// Whether the run query produces Arrow arrays.
+    pub fn is_arrow(self) -> bool {
+        matches!(self, Self::Arrow { .. } | Self::ArrowStream { .. })
+    }
 }
 
 /// An expected result: `result`, `result_query` or `assert`.
