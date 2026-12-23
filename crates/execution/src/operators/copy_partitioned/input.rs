@@ -25,6 +25,7 @@ use roastedduck_storage::statistics::HyperLogLog;
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector, VectorKind};
 
 use super::key::PartitionKey;
+use super::plan::slice_chunk;
 use crate::ExecutionContext;
 use crate::expression_executor::ExpressionExecutor;
 use crate::operators::copy_to_file::{CopyToFileOptions, RawBatch};
@@ -434,15 +435,28 @@ impl DirectPartition {
         if self.shared.is_some() {
             return self.rows.append(chunk);
         }
+        if self.shared_bytes >= SHARED_BYTES {
+            // The last chunk in shared blocks is filled first: batches end with chunks.
+            let filled = self.rows.count() % STANDARD_VECTOR_SIZE;
+            let room = if filled == 0 {
+                0
+            } else {
+                STANDARD_VECTOR_SIZE - filled
+            };
+            if room < chunk.len() {
+                if room > 0 {
+                    self.rows.append(&slice_chunk(chunk, 0, room))?;
+                }
+                let own = input.new_rows(&input.write_types)?;
+                let mut shared = std::mem::replace(&mut self.rows, own);
+                shared.finish_append();
+                self.shared = Some(shared.collection);
+                return self.rows.append(&slice_chunk(chunk, room, chunk.len() - room));
+            }
+        }
         let before = self.rows.collection.size_in_bytes();
         self.rows.append(chunk)?;
         self.shared_bytes += self.rows.collection.size_in_bytes() - before;
-        if self.shared_bytes >= SHARED_BYTES {
-            let own = input.new_rows(&input.write_types)?;
-            let mut shared = std::mem::replace(&mut self.rows, own);
-            shared.finish_append();
-            self.shared = Some(shared.collection);
-        }
         Ok(())
     }
 

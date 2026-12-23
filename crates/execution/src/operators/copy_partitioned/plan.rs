@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::copy::CopyBatch;
 use roastedduck_row::{ColumnDataCollection, ColumnDataScanState};
 use roastedduck_types::{DataChunk, SelectionVector, Vector};
@@ -251,6 +251,73 @@ pub(super) fn plan_partitions(
     Ok(planner.partitions)
 }
 
+/// The rows of the chunks that batches take in collections of their own: all full, but for the
+/// last one of each batch.
+pub(super) fn packed_chunks(batches: &[usize]) -> impl Iterator<Item = usize> {
+    batches.iter().flat_map(|&batch| {
+        (0..batch)
+            .step_by(STANDARD_VECTOR_SIZE)
+            .map(move |begin| (batch - begin).min(STANDARD_VECTOR_SIZE))
+    })
+}
+
+/// The batches of a partition that was buffered, cut by the row limit.
+///
+/// DuckDB buffers a partition as the batches of each flush, every one copied to a collection of
+/// its own, and ends a batch of the buffered partition with one of their chunks. The rows here
+/// are still in the chunks they were appended to, which depend on how the threads shared the
+/// input. Cutting at those would let a batch grow by the whole part of another thread.
+pub(super) fn plan_buffered(
+    options: &CopyToFileOptions,
+    rows: &ColumnDataCollection,
+    batches: &[usize],
+) -> Vec<PlannedBatch> {
+    let mut lengths = Vec::new();
+    let mut open = 0;
+    for chunk in packed_chunks(batches) {
+        open += chunk;
+        if BatchAnalyzer::new(open as u64, 0, options.batch_size, None).meets_flush_criteria() {
+            lengths.push(std::mem::take(&mut open));
+        }
+    }
+    if open > 0 {
+        lengths.push(open);
+    }
+    split_rows(rows, lengths.into_iter())
+}
+
+/// Consecutive batches of the given numbers of rows, from the first row on.
+pub(super) fn split_rows(
+    rows: &ColumnDataCollection,
+    lengths: impl Iterator<Item = usize>,
+) -> Vec<PlannedBatch> {
+    let mut chunks = rows.chunk_row_counts();
+    let mut left = chunks.next().unwrap_or(0);
+    let mut position = RowPosition::default();
+    lengths
+        .map(|length| {
+            let begin = position;
+            let mut remaining = length;
+            while remaining >= left && remaining > 0 {
+                remaining -= left;
+                position.chunk += 1;
+                position.row = 0;
+                left = match chunks.next() {
+                    Some(count) => count,
+                    None => break,
+                };
+            }
+            position.row += remaining;
+            left -= remaining.min(left);
+            PlannedBatch {
+                begin,
+                rows: length,
+                bytes: 0,
+            }
+        })
+        .collect()
+}
+
 /// The written columns of a range of a collection's rows, as a batch the format reads
 /// without a copy of the rows.
 #[derive(Debug)]
@@ -322,7 +389,7 @@ impl CopyBatch for RowRange {
 }
 
 /// Rows `begin..begin + count` of `chunk`.
-fn slice_chunk(chunk: &DataChunk, begin: usize, count: usize) -> DataChunk {
+pub(super) fn slice_chunk(chunk: &DataChunk, begin: usize, count: usize) -> DataChunk {
     let sel = SelectionVector::new((begin as u32..(begin + count) as u32).collect::<Vec<u32>>());
     let columns: Vec<Vector> = chunk.columns().iter().map(|column| column.slice(&sel)).collect();
     DataChunk::new(columns, count)

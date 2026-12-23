@@ -1,0 +1,58 @@
+# name: conformance/regressions/copy_buffered_partition.test
+# description: Where a partition that is buffered until the end of a COPY is cut into batches
+# group: [regressions]
+
+require parquet
+
+statement ok
+CREATE TABLE numbers AS SELECT i % 4 AS part, i, 'text ' || i AS s FROM range(10000) t(i);
+
+statement ok
+SET threads = 1;
+
+# Each side of the UNION ALL adds 2,048 and 452 rows to a partition. A batch that starts with the
+# 452 rows does not take the 2,048 rows after them whole.
+statement ok
+COPY (FROM numbers UNION ALL FROM numbers) TO '{TEST_DIR}/buffered_partition'
+(FORMAT parquet, PARTITION_BY part, ROW_GROUP_SIZE 1000, ROW_GROUPS_PER_FILE 1);
+
+query II
+SELECT part, list(num_rows ORDER BY num_rows) FROM (
+    SELECT part, filename, count(*) AS num_rows
+    FROM read_parquet('{TEST_DIR}/buffered_partition/**/*.parquet', filename = true, hive_partitioning = true)
+    GROUP BY ALL)
+GROUP BY part ORDER BY part;
+----
+0	[904, 2048, 2048]
+1	[904, 2048, 2048]
+2	[904, 2048, 2048]
+3	[904, 2048, 2048]
+
+query III
+SELECT count(*), count(DISTINCT i), sum(i) FROM read_parquet('{TEST_DIR}/buffered_partition/**/*.parquet')
+WHERE s = 'text ' || i;
+----
+20000	10000	99990000
+
+# with a limit of bytes, too
+statement ok
+COPY (FROM numbers UNION ALL FROM numbers) TO '{TEST_DIR}/buffered_partition_bytes'
+(FORMAT parquet, PARTITION_BY part, ROW_GROUP_SIZE 1000, ROW_GROUP_SIZE_BYTES '1MB', ROW_GROUPS_PER_FILE 1);
+
+query II
+SELECT part, list(num_rows ORDER BY num_rows) FROM (
+    SELECT part, filename, count(*) AS num_rows
+    FROM read_parquet('{TEST_DIR}/buffered_partition_bytes/**/*.parquet', filename = true, hive_partitioning = true)
+    GROUP BY ALL)
+GROUP BY part ORDER BY part;
+----
+0	[904, 2048, 2048]
+1	[904, 2048, 2048]
+2	[904, 2048, 2048]
+3	[904, 2048, 2048]
+
+query III
+SELECT count(*), count(DISTINCT i), sum(i) FROM read_parquet('{TEST_DIR}/buffered_partition_bytes/**/*.parquet')
+WHERE s = 'text ' || i;
+----
+20000	10000	99990000

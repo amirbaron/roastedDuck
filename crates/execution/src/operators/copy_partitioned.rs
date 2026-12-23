@@ -46,7 +46,9 @@ use crate::ExecutionContext;
 use files::{PartitionFiles, PartitionWrite};
 use input::{DirectRows, PartitionInput, SortingRows, into_columns};
 use key::{PartitionKey, sort_partitions};
-use plan::{PlannedPartition, RowColumns, RowRange, plan_partitions};
+use plan::{
+    PlannedPartition, RowColumns, RowRange, packed_chunks, plan_buffered, plan_partitions, split_rows,
+};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -276,6 +278,8 @@ struct DelayedRows {
     rows: ColumnDataCollection,
     /// The sorted runs they came in.
     runs: usize,
+    /// The rows of each batch the flushes planned, which decide where the partition is cut.
+    batches: Vec<usize>,
 }
 
 /// How far the copy has come after its input ended.
@@ -926,7 +930,8 @@ impl PartitionedCopy {
             WriteUnit::Delay { partition } => {
                 let planned = &plan.partitions[partition];
                 let rows = self.delayed_rows(group, planned)?;
-                match self.buffer_or_take_ready(&planned.key, rows)? {
+                let batches = planned.batches.iter().map(|batch| batch.rows).collect();
+                match self.buffer_or_take_ready(&planned.key, rows, batches)? {
                     Some(ready) => self.write_delayed_partition(run, &planned.key, ready),
                     None => Ok(()),
                 }
@@ -1030,15 +1035,22 @@ impl PartitionedCopy {
         &self,
         key: &PartitionKey,
         rows: ColumnDataCollection,
+        batches: Vec<usize>,
     ) -> Result<Option<DelayedRows>> {
         let mut delayed = lock(&self.delayed);
         let count = if let Some(buffered) = delayed.buffers.get_mut(key) {
             buffered.rows.combine(rows)?;
             buffered.runs += 1;
+            buffered.batches.extend(batches);
             buffered.rows.count()
         } else {
             let count = rows.count();
-            delayed.buffers.insert(key.clone(), DelayedRows { rows, runs: 1 });
+            let buffered = DelayedRows {
+                rows,
+                runs: 1,
+                batches,
+            };
+            delayed.buffers.insert(key.clone(), buffered);
             count
         };
         Ok(if count as u64 >= self.flush_threshold {
@@ -1058,11 +1070,18 @@ impl PartitionedCopy {
     ) -> Result<()> {
         let options = &run.op.options;
         let (_, sorted) = self.delayed_schema();
-        let rows = if sorted && delayed.runs > 1 {
-            self.input.sort_partition(&delayed.rows)?
-        } else {
-            delayed.rows
-        };
+        let DelayedRows {
+            mut rows,
+            runs,
+            mut batches,
+        } = delayed;
+        if sorted {
+            if runs > 1 {
+                rows = self.input.sort_partition(&rows)?;
+            }
+            // DuckDB sorts them again in any case, which leaves full chunks.
+            batches = vec![rows.count()];
+        }
         let rows = Arc::new(rows);
         let columns = if sorted {
             &self.sorted_columns
@@ -1079,27 +1098,47 @@ impl PartitionedCopy {
             }),
         };
         if options.batch_size_bytes.is_none() {
-            let row_columns = RowColumns {
-                written: columns,
-                partition: &[],
-            };
-            for partition in plan_partitions(options, &rows, row_columns, Some(key))? {
-                let writes = writes(partition.batches.len());
-                for (index, &batch) in partition.batches.iter().enumerate() {
-                    let range = RowRange::new(Arc::clone(&rows), Arc::clone(columns), batch);
-                    self.write_batch(run, key, &writes, index, range.size_in_bytes(batch), range)?;
-                }
+            let planned = plan_buffered(options, &rows, &batches);
+            let writes = writes(planned.len());
+            for (index, batch) in planned.into_iter().enumerate() {
+                let range = RowRange::new(Arc::clone(&rows), Arc::clone(columns), batch);
+                self.write_batch(run, key, &writes, index, range.size_in_bytes(batch), range)?;
             }
             return Ok(());
         }
         // With a byte limit the rows are cut by the size of the batch they are copied to.
-        let batches = self.slice_batches(run, &rows, columns)?;
+        let batches = if packed_chunks(&batches).eq(rows.chunk_row_counts()) {
+            self.slice_batches(run, &rows, columns)?
+        } else {
+            let packed = self.pack_batches(&rows, columns, &batches)?;
+            drop(rows);
+            self.slice_batches(run, &packed, &self.direct_columns)?
+        };
         let writes = writes(batches.len());
         for (index, batch) in batches.into_iter().enumerate() {
             let bytes = batch.collection.size_in_bytes() as u64;
             self.write_batch(run, key, &writes, index, bytes, batch)?;
         }
         Ok(())
+    }
+
+    /// The written columns of `rows`, with each batch in chunks of its own that are full but for
+    /// the last one.
+    fn pack_batches(
+        &self,
+        rows: &Arc<ColumnDataCollection>,
+        columns: &Arc<[usize]>,
+        batches: &[usize],
+    ) -> Result<ColumnDataCollection> {
+        let mut result = self.input.new_rows(&self.input.write_types)?.collection;
+        for batch in split_rows(rows, batches.iter().copied()) {
+            let mut packed = self.input.new_rows(&self.input.write_types)?;
+            RowRange::new(Arc::clone(rows), Arc::clone(columns), batch)
+                .scan(None, &mut |chunk| packed.append(chunk))?;
+            packed.finish_append();
+            result.combine(packed.collection)?;
+        }
+        Ok(result)
     }
 
     /// Copies rows to batches of at most the limits' rows and bytes (`CopyBatchSlicer`).
