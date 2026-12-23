@@ -19,7 +19,7 @@
 
 import enum
 import functools
-import importlib
+import importlib.util
 
 import adbc_driver_manager
 
@@ -41,11 +41,8 @@ def connect(path: str | None = None) -> adbc_driver_manager.AdbcDatabase:
 @functools.cache
 def driver_path() -> str:
     """Get the path to the DuckDB ADBC driver."""
-    try:
-        duckdb_module = importlib.import_module("_duckdb")
-    except ModuleNotFoundError as exc:
+    duckdb_module_spec = importlib.util.find_spec("_duckdb")
+    if duckdb_module_spec is None:
         msg = "Could not find duckdb shared library. Did you pip install duckdb?"
-        raise ImportError(msg) from exc
-    # The top-level import shim resolves to the native module. Its __file__ names
-    # the image exporting duckdb_adbc_init, rather than the shim's Python file.
-    return duckdb_module.__file__
+        raise ImportError(msg)
+    return duckdb_module_spec.origin

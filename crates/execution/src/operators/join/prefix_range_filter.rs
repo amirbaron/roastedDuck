@@ -458,14 +458,13 @@ impl PrefixRangeFilter {
     /// selection); NULL keys are dropped.
     fn retain(&self, keys: &Vector, sel: &mut Vec<u32>) {
         let (min, span, shift, mask) = (self.min, self.span, self.shift, self.kind.mask());
+        let in_bounds = |comparable: u64| comparable.wrapping_sub(min) & mask <= span;
         // Every bucket of a dense filter is set: it is its bounds.
         if self.dense.load(Ordering::Relaxed) {
-            self.retain_where(keys, sel, |comparable| {
-                comparable.wrapping_sub(min) & mask <= span
-            });
+            self.retain_where(keys, sel, in_bounds, in_bounds);
         } else {
             let bitmap = &self.bitmap[..];
-            self.retain_where(keys, sel, |comparable| {
+            self.retain_where(keys, sel, in_bounds, |comparable| {
                 let distance = comparable.wrapping_sub(min) & mask;
                 let in_range = distance <= span;
                 let bit = distance >> shift;
@@ -476,14 +475,28 @@ impl PrefixRangeFilter {
     }
 
     /// Keeps the selected rows whose key is valid and whose comparable `matches`, without a
-    /// branch per row. The bits of a comparable above the width of the key are undefined.
+    /// branch per row. Only comparables `in_bounds` can match. The bits of a comparable above
+    /// the width of the key are undefined.
     #[inline]
-    fn retain_where(&self, keys: &Vector, sel: &mut Vec<u32>, matches: impl Fn(u64) -> bool) {
+    fn retain_where(
+        &self,
+        keys: &Vector,
+        sel: &mut Vec<u32>,
+        in_bounds: impl Fn(u64) -> bool,
+        matches: impl Fn(u64) -> bool,
+    ) {
         macro_rules! retain {
             ($native:ty, $comparable:expr) => {{
                 let values = keys.unified::<$native>();
                 if values.validity.is_all_valid() && matches!(values.sel, Sel::Identity) {
                     let values = values.values;
+                    // Most vectors of a large table have no key of a small build side. One look
+                    // at all of them is much faster than one per row.
+                    let any = |found, value: &$native| found | in_bounds($comparable(*value));
+                    if !values.iter().fold(false, any) {
+                        sel.clear();
+                        return;
+                    }
                     compact(sel, |row| matches($comparable(values[row])));
                 } else {
                     compact(sel, |row| {

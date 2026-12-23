@@ -231,6 +231,7 @@ impl PlanReader<'_> {
                     input_table_types: &input_table_types,
                     input_table_names: &input_table_names,
                     binder: Some(ctx),
+                    bind_info: None,
                 })?
             };
             if let Some(index) = ordinality_index {
@@ -248,6 +249,7 @@ impl PlanReader<'_> {
             table_index,
             function,
             bind_data,
+            process_local: false,
             returned_types,
             names,
             column_ids,

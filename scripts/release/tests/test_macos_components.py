@@ -51,15 +51,15 @@ class MacComponentsTests(unittest.TestCase):
     def test_missing_or_wrong_abi_rejected(self):
         directory = self.root / 'wheelhouse'
         directory.mkdir()
-        for i in range(5):
-            (directory / f'roastedduck-1.5.6.post2-cp31{i}-cp31{i}-macosx_11_0_arm64.whl').touch()
-        verify_wheel_names(directory, '1.5.6.post2')
-        (directory / 'roastedduck-1.5.6.post2-cp314-cp314-macosx_11_0_arm64.whl').unlink()
+        for wheel in ('cp311-cp311', 'cp312-abi3'):
+            (directory / f'roastedduck-2.0.1-{wheel}-macosx_11_0_arm64.whl').touch()
+        verify_wheel_names(directory, '2.0.1')
+        (directory / 'roastedduck-2.0.1-cp312-abi3-macosx_11_0_arm64.whl').unlink()
         with self.assertRaises(AssertionError):
-            verify_wheel_names(directory, '1.5.6.post2')
-        (directory / 'roastedduck-1.5.6.post2-cp314-cp314-manylinux_2_28_aarch64.whl').touch()
+            verify_wheel_names(directory, '2.0.1')
+        (directory / 'roastedduck-2.0.1-cp312-abi3-manylinux_2_28_aarch64.whl').touch()
         with self.assertRaises(AssertionError):
-            verify_wheel_names(directory, '1.5.6.post2')
+            verify_wheel_names(directory, '2.0.1')
 
     def test_required_jobs_come_from_immutable_source_workflow(self):
         with patch('observer_protocol.subprocess.check_output', return_value='jobs:\n  build:\n'):

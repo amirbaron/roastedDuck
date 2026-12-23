@@ -158,6 +158,23 @@ impl FilterPushdown<'_> {
         Ok(())
     }
 
+    /// Lets the function take out the filters it applies itself (`pushdown_complex_filter`).
+    fn offer_complex_filters(&mut self, get: &mut LogicalGet) -> Result<()> {
+        let (Some(pushdown), Some(bind_data)) = (&get.function.pushdown_complex_filter, &get.bind_data)
+        else {
+            return Ok(());
+        };
+        let column_ids: Vec<u64> = get.column_ids.iter().map(|column| column.index).collect();
+        let mut expressions: Vec<Expression> =
+            std::mem::take(&mut self.filters).into_iter().map(|filter| filter.filter).collect();
+        let applied = pushdown(bind_data.as_ref(), &column_ids, &mut expressions)?;
+        self.filters = expressions.into_iter().map(Filter::new).collect();
+        if applied.is_some() {
+            get.bind_data = applied;
+        }
+        Ok(())
+    }
+
     pub(super) fn pushdown_get(&mut self, mut op: LogicalOperator) -> Result<LogicalOperator> {
         let LogicalKind::Get(get) = &mut op.kind else {
             return self.finish_pushdown(op);
@@ -172,6 +189,13 @@ impl FilterPushdown<'_> {
         self.filters = others;
         if get.function.file_filter_pushdown.is_some() {
             self.pushdown_file_filters(get)?;
+            if self.filters.is_empty() {
+                self.filters.append(&mut barrier_filters);
+                return Ok(self.push_final_filters(op));
+            }
+        }
+        if get.function.pushdown_complex_filter.is_some() && get.ordinality_index.is_none() {
+            self.offer_complex_filters(get)?;
             if self.filters.is_empty() {
                 self.filters.append(&mut barrier_filters);
                 return Ok(self.push_final_filters(op));

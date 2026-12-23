@@ -6,16 +6,14 @@ import json
 from pathlib import Path
 
 from pip_report import archive_sha256
-
-PLATFORMS = {"macos-arm64": "macosx_11_0_arm64", "linux-arm64": "manylinux_2_28_aarch64", "linux-amd64": "manylinux_2_28_x86_64"}
-ABIS = {"cp310", "cp311", "cp312", "cp313", "cp314"}
+from wheel_matrix import CELL_COUNT, CELLS, PLATFORMS, WHEEL_BY_CELL, WHEEL_COUNT, WHEELS
 
 def read(path):
     return json.loads(path.read_text())
 
 def verify(inputs, manifest, commit):
     wheels = [item for item in manifest["distributions"] if "abi" in item]
-    assert len(wheels) == 15 and {(item["platform"], item["abi"]) for item in wheels} == {(platform, abi) for platform in PLATFORMS.values() for abi in ABIS}
+    assert len(wheels) == WHEEL_COUNT and {(item["platform"], item["abi"]) for item in wheels} == {(platform, abi) for platform in PLATFORMS.values() for abi in WHEELS}
     expected_native = {}
     for platform, wheel_platform in PLATFORMS.items():
         producer_file = inputs / ("candidate-native-manifest-" + platform) / "build-provenance.json"
@@ -38,9 +36,11 @@ def verify(inputs, manifest, commit):
             assert item["exit_code"] == item["failed"] == item["ignored"] == 0 and item["passed"] > 0
             assert item["binary_sha256"] == producer["files_sha256"]["harnesses/" + item["name"]]
         cells = read(qualification / "qualification/summary.json")["cells"]
-        assert len(cells) == 5 and {cell["abi"] for cell in cells} == ABIS
-        for wheel in [item for item in wheels if item["platform"] == wheel_platform]:
-            cell = qualification / "qualification" / wheel["abi"]
+        assert len(cells) == len(CELLS) and {cell["abi"] for cell in cells} == CELLS
+        platform_wheels = {item["abi"]: item for item in wheels if item["platform"] == wheel_platform}
+        for name, abi in WHEEL_BY_CELL.items():
+            wheel = platform_wheels[abi]
+            cell = qualification / "qualification" / name
             comparison = read(cell / "comparison.json")
             assert comparison["passed"] is True and comparison["differences"] == {} and comparison["explicit_outcome_difference"] is False
             assert comparison["wheel"] == wheel["filename"]
@@ -89,7 +89,7 @@ def verify(inputs, manifest, commit):
                 assert receipt["libraries"]["rust"]["sha256"] == native_hash
     return {"passed": True, "source_commit": commit, "native_images": expected_native,
             "python_images": {item["filename"]: item["native_sha256"] for item in wheels},
-            "python_cells": 15, "native_platforms": sorted(PLATFORMS)}
+            "python_cells": CELL_COUNT, "native_platforms": sorted(PLATFORMS)}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -100,4 +100,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = verify(args.inputs, read(args.manifest), args.commit)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
-    print("Verified all 15 Python cells and three native client/crypto platforms")
+    print(f"Verified all {CELL_COUNT} Python cells and three native client/crypto platforms")

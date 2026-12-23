@@ -40,4 +40,4 @@ manifest["source_commit"] = commit
     hashlib.sha256(path.read_bytes()).hexdigest() + "  " + path.name + "\n"
     for path in sorted(args.out.iterdir()) if path.is_file()
 ))
-print("Assembled 15 qualified wheels and one source distribution")
+print("Assembled the qualified wheels and one source distribution")

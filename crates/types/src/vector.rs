@@ -4,7 +4,7 @@ use roastedduck_common::{Error, Result};
 
 mod access;
 
-use crate::buffer::{RawBuffer, SharedBuffer};
+use crate::buffer::{KeepAlive, RawBuffer, SharedBuffer};
 use crate::selection::{Sel, SelectionVector};
 use crate::{LogicalType, NativeType, PhysicalType, StringT, TypeInfo, ValidityMask, Value};
 
@@ -121,7 +121,25 @@ pub struct StringHeap {
     used: usize,
     /// Memory owned elsewhere that strings may point into (see [`Vector::add_keep_alive`]).
     #[expect(dead_code, reason = "held only to keep foreign string memory alive")]
-    keep_alive: Option<access::KeepAlive>,
+    keep_alive: Option<KeepAlive>,
+}
+
+/// Copies a string between slices of its length: a short one with two copies of a fixed size, which
+/// may overlap, instead of a call for a copy of any size.
+#[inline]
+pub fn copy_string(target: &mut [u8], source: &[u8]) {
+    if (16..=32).contains(&source.len())
+        && let (Some(first), Some(last)) = (source.first_chunk::<16>(), source.last_chunk::<16>())
+    {
+        if let Some(target) = target.first_chunk_mut() {
+            *target = *first;
+        }
+        if let Some(target) = target.last_chunk_mut() {
+            *target = *last;
+        }
+        return;
+    }
+    target.copy_from_slice(source);
 }
 
 impl StringHeap {
@@ -171,21 +189,27 @@ impl StringHeap {
         if bytes.len() <= StringT::INLINE_LENGTH {
             return StringT::inline(bytes);
         }
-        let size = self.growth_for(bytes.len());
-        if size > 0 {
-            self.chunks.push(vec![0; size].into_boxed_slice());
-            self.used = 0;
-        }
         let used = self.used;
-        let Some(chunk) = self.chunks.last_mut() else {
-            unreachable!("a chunk was just ensured")
+        let end = used + bytes.len();
+        if self.chunks.last().is_none_or(|chunk| chunk.len() < end) {
+            return self.add_to_new_chunk(bytes);
+        }
+        let Some(target) = self.chunks.last_mut().and_then(|chunk| chunk.get_mut(used..end)) else {
+            unreachable!("the chunk has the room")
         };
-        let target = &mut chunk[used..used + bytes.len()];
-        target.copy_from_slice(bytes);
-        self.used += bytes.len();
+        copy_string(target, bytes);
+        self.used = end;
         // SAFETY: `target` lives in a boxed chunk owned by this heap; it never moves and is
         // only freed when the heap is dropped. Vectors keep the heap alive while referenced.
         unsafe { StringT::from_raw(target) }
+    }
+
+    #[cold]
+    fn add_to_new_chunk(&mut self, bytes: &[u8]) -> StringT {
+        let size = self.growth_for(bytes.len());
+        self.chunks.push(vec![0; size].into_boxed_slice());
+        self.used = 0;
+        self.add(bytes)
     }
 
     /// Copies the string of the first `len` (at most 16) bytes of `bytes` into the heap,
@@ -240,7 +264,7 @@ enum Aux {
     None,
     /// A fixed-width column imported from a producer whose release callback
     /// must wait for the last vector reference. No cost for ordinary buffers.
-    External { _owner: access::KeepAlive },
+    External { _owner: KeepAlive },
     /// Heaps that `StringT` values may point into. New strings are appended to the last
     /// heap while this vector is its only owner.
     Strings(Vec<Arc<StringHeap>>),
@@ -497,6 +521,7 @@ impl Vector {
             && flat.capacity >= capacity
             && matches!(flat.aux, Aux::None | Aux::Strings(_))
             && let Some(data) = Arc::get_mut(&mut flat.data)
+            && !data.is_borrowed()
         {
             if let Aux::Strings(heaps) = &mut flat.aux {
                 // SAFETY: the buffer is uniquely owned (`get_mut`) and `len` bytes long; all
@@ -1063,22 +1088,29 @@ impl Vector {
     /// elements of an ARRAY (DuckDB's `FlatVector::SetNull`), so a NULL nested value never
     /// carries child data that hashing or comparisons would see.
     pub fn set_null(&mut self, row: usize) {
-        let capacity = self.capacity().max(row + 1);
-        self.validity_mut().set_invalid(row, capacity);
+        self.set_rows_null(&[row]);
+    }
+
+    /// [`Vector::set_null`] of several rows.
+    pub fn set_rows_null(&mut self, rows: &[usize]) {
+        let Some(last) = rows.iter().max() else {
+            return;
+        };
+        let capacity = self.capacity().max(last + 1);
+        self.validity_mut().set_all_invalid(rows.iter().copied(), capacity);
         match self.ty.physical_type() {
             PhysicalType::Struct => {
                 if let Some(children) = self.struct_children_mut() {
                     for child in children {
-                        child.set_null(row);
+                        child.set_rows_null(rows);
                     }
                 }
             }
             PhysicalType::Array => {
                 let size = array_size(&self.ty);
                 if let Some(child) = self.array_child_mut() {
-                    for element in row * size..(row + 1) * size {
-                        child.set_null(element);
-                    }
+                    let elements: Vec<_> = rows.iter().flat_map(|row| row * size..(row + 1) * size).collect();
+                    child.set_rows_null(&elements);
                 }
             }
             _ => {}

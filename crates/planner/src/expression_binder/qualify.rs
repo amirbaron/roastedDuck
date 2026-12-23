@@ -581,18 +581,10 @@ pub fn bind_and_qualify_function<Q: ColumnQualifier + ?Sized>(
         function.qualified_name = roastedduck_ast::QualifiedName::new(function_name);
         return Ok(Some(entry));
     }
-    if !schema.is_empty()
-        && !schema.is_nested()
-        && catalog.is_empty()
-        && context.catalog(schema.leaf()).is_some()
-    {
-        catalog = std::mem::take(&mut schema).leaf();
+    if !schema.is_empty() {
+        (catalog, schema) = context.bind_schema_or_catalog(&catalog, &schema)?;
         let name = function.function_name().clone();
-        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
-            catalog.clone(),
-            &roastedduck_ast::SchemaKey::default(),
-            name,
-        );
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(catalog.clone(), &schema, name);
     }
     let found = lookup(&catalog, &schema, CatalogType::ScalarFunction)?;
     if found.is_some() {

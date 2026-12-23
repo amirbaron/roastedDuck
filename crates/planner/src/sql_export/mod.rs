@@ -819,7 +819,7 @@ impl<'a> ExportContext<'a> {
                 qualified_name: QualifiedName::from_parts(catalog.clone(), schema, table.name().clone()),
             }))
         } else {
-            if get.bind_data.is_some() && is_process_local(&function_name) {
+            if get.process_local || get.bind_data.is_some() && is_arrow_scan(&function_name) {
                 return Err(unsupported_source(&function_name, "process_local_input"));
             }
             if get.ordinality_index.is_some() {
@@ -1787,16 +1787,17 @@ impl<'a> ExportContext<'a> {
         &mut self,
         op: &LogicalOperator,
         column_ids: &[u64],
-        collection: &[roastedduck_types::DataChunk],
+        collection: &roastedduck_types::SharedChunks,
     ) -> ExportResult<ExportRelation> {
         let fields = Self::create_fields(op)?;
-        let count: usize = collection.iter().map(roastedduck_types::DataChunk::len).sum();
+        let count = collection.row_count();
         if count == 0 {
             return self.export_constant_source(&fields, false);
         }
         let alias = self.next_alias(b"");
         let mut values = Vec::with_capacity(count);
-        for chunk in collection {
+        for chunk in collection.iter() {
+            let chunk = chunk.map_err(|_| unsupported_feature("The materialized rows cannot be read"))?;
             for row in 0..chunk.len() {
                 let mut exported_row = Vec::with_capacity(column_ids.len());
                 if column_ids.is_empty() {
@@ -1871,13 +1872,9 @@ fn table_scan_column_to_sql(
     table_scan_column_to_sql(child, &child_type, extract)
 }
 
-/// Sources that read state of this process (`bind_info` in DuckDB: Arrow and pandas
-/// scans), which SQL cannot name.
-fn is_process_local(function: &str) -> bool {
-    matches!(
-        function,
-        "arrow_scan" | "arrow_scan_dumb" | "arrow_scan_view" | "pandas_scan" | "python_object_scan"
-    )
+/// The scans of an Arrow stream, whose arguments are addresses in this process.
+fn is_arrow_scan(function: &str) -> bool {
+    matches!(function, "arrow_scan" | "arrow_scan_dumb" | "arrow_scan_view")
 }
 
 /// `HasSafePredicates`: filters and projections below whose predicates may be reordered
@@ -2193,7 +2190,7 @@ pub fn render_sql_explain(plan: &mut LogicalOperator, client: &ClientContext) ->
                     }
                 }
             }
-            *plan = LogicalOperator::chunk_get(0, types, chunks.into());
+            *plan = LogicalOperator::chunk_get(0, types, chunks);
             plan.resolve_operator_types()
         }
         _ => Ok(()),

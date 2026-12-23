@@ -1,7 +1,7 @@
 """Producer projection/filter correctness, retained owners and actual dataset pruning."""
 import gc,json,pathlib,re,sys,weakref
 import duckdb,pyarrow as pa,pyarrow.dataset as ds,pyarrow.parquet as pq
-out=pathlib.Path(sys.argv[1]);fixtures=pathlib.Path(sys.argv[2]);fixtures.mkdir(exist_ok=True);outcomes={};raw={}
+out=pathlib.Path(sys.argv[1]);fixtures=pathlib.Path('fixtures');fixtures.mkdir();outcomes={};raw={}
 def capture(name,action):
  try:outcomes[name]={'value':action()}
  except Exception as e:

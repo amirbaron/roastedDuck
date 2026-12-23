@@ -57,6 +57,7 @@ fn unicode_json_path_bind_scan_and_filename() -> Result<()> {
         input_table_types: &[],
         input_table_names: &[],
         binder: Some(&context),
+        bind_info: None,
     })?;
     assert_eq!(
         bound.names,

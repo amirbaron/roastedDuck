@@ -444,7 +444,9 @@ impl PartitionedExecution<'_> {
     ) -> Result<Option<LogicalOperator>> {
         let mut children = Vec::with_capacity(ranges.len());
         for range in ranges {
-            let mut copy = deep_copy(self.optimizer, op);
+            let Some(mut copy) = deep_copy(self.optimizer, op) else {
+                return Ok(None);
+            };
             let Some(binding) = candidate_columns(&copy).get(column).map(|column| column.binding) else {
                 return Ok(None);
             };

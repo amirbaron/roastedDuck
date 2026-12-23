@@ -42,7 +42,7 @@ use roastedduck_types::compare::CompareOp;
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
-use crate::expression_util::can_throw;
+use crate::expression_util::{can_throw, struct_field};
 use crate::filter_pushdown::FilterPushdown;
 use crate::optimizer::{Optimizer, bind_aggregate_function};
 
@@ -1816,11 +1816,7 @@ fn extract_chain(expression: &Expression) -> Option<(ColumnBinding, Vec<ColumnIn
     let child = function.children.first()?;
     let element = match child.return_type.id() {
         // `HandleStructExtract`: the field index of the bind data.
-        LogicalTypeId::Struct | LogicalTypeId::Tuple => ColumnIndex::new(struct_extract_index(
-            &function.function.name,
-            child,
-            function.children.get(1)?,
-        )?),
+        LogicalTypeId::Struct | LogicalTypeId::Tuple => ColumnIndex::new(struct_field(function)? as u64),
         // `HandleVariantExtract`: only extracts by key are pushed down.
         LogicalTypeId::Variant => {
             let key = function.children.get(1)?.as_constant()?;
@@ -1837,24 +1833,6 @@ fn extract_chain(expression: &Expression) -> Option<(ColumnBinding, Vec<ColumnIn
     let (binding, mut path) = extract_chain(child)?;
     path.push(element);
     Some((binding, path))
-}
-
-/// The field a struct extract reads (its `StructExtractBindData::index`): by name
-/// (case-insensitive) or by 1-based position.
-fn struct_extract_index(name: impl AsRef<[u8]>, input: &Expression, key: &Expression) -> Option<u64> {
-    let name = name.as_ref();
-    let key = key.as_constant()?;
-    if name != b"struct_extract_at" && key.logical_type().id() == LogicalTypeId::Varchar {
-        let key = key.as_bytes()?;
-        let position = input
-            .return_type
-            .struct_children()?
-            .iter()
-            .position(|(field, _)| field.eq_ignore_ascii_case(key))?;
-        return Some(position as u64);
-    }
-    let position = key.as_i128()?;
-    u64::try_from(position - 1).ok()
 }
 
 /// Replaces the `BOUND_REF` placeholders of an expression filter's predicate by `column`

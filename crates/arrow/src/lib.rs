@@ -14,6 +14,7 @@
 #![allow(unsafe_code)]
 
 mod appender;
+mod batch;
 mod client_properties;
 mod conversion;
 mod converter;
@@ -22,8 +23,10 @@ pub mod ffi;
 mod schema_metadata;
 mod table_function;
 mod type_extension;
+mod variant_extension;
 
 pub use appender::ArrowAppender;
+pub use batch::ArrowBatchImporter;
 pub use client_properties::{ArrowFormatVersion, ArrowOffsetSize, ClientProperties};
 pub use conversion::data_chunk_from_arrow;
 pub use converter::{to_arrow_array, to_arrow_schema};

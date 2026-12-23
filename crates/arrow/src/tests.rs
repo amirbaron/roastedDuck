@@ -673,12 +673,12 @@ fn unsupported_types_are_errors() {
     let mut schema = ArrowSchema::empty();
     let error = to_arrow_schema(
         &mut schema,
-        &[LogicalType::variant()],
+        &[LogicalType::ANY],
         &["v".into()],
         &ClientProperties::default(),
     )
     .unwrap_err();
-    assert_eq!(error.raw_message(), "Unsupported Arrow type VARIANT");
+    assert_eq!(error.raw_message(), "Unsupported Arrow type ANY");
     assert!(schema.release.is_none());
 }
 

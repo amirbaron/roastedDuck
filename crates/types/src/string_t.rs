@@ -21,10 +21,22 @@ impl StringT {
     pub const PREFIX_LENGTH: usize = 4;
 
     /// An inline string; `bytes.len()` must be at most [`Self::INLINE_LENGTH`].
+    #[inline]
     pub fn inline(bytes: &[u8]) -> Self {
         debug_assert!(bytes.len() <= Self::INLINE_LENGTH);
         let mut data = [0; 12];
-        data[..bytes.len()].copy_from_slice(bytes);
+        // Copies of a fixed size, which may overlap, instead of a call for one of any size.
+        if let (Some(first), Some(last)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<4>()) {
+            data[..8].copy_from_slice(first);
+            data[bytes.len() - 4..bytes.len()].copy_from_slice(last);
+        } else if let (Some(first), Some(last)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+            data[..4].copy_from_slice(first);
+            data[bytes.len() - 4..bytes.len()].copy_from_slice(last);
+        } else {
+            for (slot, byte) in data.iter_mut().zip(bytes) {
+                *slot = *byte;
+            }
+        }
         Self {
             len: bytes.len() as u32,
             data,
@@ -235,6 +247,17 @@ mod tests {
                 assert!(decided.is_none_or(|order| order == a.cmp(b)), "{a:?} {b:?}");
                 assert!(decided.is_some() || a.len() > 12 || b.len() > 12, "{a:?} {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn inline_strings_keep_their_bytes_and_zero_the_rest() {
+        let bytes: Vec<u8> = (1..=12).collect();
+        for len in 0..=12 {
+            let string = StringT::inline(&bytes[..len]);
+            let mut data = [0; 12];
+            data[..len].copy_from_slice(&bytes[..len]);
+            assert_eq!((string.len(), string.data), (len, data));
         }
     }
 

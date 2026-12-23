@@ -8,8 +8,9 @@ an SDK tarball for a Homebrew bottle or invent artifact checksums.
 ## Build and qualify
 
 `.github/workflows/build-candidate.yml` builds from a recorded Git commit and
-locked dependency graph. It scans dependencies, builds native SDKs and the 15
-normal CPython/platform wheels, executes security/persistence harnesses on native
+locked dependency graph. It scans dependencies, builds native SDKs and two
+Python wheels per platform (`wheel_matrix.py`: one for CPython 3.11, one of the stable ABI for
+3.12 and later), executes security/persistence harnesses on native
 targets, compares the pinned Python fast suite with the official C++ control,
 and rebuilds an extracted source archive outside the checkout. Each native target
 also runs the full public C API (199 cases), isolated ADBC (105 cases), Go (1,007
@@ -43,7 +44,7 @@ workflow identity and distribution hashes, then publishes the same wheels and
 source archive using the PyPI trusted publisher for `amirbaron/roastedDuck`,
 workflow `pypi-publish.yml`, environment `pypi`. No long-lived token is needed.
 The workflow checks ordinary PyPI resolution and installed native hashes on all
-15 advertised cells. Live install documentation changes only after those pass.
+15 cells (five Pythons on three platforms). Live install documentation changes only after those pass.
 
 `archive_native_sdk.py` checks complete shipping inventories, including the CLI,
 static libraries, headers and notices. `package_apple_release.py` preserves the
@@ -114,9 +115,13 @@ continues to be reported as failed; recovery does not rewrite its result.
 
 ## Maintaining validation dependencies
 
+The wheels of 1.5.6 supported CPython 3.10 to 3.14 with one wheel each; validate them with the
+scripts of their tag. This checkout's scripts validate 2.0 and later, so the workflow's
+`RELEASE_TAG` moves with the first 2.0 release.
+
 `validate-published-python.yml` requalifies the immutable 1.5.6.post1 wheels when
 validation dependencies change. It verifies release checksums and native hashes,
-binds the artifact source to its immutable release tag, and runs all five ABIs on each of the
+binds the artifact source to its immutable release tag, and runs all five Pythons on each of the
 three supported platforms against the same pinned upstream corpus. It does not
 rebuild or repack release files. The corpus fetcher and runtime identity guard
 must match the release source. The recorded tooling commit may contain newer

@@ -85,6 +85,13 @@ impl ColumnDataAllocator {
         }
     }
 
+    /// An allocator like this one that has not allocated anything yet.
+    pub fn with_no_blocks(&self) -> Self {
+        let mut empty = Self::new(self.buffer_manager.clone(), self.tag);
+        empty.partition_index = self.partition_index;
+        empty
+    }
+
     pub fn set_partition_index(&mut self, index: usize) -> Result<()> {
         if self.partition_index.is_some() || !lock(&self.blocks).is_empty() {
             return Err(Error::internal(

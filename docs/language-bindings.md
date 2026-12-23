@@ -2,6 +2,7 @@
 
 This page records the clients of the 1.5.6 releases. For DuckDB 2.0.1, see the
 [port plan](v2.0-port-plan.md).
+The Python client is described in [python-bindings.md](python-bindings.md).
 
 Current release verification (2026-11-03): source2078/signed macOS2088 and Linux ARM2080 supersede the retired source1959 artifacts after the concurrent-index correctness fix. Python3.10–3.14, Go and Swift are being verified afresh; prior client/SDK/simulator receipts below cannot accept the corrected artifacts. Required targets remain macOS arm64, iOS arm64 device/simulator and Linux arm64/x86_64. macOS Intel and other clients are outside scope. C API/ADBC remain required. Physical iOS hardware is unavailable and unverified, not waived. Internal-disk simulator execution is authorized; evidence stays on the external SSD. See [current verification](current-source-verification.md).
 

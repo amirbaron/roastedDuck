@@ -904,7 +904,7 @@ impl Shell {
             if agent { error.into_json() } else { error.with_query_context_bytes(sql) }
         };
         let mut statements = self.conn()?.iterate_statements(sql).map_err(render)?;
-        while let Some(mut statement) = statements.next_statement(self.conn()?).map_err(render)? {
+        while let Some(mut statement) = statements.next_statement_to_run(self.conn()?).map_err(render)? {
             // The statement's text, without leading whitespace.
             let start = usize::try_from(statement.location).unwrap_or(0);
             let length = usize::try_from(statement.length).unwrap_or(0);

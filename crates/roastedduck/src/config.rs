@@ -83,6 +83,28 @@ impl ConfigurationSnapshot {
         &mut self.config
     }
 
+    /// Registers an option of the client's own (`DBConfig::AddExtensionOption`), with its
+    /// default as the value.
+    pub fn add_extension_option(&mut self, option: roastedduck_function::ExtensionOption) {
+        let value = option.default_value.clone();
+        self.extensions.push((option, value));
+    }
+
+    /// Whether a database opened with either has the same settings.
+    pub(crate) fn same_settings(&self, other: &Self) -> Result<bool> {
+        let (left, right) = (self.prepare()?, other.prepare()?);
+        let values = |snapshot: &Self| -> Vec<(String, Value)> {
+            snapshot
+                .extensions
+                .iter()
+                .map(|(option, value)| (option.name.clone(), value.clone()))
+                .collect()
+        };
+        Ok(left.config == right.config
+            && left.database_options == right.database_options
+            && values(&left) == values(&right))
+    }
+
     /// Values assigned to already registered options do not become unknown startup
     /// parameters and do not require an extension to be autoloaded.
     pub(crate) fn prepare(&self) -> Result<Self> {

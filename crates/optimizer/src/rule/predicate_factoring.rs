@@ -3,13 +3,15 @@
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
+use roastedduck_common::hash::murmur_hash64;
+use roastedduck_common::libcxx::UnorderedOrder;
 use roastedduck_planner::{ColumnBinding, Expression, ExpressionKind, LogicalOperatorType};
 
 use super::RuleOutcome;
 use crate::expression_rewriter::RuleContext;
 use crate::expression_util::visit_column_refs;
 
-/// Single-column predicates per column, in order of first appearance (DuckDB's
+/// Single-column predicates per column (DuckDB's
 /// `column_binding_map_t<vector<reference<Expression>>>`).
 type BindingMap<'a> = Vec<(ColumnBinding, Vec<&'a Expression>)>;
 
@@ -73,6 +75,22 @@ fn extract_predicates<'a>(expression: &'a Expression, map: &mut BindingMap<'a>) 
     }
 }
 
+/// The entries, given in order of insertion, in the order DuckDB's hash map visits them, which is the
+/// order of the derived filters.
+fn in_map_order(entries: BindingMap<'_>) -> BindingMap<'_> {
+    let mut table = UnorderedOrder::default();
+    for (position, (binding, _)) in entries.iter().enumerate() {
+        let hash = murmur_hash64(binding.table_index) ^ murmur_hash64(binding.column_index);
+        table.insert(hash, position, |a, b| a == b);
+    }
+    let mut entries: Vec<_> = entries.into_iter().map(Some).collect();
+    table
+        .order()
+        .into_iter()
+        .filter_map(|position| entries[position].take())
+        .collect()
+}
+
 /// The columns that have a predicate in every OR branch, with all those predicates
 /// (`GetDisjunctedPredicateMap`).
 fn disjuncted_predicate_map(expression: &Expression) -> BindingMap<'_> {
@@ -81,6 +99,7 @@ fn disjuncted_predicate_map(expression: &Expression) -> BindingMap<'_> {
     let mut remaining = BindingMap::new();
     if let Some(first) = branches.first() {
         extract_predicates(first, &mut remaining);
+        remaining = in_map_order(remaining);
     }
     for branch in branches.iter().skip(1) {
         let mut child_map = BindingMap::new();

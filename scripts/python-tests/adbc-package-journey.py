@@ -21,7 +21,7 @@ assert bool(getattr(native, '__rust_engine__', False)) == args.rust
 assert driver == Path(native.__file__).resolve()
 library = ctypes.CDLL(str(driver))
 library.duckdb_library_version.restype = ctypes.c_char_p
-assert library.duckdb_library_version() == b'v1.5.6'
+assert library.duckdb_library_version() == b'v2.0.1'
 assert library.duckdb_adbc_init
 args.work.mkdir(parents=True, exist_ok=False)
 database = str(args.work / 'shared.duckdb')

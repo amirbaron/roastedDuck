@@ -9,13 +9,22 @@ use roastedduck_planner::{Expression, ExpressionKind, LogicalKind, LogicalOperat
 use crate::optimizer::Optimizer;
 
 /// A copy of `op` whose operators define new table indexes, with every column
-/// reference in the copy following them.
-pub fn deep_copy(optimizer: &Optimizer, op: &LogicalOperator) -> LogicalOperator {
+/// reference in the copy following them. `None` if it scans an object of this process, which may
+/// give its rows only once.
+pub fn deep_copy(optimizer: &Optimizer, op: &LogicalOperator) -> Option<LogicalOperator> {
+    if !can_copy(op) {
+        return None;
+    }
     let mut copy = op.clone();
     let mut replacements = HashMap::new();
     replace_table_indexes(optimizer, &mut copy, &mut replacements);
     replace_bindings(&mut copy, &replacements);
-    copy
+    Some(copy)
+}
+
+/// Whether [`deep_copy`] can copy `op`.
+pub fn can_copy(op: &LogicalOperator) -> bool {
+    !matches!(&op.kind, LogicalKind::Get(get) if get.process_local) && op.children.iter().all(can_copy)
 }
 
 /// Gives every operator below and including `op` new table indexes, children first.

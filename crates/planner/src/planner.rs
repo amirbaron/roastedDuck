@@ -288,38 +288,13 @@ impl Planner {
         mut statement: SqlStatement,
         values: CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString>,
     ) -> Result<PlannedStatement> {
-        self.create_plan_with_values_mut(&mut statement, BoundParameterMap::new(values), None)
-    }
-
-    /// Bind a relation while retaining injected external scan references in its tree.
-    pub fn create_relation_plan(&self, statement: &mut SqlStatement) -> Result<PlannedStatement> {
-        let mut bound = statement.clone();
-        let mut replacements = Vec::new();
-        let plan = self.create_plan_with_values_mut(
-            &mut bound,
-            BoundParameterMap::default(),
-            Some(&mut replacements),
-        )?;
-        if let roastedduck_ast::SqlStatementKind::Select(original) = &mut statement.kind {
-            roastedduck_ast::retain_external_replacement_list(original, replacements);
-        }
-        Ok(plan)
-    }
-
-    fn create_plan_with_values_mut(
-        &self,
-        statement: &mut SqlStatement,
-        parameters: BoundParameterMap,
-        retain_external: Option<&mut Vec<roastedduck_ast::TableRef>>,
-    ) -> Result<PlannedStatement> {
-        self.create_plan_in_mode(statement, parameters, retain_external, BindingMode::Standard)
+        self.create_plan_in_mode(&mut statement, BoundParameterMap::new(values), BindingMode::Standard)
     }
 
     fn create_plan_in_mode(
         &self,
         statement: &mut SqlStatement,
         parameters: BoundParameterMap,
-        retain_external: Option<&mut Vec<roastedduck_ast::TableRef>>,
         mode: BindingMode,
     ) -> Result<PlannedStatement> {
         // The statements DuckDB's `Planner::CreatePlan` plans: all but the expanded ones
@@ -338,18 +313,12 @@ impl Planner {
                 .map(|(name, _)| name.to_owned())
                 .collect(),
         );
-        if retain_external.is_some() {
-            binder.capture_external_replacements();
-        }
         binder.set_parameters(parameters);
         crate::remote_pushdown::rewrite(&binder, statement)?;
         let bound = {
             let mut scope = BindScope::root(&mut binder);
             bind_statement(&mut scope, statement)
         };
-        if let Some(replacements) = retain_external {
-            replacements.extend(binder.take_external_replacements());
-        }
         let (mut plan, names, types, resolved) = match bound {
             Ok(bound) => (Some(bound.plan), bound.names, bound.types, true),
             Err(error) if error.kind() == ErrorKind::ParameterNotResolved => {
@@ -455,7 +424,7 @@ impl Planner {
             ..BoundParameterMap::default()
         };
         let mut planned =
-            self.create_plan_in_mode(&mut statement.clone(), parameters, None, BindingMode::Prepare)?;
+            self.create_plan_in_mode(&mut statement.clone(), parameters, BindingMode::Prepare)?;
         let mut prepared = self.prepared_data(statement, &planned);
         prepared.preparation_plan = planned.plan.take();
         Ok(prepared)
@@ -484,7 +453,7 @@ impl Planner {
         if parameters.reuses_plan {
             parameters.kept_binds.offer(&prepared.kept_binds);
         }
-        let planned = self.create_plan_with_values_mut(&mut statement.clone(), parameters, None)?;
+        let planned = self.create_plan_in_mode(&mut statement.clone(), parameters, BindingMode::Standard)?;
         let prepared = self.prepared_data(statement, &planned);
         let plan = planned
             .plan

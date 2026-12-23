@@ -1,6 +1,8 @@
 //! The connection settings that shape Arrow output (DuckDB's `main/client_properties.hpp`
 //! and `common/enums/arrow_format_version.hpp`).
 
+use roastedduck_function::SettingsSource;
+
 /// The width of the offsets of variable-size Arrow arrays (DuckDB's `ArrowOffsetSize`):
 /// `arrow_large_buffer_size` selects the large (64-bit) layouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,5 +73,29 @@ impl Default for ClientProperties {
             arrow_lossless_conversion: false,
             arrow_output_version: ArrowFormatVersion::V1_0,
         }
+    }
+}
+
+impl ClientProperties {
+    pub fn of(settings: &dyn SettingsSource) -> Self {
+        let setting = |name: &str| settings.current_setting(name).ok();
+        let text = |name: &str| setting(name).and_then(|value| value.to_varchar().ok());
+        let enabled = |name: &str| setting(name).and_then(|value| value.as_bool()).unwrap_or(false);
+        let mut properties = Self::default();
+        if let Some(time_zone) = text("TimeZone") {
+            properties.time_zone = time_zone;
+        }
+        if enabled("arrow_large_buffer_size") {
+            properties.arrow_offset_size = ArrowOffsetSize::Large;
+        }
+        properties.arrow_use_list_view = enabled("arrow_output_list_view");
+        properties.arrow_lossless_conversion = enabled("arrow_lossless_conversion");
+        properties.produce_arrow_string_view = enabled("produce_arrow_string_view");
+        if let Some(version) =
+            text("arrow_output_version").and_then(|version| ArrowFormatVersion::from_setting(&version))
+        {
+            properties.arrow_output_version = version;
+        }
+        properties
     }
 }

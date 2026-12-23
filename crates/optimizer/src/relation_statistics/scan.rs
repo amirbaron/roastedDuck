@@ -260,8 +260,8 @@ pub fn extract_expression_get_stats(op: &LogicalOperator, rows: usize) -> Relati
 /// Rows held in memory (DuckDB's `ExtractColumnDataGetStats`).
 pub fn extract_chunk_get_stats(
     op: &LogicalOperator,
-    collection: &[roastedduck_types::DataChunk],
+    collection: &roastedduck_types::SharedChunks,
 ) -> RelationStats {
-    let rows = collection.iter().map(|chunk| chunk.len() as u64).sum();
+    let rows = collection.row_count() as u64;
     RelationStats::uniform(op.column_bindings(), rows, rows)
 }

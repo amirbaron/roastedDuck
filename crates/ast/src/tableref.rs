@@ -24,6 +24,11 @@ impl ExternalDependency {
         self.owner.is_none()
     }
 
+    /// The attached value.
+    pub fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.owner.as_deref()
+    }
+
     /// The attached value, if it is a `T`.
     pub fn get<T: std::any::Any>(&self) -> Option<&T> {
         self.owner.as_deref()?.downcast_ref()
@@ -41,61 +46,6 @@ impl PartialEq for ExternalDependency {
     fn eq(&self, _other: &Self) -> bool {
         true
     }
-}
-
-/// Retain external references injected while binding a copy, leaving the original
-/// expressions, sampling and other syntax intact for later rebinding.
-pub fn retain_external_replacements(
-    original: &mut crate::SelectStatement,
-    bound: &mut crate::SelectStatement,
-) {
-    use crate::TableRef;
-    use crate::visit::{VisitorMut, walk_table_ref};
-    #[derive(Default)]
-    struct Collector(std::collections::HashMap<u64, TableRef>);
-    impl VisitorMut for Collector {
-        fn visit_table_ref(&mut self, table: &mut TableRef) {
-            if !table.external_dependency.is_empty()
-                && let Some(location) = table.query_location
-            {
-                self.0.entry(location).or_insert_with(|| table.clone());
-            }
-            walk_table_ref(self, table);
-        }
-    }
-    let mut collect = Collector::default();
-    collect.visit_query_node(&mut bound.node);
-    retain_external_replacement_list(original, collect.0.into_values());
-}
-
-/// Apply replacements captured before binding consumes scalar subquery/CTE trees.
-pub fn retain_external_replacement_list(
-    original: &mut crate::SelectStatement,
-    replacements: impl IntoIterator<Item = crate::TableRef>,
-) {
-    use crate::visit::{VisitorMut, walk_table_ref};
-    use crate::{TableRef, TableRefKind};
-    struct Retain(std::collections::HashMap<u64, TableRef>);
-    impl VisitorMut for Retain {
-        fn visit_table_ref(&mut self, table: &mut TableRef) {
-            if matches!(table.kind, TableRefKind::BaseTable(_))
-                && let Some(replacement) = table.query_location.and_then(|location| self.0.get(&location))
-            {
-                let sample = table.sample.clone();
-                *table = replacement.clone();
-                table.sample = sample;
-                return;
-            }
-            walk_table_ref(self, table);
-        }
-    }
-    let mut by_location = std::collections::HashMap::new();
-    for replacement in replacements {
-        if let Some(location) = replacement.query_location {
-            by_location.entry(location).or_insert(replacement);
-        }
-    }
-    Retain(by_location).visit_query_node(&mut original.node);
 }
 
 /// One output column group of a pivot: the pivot values it stands for and its name

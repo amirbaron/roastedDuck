@@ -111,10 +111,7 @@ where
             None => nulls.push(row),
         }
     }
-    let validity = result.validity_mut();
-    for row in nulls {
-        validity.set_invalid(row, count);
-    }
+    result.validity_mut().set_all_invalid(nulls, count);
     Ok(())
 }
 
@@ -294,10 +291,7 @@ where
             _ => nulls.push(row),
         }
     }
-    let validity = result.validity_mut();
-    for row in nulls {
-        validity.set_invalid(row, count);
-    }
+    result.validity_mut().set_all_invalid(nulls, count);
     Ok(())
 }
 

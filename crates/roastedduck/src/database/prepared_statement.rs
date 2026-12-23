@@ -14,6 +14,7 @@ use roastedduck_planner::{Planner, PreparedStatementData, StatementReturnType};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::active_query::{PendingQuery, QueryResult, RunMode, StatementRun, Streaming, Submitted};
+use super::ParameterValues;
 use super::connect::connected_parameters_error;
 use crate::Connection;
 use crate::transaction::TransactionContext;
@@ -108,162 +109,6 @@ impl PreparedStatement {
 }
 
 impl Connection {
-    /// Test a relational table lookup without executing a query or closing a stream.
-    /// Views use the Python client's query/replacement-scan fallback instead.
-    pub fn relation_is_base_table(&mut self, catalog: &[u8], schema: &[u8], name: &[u8]) -> Result<bool> {
-        if self.transactions.is_invalidated() {
-            return Err(TransactionContext::aborted_error());
-        }
-        let owns_transaction = !self.transactions.has_current();
-        self.function_client
-            .set_settings(self.settings_snapshot());
-        let transaction = self.transactions.current();
-        let context = self.client_context(transaction);
-        let schema = roastedduck_ast::SchemaKey::new(schema);
-        let outcome = self.in_query_scope(|_| {
-            context
-                .get_named_entry(
-                    catalog,
-                    &schema,
-                    roastedduck_catalog::CatalogType::Table,
-                    name,
-                    true,
-                )
-                .map(|entry| {
-                    entry.is_some_and(|entry| {
-                        matches!(&entry.entry.kind, roastedduck_catalog::EntryKind::Table(_))
-                    })
-                })
-        });
-        let invalidates = outcome
-            .as_ref()
-            .is_err_and(|error| super::invalidates_transaction(error.kind()));
-        let ended = if owns_transaction || !self.transactions.is_auto_commit() {
-            self.end_client_statement(outcome.is_ok(), invalidates)
-        } else {
-            Ok(())
-        };
-        outcome.and_then(|found| ended.map(|()| found))
-    }
-
-    /// Resolve a type during a callback on this connection without borrowing its
-    /// already executing mutable connection again. Uses the active transaction's
-    /// immutable binder context; `None` means the caller is outside this query.
-    pub fn type_from_current_query(connection_id: u64, name: &[u8]) -> Option<Result<LogicalType>> {
-        let client = roastedduck_function::file_system::opener()?;
-        if client.connection_id() != connection_id {
-            return None;
-        }
-        let context = client
-            .transaction_context()
-            .and_then(|context| context.downcast::<roastedduck_planner::ClientContext>().ok());
-        Some(
-            context
-                .ok_or_else(|| Error::internal("Missing active type lookup context"))
-                .and_then(|context| {
-                    roastedduck_csv::read_csv::transform_bytes_to_logical_type(&context, name)
-                }),
-        )
-    }
-    /// Bind relational metadata in the current transaction without closing an open
-    /// result (`ClientContext::TryBindRelation`). This does not execute the relation.
-    pub fn relation_columns(
-        &mut self,
-        statement: &mut SqlStatement,
-    ) -> Result<(Vec<roastedduck_common::ByteString>, Vec<LogicalType>)> {
-        if self.transactions.is_invalidated() {
-            return Err(TransactionContext::aborted_error());
-        }
-        let owns_transaction = !self.transactions.has_current();
-        self.function_client
-            .set_settings(self.settings_snapshot());
-        let transaction = self.transactions.current();
-        let planner = Planner::new(self.client_context(transaction));
-        let outcome = self.in_query_scope(|_| {
-            planner
-                .create_relation_plan(statement)
-                .map(|plan| (plan.names, plan.types))
-        });
-        let invalidates = outcome
-            .as_ref()
-            .is_err_and(|error| super::invalidates_transaction(error.kind()));
-        let ended = if owns_transaction || !self.transactions.is_auto_commit() {
-            self.end_client_statement(outcome.is_ok(), invalidates)
-        } else {
-            Ok(())
-        };
-        outcome.and_then(|columns| ended.map(|()| columns))
-    }
-
-    /// Resolve a SQL type name without preparing a query or closing an active result
-    /// (`TransformStringToLogicalType` inside `RunFunctionInTransaction`).
-    pub fn type_from_name(&mut self, name: &str) -> Result<LogicalType> {
-        self.type_from_name_bytes(name.as_bytes())
-    }
-
-    /// Type-name lookup preserving native identifier bytes.
-    pub fn type_from_name_bytes(&mut self, name: &[u8]) -> Result<LogicalType> {
-        if self.transactions.is_invalidated() {
-            return Err(TransactionContext::aborted_error());
-        }
-        let owns_transaction = !self.transactions.has_current();
-        self.function_client
-            .set_settings(self.settings_snapshot());
-        let transaction = self.transactions.current();
-        let context = self.client_context(transaction);
-        let outcome = self
-            .in_query_scope(|_| roastedduck_csv::read_csv::transform_bytes_to_logical_type(&context, name));
-        let invalidates = outcome
-            .as_ref()
-            .is_err_and(|e| super::invalidates_transaction(e.kind()));
-        let ended = if owns_transaction || !self.transactions.is_auto_commit() {
-            self.end_client_statement(outcome.is_ok(), invalidates)
-        } else {
-            Ok(())
-        };
-        outcome.and_then(|kind| ended.map(|()| kind))
-    }
-
-    /// Resolves the native CSV dialect/schema once for a client relation, retaining
-    /// the caller's active stream and explicit transaction during metadata binding.
-    pub fn csv_relation_options(
-        &mut self,
-        paths: &[roastedduck_common::ByteString],
-        parameters: &[(roastedduck_common::ByteString, Value)],
-    ) -> Result<roastedduck_csv::read_csv::CsvRelationOptions> {
-        if self.transactions.is_invalidated() {
-            return Err(TransactionContext::aborted_error());
-        }
-        let owns_transaction = !self.transactions.has_current();
-        self.function_client
-            .set_settings(self.settings_snapshot());
-        let transaction = self.transactions.current();
-        let context = self.client_context(transaction);
-        let outcome =
-            self.in_query_scope(|_| roastedduck_csv::read_csv::relation_options(&context, paths, parameters));
-        let invalidates = outcome
-            .as_ref()
-            .is_err_and(|e| super::invalidates_transaction(e.kind()));
-        let ended = if owns_transaction || !self.transactions.is_auto_commit() {
-            self.end_client_statement(outcome.is_ok(), invalidates)
-        } else {
-            Ok(())
-        };
-        outcome.and_then(|value| ended.map(|()| value))
-    }
-
-    /// `statement`, or the statement it expands into if that is a single one: a pragma that
-    /// stands for a query becomes the query.
-    pub fn expand_to_single(&mut self, statement: SqlStatement) -> Result<SqlStatement> {
-        if !matches!(statement.kind, SqlStatementKind::Pragma(_)) {
-            return Ok(statement);
-        }
-        let mut expanded = self
-            .expand_statement(statement.clone())
-            .map_err(|error| self.process_error(error, &statement.query))?;
-        Ok(if expanded.len() == 1 { expanded.remove(0) } else { statement })
-    }
-
     /// Prepares the single statement in `query` (DuckDB's `ClientContext::Prepare`).
     pub fn prepare(&mut self, query: impl AsRef<[u8]>) -> Result<PreparedStatement> {
         let query = query.as_ref();
@@ -458,6 +303,18 @@ impl Connection {
         values: &CaseInsensitiveMap<Value, K>,
         stream: Streaming,
     ) -> Result<PendingQuery> {
+        if prepared.is_unbound && !self.is_connected() {
+            // As written it is no SELECT, whatever it expands into ([`Streaming::streams`]).
+            // Expanding it decides about the values.
+            let statement = prepared.data.unbound_statement.clone();
+            return self.pending_query_with_values(
+                &prepared.query,
+                statement,
+                owned_values(values),
+                Streaming::Off,
+                QueryResultMemoryType::InMemory,
+            );
+        }
         // DuckDB verifies the values while it starts the query, so a missing or excess
         // value applies the invalidation policy as any failed statement does.
         if let Err(error) =
@@ -475,8 +332,7 @@ impl Connection {
             let error = connected_parameters_error();
             return Err(self.process_error(error, &query));
         }
-        if prepared.is_unbound || self.is_connected() {
-            // As written it is no SELECT, whatever it expands into ([`Streaming::streams`]).
+        if self.is_connected() {
             let statement = prepared.data.unbound_statement.clone();
             return self.pending_query(&query, statement, Streaming::Off);
         }
@@ -517,26 +373,20 @@ impl Connection {
         mode: RunMode,
     ) -> Result<StatementRun> {
         // Binding and running recurse along the statement (`Connection::on_statement_stack`).
-        let values: Vec<(roastedduck_common::ByteString, Value)> = values
-            .iter_keys()
-            .map(|(identifier, value)| (identifier.as_ref().into(), value.clone()))
-            .collect();
+        let owned = owned_values(values);
         self.on_statement_stack(prepared.unbound_statement.depth, mode, |connection, mode| {
-            connection.start_prepared_here(prepared, &values, mode)
+            connection.start_prepared_here(prepared, &owned, mode)
         })
     }
 
     fn start_prepared_here(
         &mut self,
         prepared: &PreparedStatementData,
-        values: &[(roastedduck_common::ByteString, Value)],
+        values: &ParameterValues,
         mode: RunMode,
     ) -> Result<StatementRun> {
         prepared.check_parameter_count(values.len())?;
-        let mut parameters = CaseInsensitiveMap::default();
-        for (identifier, value) in values {
-            parameters.insert(identifier.clone(), parameter_data(value.clone()));
-        }
+        let parameters = bound_values(values);
         let transaction = self.transactions.current();
         let planner = Planner::new(prepared.binding_context(self.client_context(transaction)));
         let planner_timer = profiling::start_timer(metric::PLANNER_TOTAL_TIME);
@@ -561,6 +411,25 @@ impl Connection {
             )
         })
     }
+}
+
+fn owned_values<K: AsRef<[u8]>>(values: &CaseInsensitiveMap<Value, K>) -> ParameterValues {
+    let mut owned = ParameterValues::default();
+    for (identifier, value) in values.iter_keys() {
+        owned.insert(identifier.as_ref(), value.clone());
+    }
+    owned
+}
+
+/// The values as the planner binds them.
+pub(super) fn bound_values(
+    values: &ParameterValues,
+) -> CaseInsensitiveMap<BoundParameterData, roastedduck_common::ByteString> {
+    let mut bound = CaseInsensitiveMap::default();
+    for (identifier, value) in values.iter_keys() {
+        bound.insert(identifier.clone(), parameter_data(value.clone()));
+    }
+    bound
 }
 
 /// `BoundParameterData(Value)`: the value's own type, except that a VARCHAR without a

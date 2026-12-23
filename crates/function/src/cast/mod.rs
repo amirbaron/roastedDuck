@@ -43,6 +43,7 @@ pub use compare::{
     variant_order,
 };
 pub use fallibility::{bound_cast_can_throw, cast_can_throw, cast_is_invertible};
+pub use map_keys::check_map_keys;
 pub use roastedduck_types::implicit_cast_cost;
 pub use value::{ValueCast, cast_vector};
 

@@ -26,6 +26,7 @@ pub mod snappy;
 pub mod statistics;
 pub mod thrift;
 pub mod variant;
+mod variant_reader;
 pub mod writer;
 
 use roastedduck_function::{ScalarFunctionSet, TableFunctionSet};

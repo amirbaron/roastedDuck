@@ -2,7 +2,6 @@
 //! property structs generated from `logical_operator.json`, as `json_serialize_plan`
 //! prints them.
 
-use std::sync::Arc;
 
 use roastedduck_ast::{CatalogType, CreateInfo, DropInfo, OnConflictAction, OnEntryNotFound, ParseInfo};
 use roastedduck_catalog::{CatalogEntry, EntryKind};
@@ -158,7 +157,7 @@ impl SerializeObject for LogicalOperator {
             } => {
                 let collection = roastedduck_types::ColumnDataCollection::from_shared(
                     chunk_types.clone(),
-                    Arc::clone(collection),
+                    collection.clone(),
                 );
                 // LogicalColumnDataGet uses identity column IDs by default.
                 serializer.write_property_with_default(200, "table_index", table_index)?;
@@ -507,6 +506,11 @@ fn serialize_comparison_join(join: &LogicalComparisonJoin, serializer: &mut dyn 
 
 /// `LogicalGet::Serialize`.
 fn serialize_get(get: &LogicalGet, serializer: &mut dyn Serializer) -> Result<()> {
+    if get.process_local {
+        return Err(Error::not_implemented(
+            "Cannot serialize a table function with process-local bind input",
+        ));
+    }
     serializer.write_property(200, "table_index", &get.table_index)?;
     serializer.write_property(201, "returned_types", &get.returned_types)?;
     serializer.write_property(202, "names", &get.names)?;

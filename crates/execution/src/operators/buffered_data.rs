@@ -1,4 +1,4 @@
-//! The chunks a streaming result collector buffers for the client (DuckDB's
+//! The units a streaming result collector buffers for the client (DuckDB's
 //! `BufferedData`, `SimpleBufferedData` and `BatchedBufferedData`, `main/buffered_data`).
 //!
 //! The collector's sink appends chunks until `streaming_buffer_size` bytes are buffered,
@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::DataChunk;
 
+use super::result_unit::{FormattedUnit, ResultUnit};
 use crate::parallel::InterruptState;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -31,13 +32,13 @@ pub struct SimpleBufferedData {
 
 #[derive(Debug, Default)]
 struct SimpleState {
-    chunks: VecDeque<DataChunk>,
+    units: VecDeque<ResultUnit>,
     buffered_count: usize,
-    /// A blocked producer has already handed over its finished chunk.
-    blocked_sinks: VecDeque<(InterruptState, DataChunk)>,
-    /// The bytes of the blocked producers' chunks.
+    /// A blocked producer has already handed over its finished unit.
+    blocked_sinks: VecDeque<(InterruptState, ResultUnit)>,
+    /// The bytes of the blocked producers' units.
     parked_count: usize,
-    /// The most bytes held at once, the blocked producers' chunks included.
+    /// The most bytes held at once, the blocked producers' units included.
     peak_count: usize,
 }
 
@@ -46,15 +47,15 @@ impl SimpleState {
         self.buffered_count == 0 || bytes <= capacity.saturating_sub(self.buffered_count)
     }
 
-    fn append(&mut self, chunk: DataChunk) {
-        self.buffered_count += chunk.allocation_size();
-        self.chunks.push_back(chunk);
+    fn append(&mut self, unit: ResultUnit) {
+        self.buffered_count += unit.bytes();
+        self.units.push_back(unit);
         self.update_peak();
     }
 
-    fn park(&mut self, sink: InterruptState, chunk: DataChunk) {
-        self.parked_count += chunk.allocation_size();
-        self.blocked_sinks.push_back((sink, chunk));
+    fn park(&mut self, sink: InterruptState, unit: ResultUnit) {
+        self.parked_count += unit.bytes();
+        self.blocked_sinks.push_back((sink, unit));
         self.update_peak();
     }
 
@@ -66,13 +67,13 @@ impl SimpleState {
     /// callbacks acquire the executor lock and must run outside this lock.
     fn restartable(&mut self, capacity: usize) -> Vec<InterruptState> {
         let mut wake = Vec::new();
-        while let Some((_, chunk)) = self.blocked_sinks.front() {
-            if !self.fits(chunk.allocation_size(), capacity) {
+        while let Some((_, unit)) = self.blocked_sinks.front() {
+            if !self.fits(unit.bytes(), capacity) {
                 break;
             }
-            let Some((task, chunk)) = self.blocked_sinks.pop_front() else { break };
-            self.parked_count -= chunk.allocation_size();
-            self.append(chunk);
+            let Some((task, unit)) = self.blocked_sinks.pop_front() else { break };
+            self.parked_count -= unit.bytes();
+            self.append(unit);
             wake.push(task);
         }
         wake
@@ -88,46 +89,49 @@ impl SimpleBufferedData {
         }
     }
 
+    fn capacity(&self) -> usize {
+        self.decision.capacity(self.buffer_size)
+    }
+
     /// `BufferSaturated`: a queued unit is readable when the next one won't fit.
     fn buffer_is_full(&self) -> bool {
         let state = lock(&self.state);
-        !state.chunks.is_empty()
-            && (state.buffered_count >= self.buffer_size || !state.blocked_sinks.is_empty())
+        !state.units.is_empty()
+            && (state.buffered_count >= self.capacity() || !state.blocked_sinks.is_empty())
     }
 
     fn unblock_sinks(&self) {
-        let wake = lock(&self.state).restartable(self.buffer_size);
+        let wake = lock(&self.state).restartable(self.capacity());
         for task in wake {
             task.callback();
         }
     }
 
-    fn scan(&self) -> Option<DataChunk> {
+    fn scan(&self) -> Option<ResultUnit> {
         let mut state = lock(&self.state);
-        let chunk = state.chunks.pop_front()?;
-        state.buffered_count -= chunk.allocation_size();
-        if state.buffered_count < (self.buffer_size / 2).max(1) {
-            let wake = state.restartable(self.buffer_size);
+        let unit = state.units.pop_front()?;
+        state.buffered_count -= unit.bytes();
+        if state.buffered_count < (self.capacity() / 2).max(1) {
+            let wake = state.restartable(self.capacity());
             drop(state);
             for task in wake {
                 task.callback();
             }
         }
-        Some(chunk)
+        Some(unit)
     }
 
     /// `AppendOrBlock`: even a single oversize unit can make progress.
-    /// On a blocked return the caller must resume after this chunk.
-    pub fn sink(&self, chunk: &DataChunk, interrupt_state: &InterruptState) -> bool {
-        let chunk = chunk.compacted();
+    /// On a blocked return the caller must resume after this unit.
+    pub fn sink(&self, unit: ResultUnit, interrupt_state: &InterruptState) -> bool {
         let mut state = lock(&self.state);
-        let fits = state.fits(chunk.allocation_size(), self.buffer_size) || !interrupt_state.can_block();
+        let fits = state.fits(unit.bytes(), self.capacity()) || !interrupt_state.can_block();
         if fits {
-            state.append(chunk);
+            state.append(unit);
         } else {
-            state.park(interrupt_state.clone(), chunk);
+            state.park(interrupt_state.clone(), unit);
         }
-        let wake = !fits || state.buffered_count >= self.buffer_size;
+        let wake = !fits || state.buffered_count >= self.capacity();
         drop(state);
         if wake {
             interrupt_state.wake_query_thread();
@@ -136,10 +140,10 @@ impl SimpleBufferedData {
     }
 }
 
-/// A batch whose chunks wait until every earlier batch was read (`InProgressBatch`).
+/// A batch whose units wait until every earlier batch was read (`InProgressBatch`).
 #[derive(Debug, Default)]
 struct InProgressBatch {
-    chunks: VecDeque<DataChunk>,
+    units: VecDeque<ResultUnit>,
     /// Whether the sink moved past the batch (`NextBatch` was called).
     completed: bool,
 }
@@ -160,11 +164,11 @@ pub struct BatchedBufferedData {
 
 #[derive(Debug, Default)]
 struct BatchedState {
-    /// The chunks of batches above the minimum (`buffer`).
+    /// The units of batches above the minimum (`buffer`).
     buffer: BTreeMap<u64, InProgressBatch>,
     buffer_byte_count: usize,
-    /// The chunks that can be read (`read_queue`).
-    read_queue: VecDeque<DataChunk>,
+    /// The units that can be read (`read_queue`).
+    read_queue: VecDeque<ResultUnit>,
     read_queue_byte_count: usize,
     blocked_sinks: BTreeMap<u64, InterruptState>,
     min_batch: u64,
@@ -188,9 +192,9 @@ impl BatchedBufferedData {
     fn should_block_batch(&self, state: &BatchedState, batch: u64) -> bool {
         if state.min_batch == batch {
             // The minimum batch goes on while the read queue has room.
-            return state.read_queue_byte_count >= self.read_queue_capacity;
+            return state.read_queue_byte_count >= self.decision.capacity(self.read_queue_capacity);
         }
-        state.buffer_byte_count >= self.buffer_capacity
+        state.buffer_byte_count >= self.decision.capacity(self.buffer_capacity)
     }
 
     /// `BufferIsEmpty`: whether the read queue is empty.
@@ -228,9 +232,9 @@ impl BatchedBufferedData {
                 continue;
             };
             let mut batch_allocation_size = 0;
-            for chunk in in_progress.chunks {
-                batch_allocation_size += chunk.allocation_size();
-                state.read_queue.push_back(chunk);
+            for unit in in_progress.units {
+                batch_allocation_size += unit.bytes();
+                state.read_queue.push_back(unit);
             }
             if state.lowest_moved_batch > batch_index {
                 return Err(Error::internal(format!(
@@ -272,12 +276,27 @@ impl BatchedBufferedData {
         }
     }
 
-    /// `Scan`: the next chunk of the read queue.
-    fn scan(&self) -> Option<DataChunk> {
+    /// `Scan`: the next unit of the read queue.
+    fn scan(&self) -> Option<ResultUnit> {
         let mut state = lock(&self.state);
-        let chunk = state.read_queue.pop_front()?;
-        state.read_queue_byte_count -= chunk.allocation_size();
-        Some(chunk)
+        let unit = state.read_queue.pop_front()?;
+        state.read_queue_byte_count -= unit.bytes();
+        Some(unit)
+    }
+
+    /// Whether the producer of `batch` may go on; if not, it is blocked while its queue is full.
+    pub fn has_room(&self, batch: u64, interrupt_state: &InterruptState) -> bool {
+        let mut state = lock(&self.state);
+        let has_room = !self.should_block_batch(&state, batch) || !interrupt_state.can_block();
+        if !has_room {
+            state.blocked_sinks.insert(batch, interrupt_state.clone());
+        }
+        has_room
+    }
+
+    /// Takes a unit of `batch` whether or not there is room.
+    pub fn append(&self, unit: ResultUnit, batch: u64, interrupt_state: &InterruptState) -> Result<()> {
+        Self::append_to(&mut lock(&self.state), unit, batch, interrupt_state)
     }
 
     /// The sink's step (`PhysicalBufferedBatchCollector::Sink`) for a chunk of `batch`:
@@ -288,9 +307,13 @@ impl BatchedBufferedData {
             state.blocked_sinks.insert(batch, interrupt_state.clone());
             return Ok(false);
         }
-        // `Append`.
-        let chunk = chunk.compacted();
-        let allocation_size = chunk.allocation_size();
+        Self::append_to(&mut state, ResultUnit::Chunk(chunk.compacted()), batch, interrupt_state)?;
+        Ok(true)
+    }
+
+    /// `Append`.
+    fn append_to(state: &mut BatchedState, unit: ResultUnit, batch: u64, interrupt_state: &InterruptState) -> Result<()> {
+        let bytes = unit.bytes();
         if state.min_batch == batch {
             if state
                 .buffer
@@ -301,22 +324,22 @@ impl BatchedBufferedData {
                 return Err(Error::internal("Batches remaining in buffer"));
             }
             let was_empty = state.read_queue.is_empty();
-            state.read_queue.push_back(chunk);
-            state.read_queue_byte_count += allocation_size;
+            state.read_queue.push_back(unit);
+            state.read_queue_byte_count += bytes;
             if was_empty {
-                // A fetch waiting for a chunk to read can go on.
+                // A fetch waiting for a unit to read can go on.
                 interrupt_state.wake_query_thread();
             }
         } else {
             let in_progress = state.buffer.entry(batch).or_default();
             in_progress.completed = false;
-            in_progress.chunks.push_back(chunk);
-            state.buffer_byte_count += allocation_size;
+            in_progress.units.push_back(unit);
+            state.buffer_byte_count += bytes;
         }
         state.peak_byte_count = state
             .peak_byte_count
             .max(state.read_queue_byte_count + state.buffer_byte_count);
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -333,10 +356,36 @@ pub enum BufferedData {
 #[derive(Debug, Default)]
 struct StreamDecision {
     draining: std::sync::atomic::AtomicBool,
+    /// Whether the client keeps every row instead: nothing then limits the buffer.
+    retaining: std::sync::atomic::AtomicBool,
     waiting: Mutex<Vec<InterruptState>>,
 }
 
+impl StreamDecision {
+    /// `limit`, unless the client keeps every row.
+    fn capacity(&self, limit: usize) -> usize {
+        if self.retaining.load(Ordering::Acquire) {
+            usize::MAX
+        } else {
+            limit
+        }
+    }
+}
+
 impl BufferedData {
+    /// Takes the unit whether or not there is room: what a producer still owes at the end of a
+    /// batch or of its work, when it cannot wait.
+    pub(super) fn append_owed(&self, unit: FormattedUnit, batch: u64, interrupt_state: &InterruptState) -> Result<()> {
+        let unit = ResultUnit::Formatted(unit);
+        match self {
+            Self::Simple(data) => {
+                lock(&data.state).append(unit);
+                Ok(())
+            }
+            Self::Batched(data) => data.append(unit, batch, interrupt_state),
+        }
+    }
+
     fn decision(&self) -> &StreamDecision {
         match self {
             Self::Simple(data) => &data.decision,
@@ -360,9 +409,17 @@ impl BufferedData {
     /// After the pipelines finish, an empty stream can complete without a fetch.
     pub fn is_empty(&self) -> bool {
         match self {
-            Self::Simple(data) => lock(&data.state).chunks.is_empty(),
+            Self::Simple(data) => lock(&data.state).units.is_empty(),
             Self::Batched(data) => data.buffer_is_empty(),
         }
+    }
+
+    /// The client keeps the whole result: the query runs to its end without waiting for
+    /// anybody to read, and its rows stay in the buffer.
+    pub fn decide_retaining(&self) {
+        self.decision().retaining.store(true, Ordering::Release);
+        self.decide_draining();
+        self.unblock_sinks();
     }
 
     pub fn decide_draining(&self) {
@@ -421,8 +478,8 @@ impl BufferedData {
         bytes as u64
     }
 
-    /// The next chunk for the client, `None` when nothing is buffered (`Scan`).
-    pub fn scan(&self) -> Option<DataChunk> {
+    /// The next unit for the client, `None` when nothing is buffered (`Scan`).
+    pub fn scan(&self) -> Option<ResultUnit> {
         match self {
             Self::Simple(data) => data.scan(),
             Self::Batched(data) => data.scan(),
@@ -436,8 +493,15 @@ mod tests {
     use roastedduck_types::{Value, Vector};
     use std::sync::Weak;
 
-    fn row(value: i32) -> Result<DataChunk> {
-        Ok(DataChunk::new(vec![Vector::constant(&Value::integer(value))?], 1))
+    fn row(value: i32) -> Result<ResultUnit> {
+        Ok(ResultUnit::Chunk(DataChunk::new(vec![Vector::constant(&Value::integer(value))?], 1)))
+    }
+
+    fn value(unit: &ResultUnit) -> Value {
+        match unit {
+            ResultUnit::Chunk(chunk) => chunk.column(0).get_value(0),
+            ResultUnit::Formatted(_) => unreachable!("only chunks are appended"),
+        }
     }
 
     #[test]
@@ -445,13 +509,13 @@ mod tests {
         let buffer = SimpleBufferedData::new(14);
         let task = InterruptState::task(Weak::new(), 0);
         for i in 0..3 {
-            assert!(buffer.sink(&row(i)?, &task));
+            assert!(buffer.sink(row(i)?, &task));
         }
-        assert!(!buffer.sink(&row(3)?, &task));
+        assert!(!buffer.sink(row(3)?, &task));
         assert_eq!(lock(&buffer.state).buffered_count, 12);
         for i in 0..4 {
-            let chunk = buffer.scan().expect("one chunk per input");
-            assert_eq!(chunk.column(0).get_value(0), Value::integer(i));
+            let unit = buffer.scan().expect("one unit per input");
+            assert_eq!(value(&unit), Value::integer(i));
             // After one pop 8 bytes remain, after two only 4, below the
             // 7-byte low-water mark. The fourth chunk is deposited then.
             assert_eq!(buffer.buffer_is_full(), i == 0);
@@ -466,8 +530,8 @@ mod tests {
             let buffer = SimpleBufferedData::new(cap);
             let task = InterruptState::task(Weak::new(), 0);
             assert!(!buffer.buffer_is_full());
-            assert!(buffer.sink(&row(1)?, &task));
-            assert!(!buffer.sink(&row(2)?, &task));
+            assert!(buffer.sink(row(1)?, &task));
+            assert!(!buffer.sink(row(2)?, &task));
             assert!(buffer.scan().is_some());
             assert!(buffer.scan().is_some());
             assert!(!buffer.buffer_is_full());

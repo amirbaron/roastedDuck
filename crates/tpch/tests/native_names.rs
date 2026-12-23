@@ -69,6 +69,7 @@ fn native_generator_names_survive_real_table_creation() -> Result<()> {
             input_table_types: &[],
             input_table_names: &[],
             binder: Some(&context),
+            bind_info: None,
         })?;
         assert_eq!(
             bound.bind_data.as_ref().unwrap().modified_database(),

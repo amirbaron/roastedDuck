@@ -345,7 +345,10 @@ impl Candidate {
         target: &mut LogicalOperator,
     ) -> Result<bool> {
         let mut source = match self.source {
-            Source::Scan(scan, _) => deep_copy(optimizer, &scan),
+            Source::Scan(scan, _) => match deep_copy(optimizer, &scan) {
+                Some(copy) => copy,
+                None => return Ok(false),
+            },
             Source::Reader(index) => {
                 let Some(types) = find(scope, index).map(|scope| scope.producer.types.clone()) else {
                     return Ok(false);

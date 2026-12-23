@@ -179,7 +179,7 @@ fn bind_show_query(scope: &mut BindScope<'_>, query: &mut QueryNode) -> Result<B
         names.clone(),
         types.clone(),
     )?;
-    let plan = LogicalOperator::chunk_get(table_index, types.clone(), chunks.into());
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), chunks);
     Ok(BoundStatement::new(plan, names, types))
 }
 

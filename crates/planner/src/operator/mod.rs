@@ -22,7 +22,7 @@ use roastedduck_ast::{
 };
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{FunctionData, TableFunction};
-use roastedduck_types::{DataChunk, LogicalType, Value};
+use roastedduck_types::{LogicalType, SharedChunks, Value};
 
 use crate::binder::CorrelatedColumns;
 use crate::column_binding::generate_column_bindings;
@@ -109,6 +109,9 @@ pub struct LogicalGet {
     pub table_index: u64,
     pub function: TableFunction,
     pub bind_data: Option<Arc<dyn FunctionData>>,
+    /// The function was bound from an object of this process that a client attached to the call
+    /// (DuckDB's `LogicalGet::bind_info`), so the scan can neither be written nor repeated.
+    pub process_local: bool,
     /// All columns the function can produce.
     pub returned_types: Vec<LogicalType>,
     pub names: Vec<roastedduck_common::ByteString>,
@@ -588,7 +591,7 @@ pub enum LogicalKind {
         chunk_types: Vec<LogicalType>,
         /// Output position to underlying column. An empty list scans only row counts.
         column_ids: Vec<u64>,
-        collection: Arc<[DataChunk]>,
+        collection: SharedChunks,
     },
     /// The duplicate-eliminated input of a delim join.
     DelimGet {
@@ -1259,12 +1262,12 @@ impl LogicalOperator {
     }
 
     /// A materialized scan starts with every source column in physical order.
-    pub fn chunk_get(table_index: u64, chunk_types: Vec<LogicalType>, collection: Arc<[DataChunk]>) -> Self {
+    pub fn chunk_get(table_index: u64, chunk_types: Vec<LogicalType>, collection: impl Into<SharedChunks>) -> Self {
         Self::new(LogicalKind::ChunkGet {
             table_index,
             column_ids: (0..chunk_types.len() as u64).collect(),
             chunk_types,
-            collection,
+            collection: collection.into(),
         })
     }
 

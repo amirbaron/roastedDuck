@@ -264,6 +264,7 @@ fn bind_table_function_internal(
     parameters: Vec<Value>,
     named_parameters: Vec<(ByteString, Value)>,
     input_table: InputTable,
+    bind_info: Option<&(dyn std::any::Any + Send + Sync)>,
 ) -> Result<BoundStatement> {
     let InputTable {
         types: input_table_types,
@@ -283,6 +284,7 @@ fn bind_table_function_internal(
         input_table_types: &input_table_types,
         input_table_names: &input_table_names,
         binder: Some(context.as_ref() as &dyn std::any::Any),
+        bind_info,
     };
     let output = scope
         .binder
@@ -340,7 +342,7 @@ fn bind_table_function_internal(
         }
     }
     let shared_column_ids = crate::operator::SharedColumnIds::default();
-    if function.in_out {
+    if function.in_out || function.in_out_function.is_some() {
         // In-out functions produce all their columns.
         shared_column_ids
             .lock()
@@ -367,6 +369,7 @@ fn bind_table_function_internal(
         table_index: bind_index,
         function,
         bind_data: output.bind_data,
+        process_local: bind_info.is_some(),
         returned_types: return_types.clone(),
         names: names.clone(),
         column_ids: Vec::new(),
@@ -435,6 +438,7 @@ pub fn bind_table_function(
     function_ref: &mut TableFunctionRef,
     alias: &[u8],
     location: roastedduck_common::QueryLocation,
+    bind_info: Option<&(dyn std::any::Any + Send + Sync)>,
 ) -> Result<BoundStatement> {
     let ParsedExpressionKind::Function(function) = &mut function_ref.function.kind else {
         return Err(Error::internal(
@@ -442,17 +446,10 @@ pub fn bind_table_function(
         ));
     };
     let schema = function.schema();
-    if !schema.is_empty()
-        && !schema.is_nested()
-        && function.catalog().is_empty()
-        && scope.context.catalog(schema.leaf()).is_some()
-    {
+    if !schema.is_empty() {
+        let (catalog, schema) = scope.context.bind_schema_or_catalog(function.catalog(), &schema)?;
         let name = function.function_name().clone();
-        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(
-            schema.leaf(),
-            &roastedduck_ast::SchemaKey::default(),
-            name,
-        );
+        function.qualified_name = roastedduck_ast::QualifiedName::from_parts(catalog, &schema, name);
     }
     let context = scope.context.clone();
     let entry = context
@@ -507,6 +504,7 @@ pub fn bind_table_function(
             function_ref,
             alias,
             location,
+            bind_info,
         );
     }
     // DuckDB's `TableFunctionBindType`: in-out and table-parameter functions take
@@ -578,6 +576,7 @@ pub fn bind_table_function(
             input_table_types: &input_table.types,
             input_table_names: &input_table.names,
             binder: Some(context.as_ref() as &dyn std::any::Any),
+            bind_info,
         };
         let select = if let Some(replace) = &table_function.bind_replace_select {
             replace(&bind_input).map_err(|error| error.caught().with_location(location))?
@@ -642,6 +641,7 @@ pub fn bind_table_function(
         parameters,
         named_parameters,
         input_table,
+        bind_info,
     )
     .map_err(|error| error.caught().with_location(location))?;
     if let Some(subquery) = subquery {
@@ -675,6 +675,7 @@ fn bind_in_out_function(
     function_ref: &TableFunctionRef,
     alias: &[u8],
     location: roastedduck_common::QueryLocation,
+    bind_info: Option<&(dyn std::any::Any + Send + Sync)>,
 ) -> Result<BoundStatement> {
     let mut subquery =
         bind_in_out_arguments(scope, children).map_err(|error| error.with_location(location))?;
@@ -736,6 +737,7 @@ fn bind_in_out_function(
         Vec::new(),
         Vec::new(),
         input_table,
+        bind_info,
     )
     .map_err(|error| error.caught().with_location(location))?;
     // The subquery is the input of the scan at the bottom of the (linear) plan.

@@ -82,6 +82,7 @@ fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> R
             function,
             &table_ref.alias,
             location,
+            table_ref.external_dependency.as_any(),
         ),
         TableRefKind::Pivot(pivot) => bind_pivot::bind_pivot(scope, pivot, &table_ref.alias, location),
         TableRefKind::Show(show) => bind_showref::bind_show(scope, show),
@@ -90,7 +91,6 @@ fn bind_table_ref_here(scope: &mut BindScope<'_>, table_ref: &mut TableRef) -> R
     if let Some(mut replacement) = external_replacement {
         replacement.sample = table_ref.sample.take();
         replacement.set_location(location);
-        scope.binder.retain_external_replacement(&replacement);
         *table_ref = replacement;
     }
     if let Some(sample_options) = table_ref.sample.take() {
@@ -121,7 +121,7 @@ fn bind_column_data(
         .binder
         .bind_context
         .add_generic_binding(table_index, alias, names.clone(), types.clone())?;
-    let plan = LogicalOperator::chunk_get(table_index, types.clone(), Arc::clone(collection.chunks()));
+    let plan = LogicalOperator::chunk_get(table_index, types.clone(), collection.chunks().clone());
     Ok(BoundStatement::new(plan, names, types))
 }
 
@@ -699,17 +699,10 @@ fn bind_base_table(
         return Err(Error::binder("Catalog type does not support time travel"));
     }
     let schema = base.schema_name();
-    if !schema.is_empty()
-        && !schema.is_nested()
-        && base.catalog_name().is_empty()
-        && scope.context.catalog(schema.leaf()).is_some()
-    {
+    if !schema.is_empty() {
+        let (catalog, schema) = scope.context.bind_schema_or_catalog(base.catalog_name(), &schema)?;
         let table = base.table_name().clone();
-        base.qualified_name = roastedduck_ast::QualifiedName::from_parts(
-            schema.leaf(),
-            &roastedduck_ast::SchemaKey::default(),
-            table,
-        );
+        base.qualified_name = roastedduck_ast::QualifiedName::from_parts(catalog, &schema, table);
     }
     let context = scope.context.clone();
     let found = context.get_entry(
@@ -830,6 +823,7 @@ fn bind_base_table(
                     |scan| scan.function.clone(),
                 ),
                 bind_data: backend_scan.and_then(|scan| scan.bind_data),
+                process_local: false,
                 returned_types: types.clone(),
                 names: column_names,
                 column_ids: Vec::<ColumnIndex>::new(),

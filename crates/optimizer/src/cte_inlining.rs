@@ -7,7 +7,7 @@ use roastedduck_ast::CteMaterialize;
 use roastedduck_function::Stability;
 use roastedduck_planner::{Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType};
 
-use crate::logical_operator_deep_copy::deep_copy;
+use crate::logical_operator_deep_copy::{can_copy, deep_copy};
 use crate::optimizer::Optimizer;
 
 /// Inlines the CTEs of `op` where possible, the deepest first (DuckDB's `TryInlining`).
@@ -51,6 +51,9 @@ pub fn inline_ctes(optimizer: &Optimizer, mut op: LogicalOperator) -> LogicalOpe
         return op;
     }
     let requires_copy = reference_count > 1;
+    if requires_copy && !can_copy(&op.children[0]) {
+        return op;
+    }
     if requires_copy && materialize != CteMaterialize::CteMaterializeNever {
         if prevents_inlining(&mut op.children[0]) {
             return op;
@@ -108,7 +111,7 @@ fn inline(
         let input = if requires_copy {
             definition
                 .as_ref()
-                .map(|definition| deep_copy(optimizer, definition))
+                .and_then(|definition| deep_copy(optimizer, definition))
         } else {
             definition.take()
         };

@@ -1,15 +1,17 @@
 //! Comparisons with constants (DuckDB's `ComparisonSimplificationRule`): a comparison
-//! with NULL is NULL, and `CAST(x AS T) <op> constant` compares `x` with the constant
+//! with NULL is NULL or a check for NULL, a comparison with a comparison's outcome is that
+//! comparison or its negation, and `CAST(x AS T) <op> constant` compares `x` with the constant
 //! cast back when the cast is invertible. Also `CAST(x AS T) IN (constants)` (DuckDB's
 //! `InClauseSimplificationRule`).
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_function::cast::ValueCast;
-use roastedduck_planner::{Expression, ExpressionKind};
+use roastedduck_planner::{Expression, ExpressionKind, LogicalOperatorType};
 use roastedduck_types::{Date, LogicalType, LogicalTypeId, Value};
 
 use super::RuleOutcome;
+use super::not_simplification::negate_comparison;
 use crate::expression_rewriter::RuleContext;
 use roastedduck_planner::expression::cast_is_invertible;
 
@@ -86,10 +88,15 @@ fn is_lossless_integral_to_floating_cast(source_type: &LogicalType, target_type:
     }
 }
 
+/// The side of a comparison that replaces it.
+fn take(side: &mut Expression) -> Expression {
+    std::mem::replace(side, Expression::constant(Value::default()))
+}
+
 pub fn comparison_simplification(
     context: &RuleContext<'_>,
     expression: &mut Expression,
-    _: bool,
+    is_root: bool,
 ) -> Result<RuleOutcome> {
     let comparison_type = expression.expression_type;
     let ExpressionKind::Comparison(comparison) = &mut expression.kind else {
@@ -122,10 +129,36 @@ pub fn comparison_simplification(
         ))));
     }
     let column_ref_expr = if column_ref_left {
-        &comparison.left
+        &mut comparison.left
     } else {
-        &comparison.right
+        &mut comparison.right
     };
+    if constant_value.is_null() && matches!(column_ref_expr.kind, ExpressionKind::ColumnRef(_)) {
+        let check = if comparison_type == ExpressionType::CompareNotDistinctFrom {
+            ExpressionType::OperatorIsNull
+        } else {
+            ExpressionType::OperatorIsNotNull
+        };
+        let column = take(column_ref_expr);
+        return Ok(RuleOutcome::Replaced(Expression::operator(
+            check,
+            LogicalType::BOOLEAN,
+            vec![column],
+        )));
+    }
+    if let (ExpressionKind::Comparison(_), Some(outcome)) = (&column_ref_expr.kind, constant_value.as_bool())
+    {
+        // Where only true passes, NULL and false are the same.
+        let in_filter = is_root && context.op_type == LogicalOperatorType::LogicalFilter;
+        if comparison_type == ExpressionType::CompareEqual
+            || (comparison_type == ExpressionType::CompareNotDistinctFrom && in_filter)
+        {
+            if !outcome && let Some(negated) = negate_comparison(column_ref_expr.expression_type) {
+                column_ref_expr.expression_type = negated;
+            }
+            return Ok(RuleOutcome::Replaced(take(column_ref_expr)));
+        }
+    }
     let ExpressionKind::Cast(cast) = &column_ref_expr.kind else {
         return Ok(RuleOutcome::Unchanged);
     };
@@ -236,7 +269,7 @@ pub fn in_clause_simplification(
     for (slot, constant) in operator.children[1..].iter_mut().zip(cast_list) {
         *slot = constant;
     }
-    let probe = std::mem::replace(&mut operator.children[0], Expression::constant(Value::default()));
+    let probe = take(&mut operator.children[0]);
     if let ExpressionKind::Cast(cast) = probe.kind {
         operator.children[0] = cast.child;
     }
@@ -252,7 +285,7 @@ pub fn row_comparison_simplification(
     is_root: bool,
 ) -> Result<RuleOutcome> {
     if !is_root
-        || context.op_type != roastedduck_planner::LogicalOperatorType::LogicalFilter
+        || context.op_type != LogicalOperatorType::LogicalFilter
         || expression.expression_type != ExpressionType::CompareEqual
     {
         return Ok(RuleOutcome::Unchanged);

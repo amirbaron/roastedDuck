@@ -1230,7 +1230,7 @@ fn bind_copy_from(
         .collect();
     // `INSERT INTO table (columns) SELECT * FROM <empty rows> AS __copy_from`.
     let empty = roastedduck_types::ColumnDataCollection::new(expected_types.clone(), Vec::new());
-    let source = std::sync::Arc::clone(empty.chunks());
+    let source = empty.chunks().clone();
     let mut select = build::select_node();
     select.select_list.push(build::star());
     let mut from = build::table_ref(roastedduck_ast::TableRefKind::ColumnData(
@@ -1277,6 +1277,7 @@ fn bind_copy_from(
         table_index,
         function: copy_from_function,
         bind_data: Some(bind_data),
+        process_local: false,
         returned_types: expected_types.clone(),
         names: expected_names,
         column_ids: (0..expected_types.len() as u64).map(ColumnIndex::new).collect(),
@@ -1310,9 +1311,9 @@ fn bind_copy_from(
 /// `FindCopySource`: the scan of the empty rows `source` in `op`.
 fn find_copy_source<'a>(
     op: &'a mut LogicalOperator,
-    source: &std::sync::Arc<[roastedduck_types::DataChunk]>,
+    source: &roastedduck_types::SharedChunks,
 ) -> Option<&'a mut LogicalOperator> {
-    let found = matches!(&op.kind, LogicalKind::ChunkGet { collection, .. } if std::sync::Arc::ptr_eq(collection, source));
+    let found = matches!(&op.kind, LogicalKind::ChunkGet { collection, .. } if collection.is_same(source));
     if found {
         return Some(op);
     }

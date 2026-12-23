@@ -173,6 +173,7 @@ fn index_join(
             is_left: shape.is_left,
             client: Arc::clone(&optimizer.context().function_client),
         })),
+        process_local: false,
         returned_types: types,
         names: (0..count)
             .map(|column| ByteString::from(format!("column{column}")))

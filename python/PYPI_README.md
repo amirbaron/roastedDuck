@@ -3,7 +3,7 @@
 **An analytical SQL engine, ported to Rust.**
 
 roastedDuck is an independently maintained, MIT-licensed Rust implementation
-targeting DuckDB 1.5.6 compatibility. It provides the familiar `duckdb` Python
+targeting DuckDB 2.0.1 compatibility. It provides the familiar `duckdb` Python
 API backed by the Rust engine. This is a public preview with explicit
 [compatibility boundaries](https://amirbaron.github.io/roastedDuck/compatibility/).
 
@@ -53,16 +53,13 @@ with duckdb.connect("example.duckdb") as connection:
 
 ## Versions and platforms
 
-The compatibility target is **DuckDB 1.5.6**. The distribution version
-`1.5.6.post6` identifies a roastedDuck extension and packaging revision of that
-target. `duckdb.__version__` and `duckdb.__duckdb_version__` retain the compatibility
-version; `importlib.metadata.version("roastedduck")` identifies the installed
-distribution, and `duckdb.version()` reports both.
+The package follows **duckdb-python 2.0.1**: its Python files, on a native module written in Rust.
+`duckdb.__version__` is the version of the installed distribution, `duckdb.__duckdb_version__` the version of
+DuckDB it is compatible with, and `duckdb.version()` reports both.
 
-Wheels target normal CPython **3.10–3.14**, on **macOS arm64**, **Linux arm64**,
-and **Linux x86_64**. Linux wheels use the manylinux 2.28 baseline. Windows,
-Intel Macs, PyPy, free-threaded Python, and newer Python versions are outside
-this preview's qualified scope.
+Wheels support CPython **3.11 to 3.15** on **macOS arm64**, **Linux arm64** and **Linux x86_64**. Linux wheels
+use the manylinux 2.28 baseline. Windows, Intel Macs, PyPy and free-threaded Python are outside this
+preview's scope.
 
 ## Compatibility and safety
 
@@ -74,11 +71,6 @@ Use a copy of existing data when evaluating a different engine. SQL can access
 files and configured network resources; it is not an isolation boundary for
 untrusted code.
 
-The security revisions update PyO3 to 0.30.1, rsa to 0.10.0, and
-ctutils to 0.4.8, and has its own artifact and test provenance.
-The `post2` revision uses roastedDuck names throughout the Rust workspace and
-ships freshly qualified images. DuckDB-compatible Python imports and native APIs
-remain stable.
 Historical native benchmarks describe their recorded binaries
 and workloads; they are not a guarantee for every Python query or later build.
 

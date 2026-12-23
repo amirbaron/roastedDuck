@@ -39,6 +39,11 @@ impl TokenIterator {
         self.tokens.get(self.position)
     }
 
+    /// The tokens from the current one on.
+    pub fn remaining(&self) -> &[MatcherToken] {
+        self.tokens.get(self.position..).unwrap_or_default()
+    }
+
     /// `AtEnd`.
     pub fn at_end(&self) -> bool {
         self.current().is_none_or(|token| token.ty == TokenType::EndOfInput)

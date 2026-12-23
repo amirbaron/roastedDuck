@@ -100,7 +100,7 @@ fn prepared_statements() {
     con.query("PREPARE q AS SELECT $2::INT").unwrap();
     assert_eq!(
         error(&mut con, "EXECUTE q(0)"),
-        "Invalid Input Error: Values were not provided for the following parameters: 2"
+        "Invalid Input Error: Parameter argument/count mismatch, identifiers of the excess parameters: 1"
     );
     con.query("DEALLOCATE p").unwrap();
     assert_eq!(

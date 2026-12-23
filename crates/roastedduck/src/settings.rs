@@ -256,6 +256,9 @@ pub(crate) struct Settings {
     /// `PRAGMA verify_parallelism` (`ClientConfig::verify_parallelism`): parallel scans,
     /// sorts and hash joins split their work as finely as they can.
     pub verify_parallelism: bool,
+    /// Why the client shows no progress bar, which then no option turns on
+    /// (`ClientConfig::system_progress_bar_disable_reason`).
+    progress_bar_disabled: Option<&'static str>,
     /// The options every statement reads, resolved when they are set or reset.
     hot: HotSettings,
 }
@@ -1111,6 +1114,40 @@ impl Settings {
         self.enabled("enable_progress_bar")
     }
 
+    /// How long a query runs before its progress is printed (`progress_bar_time`), or `None` if it
+    /// is not (`ClientConfig::print_progress_bar`).
+    pub(crate) fn progress_bar_wait(&self) -> Option<std::time::Duration> {
+        let assigned = |option: &str| self.assigned.iter().find(|(name, _)| *name == option);
+        if assigned("enable_progress_bar_print").is_some() && !self.enabled("enable_progress_bar_print") {
+            return None;
+        }
+        let wait = assigned("progress_bar_time").and_then(|(_, value)| value.as_i128());
+        Some(std::time::Duration::from_millis(
+            wait.and_then(|wait| u64::try_from(wait).ok()).unwrap_or(2000),
+        ))
+    }
+
+    pub(crate) fn disable_progress_bar(&mut self, reason: &'static str) {
+        self.progress_bar_disabled = Some(reason);
+    }
+
+    /// `ProgressBar::SystemOverrideCheck`.
+    fn check_progress_bar(&self, option: &str) -> Result<()> {
+        match self.progress_bar_disabled {
+            Some(reason)
+                if matches!(
+                    option,
+                    "enable_progress_bar" | "enable_progress_bar_print" | "progress_bar_time"
+                ) =>
+            {
+                Err(Error::invalid_input(format!(
+                    "Could not change the progress bar setting because: '{reason}'"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// `max_streaming_buffer_size`: how many bytes a streaming result buffers before its
     /// query waits for the caller to fetch (`ClientConfig::max_streaming_buffer_size`,
     /// 10 MiB).
@@ -1156,6 +1193,7 @@ impl Settings {
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
         let cast = cast_input(option, value)?;
+        self.check_progress_bar(option)?;
         let normalized;
         let value = if option == "preserve_identifier_case" {
             normalized = identifier_case_value(&cast)?;
@@ -1466,6 +1504,7 @@ impl Settings {
         let name = name.as_ref();
         let option = canonical_name(name).ok_or_else(|| unrecognized(name, |option| self.enabled(option)))?;
         check_user_adjustable(option)?;
+        self.check_progress_bar(option)?;
         if option == "allowed_configs" {
             self.allowed_configs.clear();
             self.allowed_extension_configs.clear();
@@ -1896,6 +1935,10 @@ impl SettingsSnapshot {
 impl roastedduck_function::SettingsSource for SettingsSnapshot {
     fn plan_presenter(&self) -> Option<std::sync::Arc<dyn roastedduck_common::tree_renderer::PlanPresenter>> {
         self.settings.profiler.presenter.clone()
+    }
+
+    fn verify_parallelism(&self) -> bool {
+        self.settings.verify_parallelism
     }
 
     fn check_lock(&self, name: &str) -> Result<()> {

@@ -928,14 +928,8 @@ pub(crate) unsafe fn state_mut<'a, S>(state: StatePtr) -> &'a mut S {
 
 /// Marks rows of a result vector NULL (finalize helpers).
 pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
-    if rows.is_empty() {
-        return;
-    }
     let capacity = result.capacity();
-    let validity = result.validity_mut();
-    for &row in rows {
-        validity.set_invalid(row, capacity);
-    }
+    result.validity_mut().set_all_invalid(rows.iter().copied(), capacity);
 }
 
 /// The aggregate inputs with sequence vectors flattened over their first `count()` rows:

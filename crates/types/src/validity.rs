@@ -68,6 +68,59 @@ impl ValidityMask {
         words[row / 64] &= !(1 << (row % 64));
     }
 
+    /// [`Self::set_invalid`] of several rows, with one check for shared words for all of them.
+    pub fn set_all_invalid(&mut self, rows: impl IntoIterator<Item = usize>, capacity: usize) {
+        let mut rows = rows.into_iter().peekable();
+        if rows.peek().is_none() {
+            return;
+        }
+        let words = self
+            .words
+            .get_or_insert_with(|| Arc::new(vec![u64::MAX; capacity.div_ceil(64)]));
+        let words = Arc::make_mut(words);
+        for row in rows {
+            if words.len() <= row / 64 {
+                words.resize(row / 64 + 1, u64::MAX);
+            }
+            words[row / 64] &= !(1 << (row % 64));
+        }
+    }
+
+    /// The validity of the 64 rows from `row` on, the first in the lowest bit.
+    #[inline]
+    pub fn word_from(&self, row: usize) -> u64 {
+        let Some(words) = &self.words else {
+            return u64::MAX;
+        };
+        let word = |index| words.get(index).copied().unwrap_or(u64::MAX);
+        let (index, shift) = (row / 64, row % 64);
+        if shift == 0 {
+            word(index)
+        } else {
+            word(index) >> shift | word(index + 1) << (64 - shift)
+        }
+    }
+
+    /// Takes over the validity of the rows `rows` of `source`, for as many rows from `start` on.
+    /// `capacity` is the number of rows this mask is for.
+    pub fn copy_rows(&mut self, source: &Self, rows: Range<usize>, start: usize, capacity: usize) {
+        if source.is_all_valid() && self.is_all_valid() {
+            return;
+        }
+        let words = self.ensure_writable(capacity.max(start + rows.len()));
+        let mut copied = 0;
+        while copied < rows.len() {
+            let target = start + copied;
+            let shift = target % 64;
+            let count = (64 - shift).min(rows.len() - copied);
+            let bits = u64::MAX >> (64 - count) << shift;
+            let valid = source.word_from(rows.start + copied) << shift;
+            let word = &mut words[target / 64];
+            *word = *word & !bits | valid & bits;
+            copied += count;
+        }
+    }
+
     pub fn set_valid(&mut self, row: usize) {
         if let Some(words) = &mut self.words
             && words.len() > row / 64
@@ -138,5 +191,42 @@ mod tests {
         }
         assert_eq!(ValidityMask::all_valid().count_valid(3..70), 67);
         assert_eq!(mask.count_valid(9..9), 0);
+    }
+
+    #[test]
+    fn rows_become_invalid_past_the_capacity() {
+        // A STRUCT without fields has rows but no capacity.
+        let mut mask = ValidityMask::all_valid();
+        mask.set_all_invalid([1, 130], 0);
+        assert!(mask.is_valid(0) && !mask.is_valid(1) && !mask.is_valid(130));
+    }
+
+    #[test]
+    fn copied_rows_are_as_valid_as_their_source() {
+        let source = ValidityMask::from_words(vec![0xF0F0_1234_5678_9ABD, 0x8000_0000_0000_0001]);
+        for (start, count, target) in [
+            (0, 200, 0),
+            (3, 1, 63),
+            (60, 70, 5),
+            (1, 64, 64),
+            (130, 20, 10),
+            (0, 0, 9),
+        ] {
+            let before = ValidityMask::from_words(vec![0x5555_5555_5555_5555; 5]);
+            let mut mask = before.clone();
+            mask.copy_rows(&source, start..start + count, target, 320);
+            for row in 0..320 {
+                let expected = if (target..target + count).contains(&row) {
+                    source.is_valid(start + row - target)
+                } else {
+                    before.is_valid(row)
+                };
+                assert_eq!(
+                    mask.is_valid(row),
+                    expected,
+                    "row {row} of {start}, {count}, {target}"
+                );
+            }
+        }
     }
 }

@@ -360,6 +360,27 @@ impl<'a> StatementCursor<'a> {
         Ok(None)
     }
 
+    /// Whether another statement follows, without parsing it (`TokenIterator::HasMoreStatements`).
+    pub fn has_more_statements(&self) -> bool {
+        !self.exhausted
+            && self
+                .tokens
+                .remaining()
+                .iter()
+                .take_while(|token| token.ty != TokenType::EndOfInput)
+                .any(|token| token.ty != TokenType::Terminator)
+    }
+
+    /// The cursor with its own copy of the text.
+    pub fn into_owned(self) -> StatementCursor<'static> {
+        StatementCursor {
+            query: std::borrow::Cow::Owned(self.query.into_owned()),
+            tokens: self.tokens,
+            offset: self.offset,
+            exhausted: self.exhausted,
+        }
+    }
+
     /// Skips tokens; returns whether there were any.
     fn skip_while(&mut self, skips: impl Fn(&MatcherToken) -> bool) -> Result<bool> {
         let start = self.tokens.position();

@@ -1,5 +1,7 @@
 use std::alloc::{self, Layout};
+use std::any::Any;
 use std::cell::RefCell;
+use std::fmt;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -13,12 +15,28 @@ const ALIGN: usize = 16;
 /// reuse their `VectorCache` buffer chunk after chunk instead of allocating. Such buffers
 /// are allocated in power-of-two sizes, so vectors of any row count up to a full vector
 /// share a few size classes.
+///
+/// A borrowed buffer reads memory of an owner it keeps alive; the first write copies it.
 #[derive(Debug)]
 pub(crate) struct RawBuffer {
     ptr: NonNull<u8>,
     len: usize,
-    /// The allocated bytes, at least `len`; all of them are initialised.
+    /// The allocated bytes, at least `len`; all of them are initialised. None for a borrowed
+    /// buffer.
     capacity: usize,
+    owner: Option<KeepAlive>,
+}
+
+/// Shared ownership of memory that is not a vector's own.
+#[derive(Clone)]
+pub(crate) struct KeepAlive(
+    #[expect(dead_code, reason = "held only to keep the owner alive")] pub(crate) Arc<dyn Any + Send + Sync>,
+);
+
+impl fmt::Debug for KeepAlive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeepAlive")
+    }
 }
 
 // SAFETY: `RawBuffer` uniquely owns its allocation; shared access is read-only via `&self`.
@@ -69,7 +87,12 @@ impl RawBuffer {
         let Some(ptr) = NonNull::new(ptr) else {
             alloc::handle_alloc_error(layout)
         };
-        Self { ptr, len, capacity }
+        Self {
+            ptr,
+            len,
+            capacity,
+            owner: None,
+        }
     }
 
     /// A buffer of `len` uninitialised bytes too large to pool, for [`RawBuffer::filled`].
@@ -87,7 +110,25 @@ impl RawBuffer {
             ptr,
             len,
             capacity: len,
+            owner: None,
         }
+    }
+
+    /// The `len` bytes at `ptr`, read in place.
+    ///
+    /// # Safety
+    /// The bytes must be initialised, and stay unchanged as long as `owner` lives.
+    pub(crate) unsafe fn borrowed(ptr: NonNull<u8>, len: usize, owner: Arc<dyn Any + Send + Sync>) -> Self {
+        Self {
+            ptr,
+            len,
+            capacity: 0,
+            owner: Some(KeepAlive(owner)),
+        }
+    }
+
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.owner.is_some()
     }
 
     fn empty() -> Self {
@@ -97,6 +138,7 @@ impl RawBuffer {
             ptr,
             len: 0,
             capacity: 0,
+            owner: None,
         }
     }
 
@@ -111,6 +153,7 @@ impl RawBuffer {
                 ptr,
                 len,
                 capacity: Pool::capacity(len),
+                owner: None,
             })
     }
 
@@ -130,6 +173,9 @@ impl RawBuffer {
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        if self.is_borrowed() {
+            *self = self.clone();
+        }
         self.ptr.as_ptr()
     }
 }
@@ -256,6 +302,21 @@ mod tests {
         let second = RawBuffer::recycled(900);
         assert_eq!(second.as_ptr(), ptr);
         assert_eq!(second.len(), 900);
+    }
+
+    #[test]
+    fn a_borrowed_buffer_is_copied_before_the_first_write() {
+        let owner = std::sync::Arc::new(vec![5_u8; 64]);
+        let ptr = std::ptr::NonNull::from(owner.as_slice()).cast();
+        // SAFETY: the vector is not changed while the buffer has it.
+        let mut buffer = unsafe { RawBuffer::borrowed(ptr, 64, owner.clone()) };
+        assert_eq!(buffer.as_ptr(), owner.as_ptr());
+        // SAFETY: the buffer is 64 bytes long.
+        unsafe { *buffer.as_mut_ptr() = 6 };
+        assert_eq!(owner[0], 5);
+        assert_eq!(std::sync::Arc::strong_count(&owner), 1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { (*buffer.as_ptr(), *buffer.as_ptr().add(63)) }, (6, 5));
     }
 
     #[test]

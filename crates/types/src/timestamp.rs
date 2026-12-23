@@ -119,11 +119,13 @@ impl Timestamp {
     pub const EPOCH: Self = Self(0);
 
     /// Whether the timestamp is neither `infinity` nor `-infinity`.
+    #[inline]
     pub const fn is_finite(self) -> bool {
         self.0 != Self::INFINITY.0 && self.0 != Self::NEG_INFINITY.0
     }
 
     /// Whether the raw `i64` of a `TIMESTAMP_S`/`_MS`/`_NS` value is finite.
+    #[inline]
     pub const fn is_finite_raw(value: i64) -> bool {
         Self(value).is_finite()
     }
@@ -355,7 +357,7 @@ impl Timestamp {
         } else {
             date.write_ymd(out);
             out.push(b' ');
-            time.write_to(out);
+            time.write_to(out)?;
         }
         Ok(())
     }
@@ -516,7 +518,7 @@ impl fmt::Display for Timestamp {
             buf.clear();
             self.to_date().write_ymd(&mut buf);
             buf.push(b' ');
-            self.to_time().write_to(&mut buf);
+            self.to_time().write_to(&mut buf).map_err(|_| fmt::Error)?;
         }
         f.write_str(&String::from_utf8_lossy(&buf))
     }

@@ -26,22 +26,9 @@ pub fn copy_rows(
         dst.resize(dst_start + count);
     }
     // Validity first: nested copies below may set child NULLs themselves.
-    if !src.validity().is_all_valid() {
-        let capacity = dst.capacity().max(dst_start + count);
-        let validity = dst.validity_mut();
-        for row in 0..count {
-            validity.set(
-                dst_start + row,
-                src.validity().is_valid(src_start + row),
-                capacity,
-            );
-        }
-    } else if !dst.validity().is_all_valid() {
-        let validity = dst.validity_mut();
-        for row in dst_start..dst_start + count {
-            validity.set_valid(row);
-        }
-    }
+    let (rows, capacity) = (src_start..src_start + count, dst.capacity());
+    dst.validity_mut()
+        .copy_rows(src.validity(), rows, dst_start, capacity);
     match src.logical_type().physical_type() {
         PhysicalType::Varchar => {
             let values = &src.values::<StringT>()[src_start..src_start + count];

@@ -34,10 +34,12 @@ mod fts;
 mod function_lists;
 mod function_registration;
 mod index_key;
+mod instance_cache;
 mod log_functions;
 mod logging;
 mod platform;
 mod postgres;
+pub mod progress_bar;
 mod quack;
 mod query_profiler;
 mod read_duckdb;
@@ -56,16 +58,19 @@ mod wal;
 
 pub use config::{AccessMode, Config, ConfigurationSnapshot, config_flags};
 pub use database::{
-    Appender, ClientHandle, ClientSessionSnapshot, ColumnDescription, Connection, Database, ExtensionLoad,
-    MemoryStatus, PendingExecutionResult, PendingQuery, PlannerHook, PreparedStatement, QueryId, QueryProgress,
-    QueryResult, StatementIterator, StreamQueryResult, Streaming, TableDescription,
+    Appender, ClientHandle, ClientSessionSnapshot, ColumnDescription, Connection, ConnectionCasts, Database, ExtensionLoad, FetchStep,
+    MemoryStatus, ParameterValues, PendingExecutionResult, PendingQuery, PlannerHook, PreparedStatement, QueryId,
+    QueryProgress, QueryResult, StatementIterator, StatementParameter, StatementSignature, StreamQueryResult,
+    Streaming, TableDescription,
 };
+pub use instance_cache::InstanceCache;
 pub use logging::LogStorage;
 pub use roastedduck_serde::profile_result::{ProfileResult, ProfileValue};
 pub use result::{MaterializedResult, ResultChunks};
 pub use roastedduck_ast::{SqlStatement, StatementType};
 pub use roastedduck_common::{Error, ErrorKind, Result};
 pub use roastedduck_execution::operators::QueryResultMemoryType;
+pub use roastedduck_execution::operators::result_unit::{FormattedUnit, ResultFormat, ResultUnit, UnitWriter};
 pub use roastedduck_function::logging::LogLevel;
 pub use roastedduck_planner::StatementReturnType;
 pub use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};

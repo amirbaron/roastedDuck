@@ -119,12 +119,7 @@ impl<T: NativeType> ScalarOutput for T {
                 }
             }
         }
-        if !nulls.is_empty() {
-            let validity = result.validity_mut();
-            for row in nulls {
-                validity.set_invalid(row, rows);
-            }
-        }
+        result.validity_mut().set_all_invalid(nulls, rows);
         Ok(())
     }
 }
@@ -170,12 +165,7 @@ impl ScalarOutput for StrOut {
             }
         }
         result.add_heap(heap);
-        if !nulls.is_empty() {
-            let validity = result.validity_mut();
-            for row in nulls {
-                validity.set_invalid(row, rows);
-            }
-        }
+        result.validity_mut().set_all_invalid(nulls, rows);
         Ok(())
     }
 }

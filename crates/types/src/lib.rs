@@ -28,6 +28,7 @@ pub mod interval;
 pub mod kernels;
 mod logical_type;
 mod native;
+pub mod parquet_variant;
 mod physical_type;
 pub mod schema_key;
 mod selection;
@@ -48,7 +49,7 @@ pub mod vector_ops;
 
 pub use cast_rules::implicit_cast_cost;
 pub use chunk::DataChunk;
-pub use column_data_collection::ColumnDataCollection;
+pub use column_data_collection::{ColumnDataCollection, SharedChunks, StoredChunks};
 pub use column_index::{ColumnIndex, ColumnIndexType, VIRTUAL_COLUMN_START};
 pub use date::{Date, DateParseError, ParsedDate};
 pub use generated::enums::{ExtraTypeInfoType, GeometryStorageType, LogicalTypeId};
@@ -76,4 +77,6 @@ pub use unbound::{
 pub use uuid::Uuid;
 pub use validity::ValidityMask;
 pub use value::Value;
-pub use vector::{DictionaryInfo, ListEntry, ShreddedVariant, StringHeap, Unified, Vector, VectorKind};
+pub use vector::{
+    DictionaryInfo, ListEntry, ShreddedVariant, StringHeap, Unified, Vector, VectorKind, copy_string,
+};

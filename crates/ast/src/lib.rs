@@ -86,8 +86,7 @@ pub use sql_statement::{
     SqlStatement, SqlStatementKind, StatementDepth, UpdateStatement,
 };
 pub use tableref::{
-    BoundPivotSpec, ExternalDependency, PivotValueElement, retain_external_replacement_list,
-    retain_external_replacements,
+    BoundPivotSpec, ExternalDependency, PivotValueElement,
 };
 
 #[cfg(test)]

@@ -6,23 +6,12 @@
 //! strings that point into it.
 
 use std::any::Any;
-use std::fmt;
+use std::ptr::NonNull;
 use std::sync::Arc;
 
 use super::{Aux, Repr, StringHeap, Vector};
+use crate::buffer::{KeepAlive, RawBuffer};
 use crate::{LogicalType, TypeInfo};
-
-/// Shared ownership of external memory attached to a vector.
-#[derive(Clone)]
-pub(super) struct KeepAlive(
-    #[expect(dead_code, reason = "held only to keep the owner alive")] Arc<dyn Any + Send + Sync>,
-);
-
-impl fmt::Debug for KeepAlive {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeepAlive")
-    }
-}
 
 impl Vector {
     /// A flat STRUCT vector of `capacity` rows whose fields are `children`, or a flat ARRAY
@@ -83,9 +72,12 @@ impl Vector {
     /// vectors that reference it (clones of this one), which see writes through the
     /// pointer; it stays valid until the vector is restructured or dropped.
     pub fn data_ptr_mut(&mut self) -> *mut u8 {
-        let data = &self.storage_mut().data;
+        let data = &mut self.storage_mut().data;
         if data.len() == 0 {
             return std::ptr::null_mut();
+        }
+        if data.is_borrowed() {
+            *data = Arc::new((**data).clone());
         }
         data.as_ptr().cast_mut()
     }
@@ -111,7 +103,7 @@ impl Vector {
     /// otherwise point into the released heaps.
     pub fn reset_from_cache(&mut self, capacity: usize) {
         let reusable = match &mut self.repr {
-            Repr::Flat(flat) => flat.capacity >= capacity && Arc::get_mut(&mut flat.data).is_some(),
+            Repr::Flat(flat) => flat.capacity >= capacity && Arc::get_mut(&mut flat.data).is_some_and(|data| !data.is_borrowed()),
             _ => false,
         };
         if !reusable {
@@ -156,6 +148,18 @@ impl Vector {
         if let Aux::List { size: used, .. } = &mut self.storage_mut().aux {
             *used = size;
         }
+    }
+
+    /// Reads the values of this flat vector in place from `data`, which `owner` keeps alive;
+    /// a write to the vector copies them first.
+    ///
+    /// # Safety
+    /// `data` must hold a value of the vector's physical type for every slot, be aligned for
+    /// that type and stay unchanged as long as `owner` lives.
+    pub unsafe fn borrow_values(&mut self, data: NonNull<u8>, owner: Arc<dyn Any + Send + Sync>) {
+        let storage = self.storage_mut();
+        // SAFETY: guaranteed by the caller; the buffer the vector has is as long.
+        storage.data = Arc::new(unsafe { RawBuffer::borrowed(data, storage.data.len(), owner) });
     }
 
     /// Keeps `owner` alive as long as this vector (or any clone of it) exists.

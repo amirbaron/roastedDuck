@@ -710,6 +710,8 @@ pub struct CatalogEntry {
     pub owned_by: Option<roastedduck_ast::CatalogEntryInfo>,
     /// `COMMENT ON` (NULL without one).
     pub comment: roastedduck_types::Value,
+    /// What a client or an extension notes on the entry (DuckDB's `CatalogEntry::tags`).
+    pub tags: roastedduck_common::CaseInsensitiveMap<String>,
     /// How deeply the trees the entry stores nest ([`CatalogEntry::measure_trees`]):
     /// copying, serializing, rendering and dropping them recurse that deep.
     pub tree_depth: roastedduck_ast::StatementDepth,
@@ -733,6 +735,7 @@ impl CatalogEntry {
             logical_dependencies: Vec::new(),
             owned_by: None,
             comment: roastedduck_types::Value::default(),
+            tags: roastedduck_common::CaseInsensitiveMap::default(),
             tree_depth: roastedduck_ast::StatementDepth::default(),
         }
     }
@@ -822,7 +825,7 @@ impl CatalogEntry {
     }
 
     /// Carries the catalog links of `previous` (the version this one replaces) over:
-    /// temporariness, dependencies, the owner and the comment.
+    /// temporariness, dependencies, the owner, the comment and the tags.
     pub fn inherit_links(&mut self, previous: &Self) {
         self.temporary = previous.temporary;
         self.dependencies.clone_from(&previous.dependencies);
@@ -830,6 +833,7 @@ impl CatalogEntry {
             .clone_from(&previous.logical_dependencies);
         self.owned_by.clone_from(&previous.owned_by);
         self.comment.clone_from(&previous.comment);
+        self.tags.clone_from(&previous.tags);
     }
 
     /// This entry of the schema with key `schema` as the subject of a dependency (for a

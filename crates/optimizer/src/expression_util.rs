@@ -5,8 +5,9 @@ use std::cmp::Ordering;
 
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::{Error, Result};
+use roastedduck_function::StructExtractBindData;
 use roastedduck_function::cast::ValueCast;
-use roastedduck_planner::expression::BoundColumnRefExpression;
+use roastedduck_planner::expression::{BoundColumnRefExpression, BoundFunctionExpression};
 use roastedduck_planner::{ClientContext, ColumnBinding, Expression, ExpressionKind};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
@@ -20,6 +21,13 @@ pub fn visit_column_refs(expression: &Expression, callback: &mut impl FnMut(&Bou
     for child in expression.children() {
         visit_column_refs(child, callback);
     }
+}
+
+/// The field a call reads if it is the engine's own access to a field: only that has this bind data,
+/// while another function may have its name.
+pub fn struct_field(function: &BoundFunctionExpression) -> Option<usize> {
+    let data = function.bind_info.as_ref()?.as_any();
+    Some(data.downcast_ref::<StructExtractBindData>()?.0)
 }
 
 /// Replaces every column reference for which `replace` returns an expression (DuckDB's

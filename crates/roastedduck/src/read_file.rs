@@ -316,6 +316,15 @@ fn read_file_data(bind_data: Option<&dyn FunctionData>) -> Result<&ReadFileData>
         .ok_or_else(|| Error::internal("read_file scan without bind data"))
 }
 
+/// Whether a column is NULL because its file system does not know the value or gives no valid time.
+fn is_unknown(column: usize, error: &Error) -> bool {
+    match error.kind() {
+        ErrorKind::NotImplemented => true,
+        ErrorKind::Conversion => column == FILE_LAST_MODIFIED_COLUMN,
+        _ => false,
+    }
+}
+
 /// `DirectFileReader::Scan`: only the requested columns are read (projection pushdown).
 /// Files are read one at a time, so that a thread holds the content of a single file.
 fn read_file_scan(
@@ -333,6 +342,8 @@ fn read_file_scan(
         return Err(Error::internal("read_file scan state"));
     };
     let requires_open = column_ids.iter().any(|column| matches!(*column, 1..=3));
+    // Without the content a row takes the file's metadata as a whole, which fails as a whole.
+    let with_content = column_ids.contains(&(FILE_CONTENT_COLUMN as u64));
     let batch_size = if requires_open { 1 } else { STANDARD_VECTOR_SIZE };
     let mut paths = Vec::new();
     while paths.is_empty() {
@@ -374,7 +385,10 @@ fn read_file_scan(
         }
         let mut vector = Vector::flat(data.types[column].clone(), rows);
         for (row, path) in paths.iter().enumerate() {
-            let value = column_value(data, path, column, &mut opened[row])?;
+            let value = match column_value(data, path, column, &mut opened[row]) {
+                Err(error) if with_content && is_unknown(column, &error) => Value::default(),
+                value => value?,
+            };
             if value.is_null() {
                 vector.set_null(row);
             } else {

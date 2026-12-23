@@ -483,9 +483,9 @@ fn parquet_write_bind(
                         context,
                         &child.to_varchar()?,
                     )?;
-                    crate::variant::write::check_shredding_type(&ty)?;
+                    roastedduck_types::parquet_variant::encode::check_shredding_type(&ty)?;
                     if ty.id() != LogicalTypeId::Variant {
-                        crate::variant::write::transform_typed_value(&ty)?;
+                        roastedduck_types::parquet_variant::encode::transform_typed_value(&ty)?;
                     }
                     options.shredding.push((column, ty));
                 }

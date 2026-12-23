@@ -75,5 +75,5 @@ def retained_input_join():
 
 
 capture('retained_input_join', retained_input_join)
-Path(sys.argv[1]).write_text(json.dumps({'version': duckdb.__version__, 'outcomes': outcomes}, indent=2) + '\n')
+Path(sys.argv[1]).write_text(json.dumps({'version': duckdb.__version__, 'outcomes': outcomes}, indent=2, default=lambda value: type(value).__name__) + '\n')
 print(json.dumps({'outcomes': len(outcomes)}))

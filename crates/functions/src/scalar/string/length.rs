@@ -13,7 +13,11 @@ use crate::scalar::string::utf8::{char_count, grapheme_count};
 
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
 
-fn string_length_function(name: &str, argument: LogicalType, length: fn(&[u8]) -> i64) -> ScalarFunction {
+fn string_length_function(
+    name: &str,
+    argument: LogicalType,
+    length: impl Fn(&[u8]) -> i64 + Copy + Send + Sync + 'static,
+) -> ScalarFunction {
     ScalarFunction::new(
         name,
         vec![argument],

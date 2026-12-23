@@ -192,8 +192,10 @@ fn optimize_internal(
     let window_count = op.expressions.len();
 
     // The aggregate reads a copy of the input, whose bindings differ only in table index.
+    let Some(copy) = deep_copy(optimizer, &op.children[0]) else {
+        return Ok(());
+    };
     let original = op.children.swap_remove(0);
-    let copy = deep_copy(optimizer, &original);
     let local_replacer = ColumnBindingReplacer {
         replacement_bindings: original
             .column_bindings()

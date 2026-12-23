@@ -49,6 +49,7 @@ fn suggestions(name: ByteString) -> Result<Vec<ByteString>> {
             input_table_types: &[],
             input_table_names: &[],
             binder: Some(&context),
+            bind_info: None,
         })?;
     let scan = function
         .scan
