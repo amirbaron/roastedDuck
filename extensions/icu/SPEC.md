@@ -1,21 +1,26 @@
-# ICU: DuckDB 1.5.6 contract
+# ICU: DuckDB 2.0.1 contract
 
-Upstream engine commit: `069cc9f9b5be802405797faecc284961b07c70ef`.
-Source: extension/icu, including its pinned ICU 66 data.
+Upstream: `extension/icu` of the engine at commit `8d78114e` (v2.0.1). DuckDB 2.0 no longer
+contains the ICU library: collations and calendars are its own code, with data generated
+from the Unicode Consortium's and the IANA time zone tables.
 
-Existing roastedDuck's compatible implementation: crates/icu.
-Surface: collations and sort keys, timezone-aware timestamp functions/casts,
-TimeZone/Calendar settings, calendar/timezone enumeration and date/time ranges.
-Preserve preloading and the existing pure Rust calendar/collation implementation.
+Implementation: `crates/icu`, a port of that code file by file, with the same data
+(`crates/icu/data`; `scripts/icu-collation-data.py` converts DuckDB's collation tables).
+It is linked into every build and loaded from the start; `LOAD icu` works and changes nothing.
+No ICU library, in any language, is used.
 
-Acceptance: unchanged upstream ICU SQL tests plus existing normalization, sort-key,
-DST and non-Gregorian differential controls against C++ 1.5.6. Data upgrades need
-separate qualification. No new runtime dependency on ICU C/C++.
+Surface: collations and `icu_sort_key`, `TIMESTAMPTZ` and `TIMESTAMPTZ_NS` functions and
+casts, the settings `TimeZone` and `Calendar`, `pg_timezone_names()`,
+`icu_calendar_names()`, and `range`/`generate_series` over `TIMESTAMPTZ`.
 
-Status: fresh source acceptance passes63/63 original files on both engines,
-72,473 exact sort keys across137 locale/tag forms,82 matching public C API
-records and6 native tests. Original files and prerequisites are unchanged; the
-local-repository variable is scoped to its requiring test. Data SHA256 remains
-9b5516e7609c98b7e25b6ed27ae60ae2ae49ebe1386fa8ef3bccb37b9df3d5ac.
-Receipt: `.context/artifacts/popular-extensions/icu-verification.json`.
-Final package/platform/source-freeze checks remain separate.
+Acceptance:
+
+- The files of the SQL corpus that contain `require icu` give DuckDB's verdict. Of the 129,
+  126 pass, `install_and_load.test` and `autoloading_types.test` need an extension
+  repository and are skipped, and `duckdb_functions.test_slow` counts the placeholders of functions
+  whose extension is not loaded yet, of which roastedDuck has none.
+- `scripts/icu-tests/sort_key_control.py` compares the sort keys of every collation.
+- Casts and `strftime` in every calendar and time zone give what DuckDB gives.
+
+The last two comparisons covered 141 collations, 18 calendars and 10,041 time zone casts
+without a difference (2026-12-22).
