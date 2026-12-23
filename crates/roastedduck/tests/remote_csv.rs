@@ -1,12 +1,12 @@
-//! Remote CSV files: which requests a query sends, seen from the file system, and when the
-//! external file cache serves their data again.
+//! Remote files: which requests a query over a CSV file or an attached database sends, seen
+//! from the file system, and when the external file cache serves their data again.
 #![allow(clippy::unwrap_used, reason = "Test fixture and synchronization assertions")]
 
 use std::io::Write as _;
 use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use roastedduck::{Connection, Database, Error, ErrorKind, Result};
+use roastedduck::{Config, Connection, Database, Error, ErrorKind, Result};
 use roastedduck_common::ByteString;
 use roastedduck_common::threads::HELPER_THREADS;
 use roastedduck_function::external_file_cache::Freshness;
@@ -331,5 +331,40 @@ fn cached_data_lasts_as_long_as_the_server_allows() -> Result<()> {
         file.serve(tag, freshness);
         assert_eq!(is_cached(&mut connection, &file)?, reused, "{case:?}");
     }
+    Ok(())
+}
+
+/// The blocks of an attached remote database are read once, those with metadata too: they
+/// stay in the buffer pool, while blocks of a local file are read again to save memory.
+#[test]
+fn the_blocks_of_a_remote_database_are_read_once() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("remote-database-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    Database::open(path.to_str().unwrap(), &Config::default())?
+        .connect()?
+        .query(
+            "CREATE TABLE t AS SELECT i, hash(i) a, hash(i + 1) b, hash(i + 2) c FROM range(1_000_000) r(i)",
+        )?;
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let mut connection = Database::open_in_memory()?.connect()?;
+    let file = Fixture::register(&connection, "blocks.db", bytes)?;
+    connection.query("SET threads = 4")?;
+    connection.query(format!("ATTACH '{}' AS remote (READ_ONLY)", file.path))?;
+    file.taken();
+    let query = "SELECT count(*), sum(a % 7), sum(b % 7), sum(c % 7) FROM remote.t";
+    let first = connection.query(query)?;
+    assert_eq!(first.value(0, 0).as_i64(), Some(1_000_000));
+    let mut reads = file.taken().reads;
+    let total = reads.len();
+    reads.sort_unstable();
+    reads.dedup();
+    assert!(total > 20, "{total} reads of a database of 24 MB");
+    assert_eq!(reads.len(), total, "a block was read twice");
+
+    let again = connection.query(query)?;
+    assert_eq!(again.value(1, 0), first.value(1, 0));
+    assert_eq!(file.taken().reads.len(), 0, "the blocks are in memory already");
     Ok(())
 }

@@ -1404,6 +1404,10 @@ impl BlockManager for SingleFileBlockManager {
         false
     }
 
+    fn is_remote(&self) -> bool {
+        self.file_system().is_registered()
+    }
+
     fn read(&self, block_id: BlockId, buffer: &mut FileBuffer) -> Result<()> {
         let location = self.block_location(block_id)?;
         let bytes = buffer.internal_mut();

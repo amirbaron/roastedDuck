@@ -10,7 +10,12 @@ use roastedduck_types::blob::write_base64;
 use super::client::Client;
 use super::url::encode;
 use super::{Listed, as_directory, components, http_date, io_error, setting, strip_etag_quotes};
+use crate::body::Body;
 use crate::metadata_cache::Cache;
+
+/// How often in a row reading a download may fail before the read does (the SDK's
+/// `ReliableStreamRetryCount`).
+const READ_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Default)]
 struct WriteState {
@@ -49,30 +54,61 @@ fn block_id(index: u32) -> String {
 }
 
 impl BlobFile {
+    /// Fills `buffer` with the blob's bytes from `offset` on; the ETag of the blob. A
+    /// download that breaks off goes on where it stopped (the SDK's `ReliableStream`).
     fn download_chunk(&self, offset: u64, buffer: &mut [u8], etag: Option<&str>) -> Result<String> {
+        let mut etag = etag.map(ToOwned::to_owned);
+        let mut filled = 0;
+        let mut failures = 0;
+        loop {
+            let mut response =
+                self.request_range(offset + filled as u64, buffer.len() - filled, etag.as_deref())?;
+            let etag = etag.get_or_insert_with(|| {
+                let etag = response.headers().get("etag");
+                etag.and_then(|etag| etag.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+            let mut body = response.body_mut().as_reader();
+            let error = loop {
+                if filled == buffer.len() {
+                    return Ok(std::mem::take(etag));
+                }
+                match body.read(&mut buffer[filled..]) {
+                    Ok(0) => break io_error("the response ended early"),
+                    Ok(count) => {
+                        filled += count;
+                        failures = 0;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) => break io_error(error),
+                }
+            };
+            failures += 1;
+            if failures == READ_ATTEMPTS {
+                return Err(error);
+            }
+        }
+    }
+
+    fn request_range(
+        &self,
+        offset: u64,
+        length: usize,
+        etag: Option<&str>,
+    ) -> Result<ureq::http::Response<Body>> {
         let mut headers = vec![(
             "Range".into(),
-            format!("bytes={offset}-{}", offset + buffer.len() as u64 - 1),
+            format!("bytes={offset}-{}", offset + length as u64 - 1),
         )];
-        if let Some(etag) = etag {
+        if let Some(etag) = etag.filter(|etag| !etag.is_empty()) {
             headers.push(("If-Match".into(), etag.into()));
         }
-        let mut response = self
+        let response = self
             .client
             .request("GET", Some(&self.client.parsed.path), "", headers, &[])?;
         self.client.check(&response, "Read to")?;
-        let etag = response
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        response
-            .body_mut()
-            .as_reader()
-            .read_exact(buffer)
-            .map_err(io_error)?;
-        Ok(etag)
+        Ok(response)
     }
 
     fn download_range(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {

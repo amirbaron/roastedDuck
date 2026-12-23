@@ -420,7 +420,8 @@ impl BlockHandle {
     /// Frees the buffer of this persistent block whenever its last pin is released,
     /// instead of keeping it cached until memory runs short as DuckDB does. Table data is
     /// read in a stream by scans: re-reading a block from the file (the operating
-    /// system's cache) costs less than keeping every scanned block resident.
+    /// system's cache) costs less than keeping every scanned block resident. Blocks of a
+    /// remote file stay cached.
     ///
     /// Called once for every segment stored in the block. A block holding several of them
     /// (DuckDB packs small segments of consecutive row groups into shared blocks) is
@@ -428,7 +429,7 @@ impl BlockHandle {
     /// loaded among the pool's recently released blocks
     /// ([`BufferPool::retain_released`](crate::BufferPool)) instead of being read again.
     pub fn release_on_unpin(&self) {
-        if self.block_manager.is_some() {
+        if self.block_manager.as_ref().is_some_and(|manager| !manager.is_remote()) {
             self.memory.release_on_unpin.store(true, Ordering::Relaxed);
             self.memory.segments.fetch_add(1, Ordering::Relaxed);
         }

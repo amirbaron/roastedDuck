@@ -33,6 +33,11 @@ pub trait BlockManager: Send + Sync + std::fmt::Debug {
     /// Whether this manager keeps everything in memory (no file).
     fn in_memory(&self) -> bool;
 
+    /// Whether blocks come from a remote file, where reading one again is a request.
+    fn is_remote(&self) -> bool {
+        false
+    }
+
     /// Fills `buffer` (header included) with the contents of block `block_id`.
     fn read(&self, block_id: BlockId, buffer: &mut FileBuffer) -> Result<()>;
 
