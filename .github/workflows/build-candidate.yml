@@ -85,6 +85,7 @@ jobs:
           before-script-linux: yum install -y perl-IPC-Cmd perl-Time-Piece
       - name: Install the independently rebuilt wheel
         run: |
+          python scripts/python-package/lift_module.py sdist-rebuilt-wheels/*.whl
           python -m venv source-test
           source-test/bin/python -m pip install sdist-rebuilt-wheels/*.whl
           source-test/bin/python scripts/release/smoke_python.py
