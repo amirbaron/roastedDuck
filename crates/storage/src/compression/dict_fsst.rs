@@ -159,7 +159,7 @@ impl DictFsstScanState {
     }
 
     /// `ReadLayout` + `Initialize(initialize_dictionary)`.
-    fn initialize(segment: &ColumnSegment, initialize_dictionary: bool) -> Result<Self> {
+    pub(super) fn initialize(segment: &ColumnSegment, initialize_dictionary: bool) -> Result<Self> {
         let data = segment.pin_persistent()?;
         let bytes = data.bytes();
         let mut reader = SegmentReader::from_segment(bytes, segment, "DICT_FSST segment")?;
@@ -351,7 +351,7 @@ impl DictFsstScanState {
 
     /// `ScanToFlatVector` / `Select`: rows `start + row` for every `row` of `rows`
     /// (ascending, below `count`) into rows `result_offset + row` of `result`.
-    fn scan_rows(
+    pub(super) fn scan_rows(
         &mut self,
         start: usize,
         count: usize,
@@ -432,17 +432,6 @@ impl DictFsstScanState {
         }
         Ok(())
     }
-}
-
-/// `DictFSSTCompressionStorage::StringFetchRow`: the dictionary is not built.
-pub(crate) fn fetch_row(
-    segment: &ColumnSegment,
-    row: usize,
-    result: &mut Vector,
-    result_index: usize,
-) -> Result<()> {
-    let mut state = DictFsstScanState::initialize(segment, false)?;
-    state.scan_rows(row, 1, 0..1, result, result_index)
 }
 
 impl SegmentScan for DictFsstScanState {

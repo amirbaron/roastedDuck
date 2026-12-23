@@ -505,26 +505,40 @@ pub(crate) fn segment_info(segment: &ColumnSegment) -> Result<Option<Vec<(String
     })
 }
 
-/// `CompressionFunction::fetch_row`: reads row `row` of a compressed segment into
-/// `result[result_index]`.
-pub(crate) fn fetch_row(
-    segment: &ColumnSegment,
-    row: usize,
-    result: &mut Vector,
-    result_index: usize,
-) -> Result<()> {
-    match segment.compression() {
-        // `StringFetchRow` reads the layout without validating the whole index buffer.
-        CompressionType::Dictionary if physical_type(segment) == PhysicalType::Varchar => {
-            dictionary::fetch_row(segment, row, result, result_index)
-        }
-        // `StringFetchRow` does not build the dictionary.
-        CompressionType::DictFsst if physical_type(segment) == PhysicalType::Varchar => {
-            dict_fsst::fetch_row(segment, row, result, result_index)
-        }
-        _ => {
-            let mut state = init_scan(segment)?;
-            state.scan(segment, row, 1, result, result_index)
+/// Reads single rows of a compressed segment (`CompressionFunction::fetch_row`).
+pub(crate) enum RowFetch {
+    /// `StringFetchRow` reads the layout without validating the whole index buffer.
+    Dictionary(dictionary::DictionaryScanState),
+    /// `StringFetchRow` does not build the dictionary.
+    DictFsst(dict_fsst::DictFsstScanState),
+    Scan(Box<dyn SegmentScan>),
+}
+
+impl RowFetch {
+    pub(crate) fn new(segment: &ColumnSegment) -> Result<Self> {
+        Ok(match segment.compression() {
+            CompressionType::Dictionary if physical_type(segment) == PhysicalType::Varchar => {
+                Self::Dictionary(dictionary::DictionaryScanState::read_layout(segment)?)
+            }
+            CompressionType::DictFsst if physical_type(segment) == PhysicalType::Varchar => {
+                Self::DictFsst(dict_fsst::DictFsstScanState::initialize(segment, false)?)
+            }
+            _ => Self::Scan(init_scan(segment)?),
+        })
+    }
+
+    /// Reads row `row` into `result[result_index]`.
+    pub(crate) fn fetch_row(
+        &mut self,
+        segment: &ColumnSegment,
+        row: usize,
+        result: &mut Vector,
+        result_index: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Dictionary(state) => state.scan_to_flat(row, 1, result, result_index, true),
+            Self::DictFsst(state) => state.scan_rows(row, 1, 0..1, result, result_index),
+            Self::Scan(state) => state.scan(segment, row, 1, result, result_index),
         }
     }
 }

@@ -723,21 +723,44 @@ impl ColumnSegment {
 
     /// Reads row `row` of the segment into `result[result_index]` (`FetchRow`).
     pub fn fetch_row(&self, row: u64, result: &mut Vector, result_index: usize) -> Result<()> {
-        if row > self.count() {
+        self.fetch_rows(0, &[row], result, result_index)
+    }
+
+    /// Reads the rows `rows` of the segment, which begins at row `row_start`, into
+    /// `result[result_index..]`. The segment stays pinned for all of them, as it does in
+    /// DuckDB's `ColumnFetchState`.
+    pub(super) fn fetch_rows(
+        &self,
+        row_start: u64,
+        rows: &[u64],
+        result: &mut Vector,
+        result_index: usize,
+    ) -> Result<()> {
+        if rows
+            .iter()
+            .any(|&row| row < row_start || row - row_start >= self.count())
+        {
             return Err(Error::internal(
                 "ColumnSegment::FetchRow - row_id out of range for segment",
             ));
         }
         self.keep_cached();
+        let mut rows = rows
+            .iter()
+            .map(|&row| (row - row_start) as usize)
+            .zip(result_index..);
         match self.compression {
             CompressionType::Constant | CompressionType::Empty => {
-                constant::scan(self, 1, result, result_index)
+                rows.try_for_each(|(_, index)| constant::scan(self, 1, result, index))
             }
             CompressionType::Uncompressed => {
                 let buffer = self.pin()?;
-                uncompressed::fetch_row(self, &buffer, row as usize, result, result_index)
+                rows.try_for_each(|(row, index)| uncompressed::fetch_row(self, &buffer, row, result, index))
             }
-            _ => compression::fetch_row(self, row as usize, result, result_index),
+            _ => {
+                let mut state = compression::RowFetch::new(self)?;
+                rows.try_for_each(|(row, index)| state.fetch_row(self, row, result, index))
+            }
         }
     }
 

@@ -103,7 +103,7 @@ impl DictionaryScanState {
     }
 
     /// `CompressedStringScanState::ReadLayout`.
-    fn read_layout(segment: &ColumnSegment) -> Result<Self> {
+    pub(super) fn read_layout(segment: &ColumnSegment) -> Result<Self> {
         let data = segment.pin_persistent()?;
         let bytes = data.bytes();
         let mut reader = SegmentReader::from_segment(bytes, segment, "dictionary segment")?;
@@ -243,7 +243,7 @@ impl DictionaryScanState {
 
     /// `ScanToFlatVector<NEEDS_STRING_OFFSET_CHECK>`: without the check the index buffer
     /// was validated by the scan's initialization.
-    fn scan_to_flat(
+    pub(super) fn scan_to_flat(
         &mut self,
         start: usize,
         count: usize,
@@ -289,18 +289,6 @@ impl DictionaryScanState {
         result.add_keep_alive(keep_alive);
         Ok(())
     }
-}
-
-/// `DictionaryCompressionStorage::StringFetchRow`: the layout without the whole-buffer
-/// validation, and the row's entry checked on its own.
-pub(crate) fn fetch_row(
-    segment: &ColumnSegment,
-    row: usize,
-    result: &mut Vector,
-    result_index: usize,
-) -> Result<()> {
-    let mut state = DictionaryScanState::read_layout(segment)?;
-    state.scan_to_flat(row, 1, result, result_index, true)
 }
 
 impl SegmentScan for DictionaryScanState {

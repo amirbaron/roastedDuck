@@ -1149,6 +1149,14 @@ impl RowGroup {
             .is_none_or(|info| info.fetch(transaction, row)))
     }
 
+    /// Keeps the rows of `rows` (within the row group) that are visible to the transaction.
+    pub(crate) fn retain_visible(&self, transaction: TransactionData, rows: &mut Vec<u64>) -> Result<()> {
+        if let Some(versions) = self.version_info()? {
+            versions.retain_visible(transaction, rows);
+        }
+        Ok(())
+    }
+
     /// Reads the rows `rows` of the columns `column_ids` into `result[result_index..]`
     /// (`FetchRows`).
     pub fn fetch_rows(

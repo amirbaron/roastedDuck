@@ -196,6 +196,10 @@ pub struct ColumnScanState {
     pub force_fetch_row: bool,
 }
 
+/// The rows of a vector from which on a fetch scans the vector rather than looking up every
+/// row on its own.
+const SCANNED_ROWS: usize = STANDARD_VECTOR_SIZE / 32;
+
 impl ColumnScanState {
     /// A scan state shaped for a column of type `ty` (`ColumnScanState::Initialize`).
     pub fn for_type(ty: &LogicalType) -> Self {
@@ -3210,49 +3214,49 @@ impl ColumnData {
     // Fetches and updates
     // ----------------------------------------------------------------------------------
 
-    /// Reads row `row` (within the row group) with the updates visible to `transaction`
-    /// into `result[result_index]` (`FetchRow`).
-    pub fn fetch_row(
+    /// Reads the rows `rows` of a column without children besides its validity, with the
+    /// updates visible to `transaction`, into `result[result_index..]` (`FetchRow`).
+    fn fetch_single_rows(
         &self,
         transaction: TransactionData,
-        row: u64,
+        rows: &[u64],
         result: &mut Vector,
         result_index: usize,
     ) -> Result<()> {
-        if row > self.count() {
-            return Err(Error::internal("ColumnData::FetchRow - row_id out of range"));
-        }
-        match &self.kind {
-            ColumnKind::Validity | ColumnKind::Standard { .. } => {
-                if let Some((_, node)) = self.segments.find(row) {
-                    node.node.fetch_row(row - node.row_start, result, result_index)?;
-                }
-                if let Some(updates) = self.update_segment() {
-                    updates.fetch_row(transaction, row, result, result_index)?;
-                }
-                if let ColumnKind::Standard { validity } = &self.kind {
-                    validity.fetch_row(transaction, row, result, result_index)?;
-                }
-                Ok(())
-            }
-            ColumnKind::Array { .. } if self.fetch_array(row, result, result_index)? => Ok(()),
-            ColumnKind::List { .. }
-            | ColumnKind::Struct { .. }
-            | ColumnKind::Array { .. }
-            | ColumnKind::Geometry { .. }
-            | ColumnKind::Variant { .. } => self.fetch_part_of_vector(
-                transaction,
-                &StorageIndex::default(),
-                &[row],
+        let mut position = 0;
+        while let Some(&row) = rows.get(position) {
+            let Some((_, node)) = self.segments.find(row) else {
+                position += 1;
+                continue;
+            };
+            let end = node.row_start + node.node.count();
+            let same = rows[position..]
+                .iter()
+                .take_while(|&&row| row >= node.row_start && row < end);
+            let next = position + same.count().max(1);
+            node.node.fetch_rows(
+                node.row_start,
+                &rows[position..next],
                 result,
-                result_index,
-            ),
+                result_index + position,
+            )?;
+            position = next;
         }
+        if let Some(updates) = self.update_segment() {
+            for (index, &row) in rows.iter().enumerate() {
+                updates.fetch_row(transaction, row, result, result_index + index)?;
+            }
+        }
+        if let ColumnKind::Standard { validity } = &self.kind {
+            validity.fetch_single_rows(transaction, rows, result, result_index)?;
+        }
+        Ok(())
     }
 
     /// Reads the rows `rows` of the part of the column `storage_index` names into
     /// `result[result_index..]` (`FetchRows`). Nested rows and pushed-down extracts are read
-    /// through a scan of their vector, once for rows of a vector that follow each other.
+    /// through a scan of their vector, once for rows of a vector that follow each other; so
+    /// are many rows of a vector of any column.
     pub fn fetch_rows(
         &self,
         transaction: TransactionData,
@@ -3261,21 +3265,26 @@ impl ColumnData {
         result: &mut Vector,
         result_index: usize,
     ) -> Result<()> {
-        let reads_single_rows = !storage_index.pushdown_extract
-            && match &self.kind {
-                ColumnKind::Validity | ColumnKind::Standard { .. } => true,
-                ColumnKind::Array { child, .. } => !child.has_lists(),
-                _ => false,
-            };
-        if reads_single_rows {
-            for (index, &row) in rows.iter().enumerate() {
-                self.fetch_row(transaction, row, result, result_index + index)?;
-            }
-            return Ok(());
+        if rows.iter().any(|&row| row >= self.count()) {
+            return Err(Error::internal("ColumnData::FetchRow - row_id out of range"));
         }
         let mut position = result_index;
         for rows in rows.chunk_by(|row, next| row / VECTOR_SIZE == next / VECTOR_SIZE) {
-            self.fetch_part_of_vector(transaction, storage_index, rows, result, position)?;
+            let reads_vector = storage_index.pushdown_extract || rows.len() >= SCANNED_ROWS;
+            match &self.kind {
+                ColumnKind::Validity | ColumnKind::Standard { .. } if !reads_vector => {
+                    self.fetch_single_rows(transaction, rows, result, position)?;
+                }
+                ColumnKind::Array { child, .. } if !reads_vector && !child.has_lists() => {
+                    for (index, &row) in rows.iter().enumerate() {
+                        if !self.fetch_array(row, result, position + index)? {
+                            let index = position + index;
+                            self.fetch_part_of_vector(transaction, storage_index, &[row], result, index)?;
+                        }
+                    }
+                }
+                _ => self.fetch_part_of_vector(transaction, storage_index, rows, result, position)?,
+            }
             position += rows.len();
         }
         Ok(())
@@ -3293,9 +3302,6 @@ impl ColumnData {
         let Some(&first) = rows.first() else {
             return Ok(());
         };
-        if rows.iter().any(|&row| row >= self.count()) {
-            return Err(Error::internal("ColumnData::FetchRow - row_id out of range"));
-        }
         let vector_start = first / VECTOR_SIZE * VECTOR_SIZE;
         let mut state = if storage_index.pushdown_extract {
             ColumnScanState::initialize(&self.ty, storage_index, None)?
@@ -3303,6 +3309,7 @@ impl ColumnData {
             ColumnScanState::for_type(&self.ty)
         };
         self.initialize_scan_with_offset(&mut state, vector_start)?;
+        state.keep_cached();
         let count = (self.count() - vector_start).min(VECTOR_SIZE) as usize;
         let mut vector = Vector::flat(result.logical_type().clone(), count);
         self.scan(

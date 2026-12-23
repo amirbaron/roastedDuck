@@ -737,11 +737,9 @@ impl RowGroupCollection {
             let (group, rest) = remaining.split_at(length);
             remaining = rest;
             rows.clear();
-            for &row_id in group {
-                let row = row_id as u64 - node.row_start;
-                if fetch_type == FetchType::Force || node.node.fetch(transaction, row)? {
-                    rows.push(row);
-                }
+            rows.extend(group.iter().map(|&row_id| row_id as u64 - node.row_start));
+            if fetch_type == FetchType::Transactional {
+                node.node.retain_visible(transaction, &mut rows)?;
             }
             node.node
                 .fetch_rows(transaction, column_ids, &rows, node.row_start, result, count)?;

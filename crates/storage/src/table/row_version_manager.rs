@@ -217,6 +217,18 @@ impl RowVersionManager {
         }
     }
 
+    /// Keeps the rows of `rows` that are visible to the transaction.
+    pub(crate) fn retain_visible(&self, transaction: TransactionData, rows: &mut Vec<u64>) {
+        let state = self.lock();
+        rows.retain(|&row| {
+            let vector = state
+                .vectors
+                .get((row / VECTOR_SIZE) as usize)
+                .and_then(Option::as_ref);
+            vector.is_none_or(|info| info.fetch(transaction, (row % VECTOR_SIZE) as usize))
+        });
+    }
+
     /// Whether this row's deletion has committed, ignoring insertion visibility.
     pub(crate) fn is_committed_deleted(&self, row: u64) -> bool {
         self.lock()
