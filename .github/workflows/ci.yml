@@ -4,6 +4,11 @@ on:
     branches: [main, v1.5-variegata, v2.0-cyanoptera, amirbaron/rust-duckdb-port]
   pull_request:
   workflow_dispatch:
+    inputs:
+      corpus:
+        description: Run DuckDB's whole SQL corpus, too
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -67,6 +72,46 @@ jobs:
         run: |
           cargo build --locked --release -p slt -j 2
           SLT=target/release/slt ENGINES=rust scripts/regressions.sh
+  corpus:
+    # DuckDB's sqllogictest corpus on roastedDuck alone: every file that conformance/passing.txt
+    # lists has to pass.
+    if: inputs.corpus
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      SLT_MEMORY_LIMIT: 4GB
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: duckdb/duckdb
+          ref: 8d78114e90a53823803660bf821f6073ac87da8c # v2.0.1
+          path: duckdb
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup show
+      - name: Build the runner
+        run: cargo build --locked --release -p slt -j 2
+      - name: SQL corpus
+        run: |
+          target/release/slt run --engine rust --root "$PWD/duckdb" --jobs 3 --timeout-secs 600 --out corpus.jsonl test > corpus.log 2>&1 || true
+          sed -n '/^group/,$p' corpus.log
+          target/release/slt ratchet check --full corpus.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corpus-${{ matrix.os }}
+          path: |
+            corpus.jsonl
+            corpus.log
+          retention-days: 14
   packaging:
     runs-on: ubuntu-24.04
     steps:
