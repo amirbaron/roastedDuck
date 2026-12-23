@@ -7,8 +7,9 @@
 //! pipeline completes, while the scheduler's workers help. A [`QueryExecution`] lets the
 //! caller drive that work one task at a time (pending query results).
 
-mod runtime_filters;
+mod preferred_order;
 mod recursive;
+mod runtime_filters;
 pub(crate) use recursive::RecursiveExecution;
 
 use std::collections::{HashMap, HashSet};
@@ -181,6 +182,7 @@ impl QueryExecution {
             options.preserve_insertion_order,
             &options.estimates,
             operator_limit,
+            recursive.is_none().then(|| env.threads()),
         )?;
         let producer = env.scheduler.create_producer(options.stack);
         let opener = roastedduck_function::file_system::opener();
@@ -472,7 +474,6 @@ impl Executor {
     ) -> Result<SinkState> {
         QueryExecution::new_epoch(root, env, options, Some(recursive))?.finish_epoch(Some(recursive))
     }
-
 
     /// Runs the plan rooted at `root` (a sink, e.g. a result collector) to completion and
     /// returns the root's finalized sink state.
@@ -889,7 +890,9 @@ impl ExecutorShared {
                 if !child1_meta.coordinates_build(&graph.pipelines, &self.client.estimates) {
                     continue;
                 }
-                let Some(first) = event_map.get(&child1_meta.base()) else { continue };
+                let Some(first) = event_map.get(&child1_meta.base()) else {
+                    continue;
+                };
                 for &child2 in children {
                     let child2_meta = &graph.meta_pipelines[child2];
                     if child2_meta.kind != MetaPipelineType::JoinBuild
@@ -898,12 +901,15 @@ impl ExecutorShared {
                     {
                         continue;
                     }
-                    let Some(second) = event_map.get(&child2_meta.base()) else { continue };
+                    let Some(second) = event_map.get(&child2_meta.base()) else {
+                        continue;
+                    };
                     first.prepare_finish.add_dependency(&second.pipeline);
                     first.finish.add_dependency(&second.prepare_finish);
                 }
             }
         }
+        preferred_order::schedule(graph, &events, &event_map);
         runtime_filters::schedule(graph, &events, &event_map, &self.client.estimates);
         debug_assert!(events_are_acyclic(&events));
         lock(&self.events).extend(events.iter().cloned());
@@ -950,16 +956,28 @@ impl ExecutorShared {
                 pipeline.profile_cte(profiler);
             }
             if let Some((exchange, _)) = &pipeline.buffered_input {
-                profiler.record_extra_info(operator_key(&pipeline.source), vec![
-                    ("CTE Mode".into(), "BUFFERED".into()),
-                    ("Scan Mode".into(), if exchange.batch_scan { "BATCH" } else { "CHUNK" }.into()),
-                ]);
+                profiler.record_extra_info(
+                    operator_key(&pipeline.source),
+                    vec![
+                        ("CTE Mode".into(), "BUFFERED".into()),
+                        (
+                            "Scan Mode".into(),
+                            if exchange.batch_scan { "BATCH" } else { "CHUNK" }.into(),
+                        ),
+                    ],
+                );
             }
         }
         // Chunk readers share one ordered cursor. Batch readers claim
         // whole packets, so their tasks can run on separate workers.
-        if pipeline.buffered_input.as_ref().is_some_and(|(exchange, _)| !exchange.batch_scan)
-            || pipeline.buffered_output.as_ref().is_some_and(|exchange| !exchange.batch_scan)
+        if pipeline
+            .buffered_input
+            .as_ref()
+            .is_some_and(|(exchange, _)| !exchange.batch_scan)
+            || pipeline
+                .buffered_output
+                .as_ref()
+                .is_some_and(|exchange| !exchange.batch_scan)
         {
             count = 1;
         }
@@ -1031,7 +1049,9 @@ impl ExecutorShared {
             ));
         }
         let active_threads = self.env.threads();
-        let active_threads = self.epoch.as_ref().map_or(active_threads, |epoch| epoch.limit_workers(pipeline,active_threads));
+        let active_threads = self.epoch.as_ref().map_or(active_threads, |epoch| {
+            epoch.limit_workers(pipeline, active_threads)
+        });
         let mut max_threads = if pipeline.external_input || pipeline.buffered_input.is_some() {
             active_threads
         } else {
@@ -1331,8 +1351,7 @@ impl ExecutorTask {
                     &task_context(&self.executor, self.thread_index, self.task_id),
                     pipeline,
                     *task,
-                )?
-                    == FinalizeTaskResult::Blocked
+                )? == FinalizeTaskResult::Blocked
                 {
                     return Ok(TaskExecutionResult::Blocked);
                 }
@@ -1368,8 +1387,7 @@ impl Task for ExecutorTask {
             .clone()
             .map(roastedduck_function::file_system::activate_opener);
         // The thread's expression executors verify vectors as the query's setting asks.
-        let _verification =
-            crate::expression_executor::activate_vector_verification(&self.executor.client);
+        let _verification = crate::expression_executor::activate_vector_verification(&self.executor.client);
         match catch_unwind(AssertUnwindSafe(|| self.execute_task(mode))) {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {

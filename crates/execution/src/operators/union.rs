@@ -7,15 +7,23 @@ use crate::operator::{PhysicalOperator, PhysicalRef};
 #[derive(Debug)]
 pub struct PhysicalUnion {
     types: Vec<LogicalType>,
-    children: [PhysicalRef; 2],
+    children: Vec<PhysicalRef>,
+    allow_out_of_order: bool,
 }
 
 impl PhysicalUnion {
-    pub fn new(types: Vec<LogicalType>, left: PhysicalRef, right: PhysicalRef) -> Self {
+    pub fn new(types: Vec<LogicalType>, children: Vec<PhysicalRef>, allow_out_of_order: bool) -> Self {
         Self {
             types,
-            children: [left, right],
+            children,
+            allow_out_of_order,
         }
+    }
+
+    /// Whether the inputs may run at the same time. Otherwise each input, with everything
+    /// it is computed from, runs after the inputs before it.
+    pub fn allow_out_of_order(&self) -> bool {
+        self.allow_out_of_order
     }
 }
 

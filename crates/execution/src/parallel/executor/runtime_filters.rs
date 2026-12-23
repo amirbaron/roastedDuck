@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{CardinalityEstimates, Event, MetaPipelineType, PipelineEventStack, PipelineGraph};
 use super::operator_key;
+use super::{CardinalityEstimates, Event, MetaPipelineType, PipelineEventStack, PipelineGraph};
 
 fn key(event: &Arc<Event>) -> usize {
     Arc::as_ptr(event).addr()

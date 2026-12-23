@@ -169,6 +169,13 @@ impl DelimJoins {
 #[derive(Clone, Debug, Default)]
 pub struct CardinalityEstimates(Arc<HashMap<usize, u64>>);
 
+#[cfg(test)]
+impl FromIterator<(usize, u64)> for CardinalityEstimates {
+    fn from_iter<I: IntoIterator<Item = (usize, u64)>>(estimates: I) -> Self {
+        Self(Arc::new(estimates.into_iter().collect()))
+    }
+}
+
 impl CardinalityEstimates {
     /// The estimate for `op`, 0 if it has none.
     pub fn get(&self, op: &PhysicalRef) -> u64 {
@@ -2198,6 +2205,7 @@ impl PlanGenerator {
             LogicalKind::SetOperation {
                 operator_type,
                 setop_all,
+                allow_out_of_order,
                 ..
             } => {
                 if operator_type != LogicalOperatorType::LogicalUnion {
@@ -2209,14 +2217,8 @@ impl PlanGenerator {
                     let client = self.context.as_ref().map(|context| &*context.client);
                     return except_or_intersect(client, operator_type, setop_all, types, left, right);
                 }
-                let inputs: Vec<PhysicalRef> = children.by_ref().collect();
-                let mut inputs = inputs.into_iter().rev();
-                let mut plan = inputs
-                    .next()
-                    .ok_or_else(|| Error::internal("UNION without inputs"))?;
-                for left in inputs {
-                    plan = Arc::new(PhysicalUnion::new(types.clone(), left, plan));
-                }
+                let inputs = children.by_ref().collect();
+                let plan: PhysicalRef = Arc::new(PhysicalUnion::new(types.clone(), inputs, allow_out_of_order));
                 if setop_all {
                     plan
                 } else {
