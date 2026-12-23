@@ -274,18 +274,17 @@ impl BuildProbeSideOptimizer {
         let rhs_cardinality = known_or_estimated_cardinality(&mut op.children[1]);
         let left_child_joins = child_has_joins(&op.children[0]);
         let right_child_joins = child_has_joins(&op.children[1]);
-        // An input that is estimated empty often is not: the estimate rounds down. DuckDB takes it
-        // for smaller than anything else. If both sides are, or if a join is one side of a cross
-        // product, which goes through all rows built for every chunk of the other side, it counts
-        // as one row here, and the narrower rows are built.
+        // DuckDB takes an input that is estimated empty for smaller than anything else. If the
+        // estimate was only rounded down, or both sides are estimated empty, it counts as one row
+        // here, and the narrower rows are built.
         let is_estimated = lhs_cardinality.max(rhs_cardinality) > 0;
-        let is_cross_product = matches!(op.kind, LogicalKind::CrossProduct);
-        let build_size_of = |side: usize, rows: u64, joins: usize| {
-            let is_rounded = !is_estimated || is_cross_product && joins > 0;
-            build_size(&op.children[side].types, rows.max(u64::from(is_rounded)))
+        let build_size_of = |side: usize, rows: u64| {
+            let input = &op.children[side];
+            let is_one = rows == 0 && (!is_estimated || is_rounded_to_empty(input));
+            build_size(&input.types, if is_one { 1 } else { rows })
         };
-        let mut left_side_build_cost = build_size_of(0, lhs_cardinality, left_child_joins);
-        let mut right_side_build_cost = build_size_of(1, rhs_cardinality, right_child_joins);
+        let mut left_side_build_cost = build_size_of(0, lhs_cardinality);
+        let mut right_side_build_cost = build_size_of(1, rhs_cardinality);
         let mut swap = false;
         if let LogicalKind::ComparisonJoin(join) = &op.kind
             && join.operator_type == LogicalOperatorType::LogicalComparisonJoin
@@ -486,6 +485,32 @@ fn child_has_joins(op: &LogicalOperator) -> usize {
         return 1 + child_has_joins(first) + child_has_joins(second);
     }
     child_has_joins(first)
+}
+
+/// Whether `op` outputs a join that is estimated empty although its inputs have rows.
+fn is_rounded_to_empty(op: &LogicalOperator) -> bool {
+    match (&op.kind, op.children.as_slice()) {
+        (LogicalKind::Projection { .. } | LogicalKind::Filter { .. }, [input]) => is_rounded_to_empty(input),
+        (
+            LogicalKind::ComparisonJoin(_) | LogicalKind::AnyJoin { .. } | LogicalKind::CrossProduct,
+            inputs,
+        ) => !inputs.iter().any(is_exactly_empty),
+        _ => false,
+    }
+}
+
+/// Whether `op` cannot have rows because a table it reads has none.
+fn is_exactly_empty(op: &LogicalOperator) -> bool {
+    match (&op.kind, op.children.as_slice()) {
+        (LogicalKind::Get(_), []) => op.estimated_cardinality == Some(0),
+        (LogicalKind::EmptyResult { .. }, _) => true,
+        (LogicalKind::Projection { .. } | LogicalKind::Filter { .. }, [input]) => is_exactly_empty(input),
+        (LogicalKind::CrossProduct, inputs) => inputs.iter().any(is_exactly_empty),
+        (LogicalKind::ComparisonJoin(join), inputs) if join.join_type == JoinType::Inner => {
+            inputs.iter().any(is_exactly_empty)
+        }
+        _ => false,
+    }
 }
 
 /// The estimated size of a hash table on rows of `types` (DuckDB's `GetBuildSize`): the
