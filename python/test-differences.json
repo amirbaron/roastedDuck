@@ -1,0 +1,43 @@
+{
+  "description": "The tests of tests/fast at the commit of upstream.json whose verdict differs from the official wheel's. The key is the start of the test's name.",
+  "tests": {
+    "tests.fast.relational_api.test_tpc_translations::test_tpc": {
+      "official": "skipped",
+      "ours": "passed",
+      "reason": "The tpch and tpcds extensions are built in here."
+    },
+    "tests.fast.arrow.scan.test_arrow_scan_row_ranges.TestEngineConversions::test_a_struct_dictionary_without_a_null_value_reads_its_values[": {
+      "official": "xfailed",
+      "ours": "failure",
+      "reason": "Upstream marks a defect of DuckDB with xfail(strict=True). The test passes here."
+    },
+    "tests.fast.arrow.scan.test_arrow_scan_streams.TestTemporalAndBinaryTypes::test_a_coarse_timestamp_beyond_microseconds_try_casts_to_null[VARCHAR-": {
+      "official": "xfailed",
+      "ours": "failure",
+      "reason": "Upstream marks a defect of DuckDB with xfail(strict=True). The test passes here."
+    },
+    "tests.fast.test_filesystem.TestFilesystemModificationTime::test_last_modified_is_null_on_a_remote_protocol_when_the_filesystem_has_no_modified[with-content]": {
+      "official": "xfailed",
+      "ours": "failure",
+      "reason": "Upstream marks a defect of DuckDB with xfail(strict=True). The test passes here."
+    },
+    "tests.fast.test_exit_leak_report::test_the_module_has_its_own_nanobind_domain": {
+      "official": "passed",
+      "ours": "failure",
+      "reason": "Reads nanobind's report of leaked instances. This module uses PyO3."
+    },
+    "tests.fast.test_exit_leak_report::test_the_switch_turns_the_report_on_in_every_build[": {
+      "official": "passed",
+      "ours": "failure",
+      "reason": "Reads nanobind's report of leaked instances. This module uses PyO3."
+    },
+    "tests.fast.test_nanobind_cutover_regressions.TestEnumDefaultRendersAsMember::test_nb_signature_default_object_is_enum_member": {
+      "official": "passed",
+      "ours": "failure",
+      "reason": "Reads the __nb_signature__ of nanobind's functions. This module uses PyO3."
+    }
+  },
+  "races": {
+    "tests.fast.api.test_execute_contract.TestOpenResultIsExclusive::test_joining_two_lazy_polars_frames_of_one_connection_settles": "Uses a connection while a thread of Polars may still have it. Passes and fails with both wheels."
+  }
+}

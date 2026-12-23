@@ -280,7 +280,7 @@ jobs:
           - os: macos-26
             platform: macos-arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
         with:
@@ -430,7 +430,6 @@ jobs:
             qualification/validation-provenance.json
             qualification/release.json
             qualification/*/*/*.json
-            qualification/*/*/*.jsonl
             qualification/*/*/*.xml
             qualification/*/*/*.log
             qualification/*/*/requirements.txt

@@ -48,8 +48,9 @@ class QualificationGateTests(unittest.TestCase):
                 image = hashlib.sha256((name + "native").encode()).hexdigest()
                 wheel = hashlib.sha256(name.encode()).hexdigest()
                 cell = q / "qualification" / cell_name
-                self.write(cell / "comparison.json", {"passed": True, "differences": {}, "explicit_outcome_difference": False,
-                           "wheel": name, "engines": {engine: {"exit_code": 0, "counts": {"pass": 3455}} for engine in ["rust", "cpp"]}})
+                self.write(cell / "comparison.json", {"passed": True, "undeclared": [],
+                           "differences": {"tests.fast.a::b": {"official": "skipped", "ours": "passed", "message": "", "declared": True}},
+                           "wheel": name, "engines": {engine: {"exit_code": 1, "counts": {"passed": 18030}} for engine in ["rust", "cpp"]}})
                 self.write(cell / "rust/identity.json", {"sha256": image})
                 self.write(cell / "rust/pytest-identity.json", {"native_sha256": image})
                 self.write(cell / "rust/install.json", {"install": [{"download_info": {"archive_info": {"hashes": {"sha256": wheel}}}}]})
@@ -139,7 +140,11 @@ class QualificationGateTests(unittest.TestCase):
                            lambda v: v["physical_encrypted_headers"][0].update(cipher_byte=2))
 
     def test_python_regression(self):
-        self.reject_change("qualification-macos-arm64/qualification/cp311/comparison.json", lambda v: v.update(explicit_outcome_difference=True))
+        self.reject_change("qualification-macos-arm64/qualification/cp311/comparison.json", lambda v: v.update(undeclared=["tests.fast.a::c"]))
+
+    def test_python_difference_that_is_not_declared(self):
+        self.reject_change("qualification-macos-arm64/qualification/cp311/comparison.json",
+                           lambda v: v["differences"]["tests.fast.a::b"].update(declared=False))
 
 
 if __name__ == "__main__":

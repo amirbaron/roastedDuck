@@ -11,7 +11,8 @@ an SDK tarball for a Homebrew bottle or invent artifact checksums.
 locked dependency graph. It scans dependencies, builds native SDKs and two
 Python wheels per platform (`wheel_matrix.py`: one for CPython 3.11, one of the stable ABI for
 3.12 and later), executes security/persistence harnesses on native
-targets, compares the pinned Python fast suite with the official C++ control,
+targets, compares the pinned Python fast suite with the official C++ control (every verdict must be
+the same, except those that `python/test-differences.json` declares with a reason),
 and rebuilds an extracted source archive outside the checkout. Each native target
 also runs the full public C API (199 cases), isolated ADBC (105 cases), Go (1,007
 cases), and Swift (132 upstream cases plus one image-identity case) suites.

@@ -5,7 +5,7 @@ Usage: run-upstream.py PYTHON DUCKDB_PYTHON_CHECKOUT OUTPUT_DIR [--reference JUN
 The checkout is that of `python/upstream.json`. The tests run in a working directory, home and
 temporary directory of their own below OUTPUT_DIR, which must be new. Without arguments for pytest
 they are `tests/fast` in three processes. The reference is the `junit.xml` of a run with the
-official wheel.
+official wheel; differences that `python/test-differences.json` does not declare are printed.
 """
 
 import argparse
@@ -14,30 +14,22 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import xml.etree.ElementTree as ElementTree
 
-
-def verdicts(path):
-    found = {}
-    for case in ElementTree.parse(path).getroot().iter("testcase"):
-        verdict, message = "passed", ""
-        for child in case:
-            if child.tag in ("failure", "error", "skipped"):
-                verdict = "xfailed" if child.get("type") == "pytest.xfail" else child.tag
-                message = child.get("message") or ""
-        found[f"{case.get('classname')}::{case.get('name')}"] = (verdict, message)
-    return found
+import verdicts
 
 
 def compare(reference, path):
-    expected, actual = verdicts(reference), verdicts(path)
+    official, ours = verdicts.read(reference), verdicts.read(path)
+    differences = verdicts.differences(official, ours)
     groups = collections.Counter()
-    for name in sorted(expected.keys() | actual.keys()):
-        before, after = expected.get(name, ("absent", "")), actual.get(name, ("absent", ""))
-        if before[0] != after[0]:
-            groups[f"{before[0]} -> {after[0]}"] += 1
-            print(f"{before[0]} -> {after[0]}: {name}\n    {after[1][:300]!r}")
-    print(f"{len(expected)} and {len(actual)} tests, {sum(groups.values())} verdicts differ: {dict(groups)}")
+    for name, difference in differences.items():
+        change = f"{difference['official']} -> {difference['ours']}"
+        groups[change] += 1
+        if not difference["declared"]:
+            print(f"{change}: {name}\n    {difference['message'][:300]!r}")
+    undeclared = sum(not difference["declared"] for difference in differences.values())
+    print(f"{len(official)} and {len(ours)} tests, {len(differences)} verdicts differ: {dict(groups)}")
+    print(f"{undeclared} of them are not in {verdicts.DECLARED.name}")
 
 
 def main():

@@ -5,16 +5,6 @@ import os
 from pathlib import Path
 
 
-def pytest_runtest_logreport(report):
-    path = os.environ.get("ROASTEDDUCK_PYTEST_EVENTS")
-    if path:
-        with Path(path).open("a") as stream:
-            stream.write(json.dumps({
-                "nodeid": report.nodeid, "when": report.when, "outcome": report.outcome,
-                "wasxfail": getattr(report, "wasxfail", None),
-            }) + "\n")
-
-
 def pytest_sessionstart(session):
     import duckdb
     import _duckdb

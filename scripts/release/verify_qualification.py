@@ -42,11 +42,12 @@ def verify(inputs, manifest, commit):
             wheel = platform_wheels[abi]
             cell = qualification / "qualification" / name
             comparison = read(cell / "comparison.json")
-            assert comparison["passed"] is True and comparison["differences"] == {} and comparison["explicit_outcome_difference"] is False
+            assert comparison["passed"] is True and comparison["undeclared"] == []
+            assert all(difference["declared"] is True for difference in comparison["differences"].values())
             assert comparison["wheel"] == wheel["filename"]
             for engine in ["rust", "cpp"]:
-                assert comparison["engines"][engine]["exit_code"] == 0
-                assert comparison["engines"][engine]["counts"]["pass"] > 3000
+                assert comparison["engines"][engine]["exit_code"] in {0, 1}
+                assert comparison["engines"][engine]["counts"]["passed"] > 17000
             for file, key in [("identity.json", "sha256"), ("pytest-identity.json", "native_sha256")]:
                 assert read(cell / "rust" / file)[key] == wheel["native_sha256"]
             installed = read(cell / "rust/install.json")["install"]

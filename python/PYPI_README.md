@@ -83,7 +83,6 @@ cryptography dependencies may contain non-Rust code.
 DuckDB is a trademark of the DuckDB Foundation. roastedDuck is not affiliated
 with or endorsed by the Foundation.
 
-
 ## Bundled extensions
 
 roastedDuck ships Rust implementations of DuckDB's most used extensions in the
@@ -99,7 +98,8 @@ binaries:
 | `postgres_scanner` | `ATTACH ... (TYPE postgres)`, `postgres_scan`, `postgres_query` and writes |
 | `avro` | Read Avro files with `read_avro` and write them with `COPY ... TO` |
 | `excel` | XLSX import and export, worksheet selection, and Excel-style number formatting |
-| `fts`, `vss` | Full-text search (BM25) and in-memory HNSW vector indexes |
+| `fts`, `vss` | Full-text search (BM25) and HNSW vector indexes |
+| `quack` | DuckDB's client/server protocol: serve a database over HTTP and attach it elsewhere |
 
 ```python
 con = duckdb.connect(":memory:")
@@ -124,8 +124,8 @@ con.load_extension("vss")
 
 Load implementations before executing batches containing their pragmas. FTS uses
 ordinary persisted tables and BM25 macros; rebuild its snapshot after document
-changes. VSS provides in-memory Rust HNSW indexes. HNSW persistence remains out of
-scope. See the [extension guide](https://amirbaron.github.io/roastedDuck/extensions/).
+changes. An HNSW index in a database file needs
+`SET hnsw_enable_experimental_persistence = true`, as in DuckDB. See the [extension guide](https://amirbaron.github.io/roastedDuck/extensions/).
 
 ### Excel workbooks
 
