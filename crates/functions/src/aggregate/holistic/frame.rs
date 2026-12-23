@@ -64,6 +64,20 @@ impl<'a, K: StoredKind> FrameValues<'a, K> {
 /// The frames of at most this many rows whose values a thread keeps in order itself.
 const MAX_SORTED_ROWS: usize = 4096;
 
+/// Whether so many rows are in only one of the frames `last` and `frames` that following the
+/// change is no less work than starting over.
+pub(super) fn is_new_frame(last: &[WindowFrame], frames: &[WindowFrame]) -> bool {
+    let mut changed = 0;
+    rows_not_in(last, frames, |rows| changed += rows.len());
+    rows_not_in(frames, last, |rows| changed += rows.len());
+    changed > width(frames) / 8
+}
+
+/// The number of rows in `frames`.
+pub(super) fn width(frames: &[WindowFrame]) -> usize {
+    frames.iter().map(|frame| frame.rows().len()).sum()
+}
+
 /// The values of a thread's frame in order.
 #[derive(Debug, Default)]
 pub(super) struct SortedFrame {
@@ -76,12 +90,8 @@ pub(super) struct SortedFrame {
 impl SortedFrame {
     /// Goes on to the next frame.
     fn move_to<K: StoredKind>(&mut self, partition: &FrameValues<'_, K>, frames: &[WindowFrame]) {
-        let mut changed = 0;
-        rows_not_in(&self.frames, frames, |rows| changed += rows.len());
-        rows_not_in(frames, &self.frames, |rows| changed += rows.len());
-        let width: usize = frames.iter().map(|frame| frame.rows().len()).sum();
         let sorted = &mut self.rows;
-        if changed > width / 8 {
+        if is_new_frame(&self.frames, frames) {
             sorted.clear();
             let rows = frames.iter().flat_map(|frame| frame.rows());
             sorted.extend(
@@ -89,7 +99,7 @@ impl SortedFrame {
                     .map(|row| row as u32),
             );
             sorted.sort_unstable_by(|&a, &b| partition.compare(a, b));
-            self.sorted += width;
+            self.sorted += width(frames);
         } else {
             rows_not_in(&self.frames, frames, |rows| {
                 for row in rows {
@@ -277,8 +287,7 @@ impl<'a, 'p, K: StoredKind> FrameOrder<'a, 'p, K> {
         tree: &'a OnceLock<RankTree>,
         sorted: &'a mut SortedFrame,
     ) -> Self {
-        let width: usize = frames.iter().map(|frame| frame.rows().len()).sum();
-        let needs_tree = width > MAX_SORTED_ROWS || sorted.sorted > partition.count;
+        let needs_tree = width(frames) > MAX_SORTED_ROWS || sorted.sorted > partition.count;
         let tree = tree
             .get()
             .or_else(|| needs_tree.then(|| tree.get_or_init(|| RankTree::new(partition))));

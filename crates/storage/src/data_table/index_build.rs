@@ -360,7 +360,7 @@ fn build<R: KeyRow>(
         // The index needs memory, too, and merging copies the rows.
         let index_memory = art.in_memory_size() as u64;
         let batch = Arc::new(Batch {
-            budget: scan.buffer_manager.max_memory().saturating_sub(index_memory) / 8,
+            budget: scan.buffer_manager.max_memory().saturating_sub(index_memory) / R::MEMORY_SHARE,
             used: AtomicU64::new(0),
             is_full: AtomicBool::new(false),
             is_last: AtomicBool::new(false),

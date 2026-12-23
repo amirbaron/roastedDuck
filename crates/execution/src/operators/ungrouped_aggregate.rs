@@ -5,8 +5,8 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use roastedduck_common::{Error, Result};
 use roastedduck_buffer::BufferManager;
+use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{AggregateInput, StateMemory};
 use roastedduck_function::{AggregateOps, StatePtr};
 use roastedduck_planner::expression::BoundAggregateExpression as BoundAggregate;
@@ -15,7 +15,9 @@ use roastedduck_row::{PartitionedTupleData, TupleDataCollection};
 use roastedduck_types::{DataChunk, LogicalType, Value, Vector};
 
 use crate::aggregate_hashtable::{GroupedAggregateHashTable, initial_capacity};
-use crate::operator::{ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality};
+use crate::operator::{
+    ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality,
+};
 use crate::operators::hash_aggregate::{
     abandon_table, external_radix_bits, finalize_capacity, partition_bytes, partition_rows, repartitioned,
     table_data,
@@ -134,10 +136,11 @@ impl AggregateStates {
             // SAFETY: both states are initialised; the caller holds `target` exclusively, and
             // these states are destroyed right after.
             unsafe {
-                aggregate
-                    .function
-                    .ops
-                    .combine_destructive(&[self.state(index)], &[target.state(index)], data)?;
+                aggregate.function.ops.combine_destructive(
+                    &[self.state(index)],
+                    &[target.state(index)],
+                    data,
+                )?;
             }
         }
         target.stored_memory.extend(self.state_memory.take());
@@ -207,17 +210,21 @@ impl UngroupedAggregateExecuteState {
     /// with their count; `None` when no row passes (the state stays as it is: constant
     /// arguments must not be counted for zero rows).
     fn aggregate_input(&mut self, index: usize, chunk: &DataChunk) -> Result<Option<(DataChunk, usize)>> {
-        let mut input = chunk.clone();
+        let mut filtered = None;
         if let Some(filter) = &mut self.filters[index] {
             let passed = filter.select(chunk, &mut self.selection)?;
             if passed == 0 {
                 return Ok(None);
             }
             let sel = roastedduck_types::SelectionVector::new(std::mem::take(&mut self.selection));
-            input = DataChunk::new(chunk.columns().iter().map(|c| c.slice(&sel)).collect(), passed);
+            filtered = Some(DataChunk::new(
+                chunk.columns().iter().map(|c| c.slice(&sel)).collect(),
+                passed,
+            ));
         }
+        let input = filtered.as_ref().unwrap_or(chunk);
         let mut arguments = DataChunk::default();
-        self.arguments[index].execute(&input, &mut arguments)?;
+        self.arguments[index].execute(input, &mut arguments)?;
         Ok(Some((arguments, input.len())))
     }
 
@@ -398,7 +405,10 @@ impl Sink for PhysicalUngroupedAggregate {
             .into_iter()
             .unzip();
         Ok(UngroupedGlobal {
-            states: Mutex::new(AggregateStates::new(&self.aggregates, Some(&ctx.env.buffer_manager))),
+            states: Mutex::new(AggregateStates::new(
+                &self.aggregates,
+                Some(&ctx.env.buffer_manager),
+            )),
             distinct: self
                 .aggregates
                 .iter()

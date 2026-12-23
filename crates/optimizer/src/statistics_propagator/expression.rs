@@ -357,10 +357,15 @@ impl StatisticsPropagator<'_> {
         let Some(child_stats) = self.propagate_expression(&mut cast.child)? else {
             return Ok(None);
         };
-        let mut result = try_propagate_cast(&child_stats, &cast.child.return_type, &target);
-        if cast.try_cast
-            && let Some(result) = &mut result
+        let source = cast.child.return_type.clone();
+        let try_cast = cast.try_cast;
+        if let Some(stats) =
+            function::propagate_constant_inputs(self, expression, std::slice::from_ref(&child_stats))
         {
+            return Ok(Some(stats));
+        }
+        let mut result = try_propagate_cast(&child_stats, &source, &target);
+        if try_cast && let Some(result) = &mut result {
             result.set_has_null();
         }
         Ok(result)

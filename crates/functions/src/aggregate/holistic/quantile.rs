@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
     Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
-    Typed, WindowAggregate, WindowFrames, WindowPartitionInput, WindowStates,
+    Typed, WindowAggregate, WindowFrame, WindowFrames, WindowPartitionInput, WindowStates,
 };
 use roastedduck_function::cast::numeric::{i128_to_f64, interpolate_f64, interpolate_i128};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
@@ -23,7 +23,7 @@ use roastedduck_types::{
     Date, Interval, LogicalType, LogicalTypeId, NativeType, PhysicalType, Timestamp, Value, Vector,
 };
 
-use super::frame::{FrameOrder, FrameValues, RankTree, SortedFrame, thread_state};
+use super::frame::{FrameOrder, FrameValues, RankTree, SortedFrame, is_new_frame, thread_state, width};
 use crate::aggregate::nested::list::{append_list, list_parts};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
 use crate::signature::type_id;
@@ -265,8 +265,7 @@ impl<K: StoredKind> OrderedValues<K> for StateValues<'_, K> {
 
     fn nth(&mut self, rank: usize) -> Result<K::Ref<'_>> {
         if rank >= self.placed {
-            self.values[self.placed..]
-                .select_nth_unstable_by(rank - self.placed, compare::<K>(self.desc));
+            self.values[self.placed..].select_nth_unstable_by(rank - self.placed, compare::<K>(self.desc));
             self.placed = rank + 1;
         }
         Ok(K::borrow(&self.values[rank]))
@@ -285,7 +284,11 @@ impl<K: StoredKind> OrderedValues<K> for WindowValues<'_, '_, K> {
     }
 
     fn nth(&mut self, rank: usize) -> Result<K::Ref<'_>> {
-        let rank = if self.desc { self.values.len() - 1 - rank } else { rank };
+        let rank = if self.desc {
+            self.values.len() - 1 - rank
+        } else {
+            rank
+        };
         self.values.nth(rank)
     }
 }
@@ -528,7 +531,11 @@ impl Continuous for IntervalQuantile {
         use roastedduck_types::Interval;
         let lo_micros = lo.total_micros().unwrap_or_default();
         let delta = hi.total_micros().unwrap_or_default().wrapping_sub(lo_micros);
-        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "std::llround")]
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "std::llround"
+        )]
         let scaled = (delta as f64 * d).round() as i64;
         Ok(Interval::from_micros(lo_micros.wrapping_add(scaled)))
     }
@@ -639,7 +646,12 @@ impl<Q: QuantileKind, const LIST: bool> Aggregate for Quantile<Q, LIST> {
         input.charge(grown)
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, input: AggregateInput<'_>) -> Result<()> {
+    fn combine(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
         input.charge(extend_charged(target, source))
     }
 
@@ -777,6 +789,13 @@ fn import_buffered<K: StoredKind>(
     Ok(())
 }
 
+/// The tree that the threads share.
+fn shared_tree(partition: &dyn Any) -> Result<&OnceLock<RankTree>> {
+    partition
+        .downcast_ref()
+        .ok_or_else(|| Error::internal("windowed quantile with the state of another aggregate"))
+}
+
 /// Calls `write` with the values of the frame of each row and its result. A frame without
 /// values has the result NULL.
 fn evaluate_frames<K: StoredKind>(
@@ -788,10 +807,7 @@ fn evaluate_frames<K: StoredKind>(
     mut write: impl FnMut(&mut WindowValues<'_, '_, K>, &mut Vector, usize) -> Result<()>,
 ) -> Result<()> {
     let sorted = thread_state::<SortedFrame>(states.thread)?;
-    let tree = states
-        .partition
-        .downcast_ref::<OnceLock<RankTree>>()
-        .ok_or_else(|| Error::internal("windowed quantile with the state of another aggregate"))?;
+    let tree = shared_tree(states.partition)?;
     let partition = FrameValues::<K>::new(partition)?;
     for (row, frames) in frames.rows().enumerate() {
         let values = FrameOrder::new(&partition, frames, tree, sorted);
@@ -822,9 +838,14 @@ impl<Q: QuantileKind, const LIST: bool> WindowAggregate for Quantile<Q, LIST> {
         result: &mut Vector,
     ) -> Result<()> {
         let bind = input.bind_data::<QuantileBindData>()?;
-        evaluate_frames::<Q::Stored>(partition, states, frames, bind.desc, result, |values, result, row| {
-            Self::write(values, bind, result, row)
-        })
+        evaluate_frames::<Q::Stored>(
+            partition,
+            states,
+            frames,
+            bind.desc,
+            result,
+            |values, result, row| Self::write(values, bind, result, row),
+        )
     }
 }
 
@@ -1356,6 +1377,10 @@ impl<const DATE: bool> MadKind for TemporalMad<DATE> {
 /// `mad(x)` (DuckDB's `MedianAbsoluteDeviationOperation`).
 struct Mad<M>(PhantomData<fn() -> M>);
 
+/// The frames of at most this many rows whose deviations are computed, if they have little in
+/// common with the one before.
+const MAX_SELECTED_ROWS: usize = 1024;
+
 impl<M: MadKind> Mad<M> {
     fn median(values: &mut impl OrderedValues<Fixed<M::Input>>, ranks: Interpolator) -> Result<M::Median> {
         let lo = values.nth(ranks.frn)?;
@@ -1364,12 +1389,31 @@ impl<M: MadKind> Mad<M> {
     }
 
     /// The median of the deviations, of which `nth` returns the one at a rank.
-    fn interpolate(ranks: Interpolator, mut nth: impl FnMut(usize) -> Result<M::Output>) -> Result<M::Output> {
+    fn interpolate(
+        ranks: Interpolator,
+        mut nth: impl FnMut(usize) -> Result<M::Output>,
+    ) -> Result<M::Output> {
         let lo = nth(ranks.frn)?;
         if ranks.frn == ranks.crn {
             return Ok(lo);
         }
         M::interpolate(lo, ranks.rn - ranks.frn as f64, nth(ranks.crn)?)
+    }
+
+    /// The result for `values`, which are partly put in order. `deviations` is overwritten.
+    fn select(
+        values: &mut [M::Input],
+        q: &QuantileValue,
+        deviations: &mut Vec<M::Output>,
+    ) -> Result<M::Output> {
+        let ranks = Interpolator::continuous(q, values.len());
+        let median = Self::median(&mut StateValues::<Fixed<M::Input>>::new(values, false), ranks)?;
+        deviations.clear();
+        for &value in &*values {
+            deviations.push(M::deviation(value, median)?);
+        }
+        let mut deviations = StateValues::<Fixed<M::Output>>::new(deviations, false);
+        Self::interpolate(ranks, |rank| deviations.nth(rank))
     }
 
     /// The `rank`-th smallest deviation of the ordered `values` from `median`
@@ -1403,7 +1447,11 @@ impl<M: MadKind> Mad<M> {
             return Ok(last);
         }
         let last_upper = deviation(lower + from_upper - 1)?;
-        Ok(if last_upper.sql_less(last) { last } else { last_upper })
+        Ok(if last_upper.sql_less(last) {
+            last
+        } else {
+            last_upper
+        })
     }
 }
 
@@ -1431,7 +1479,12 @@ impl<M: MadKind> Aggregate for Mad<M> {
         input.charge(grown)
     }
 
-    fn combine(&self, source: &Self::State, target: &mut Self::State, input: AggregateInput<'_>) -> Result<()> {
+    fn combine(
+        &self,
+        source: &Self::State,
+        target: &mut Self::State,
+        input: AggregateInput<'_>,
+    ) -> Result<()> {
         input.charge(extend_charged(target, source))
     }
 
@@ -1447,15 +1500,7 @@ impl<M: MadKind> Aggregate for Mad<M> {
             return Ok(());
         }
         let bind = input.bind_data::<QuantileBindData>()?;
-        let ranks = Interpolator::continuous(&bind.quantiles[0], state.len());
-        let median = Self::median(&mut StateValues::<Fixed<M::Input>>::new(state, false), ranks)?;
-        let mut deviations = state
-            .iter()
-            .map(|&value| M::deviation(value, median))
-            .collect::<Result<Vec<_>>>()?;
-        let mut deviations = StateValues::<Fixed<M::Output>>::new(&mut deviations, false);
-        let value = Self::interpolate(ranks, |rank| deviations.nth(rank))?;
-        result.values_mut::<M::Output>()[row] = value;
+        result.values_mut::<M::Output>()[row] = Self::select(state, &bind.quantiles[0], &mut Vec::new())?;
         Ok(())
     }
 
@@ -1505,13 +1550,47 @@ impl<M: MadKind> WindowAggregate for Mad<M> {
         result: &mut Vector,
     ) -> Result<()> {
         let bind = input.bind_data::<QuantileBindData>()?;
-        evaluate_frames::<Fixed<M::Input>>(partition, states, frames, false, result, |values, result, row| {
-            let ranks = Interpolator::continuous(&bind.quantiles[0], values.len());
-            let median = Self::median(values, ranks)?;
-            let value = Self::interpolate(ranks, |rank| Self::nth_deviation(values, median, rank))?;
-            result.values_mut::<M::Output>()[row] = value;
-            Ok(())
-        })
+        let sorted = thread_state::<SortedFrame>(states.thread)?;
+        let tree = shared_tree(states.partition)?;
+        let partition = FrameValues::<Fixed<M::Input>>::new(partition)?;
+        let (mut selected, mut deviations) = (Vec::new(), Vec::new());
+        let mut last: &[WindowFrame] = &[];
+        for (row, frames) in frames.rows().enumerate() {
+            // Looking for a deviation takes many values of the order.
+            let is_selected = width(frames) <= MAX_SELECTED_ROWS && is_new_frame(last, frames);
+            last = frames;
+            let deviation = if is_selected {
+                selected.clear();
+                selected.extend(
+                    frames
+                        .iter()
+                        .flat_map(|frame| frame.rows())
+                        .filter_map(|row| partition.get(row)),
+                );
+                if selected.is_empty() {
+                    None
+                } else {
+                    Some(Self::select(&mut selected, &bind.quantiles[0], &mut deviations)?)
+                }
+            } else {
+                let values = FrameOrder::new(&partition, frames, tree, sorted);
+                if values.len() == 0 {
+                    None
+                } else {
+                    let values = &mut WindowValues { values, desc: false };
+                    let ranks = Interpolator::continuous(&bind.quantiles[0], values.len());
+                    let median = Self::median(values, ranks)?;
+                    Some(Self::interpolate(ranks, |rank| {
+                        Self::nth_deviation(values, median, rank)
+                    })?)
+                }
+            };
+            match deviation {
+                Some(deviation) => result.values_mut::<M::Output>()[row] = deviation,
+                None => result.set_null(row),
+            }
+        }
+        Ok(())
     }
 }
 

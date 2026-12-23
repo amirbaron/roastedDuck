@@ -36,6 +36,10 @@ pub(crate) struct KeyBytes {
 
 /// A key and its row id, as they are sorted.
 pub(crate) trait KeyRow: Copy + Send + Sync + 'static {
+    /// The part of the memory that may be filled with keys and leaves enough for the index they
+    /// make, as a divisor. A random key of eight bytes needs about 50 bytes in the index.
+    const MEMORY_SHARE: u64;
+
     /// A row of the run whose keys are in `bytes`.
     fn new(key: &[u8], row_id: i64, bytes: &mut Vec<u8>) -> Result<Self>;
     /// Notes the position of the row's run in [`KeyBytes::runs`], which is 0 until then.
@@ -54,6 +58,8 @@ pub(crate) struct ShortKey {
 }
 
 impl KeyRow for ShortKey {
+    const MEMORY_SHARE: u64 = 8;
+
     fn new(key: &[u8], row_id: i64, _: &mut Vec<u8>) -> Result<Self> {
         let mut bytes = [0; 8];
         bytes
@@ -91,6 +97,8 @@ pub(crate) struct LongKey {
 }
 
 impl KeyRow for LongKey {
+    const MEMORY_SHARE: u64 = 4;
+
     fn new(key: &[u8], row_id: i64, bytes: &mut Vec<u8>) -> Result<Self> {
         let mut head = [0; 8];
         let shared = key.len().min(head.len());

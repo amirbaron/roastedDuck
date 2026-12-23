@@ -6,7 +6,10 @@ use super::arithmetic::{DivisionSettings, is_nan, propagate_abs, propagate_arith
 
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_storage::statistics::{BaseStatistics, NumericValue, find_child_stats, is_fully_shredded, temporal_infinities, try_propagate_cast};
+use roastedduck_storage::statistics::{
+    BaseStatistics, NumericValue, find_child_stats, is_fully_shredded, temporal_infinities,
+    try_propagate_cast,
+};
 use roastedduck_types::variant::VariantPathComponent;
 use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
@@ -59,9 +62,9 @@ pub(super) fn propagate_scalar_function(
         return Ok(Some(result));
     }
     match &*function.function.name {
-        b"st_geomfromwkb" if expression.return_type.id() == LogicalTypeId::Geometry => {
-            Ok(child_stats.first().and_then(|child| super::geometry::from_wkb(child, &expression.return_type)))
-        }
+        b"st_geomfromwkb" if expression.return_type.id() == LogicalTypeId::Geometry => Ok(child_stats
+            .first()
+            .and_then(|child| super::geometry::from_wkb(child, &expression.return_type))),
         b"vertex_extract" if expression.return_type == LogicalType::DOUBLE => {
             Ok(super::geometry::vertex_extract(expression, child_stats))
         }
@@ -311,37 +314,45 @@ pub(super) fn propagate_scalar_function(
     }
 }
 
-/// `PropagateConstantInputs`: a function whose arguments each hold a single value, as their
+/// `PropagateConstantInputs`: a function or cast whose arguments each hold a single value, as their
 /// statistics tell, returns a single value too.
-fn propagate_constant_inputs(
+pub(super) fn propagate_constant_inputs(
     propagator: &StatisticsPropagator<'_>,
     expression: &Expression,
     child_stats: &[BaseStatistics],
 ) -> Option<BaseStatistics> {
-    let ExpressionKind::Function(function) = &expression.kind else {
-        return None;
+    let children = match &expression.kind {
+        // The arguments of a lambda are placeholders, not values.
+        ExpressionKind::Function(function)
+            if function.lambda.is_none() && function.function.stability != Stability::Volatile =>
+        {
+            function.children.as_slice()
+        }
+        ExpressionKind::Cast(cast) => std::slice::from_ref(&cast.child),
+        _ => return None,
     };
-    // The arguments of a lambda are placeholders, not values.
-    if function.children.is_empty()
-        || function.lambda.is_some()
-        || function.function.stability == Stability::Volatile
-    {
+    if children.is_empty() {
         return None;
     }
     let context = propagator.optimizer.context();
     let mut values = Vec::with_capacity(child_stats.len());
-    for (child, stats) in function.children.iter().zip(child_stats) {
+    for (child, stats) in children.iter().zip(child_stats) {
         values.push(if child.is_foldable() {
             try_evaluate_scalar(context, child)?
         } else {
             constant_bounds(stats)?
         });
     }
+    let mut values = values.into_iter().map(Expression::constant);
     let mut call = expression.clone();
-    if let ExpressionKind::Function(function) = &mut call.kind {
-        function.children = values.into_iter().map(Expression::constant).collect();
+    match &mut call.kind {
+        ExpressionKind::Function(function) => function.children = values.collect(),
+        ExpressionKind::Cast(cast) => cast.child = values.next()?,
+        _ => return None,
     }
-    Some(BaseStatistics::from_constant(&try_evaluate_scalar(context, &call)?))
+    Some(BaseStatistics::from_constant(&try_evaluate_scalar(
+        context, &call,
+    )?))
 }
 
 /// `TryInferConstantBounds`: the only value `stats` allow. Bounds that compare equal need not
@@ -755,7 +766,9 @@ fn propagate_variant_comparator(
         };
         let variant = roastedduck_types::variant::encode_value(&bound).ok()??;
         let mut call = expression.clone();
-        let ExpressionKind::Function(function) = &mut call.kind else { return None };
+        let ExpressionKind::Function(function) = &mut call.kind else {
+            return None;
+        };
         function.children[0] = Expression::constant(variant);
         try_evaluate_scalar(propagator.optimizer.context(), &call)
     };
@@ -961,7 +974,9 @@ pub(super) fn propagate_aggregate_function(
     }
     // DuckDB's `SumPropagateStats`: a sum of 32/64-bit integers that cannot leave the
     // BIGINT range is summed in 64 bits.
-    let Some(input) = child_stats.first() else { return Ok(None) };
+    let Some(input) = child_stats.first() else {
+        return Ok(None);
+    };
     if &*function.name == "sum"
         && let Some(rows) = propagator.node_stats.and_then(|stats| stats.max_cardinality)
     {
@@ -974,19 +989,31 @@ pub(super) fn propagate_aggregate_function(
         }
         return Ok(bounds);
     }
-    if matches!(function.name.as_bytes(), b"min" | b"max" | b"first" | b"last" | b"any_value"
-        | b"arg_min" | b"arg_max" | b"arg_min_null" | b"arg_max_null" | b"mode"
-        | b"median" | b"quantile_cont" | b"quantile_disc")
-    {
+    if matches!(
+        function.name.as_bytes(),
+        b"min"
+            | b"max"
+            | b"first"
+            | b"last"
+            | b"any_value"
+            | b"arg_min"
+            | b"arg_max"
+            | b"arg_min_null"
+            | b"arg_max_null"
+            | b"mode"
+            | b"median"
+            | b"quantile_cont"
+            | b"quantile_disc"
+    ) {
         // A group may be empty after filtering or contain only NULLs.
         // Its result remains in the input range, but additive measures
         // like total string length no longer describe the output.
         let mut stats = if input.logical_type() == &function.return_type {
             input.clone()
         } else if input.logical_type().is_integral() && function.return_type == LogicalType::DOUBLE {
-            let Some(bounds) = try_propagate_cast(
-                input, input.logical_type(), &function.return_type,
-            ) else { return Ok(None) };
+            let Some(bounds) = try_propagate_cast(input, input.logical_type(), &function.return_type) else {
+                return Ok(None);
+            };
             bounds
         } else {
             return Ok(None);

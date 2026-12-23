@@ -56,3 +56,12 @@ query I
 SELECT count(*) FROM (SELECT min(s) m FROM st) x, st WHERE st.s >= x.m
 ----
 160000
+
+# a cast of a column that holds one value has the statistics of the result
+statement ok
+CREATE TABLE one_value AS SELECT 'x'::ENUM('x', 'yy') AS e, '1'::VARCHAR AS s, 'a' AS t;
+
+query II
+SELECT stats(e::VARIANT) LIKE '%''has_null'': false%', stats(try_cast(t AS INTEGER)) LIKE '%''has_no_null'': false%' FROM one_value;
+----
+true	true
