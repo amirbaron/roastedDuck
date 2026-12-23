@@ -231,17 +231,18 @@ impl RenderingQueryResult {
         Ok(true)
     }
 
-    /// The row at `cursor` (`RenderingResultIterator`), loading chunks as needed; `None`
-    /// past the end.
-    fn row<R: ShellRenderer + ?Sized>(
+    /// Reads the row at `cursor` (`RenderingResultIterator`) into `row`, loading chunks as
+    /// needed; `false` past the end.
+    fn read_row<R: ShellRenderer + ?Sized>(
         &mut self,
         cursor: &mut RowCursor,
         renderer: &R,
         conn: &mut Connection,
-    ) -> Result<Option<RowData>> {
+        row: &mut RowData,
+    ) -> Result<bool> {
         while cursor.row_index >= self.loaded_row_count {
             if self.exhausted_result || !self.try_convert_chunk(renderer, conn)? {
-                return Ok(None);
+                return Ok(false);
             }
         }
         while cursor.row_in_chunk >= self.chunks[cursor.chunk_idx].len {
@@ -249,23 +250,18 @@ impl RenderingQueryResult {
             cursor.chunk_idx += 1;
         }
         let chunk = &self.chunks[cursor.chunk_idx];
-        let mut row = RowData {
-            data: Vec::with_capacity(chunk.columns.len()),
-            is_null: Vec::with_capacity(chunk.columns.len()),
-            row_index: cursor.row_index,
-        };
-        for column in &chunk.columns {
-            if let Some(value) = &column[cursor.row_in_chunk] {
-                row.data.push(value.clone().into());
-                row.is_null.push(false);
-            } else {
-                row.data.push(renderer.null_value().into());
-                row.is_null.push(true);
-            }
+        row.row_index = cursor.row_index;
+        row.data.resize_with(chunk.columns.len(), ByteString::new);
+        row.is_null.clear();
+        for (column, text) in chunk.columns.iter().zip(&mut row.data) {
+            let value = column[cursor.row_in_chunk].as_deref();
+            text.clear();
+            text.push_bytes(value.map_or(renderer.null_value(), str::as_bytes));
+            row.is_null.push(value.is_none());
         }
         cursor.row_index += 1;
         cursor.row_in_chunk += 1;
-        Ok(Some(row))
+        Ok(true)
     }
 }
 
@@ -297,6 +293,8 @@ pub trait PrintStream {
     fn supports_highlight(&self) -> bool {
         true
     }
+    /// Passes on what the stream holds back, for a caller about to print past it.
+    fn flush(&mut self) {}
 }
 
 /// `RenderAlignedValue`: `text` padded to `width` columns.
@@ -380,6 +378,34 @@ impl PrintStream for StatePrintStream {
     }
     fn print(&mut self, text: &str) {
         self.out.print(PrintOutput::Stdout, text);
+    }
+}
+
+/// Collects the text of a row, which is then printed at once.
+struct RowStream<'a> {
+    out: &'a mut dyn PrintStream,
+    text: Vec<u8>,
+}
+
+impl PrintStream for RowStream<'_> {
+    fn print(&mut self, text: &str) {
+        self.text.extend_from_slice(text.as_bytes());
+    }
+    fn print_bytes(&mut self, text: &[u8]) {
+        self.text.extend_from_slice(text);
+    }
+    fn print_sql(&mut self, sql: &[u8]) {
+        self.flush();
+        self.out.print_sql(sql);
+    }
+    fn supports_highlight(&self) -> bool {
+        self.out.supports_highlight()
+    }
+    fn flush(&mut self) {
+        if !self.text.is_empty() {
+            self.out.print_bytes(&self.text);
+            self.text.clear();
+        }
     }
 }
 
@@ -567,13 +593,21 @@ fn render_rows<R: ShellRenderer + ?Sized>(
     let metadata = result.metadata.clone();
     renderer.render_header(out, &metadata);
     let mut cursor = RowCursor::default();
-    while let Some(row) = result.row(&mut cursor, &*renderer, conn)? {
+    let mut row = RowData::default();
+    let mut text = Vec::new();
+    while result.read_row(&mut cursor, &*renderer, conn, &mut row)? {
         if interrupt::seen_interrupt() {
             // Printing stops after an interrupt, so this is not shown (as in DuckDB).
             out.print("Interrupt\n");
             return Ok(SuccessState::Failure);
         }
-        renderer.render_row(out, &metadata, &row);
+        let mut line = RowStream {
+            out,
+            text: std::mem::take(&mut text),
+        };
+        renderer.render_row(&mut line, &metadata, &row);
+        line.flush();
+        text = line.text;
     }
     renderer.render_footer(out, &metadata);
     Ok(SuccessState::Success)
@@ -1142,6 +1176,7 @@ impl ShellRenderer for ModeExplainRenderer {
             && !plan.is_empty()
             && kind.as_bytes() == b"analyzed_plan"
         {
+            out.flush();
             print_profile_hint(hint, self.presenter.hid_content());
         }
     }
