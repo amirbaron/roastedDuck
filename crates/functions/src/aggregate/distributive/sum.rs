@@ -32,8 +32,9 @@ pub(crate) fn wrapping_sum_i64<I: NativeType + Into<i64>>(values: &[I]) -> i64 {
         .fold(0i64, |sum, &value| sum.wrapping_add(value.into()))
 }
 
-/// The wrapping sum of `values` in 128 bits. Values of at most 32 bits are summed in 64
-/// bits per run of 2^30 (which cannot overflow), so that the loop vectorises.
+/// The wrapping sum of `values` in 128 bits. Values of at most 32 bits, and the two halves of
+/// 64-bit ones, are summed in 64 bits per run of 2^30 (which cannot overflow), so that the
+/// loop vectorises.
 #[inline]
 pub(crate) fn wrapping_sum_i128<I: NativeType + Into<i128>>(values: &[I]) -> i128 {
     if size_of::<I>() <= 4 {
@@ -41,6 +42,15 @@ pub(crate) fn wrapping_sum_i128<I: NativeType + Into<i128>>(values: &[I]) -> i12
             #[allow(clippy::cast_possible_truncation, reason = "values of at most 32 bits")]
             let sum = run.iter().fold(0i64, |sum, &value| sum + value.into() as i64);
             total.wrapping_add(i128::from(sum))
+        })
+    } else if size_of::<I>() == 8 {
+        values.chunks(1 << 30).fold(0i128, |total, run| {
+            #[allow(clippy::cast_possible_truncation, reason = "the halves of a 64-bit value")]
+            let (high, low) = run.iter().fold((0i64, 0i64), |(high, low), &value| {
+                let value: i128 = value.into();
+                (high + (value >> 32) as i64, low + (value & 0xFFFF_FFFF) as i64)
+            });
+            total.wrapping_add((i128::from(high) << 32) + i128::from(low))
         })
     } else {
         values
@@ -111,7 +121,11 @@ impl RepeatedValue for roastedduck_types::Interval {
 }
 
 /// 2.0.1's `RepeatedSumState::Combine`.
-pub(crate) fn repeated_sum<T: RepeatedValue>(source: &SumState<T>, target: &mut SumState<T>, count: u64) -> Result<()> {
+pub(crate) fn repeated_sum<T: RepeatedValue>(
+    source: &SumState<T>,
+    target: &mut SumState<T>,
+    count: u64,
+) -> Result<()> {
     if !source.is_set {
         return Ok(());
     }
@@ -325,7 +339,11 @@ pub(crate) fn kahan_add(input: f64, summed: &mut f64, error: &mut f64) {
 /// meaningless (inf - inf).
 #[inline]
 pub(crate) fn kahan_finalize(summed: f64, error: f64) -> f64 {
-    if summed.is_finite() { summed - error } else { summed }
+    if summed.is_finite() {
+        summed - error
+    } else {
+        summed
+    }
 }
 
 /// A compensated sum (DuckDB's `KahanSumState`).
@@ -489,12 +507,18 @@ fn decimal_sum_aggregate(physical: PhysicalType, input: LogicalType) -> Result<A
     let ret = LogicalType::HUGEINT;
     let args = vec![input.clone()];
     let function = match physical {
-        PhysicalType::Int32 => {
-            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<SumToHugeint<i32>>>::default())
-        }
-        PhysicalType::Int64 => {
-            AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<SumToHugeint<i64>>>::default())
-        }
+        PhysicalType::Int32 => AggregateFunction::new(
+            "sum",
+            args,
+            ret,
+            Unary::<DecimalSum<SumToHugeint<i32>>>::default(),
+        ),
+        PhysicalType::Int64 => AggregateFunction::new(
+            "sum",
+            args,
+            ret,
+            Unary::<DecimalSum<SumToHugeint<i64>>>::default(),
+        ),
         PhysicalType::Int128 => {
             AggregateFunction::new("sum", args, ret, Unary::<DecimalSum<HugeintSum>>::default())
         }
@@ -568,7 +592,11 @@ fn sum_no_overflow_bind(
     function: &mut AggregateFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    if function.arguments.first().is_some_and(|ty| ty.id() == LogicalTypeId::Decimal) {
+    if function
+        .arguments
+        .first()
+        .is_some_and(|ty| ty.id() == LogicalTypeId::Decimal)
+    {
         return bind_decimal_sum(function, input);
     }
     // The INTEGER and BIGINT overloads are the no-overflow implementations of `sum`, with

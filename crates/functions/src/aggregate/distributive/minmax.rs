@@ -47,6 +47,22 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
         Ok(())
     }
 
+    /// Without a branch per value, so that the loop vectorises.
+    fn update_values(state: &mut Option<T>, values: &[T]) -> Result<()> {
+        let Some(&first) = values.first() else {
+            return Ok(());
+        };
+        let current = state.unwrap_or(first);
+        *state = Some(values.iter().fold(current, |current, &value| {
+            if Self::keeps(current, value) {
+                current
+            } else {
+                value
+            }
+        }));
+        Ok(())
+    }
+
     fn update_repeated(state: &mut Option<T>, value: T, _: usize) -> Result<()> {
         Self::update(state, value)
     }
@@ -60,7 +76,11 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
 
     // `NumericMinMaxBase::RepeatedCombine`: combining a state again changes nothing.
     fn combine_repeated(source: &Option<T>, target: &mut Option<T>, count: u64) -> Option<Result<()>> {
-        Some(if count == 0 { Ok(()) } else { Self::combine(source, target) })
+        Some(if count == 0 {
+            Ok(())
+        } else {
+            Self::combine(source, target)
+        })
     }
 
     fn finalize(state: &Option<T>) -> Result<Option<T>> {
@@ -151,7 +171,11 @@ impl<K: StoredKind, const GREATER: bool, const TIES_TO_NEW: bool> Aggregate
         input: AggregateInput<'_>,
         count: u64,
     ) -> Option<Result<()>> {
-        Some(if count == 0 { Ok(()) } else { self.combine(source, target, input) })
+        Some(if count == 0 {
+            Ok(())
+        } else {
+            self.combine(source, target, input)
+        })
     }
 
     fn finalize(
