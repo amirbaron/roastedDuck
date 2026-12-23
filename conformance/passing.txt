@@ -4332,6 +4332,7 @@ test/sql/parallelism/interquery/scan_default_system_tables.test_slow
 test/sql/parallelism/interquery/test_concurrent_sequence.test_slow
 test/sql/parallelism/interquery/tpch_concurrent_checkpoints.test_slow
 test/sql/parallelism/interquery/tpch_concurrent_operations.test_slow
+test/sql/parallelism/intraquery/depth_first_evaluation.test_slow
 test/sql/parallelism/intraquery/depth_first_evaluation_union_and_join.test
 test/sql/parallelism/intraquery/error_in_pipeline.test
 test/sql/parallelism/intraquery/parallel_materialization.test_slow
@@ -4811,6 +4812,7 @@ test/sql/settings/default_null_order_extended.test
 test/sql/settings/deprecated_settings.test
 test/sql/settings/dialect_compatibility_mode.test
 test/sql/settings/drop_set_schema.test
+test/sql/settings/enable_caching_operators.test_slow
 test/sql/settings/errors_as_json.test
 test/sql/settings/http_client_pool_capacity.test
 test/sql/settings/integer_division_setting.test
