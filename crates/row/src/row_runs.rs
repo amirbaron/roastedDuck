@@ -57,6 +57,8 @@ const _: () = assert!(HALF < FREE as usize);
 ///   begins a new one.
 pub(crate) struct RowRuns<K> {
     halves: [Half<K>; 2],
+    /// Whether the rows of a run follow each other in the chunk.
+    sorted: bool,
     /// The rows of the first half's runs, then those of the second's.
     rows: Box<[u32]>,
 }
@@ -87,6 +89,7 @@ impl<K: RunKey> Default for RowRuns<K> {
         };
         Self {
             halves: [half(), half()],
+            sorted: false,
             rows: vec![0; 2 * HALF_ROWS].into_boxed_slice(),
         }
     }
@@ -178,6 +181,9 @@ impl<K: RunKey> Half<K> {
 impl<K: RunKey> RowRuns<K> {
     /// The shortest run worth a loop of its own (`RUNLENGTH_THRESHOLD`).
     const LONG_RUN: u32 = 6;
+    /// With more groups than this, it is faster to add rows one by one if an aggregate takes longer
+    /// than a cycle or two for each.
+    const FEW_GROUPS: usize = 8;
     /// How many rows decide whether the keys are sorted (`SAMPLE_SIZE`). Smaller chunks are not
     /// split.
     const SAMPLE: usize = 128;
@@ -208,18 +214,28 @@ impl<K: RunKey> RowRuns<K> {
         };
         let mut row = push(first, second, 0, Self::SAMPLE / 2);
         let changes = |keys: &[K]| keys[..row].windows(2).filter(|pair| pair[0] != pair[1]).count();
-        let sorted = changes(low) + changes(high) <= first.len + second.len;
-        if !sorted {
+        self.sorted = changes(low) + changes(high) <= first.len + second.len;
+        if !self.sorted {
             row = push(first, second, row, low.len());
         }
-        first.push_rest(low_rows, &low[row..], row as u32, !sorted);
-        second.push_rest(high_rows, &high[row..], (low.len() + row) as u32, !sorted);
+        first.push_rest(low_rows, &low[row..], row as u32, !self.sorted);
+        second.push_rest(high_rows, &high[row..], (low.len() + row) as u32, !self.sorted);
         let long: u32 = self
             .runs()
             .map(|run| run.end - run.start)
             .filter(|&rows| rows >= Self::LONG_RUN)
             .sum();
         5 * long as usize >= 4 * count
+    }
+
+    /// Whether the rows of the last split's runs followed each other.
+    pub fn sorted(&self) -> bool {
+        self.sorted
+    }
+
+    /// Whether the chunk of the last split has few groups.
+    pub fn few_groups(&self) -> bool {
+        self.halves.iter().all(|half| half.len <= Self::FEW_GROUPS)
     }
 
     /// The runs of the last split. Those of one key are in the order of their rows.

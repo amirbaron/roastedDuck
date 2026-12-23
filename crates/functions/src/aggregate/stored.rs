@@ -38,6 +38,12 @@ pub(crate) trait FixedOrd: NativeType {
     fn raw_eq(self, other: Self) -> bool {
         self.sql_cmp(other) == Ordering::Equal
     }
+
+    /// Whether both have the same bits. May return false for a type that does not compare them.
+    #[inline]
+    fn identical(self, _: Self) -> bool {
+        false
+    }
 }
 
 macro_rules! fixed_ord_float {
@@ -54,9 +60,11 @@ macro_rules! fixed_ord_float {
                 }
             }
 
+            /// NaN is greater than all other values and equal to itself.
             #[inline]
+            #[allow(clippy::neg_cmp_op_on_partial_ord, reason = "true if `other` is NaN")]
             fn sql_less(self, other: Self) -> bool {
-                other.sql_gt(self)
+                !(self >= other) & !self.is_nan()
             }
 
             #[inline]
@@ -68,6 +76,11 @@ macro_rules! fixed_ord_float {
             #[allow(clippy::float_cmp, reason = "C++ operator== on the raw float")]
             fn raw_eq(self, other: Self) -> bool {
                 self == other
+            }
+
+            #[inline]
+            fn identical(self, other: Self) -> bool {
+                self.to_bits() == other.to_bits()
             }
         }
     )*};
@@ -100,6 +113,11 @@ macro_rules! fixed_ord_sql {
             #[inline]
             fn sql_less(self, other: Self) -> bool {
                 other.sql_gt(self)
+            }
+
+            #[inline]
+            fn identical(self, other: Self) -> bool {
+                self == other
             }
         }
     )*};

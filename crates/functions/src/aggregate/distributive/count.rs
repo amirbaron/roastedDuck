@@ -2,7 +2,7 @@
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::{
-    Aggregate, AggregateInput, States, Typed, WindowAggregate, WindowFrame, WindowPartitionInput,
+    Aggregate, AggregateInput, RunUpdate, States, Typed, WindowAggregate, WindowFrame, WindowPartitionInput,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, NullHandling, StatePtr};
 use roastedduck_types::{LogicalType, Sel, Vector, VectorKind};
@@ -48,7 +48,7 @@ impl Aggregate for Count {
         Ok(())
     }
 
-    const SELECTION_UPDATE: bool = true;
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
 
     fn update_selection(
         &self,
@@ -81,7 +81,13 @@ impl Aggregate for Count {
         Ok(())
     }
 
-    fn combine_repeated(&self, source: &i64, target: &mut i64, _: AggregateInput<'_>, count: u64) -> Option<Result<()>> {
+    fn combine_repeated(
+        &self,
+        source: &i64,
+        target: &mut i64,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
         Some(repeated_count_combine(*source, target, count))
     }
 
@@ -176,7 +182,7 @@ impl Aggregate for CountStar {
         Ok(())
     }
 
-    const SELECTION_UPDATE: bool = true;
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
 
     fn update_selection(
         &self,
@@ -194,7 +200,13 @@ impl Aggregate for CountStar {
         Ok(())
     }
 
-    fn combine_repeated(&self, source: &i64, target: &mut i64, _: AggregateInput<'_>, count: u64) -> Option<Result<()>> {
+    fn combine_repeated(
+        &self,
+        source: &i64,
+        target: &mut i64,
+        _: AggregateInput<'_>,
+        count: u64,
+    ) -> Option<Result<()>> {
         Some(repeated_count_combine(*source, target, count))
     }
 

@@ -28,13 +28,13 @@ foreach key few more sorted hot changing many nullable (few,nullable) (more//3):
 query I
 SELECT count(*) FROM (
 	SELECT ${key} AS key, count(*) AS c, count(v) AS cv, sum(v) AS sv, sum(w) AS sw, avg(v) AS av, sum(d) AS sd,
-		min(v) AS mv, max(d) AS md, min(s) AS ms, first(i) AS fi, last(v) AS lv,
+		min(v) AS mv, max(d) AS md, min(s) AS ms, var_samp(d) AS vd, first(i) AS fi, last(v) AS lv,
 		sum(w) FILTER (v > 0) AS fw, count(*) FILTER (w < 500) AS fc,
 		list(v) AS vs, list(w) AS ws, list(d) AS ds, list(s) AS ss, list(i) AS i_s
 	FROM t GROUP BY ALL)
 WHERE c <> len(i_s) OR cv <> list_count(vs) OR sv IS DISTINCT FROM list_sum(vs) OR sw <> list_sum(ws)
 	OR av IS DISTINCT FROM list_avg(vs) OR sd <> list_sum(ds) OR mv IS DISTINCT FROM list_min(vs)
-	OR md <> list_max(ds) OR ms <> list_min(ss) OR fi <> i_s[1] OR lv IS DISTINCT FROM vs[-1]
+	OR md <> list_max(ds) OR ms <> list_min(ss) OR fi <> i_s[1] OR vd IS DISTINCT FROM list_aggregate(ds, 'var_samp') OR lv IS DISTINCT FROM vs[-1]
 	OR fw IS DISTINCT FROM list_sum([w for w, n in ws if vs[n] > 0])
 	OR fc <> len([w for w in ws if w < 500])
 	OR i_s <> list_sort(i_s)
@@ -49,6 +49,41 @@ SELECT sum(c), sum(sv) = (SELECT sum(v) FROM t), min(mn) = (SELECT min(v) FROM t
 FROM (SELECT few, count(*) AS c, sum(v) AS sv, min(v) AS mn FROM t GROUP BY few)
 ----
 50000	true	true	4
+
+# One aggregate only.
+foreach key few more sorted hot
+
+query I
+SELECT count(*) FROM (SELECT ${key}, sum(d) AS x FROM t GROUP BY ALL) a
+JOIN (SELECT ${key}, list(d) AS ds FROM t GROUP BY ALL) b USING (${key})
+WHERE x <> list_sum(ds)
+----
+0
+
+endloop
+
+# min and max of values that compare equal but are not, by runs and one by one (with a filter).
+foreach type DOUBLE FLOAT
+
+statement ok
+CREATE OR REPLACE TABLE z AS SELECT few, more, sorted, i,
+	(['nan', '-nan', '0.0', '-0.0', 'inf', '-inf', '1.5', '-2.5', NULL])[1 + (hash(i + 5) % range)::INTEGER]::${type} AS z
+FROM t, (VALUES (4), (9)) r(range);
+
+foreach key few more sorted (sorted//100) 1
+
+query I
+SELECT count(*) FROM (
+	SELECT ${key}, max(z)::VARCHAR AS a, min(z)::VARCHAR AS b, max(z) FILTER (hash(i) <> 7)::VARCHAR AS c,
+		min(z) FILTER (hash(i) <> 7)::VARCHAR AS d, max(-z)::VARCHAR AS e, max(-z) FILTER (hash(i) <> 7)::VARCHAR AS f
+	FROM z GROUP BY ALL)
+WHERE a IS DISTINCT FROM c OR b IS DISTINCT FROM d OR e IS DISTINCT FROM f
+----
+0
+
+endloop
+
+endloop
 
 # A cast that fails for one row among many.
 query II
@@ -65,3 +100,8 @@ query III
 SELECT count(TRY_CAST(v AS TINYINT)), count(v) FILTER (v BETWEEN -128 AND 127), sum(TRY_CAST(v AS TINYINT)) = sum(v) FILTER (v BETWEEN -128 AND 127) FROM t WHERE w % 2 = 0
 ----
 41	41	true
+
+statement error
+SELECT 'inf'::DOUBLE::BIGNUM
+----
+Conversion Error: Type DOUBLE with value inf can't be cast to the destination type BIGNUM

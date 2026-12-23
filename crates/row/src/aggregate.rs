@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use roastedduck_common::Result;
 use roastedduck_function::StatePtr;
-use roastedduck_function::aggregate::{AggregateInput, StateMemory, StateRun, StateRuns};
+use roastedduck_function::aggregate::{AggregateInput, RunUpdate, StateMemory, StateRun, StateRuns};
 use roastedduck_types::{SelectionVector, Vector};
 
 use crate::layout::{RowAggregate, TupleDataLayout};
@@ -137,14 +137,21 @@ pub struct GroupedUpdate<K> {
 
 impl<K: RunKey> GroupedUpdate<K> {
     /// Splits the rows of `keys` into runs, unless the last chunks were not worth it
-    /// (`ClusteredAggrState::TryBuild`).
-    fn split(&mut self, keys: &[K]) -> Option<&RowRuns<K>> {
+    /// (`ClusteredAggrState::TryBuild`). `many` aggregates gain from runs with any number of groups,
+    /// and `few` more with few groups or sorted keys.
+    fn split(&mut self, keys: &[K], many: usize, few: usize) -> Option<&RowRuns<K>> {
+        // It takes some time to gather the rows of interleaved groups. A single aggregate does not
+        // make up for it.
+        let worth_it = |runs: &RowRuns<K>| runs.sorted() || many > 1 || (many + few > 1 && runs.few_groups());
+        if many + few == 0 {
+            return None;
+        }
         if self.skip > 0 {
             self.skip -= 1;
             return None;
         }
         let runs = self.runs.get_or_insert_default();
-        if runs.split(keys) {
+        if runs.split(keys) && worth_it(runs) {
             self.backoff = 1;
             return Some(runs);
         }
@@ -171,15 +178,20 @@ impl<K: RunKey> GroupedUpdate<K> {
         selections: &[Option<Vec<u32>>],
     ) -> Result<()> {
         let count = keys.len();
-        let in_runs = |index: usize| {
-            selections.get(index).is_none_or(Option::is_none)
-                && layout.aggregates()[index].function.ops.supports_update_runs()
+        let run_update = |index: usize| match selections.get(index) {
+            Some(Some(_)) => RunUpdate::Unsupported,
+            _ => layout.aggregates()[index].function.ops.run_update(),
         };
-        // A single aggregate does not make up for the time it takes to find the runs.
-        let split = if (0..inputs.len()).filter(|&index| in_runs(index)).count() > 1 {
-            self.split(keys)
-        } else {
-            None
+        let with = |update| {
+            (0..inputs.len())
+                .filter(|&index| run_update(index) == update)
+                .count()
+        };
+        let split = self.split(keys, with(RunUpdate::ManyGroups), with(RunUpdate::FewGroups));
+        let in_runs = |split: &RowRuns<K>, index: usize| match run_update(index) {
+            RunUpdate::Unsupported => false,
+            RunUpdate::FewGroups => split.sorted() || split.few_groups(),
+            RunUpdate::ManyGroups => true,
         };
         let rows = LazyCell::new(rows);
         let mut runs: Vec<StateRun> = Vec::new();
@@ -197,7 +209,7 @@ impl<K: RunKey> GroupedUpdate<K> {
         let mut offset = 0;
         for (index, columns) in inputs.iter().enumerate() {
             match (split, selections.get(index).and_then(Option::as_ref)) {
-                (Some(split), None) if in_runs(index) => {
+                (Some(split), None) if in_runs(split, index) => {
                     let aggregate = &layout.aggregates()[index];
                     let next = layout.offsets()[layout.column_count() + index];
                     for run in &mut runs {

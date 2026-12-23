@@ -10,8 +10,8 @@ use roastedduck_types::{Gather, LogicalType, NativeType, Sel, Vector, VectorKind
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateRuns, StateTypeInput,
-    set_nulls, state_mut,
+    AggregateInput, AggregateOps, RunUpdate, StateExport, StateImport, StateLayout, StatePtr, StateRuns,
+    StateTypeInput, set_nulls, state_mut,
 };
 
 /// A single-argument aggregate written in safe Rust. NULL inputs are skipped.
@@ -33,26 +33,16 @@ pub trait UnaryAggregate: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Adds values that are not next to each other, in order. The default moves them together for
-    /// [`UnaryAggregate::update_values`]; override it where adding them one by one in a register
-    /// is faster than that copy.
-    fn update_iter(state: &mut Self::State, mut values: impl Iterator<Item = Self::Input>) -> Result<()> {
-        const BLOCK: usize = 256;
-        let Some(first) = values.next() else {
-            return Ok(());
-        };
-        let mut block = [first; BLOCK];
-        let mut len = 1;
+    /// Like [`UnaryAggregate::update_values`] for values that are not next to each other.
+    fn update_iter(state: &mut Self::State, values: impl Iterator<Item = Self::Input>) -> Result<()> {
         for value in values {
-            if len == BLOCK {
-                Self::update_values(state, &block)?;
-                len = 0;
-            }
-            block[len] = value;
-            len += 1;
+            Self::update(state, value)?;
         }
-        Self::update_values(state, &block[..len])
+        Ok(())
     }
+
+    /// When a grouped aggregate gathers the rows of a group for [`UnaryAggregate::update_iter`].
+    const RUN_UPDATE: RunUpdate = RunUpdate::FewGroups;
 
     /// Adds `value` `count` times; override when that can be done in O(1).
     fn update_repeated(state: &mut Self::State, value: Self::Input, count: usize) -> Result<()> {
@@ -266,8 +256,8 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         Ok(())
     }
 
-    fn supports_update_runs(&self) -> bool {
-        true
+    fn run_update(&self) -> RunUpdate {
+        A::RUN_UPDATE
     }
 
     unsafe fn update_runs(

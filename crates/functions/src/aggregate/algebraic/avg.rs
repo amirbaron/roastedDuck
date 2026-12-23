@@ -6,7 +6,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    AggregateInput, ExportableState, StateExport, StateImport, StateScalar, StateTypeInput, Unary,
+    AggregateInput, ExportableState, RunUpdate, StateExport, StateImport, StateScalar, StateTypeInput, Unary,
     UnaryAggregate,
 };
 use roastedduck_function::cast::numeric::i128_to_f64;
@@ -156,6 +156,8 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for SmallIntegerAverage<I> {
         Ok(())
     }
 
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
+
     fn update_iter(state: &mut AvgState<i64>, values: impl Iterator<Item = I>) -> Result<()> {
         *state = values.fold(*state, |state, value| AvgState {
             count: state.count + 1,
@@ -191,7 +193,6 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for SmallIntegerAverage<I> {
         Some(repeated_average(source, target, count))
     }
 
-
     roastedduck_function::exportable_state!();
 }
 
@@ -216,6 +217,8 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for IntegerAverage<I> {
         state.value = state.value.wrapping_add(wrapping_sum_i128(values));
         Ok(())
     }
+
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
 
     fn update_iter(state: &mut AvgState<i128>, values: impl Iterator<Item = I>) -> Result<()> {
         *state = values.fold(*state, |state, value| AvgState {
@@ -251,7 +254,6 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for IntegerAverage<I> {
     fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
         Some(repeated_average(source, target, count))
     }
-
 
     roastedduck_function::exportable_state!();
 }
@@ -298,7 +300,6 @@ impl UnaryAggregate for HugeintAverage {
         Some(repeated_average(source, target, count))
     }
 
-
     roastedduck_function::exportable_state!();
 }
 
@@ -314,6 +315,18 @@ impl UnaryAggregate for DoubleAverage {
     fn update(state: &mut AvgState<f64>, value: f64) -> Result<()> {
         state.count += 1;
         state.value += value;
+        Ok(())
+    }
+
+    fn update_values(state: &mut AvgState<f64>, values: &[f64]) -> Result<()> {
+        Self::update_iter(state, values.iter().copied())
+    }
+
+    fn update_iter(state: &mut AvgState<f64>, values: impl Iterator<Item = f64>) -> Result<()> {
+        *state = values.fold(*state, |state, value| AvgState {
+            count: state.count + 1,
+            value: state.value + value,
+        });
         Ok(())
     }
 
@@ -336,7 +349,6 @@ impl UnaryAggregate for DoubleAverage {
     fn combine_repeated(source: &Self::State, target: &mut Self::State, count: u64) -> Option<Result<()>> {
         Some(repeated_average(source, target, count))
     }
-
 
     roastedduck_function::exportable_state!();
 }
@@ -382,7 +394,9 @@ impl UnaryAggregate for KahanAverage {
         if state.count == 0 {
             return Ok(None);
         }
-        Ok(Some(kahan_finalize(state.value, state.error) / state.count as f64))
+        Ok(Some(
+            kahan_finalize(state.value, state.error) / state.count as f64,
+        ))
     }
 
     roastedduck_function::exportable_state!();
@@ -638,7 +652,11 @@ impl UnaryAggregate for TimestampAverage {
     }
 
     // 2.0.1 `TimestampAverageOperation::RepeatedCombine`.
-    fn combine_repeated(source: &AvgState<i128>, target: &mut AvgState<i128>, count: u64) -> Option<Result<()>> {
+    fn combine_repeated(
+        source: &AvgState<i128>,
+        target: &mut AvgState<i128>,
+        count: u64,
+    ) -> Option<Result<()>> {
         if source.count == Self::INFINITE_COUNT {
             if count > 0 {
                 Self::add_infinities(target, source.value);
@@ -774,13 +792,11 @@ fn bind_decimal_avg(
 /// The `avg` set (alias `mean`).
 pub fn avg_functions() -> Result<AggregateFunctionSet> {
     let mut set = AggregateFunctionSet::new("avg");
-    set.add(
-        AggregateFunction::unbound(
-            vec![LogicalType::simple(LogicalTypeId::Decimal)],
-            LogicalType::simple(LogicalTypeId::Decimal),
-            bind_decimal_avg,
-        ),
-    );
+    set.add(AggregateFunction::unbound(
+        vec![LogicalType::simple(LogicalTypeId::Decimal)],
+        LogicalType::simple(LogicalTypeId::Decimal),
+        bind_decimal_avg,
+    ));
     set.add(average_aggregate(PhysicalType::Int16, LogicalType::SMALLINT)?);
     set.add(average_aggregate(PhysicalType::Int32, LogicalType::INTEGER)?);
     set.add(average_aggregate(PhysicalType::Int64, LogicalType::BIGINT)?);

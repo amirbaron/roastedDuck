@@ -64,6 +64,21 @@ impl StatePtr {
     }
 }
 
+/// Whether an aggregate can add the rows of a group together, and when that pays off.
+///
+/// The state is in registers meanwhile, but every row waits for the one before it. Added one by
+/// one, the rows of other groups are computed at the same time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunUpdate {
+    /// [`AggregateOps::update_runs`] is not implemented.
+    Unsupported,
+    /// It pays off if there are few groups, or if the rows of a run follow each other in the input:
+    /// their updates wait for each other in any case.
+    FewGroups,
+    /// It pays off with any number of groups, because adding a row takes only a cycle or two.
+    ManyGroups,
+}
+
 /// A state and where the rows to add to it are in [`StateRuns`].
 #[derive(Clone, Copy, Debug)]
 pub struct StateRun {
@@ -252,9 +267,9 @@ pub trait AggregateOps: Send + Sync + 'static {
     ) -> Result<()>;
 
     /// Whether [`AggregateOps::update_runs`] is implemented (DuckDB's
-    /// `HasStateClusterUpdateCallback`).
-    fn supports_update_runs(&self) -> bool {
-        false
+    /// `HasStateClusterUpdateCallback`), and when to use it.
+    fn run_update(&self) -> RunUpdate {
+        RunUpdate::Unsupported
     }
 
     /// Adds the rows of every run to its state, in order. The states are those that
@@ -963,7 +978,9 @@ pub(crate) unsafe fn state_mut<'a, S>(state: StatePtr) -> &'a mut S {
 /// Marks rows of a result vector NULL (finalize helpers).
 pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
     let capacity = result.capacity();
-    result.validity_mut().set_all_invalid(rows.iter().copied(), capacity);
+    result
+        .validity_mut()
+        .set_all_invalid(rows.iter().copied(), capacity);
 }
 
 /// The aggregate inputs with sequence vectors flattened over their first `count()` rows:
@@ -972,7 +989,10 @@ pub(crate) fn set_nulls(result: &mut Vector, rows: &[usize]) {
 /// subquery). `count` is only evaluated when there is a sequence vector, so that the
 /// common case costs one check per input.
 #[inline]
-pub(crate) fn flat_inputs(inputs: &[Vector], count: impl FnOnce() -> usize) -> std::borrow::Cow<'_, [Vector]> {
+pub(crate) fn flat_inputs(
+    inputs: &[Vector],
+    count: impl FnOnce() -> usize,
+) -> std::borrow::Cow<'_, [Vector]> {
     use roastedduck_types::VectorKind;
     if inputs.iter().all(|input| input.kind() != VectorKind::Sequence) {
         return std::borrow::Cow::Borrowed(inputs);

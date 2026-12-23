@@ -11,8 +11,8 @@ use roastedduck_types::Vector;
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateRuns, StateTypeInput,
-    WindowAggregate, state_mut,
+    AggregateInput, AggregateOps, RunUpdate, StateExport, StateImport, StateLayout, StatePtr, StateRuns,
+    StateTypeInput, WindowAggregate, state_mut,
 };
 
 /// The states an update writes to: input row `i` belongs to the state returned by
@@ -98,12 +98,12 @@ pub trait Aggregate: Send + Sync + 'static {
         count: usize,
     ) -> Result<()>;
 
-    /// Whether [`Aggregate::update_selection`] is implemented.
-    const SELECTION_UPDATE: bool = false;
+    /// Whether [`Aggregate::update_selection`] is implemented, and when to use it.
+    const RUN_UPDATE: RunUpdate = RunUpdate::Unsupported;
 
     /// Adds rows `sel` of `inputs` (in order) to one state, leaving the state
-    /// [`Aggregate::update`] would with those rows all pointing at it. Only called when
-    /// [`Aggregate::SELECTION_UPDATE`] is set.
+    /// [`Aggregate::update`] would with those rows all pointing at it. Only called if
+    /// [`Aggregate::RUN_UPDATE`] says so.
     fn update_selection(
         &self,
         inputs: &[Vector],
@@ -261,8 +261,8 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
         self.0.update(inputs, input, &mut States::single(state), count)
     }
 
-    fn supports_update_runs(&self) -> bool {
-        A::SELECTION_UPDATE
+    fn run_update(&self) -> RunUpdate {
+        A::RUN_UPDATE
     }
 
     unsafe fn update_runs(

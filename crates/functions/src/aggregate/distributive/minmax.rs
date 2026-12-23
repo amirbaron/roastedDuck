@@ -1,6 +1,7 @@
 //! `min` and `max`, including the top-N forms `min(x, n)`/`max(x, n)` (DuckDB's
 //! `minmax.cpp`).
 
+use std::hint::{cold_path, select_unpredictable};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use roastedduck_function::aggregate::{
     Typed, Unary, UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
-use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, Vector};
+use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, Vector};
 
 use crate::aggregate::heap::{MIN_MAX_N_MAX_VALUE, TopN, comparator};
 use crate::aggregate::stored::{Bytes, Fixed, FixedOrd, SortKey, StoredKind};
@@ -31,6 +32,8 @@ impl<T: FixedOrd, const MAX: bool> NumericMinMax<T, MAX> {
             current.sql_less(new)
         }
     }
+
+    const FLOAT: bool = matches!(T::PHYSICAL, PhysicalType::Float | PhysicalType::Double);
 }
 
 impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
@@ -47,26 +50,44 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
         Ok(())
     }
 
-    /// Without a branch per value, so that the loop vectorises.
-    #[inline]
     fn update_values(state: &mut Option<T>, values: &[T]) -> Result<()> {
         Self::update_iter(state, values.iter().copied())
     }
 
     #[inline]
-    fn update_iter(state: &mut Option<T>, values: impl Iterator<Item = T>) -> Result<()> {
-        let mut values = values.peekable();
-        let Some(&first) = values.peek() else {
+    fn update_iter(state: &mut Option<T>, mut values: impl Iterator<Item = T>) -> Result<()> {
+        // Without a branch per value, so that a loop over a slice vectorises.
+        let extreme = |current: Option<T>, value: T| {
+            let current = current.unwrap_or(value);
+            Some(select_unpredictable(Self::keeps(current, value), current, value))
+        };
+        if !Self::FLOAT {
+            *state = values.fold(*state, extreme);
+            return Ok(());
+        }
+        // Floats do not vectorise because of their order. After the first values of a run they are
+        // faster with a branch: it is hardly ever taken, because a new extreme gets rarer with every
+        // value, and as long as it is predicted, no row waits for the one before.
+        const FIRST: usize = 16;
+        *state = values.by_ref().take(FIRST).fold(*state, extreme);
+        let Some(mut current) = *state else {
             return Ok(());
         };
-        let current = state.unwrap_or(first);
-        *state = Some(values.fold(current, |current, value| {
-            if Self::keeps(current, value) {
-                current
+        for value in values {
+            // `keeps` in one instruction, except for NaN and for `-0.0`, which ties with `0.0`.
+            let behind = if MAX {
+                value.raw_less(current)
             } else {
-                value
+                current.raw_less(value)
+            };
+            if !behind & !value.identical(current) {
+                cold_path();
+                if !Self::keeps(current, value) {
+                    current = value;
+                }
             }
-        }));
+        }
+        *state = Some(current);
         Ok(())
     }
 

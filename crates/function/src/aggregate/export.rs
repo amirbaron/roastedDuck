@@ -14,8 +14,8 @@ use roastedduck_common::{Error, OrderedMap, Result};
 use roastedduck_types::{ExtensionTypeInfo, LogicalType, Value, Vector};
 
 use super::{
-    AggregateCallbackIdentity, AggregateFunction, AggregateInput, AggregateOps, StateLayout, StatePtr,
-    StateRuns, StateTypeInput,
+    AggregateCallbackIdentity, AggregateFunction, AggregateInput, AggregateOps, RunUpdate, StateLayout,
+    StatePtr, StateRuns, StateTypeInput,
 };
 use crate::{FunctionData, NullHandling};
 
@@ -92,8 +92,8 @@ impl AggregateOps for ExportOps {
         unsafe { self.inner.simple_update(inputs, input, state, count) }
     }
 
-    fn supports_update_runs(&self) -> bool {
-        self.inner.supports_update_runs()
+    fn run_update(&self) -> RunUpdate {
+        self.inner.run_update()
     }
 
     unsafe fn update_runs(
@@ -208,7 +208,10 @@ fn encode_state_parameters(
     } else {
         // Some parameters were bound to a constant: a list of (type, value) pairs.
         let entry_type = LogicalType::struct_type(vec![
-            ("type".into(), LogicalType::simple(roastedduck_types::LogicalTypeId::Type)),
+            (
+                "type".into(),
+                LogicalType::simple(roastedduck_types::LogicalTypeId::Type),
+            ),
             ("value".into(), LogicalType::variant()),
         ]);
         let mut entries = Vec::with_capacity(arguments.len());
@@ -253,7 +256,11 @@ fn extension_info(properties: &[(&'static str, Value)]) -> ExtensionTypeInfo {
 
 /// `CreateAggregateStateType`: the `AGGREGATE_STATE` type of a bound aggregate, the
 /// state layout aliased with the function name and signature in its extension info.
-pub fn aggregate_state_type(function_name: &str, arguments: &[LogicalType], layout: &StateLayout) -> Result<LogicalType> {
+pub fn aggregate_state_type(
+    function_name: &str,
+    arguments: &[LogicalType],
+    layout: &StateLayout,
+) -> Result<LogicalType> {
     let (name, parameters) = encode_state_parameters(function_name, arguments, &layout.constant_parameters)?;
     let info = extension_info(&[("function_name", name), ("parameters", parameters)]);
     Ok(layout
@@ -273,7 +280,8 @@ pub fn sorted_aggregate_state_type(
     buffer_struct: &LogicalType,
     orders: &[(u32, String)],
 ) -> Result<LogicalType> {
-    let (name, parameters) = encode_state_parameters(function_name, arguments, &inner_layout.constant_parameters)?;
+    let (name, parameters) =
+        encode_state_parameters(function_name, arguments, &inner_layout.constant_parameters)?;
     let entry_type = order_by_entry_type();
     let order_values = orders
         .iter()

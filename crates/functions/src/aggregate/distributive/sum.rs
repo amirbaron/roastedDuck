@@ -7,7 +7,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
-    ExportableState, StateExport, StateImport, StateScalar, StateTypeInput, Unary, UnaryAggregate,
+    ExportableState, RunUpdate, StateExport, StateImport, StateScalar, StateTypeInput, Unary, UnaryAggregate,
 };
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData};
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, Vector};
@@ -178,6 +178,8 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
         Ok(())
     }
 
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
+
     fn update_iter(state: &mut SumState<i64>, values: impl Iterator<Item = I>) -> Result<()> {
         *state = values.fold(*state, |state, value| SumState {
             is_set: true,
@@ -230,6 +232,8 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
         state.value = state.value.wrapping_add(wrapping_sum_i128(values));
         Ok(())
     }
+
+    const RUN_UPDATE: RunUpdate = RunUpdate::ManyGroups;
 
     fn update_iter(state: &mut SumState<i128>, values: impl Iterator<Item = I>) -> Result<()> {
         *state = values.fold(*state, |state, value| SumState {
@@ -313,6 +317,18 @@ impl UnaryAggregate for DoubleSum {
     fn update(state: &mut SumState<f64>, value: f64) -> Result<()> {
         state.is_set = true;
         state.value += value;
+        Ok(())
+    }
+
+    fn update_values(state: &mut SumState<f64>, values: &[f64]) -> Result<()> {
+        Self::update_iter(state, values.iter().copied())
+    }
+
+    fn update_iter(state: &mut SumState<f64>, values: impl Iterator<Item = f64>) -> Result<()> {
+        *state = values.fold(*state, |state, value| SumState {
+            is_set: true,
+            value: state.value + value,
+        });
         Ok(())
     }
 
@@ -477,6 +493,8 @@ impl<S: UnaryAggregate<Output = i128>> UnaryAggregate for DecimalSum<S> {
     fn update_values(state: &mut S::State, values: &[S::Input]) -> Result<()> {
         S::update_values(state, values)
     }
+
+    const RUN_UPDATE: RunUpdate = S::RUN_UPDATE;
 
     fn update_iter(state: &mut S::State, values: impl Iterator<Item = S::Input>) -> Result<()> {
         S::update_iter(state, values)
