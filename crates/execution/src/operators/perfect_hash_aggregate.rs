@@ -5,6 +5,7 @@
 //! groups are reconstructed from the slot index, and come out in slot order.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -16,11 +17,9 @@ use roastedduck_planner::Expression;
 use roastedduck_planner::expression::BoundAggregateExpression;
 use roastedduck_row::{
     GroupedUpdate, RowAggregate, RowOperationsState, RowPtr, TupleDataLayout, combine_states, destroy_states,
-    finalize_states, initialize_states, supports_update_selection, update_states,
+    finalize_states, initialize_states,
 };
-use roastedduck_types::{
-    DataChunk, LogicalType, PhysicalType, STANDARD_VECTOR_SIZE, SelectionVector, Value, Vector,
-};
+use roastedduck_types::{DataChunk, Gather, LogicalType, PhysicalType, STANDARD_VECTOR_SIZE, Value, Vector};
 
 use crate::aggregate_hashtable::AggregateObject;
 use crate::operator::{
@@ -39,10 +38,7 @@ struct PerfectAggregateTable {
     /// Whether a row fell into each slot (`group_is_set`).
     group_is_set: Vec<bool>,
     row_state: RowOperationsState,
-    /// Whether every aggregate can add a selection of rows to one state, so a chunk with
-    /// few groups can be added one group at a time.
-    selection_update: bool,
-    grouped_update: GroupedUpdate,
+    grouped_update: GroupedUpdate<u64>,
 }
 
 // SAFETY: the state array is uniquely owned and only accessed through `&mut self` (or
@@ -93,7 +89,7 @@ impl PerfectAggregateTable {
         // SAFETY: the size is non-zero (at least one slot of at least one byte).
         let memory = NonNull::new(unsafe { alloc_zeroed(allocation) })
             .unwrap_or_else(|| handle_alloc_error(allocation));
-        let mut table = Self {
+        let table = Self {
             layout,
             tuple_size,
             total_groups,
@@ -103,10 +99,8 @@ impl PerfectAggregateTable {
             // A repeated combine can grow a state arbitrarily inside one update.
             // Use the same lifetime and charge policy as a grouped hash table.
             row_state: RowOperationsState::with_memory(Some(Arc::new(StateMemory::new(manager.clone())))),
-            selection_update: false,
             grouped_update: GroupedUpdate::default(),
         };
-        table.selection_update = supports_update_selection(&table.layout);
         let mut start = 0;
         while start < total_groups {
             let end = (start + STANDARD_VECTOR_SIZE).min(total_groups);
@@ -156,59 +150,26 @@ impl PerfectAggregateTable {
                 ),
             ));
         }
-        if self.selection_update && selections.iter().all(Option::is_none) {
-            let (memory, tuple_size, group_is_set) = (self.memory, self.tuple_size, &mut self.group_is_set);
-            let state_row = |slot: u64| {
-                let slot = slot as usize;
-                group_is_set[slot] = true;
-                // SAFETY: every slot was checked above to lie in the table's allocation.
-                RowPtr::from_ptr(unsafe { memory.as_ptr().add(slot * tuple_size) })
-            };
-            // SAFETY: the rows are initialised state rows of this table.
-            if unsafe {
-                self.grouped_update.update(
-                    &self.layout,
-                    &slots,
-                    state_row,
-                    inputs,
-                    self.row_state.memory.as_deref(),
-                )?
-            } {
-                return Ok(());
-            }
+        let (memory, tuple_size) = (self.memory, self.tuple_size);
+        let group_is_set = Cell::from_mut(self.group_is_set.as_mut_slice()).as_slice_of_cells();
+        let row = |slot: u64| {
+            let slot = slot as usize;
+            group_is_set[slot].set(true);
+            // SAFETY: every slot was checked above to lie in the table's allocation.
+            RowPtr::from_ptr(unsafe { memory.as_ptr().add(slot * tuple_size) })
+        };
+        // SAFETY: the rows are initialised state rows of this table.
+        unsafe {
+            self.grouped_update.update(
+                &mut self.row_state,
+                &self.layout,
+                &slots,
+                row,
+                || slots.iter().copied().map(row).collect(),
+                inputs,
+                selections,
+            )
         }
-        for &slot in &slots {
-            self.group_is_set[slot as usize] = true;
-        }
-        let rows: Vec<RowPtr> = slots.iter().map(|&slot| self.row(slot as usize)).collect();
-        for (index, columns) in inputs.iter().enumerate() {
-            match selections.get(index).and_then(Option::as_ref) {
-                None => {
-                    // SAFETY: the rows are initialised slots of this table.
-                    unsafe {
-                        update_states(&mut self.row_state, &self.layout, index, &rows, columns, count)?;
-                    };
-                }
-                Some(selection) if !selection.is_empty() => {
-                    let selected: Vec<RowPtr> = selection.iter().map(|&row| rows[row as usize]).collect();
-                    let sel = SelectionVector::new(selection.clone());
-                    let sliced: Vec<Vector> = columns.iter().map(|column| column.slice(&sel)).collect();
-                    // SAFETY: as above.
-                    unsafe {
-                        update_states(
-                            &mut self.row_state,
-                            &self.layout,
-                            index,
-                            &selected,
-                            &sliced,
-                            selected.len(),
-                        )?;
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-        Ok(())
     }
 
     /// Merges the states of `other` into this table (DuckDB's `Combine`).
@@ -316,6 +277,13 @@ fn compute_group_location(
     let min = min
         .as_i128()
         .ok_or_else(|| Error::internal("perfect hash aggregate group without a minimum"))?;
+    // The offsets fit into 64 bits, and so does all of their arithmetic modulo 2^64.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "UnsafeNumericCast"
+    )]
+    let base = (min - 1) as u64;
     macro_rules! location {
         ($native:ty) => {{
             let values = group.unified::<$native>();
@@ -324,7 +292,7 @@ fn compute_group_location(
                 clippy::cast_sign_loss,
                 reason = "UnsafeNumericCast"
             )]
-            let location = |value: $native| ((i128::from(value) - min + 1) as u64) << shift;
+            let location = |value: $native| (i128::from(value) as u64).wrapping_sub(base) << shift;
             if values.validity.is_all_valid() {
                 // Without NULLs: the selection resolved outside the loop.
                 match values.sel {
@@ -334,8 +302,9 @@ fn compute_group_location(
                         }
                     }
                     roastedduck_types::Sel::Indices(indices) => {
-                        for (slot, &index) in slots[..count].iter_mut().zip(&indices[..count]) {
-                            *slot += location(values.values[index as usize]);
+                        let values = Gather::new(values.values, &indices[..count]);
+                        for (slot, value) in slots[..count].iter_mut().zip(values.iter()) {
+                            *slot += location(value);
                         }
                     }
                     roastedduck_types::Sel::Constant => {
@@ -365,13 +334,7 @@ fn compute_group_location(
             }
             for (row, slot) in slots.iter_mut().enumerate().take(count) {
                 if let Some(value) = values.get(row) {
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "UnsafeNumericCast"
-                    )]
-                    let adjusted = (i128::from(value) - min + 1) as u64;
-                    *slot += adjusted << shift;
+                    *slot += location(value);
                 }
             }
         }};

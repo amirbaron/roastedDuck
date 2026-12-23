@@ -178,6 +178,14 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for IntegerSum<I> {
         Ok(())
     }
 
+    fn update_iter(state: &mut SumState<i64>, values: impl Iterator<Item = I>) -> Result<()> {
+        *state = values.fold(*state, |state, value| SumState {
+            is_set: true,
+            value: state.value.wrapping_add(value.into()),
+        });
+        Ok(())
+    }
+
     fn update_repeated(state: &mut SumState<i64>, value: I, count: usize) -> Result<()> {
         state.is_set = true;
         state.value = state.value.wrapping_add(value.into().wrapping_mul(count as i64));
@@ -220,6 +228,14 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for SumToHugeint<I> {
     fn update_values(state: &mut SumState<i128>, values: &[I]) -> Result<()> {
         state.is_set |= !values.is_empty();
         state.value = state.value.wrapping_add(wrapping_sum_i128(values));
+        Ok(())
+    }
+
+    fn update_iter(state: &mut SumState<i128>, values: impl Iterator<Item = I>) -> Result<()> {
+        *state = values.fold(*state, |state, value| SumState {
+            is_set: true,
+            value: state.value.wrapping_add(value.into()),
+        });
         Ok(())
     }
 
@@ -460,6 +476,10 @@ impl<S: UnaryAggregate<Output = i128>> UnaryAggregate for DecimalSum<S> {
 
     fn update_values(state: &mut S::State, values: &[S::Input]) -> Result<()> {
         S::update_values(state, values)
+    }
+
+    fn update_iter(state: &mut S::State, values: impl Iterator<Item = S::Input>) -> Result<()> {
+        S::update_iter(state, values)
     }
 
     fn update_repeated(state: &mut S::State, value: S::Input, count: usize) -> Result<()> {

@@ -1,0 +1,67 @@
+# name: conformance/regressions/group_runs.test
+# description: Rows added to their groups a run at a time end in the same states as one by one
+# group: [regressions]
+
+statement ok
+SET threads = 1
+
+# Keys that take turns, sorted keys, one key that most rows have, keys that are sorted only at
+# first, and keys that hardly ever repeat.
+statement ok
+CREATE TABLE t AS SELECT i, (hash(i) % 4)::INTEGER AS few,
+	(hash(i) % 40)::INTEGER AS more,
+	i // 10 AS sorted,
+	CASE WHEN hash(i) % 4 < 3 THEN 0 ELSE i END AS hot,
+	CASE WHEN i % 2048 < 700 THEN 7 ELSE hash(i) % 1000 END::BIGINT AS changing,
+	hash(i) % 50000 AS many,
+	CASE WHEN hash(i) % 7 > 0 THEN hash(i) % 5 END::TINYINT AS nullable,
+	CASE WHEN hash(i + 1) % 3 > 0 THEN (hash(i) % 100000)::INTEGER - 50000 END AS v,
+	(hash(i + 2) % 1000)::SMALLINT AS w,
+	(hash(i + 3) % 1000) / 7 AS d,
+	'text' || (hash(i + 4) % 90) AS s
+FROM range(50000) r(i);
+
+foreach key few more sorted hot changing many nullable (few,nullable) (more//3)::VARCHAR
+
+# Aggregates with and without an update by runs, and with filters, against those of the group's
+# values in the order of the rows.
+query I
+SELECT count(*) FROM (
+	SELECT ${key} AS key, count(*) AS c, count(v) AS cv, sum(v) AS sv, sum(w) AS sw, avg(v) AS av, sum(d) AS sd,
+		min(v) AS mv, max(d) AS md, min(s) AS ms, first(i) AS fi, last(v) AS lv,
+		sum(w) FILTER (v > 0) AS fw, count(*) FILTER (w < 500) AS fc,
+		list(v) AS vs, list(w) AS ws, list(d) AS ds, list(s) AS ss, list(i) AS i_s
+	FROM t GROUP BY ALL)
+WHERE c <> len(i_s) OR cv <> list_count(vs) OR sv IS DISTINCT FROM list_sum(vs) OR sw <> list_sum(ws)
+	OR av IS DISTINCT FROM list_avg(vs) OR sd <> list_sum(ds) OR mv IS DISTINCT FROM list_min(vs)
+	OR md <> list_max(ds) OR ms <> list_min(ss) OR fi <> i_s[1] OR lv IS DISTINCT FROM vs[-1]
+	OR fw IS DISTINCT FROM list_sum([w for w, n in ws if vs[n] > 0])
+	OR fc <> len([w for w in ws if w < 500])
+	OR i_s <> list_sort(i_s)
+----
+0
+
+endloop
+
+# The totals of the groups are those of the table.
+query IIII
+SELECT sum(c), sum(sv) = (SELECT sum(v) FROM t), min(mn) = (SELECT min(v) FROM t), count(*)
+FROM (SELECT few, count(*) AS c, sum(v) AS sv, min(v) AS mn FROM t GROUP BY few)
+----
+50000	true	true	4
+
+# A cast that fails for one row among many.
+query II
+SELECT count(TRY_CAST(i AS SMALLINT)), sum(TRY_CAST(i AS SMALLINT)) FROM t
+----
+32768	536854528
+
+statement error
+SELECT sum(CAST(i AS SMALLINT)) FROM t
+----
+Conversion Error: Type INT64 with value 32768 can't be cast because the value is out of range for the destination type INT16
+
+query III
+SELECT count(TRY_CAST(v AS TINYINT)), count(v) FILTER (v BETWEEN -128 AND 127), sum(TRY_CAST(v AS TINYINT)) = sum(v) FILTER (v BETWEEN -128 AND 127) FROM t WHERE w % 2 = 0
+----
+41	41	true

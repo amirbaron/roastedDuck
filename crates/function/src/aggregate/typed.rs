@@ -11,7 +11,7 @@ use roastedduck_types::Vector;
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateTypeInput,
+    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateRuns, StateTypeInput,
     WindowAggregate, state_mut,
 };
 
@@ -261,22 +261,23 @@ impl<A: Aggregate> AggregateOps for Typed<A> {
         self.0.update(inputs, input, &mut States::single(state), count)
     }
 
-    fn supports_update_selection(&self) -> bool {
+    fn supports_update_runs(&self) -> bool {
         A::SELECTION_UPDATE
     }
 
-    unsafe fn update_selection(
+    unsafe fn update_runs(
         &self,
         inputs: &[Vector],
         input: AggregateInput<'_>,
-        state: StatePtr,
-        sel: &[u32],
+        runs: StateRuns<'_>,
     ) -> Result<()> {
-        let flat = super::flat_inputs(inputs, || sel.iter().max().map_or(0, |&row| row as usize + 1));
-        let inputs: &[Vector] = &flat;
-        // SAFETY: per the trait contract the state is initialised and exclusive.
-        let state = unsafe { state_mut::<A::State>(state) };
-        self.0.update_selection(inputs, input, state, sel)
+        let flat = super::flat_inputs(inputs, || runs.count());
+        for (state, rows) in runs.iter() {
+            // SAFETY: per the trait contract the state is initialised and exclusive.
+            let state = unsafe { state_mut::<A::State>(state) };
+            self.0.update_selection(&flat, input, state, rows)?;
+        }
+        Ok(())
     }
 
     unsafe fn combine(

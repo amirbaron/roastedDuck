@@ -6,12 +6,12 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use roastedduck_common::Result;
-use roastedduck_types::{LogicalType, NativeType, Sel, Vector, VectorKind};
+use roastedduck_types::{Gather, LogicalType, NativeType, Sel, Vector, VectorKind};
 
 use super::state_export::no_state_export;
 use super::{
-    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateTypeInput, set_nulls,
-    state_mut,
+    AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StatePtr, StateRuns, StateTypeInput,
+    set_nulls, state_mut,
 };
 
 /// A single-argument aggregate written in safe Rust. NULL inputs are skipped.
@@ -31,6 +31,27 @@ pub trait UnaryAggregate: Send + Sync + 'static {
             Self::update(state, value)?;
         }
         Ok(())
+    }
+
+    /// Adds values that are not next to each other, in order. The default moves them together for
+    /// [`UnaryAggregate::update_values`]; override it where adding them one by one in a register
+    /// is faster than that copy.
+    fn update_iter(state: &mut Self::State, mut values: impl Iterator<Item = Self::Input>) -> Result<()> {
+        const BLOCK: usize = 256;
+        let Some(first) = values.next() else {
+            return Ok(());
+        };
+        let mut block = [first; BLOCK];
+        let mut len = 1;
+        for value in values {
+            if len == BLOCK {
+                Self::update_values(state, &block)?;
+                len = 0;
+            }
+            block[len] = value;
+            len += 1;
+        }
+        Self::update_values(state, &block[..len])
     }
 
     /// Adds `value` `count` times; override when that can be done in O(1).
@@ -153,23 +174,13 @@ impl<A> fmt::Debug for Unary<A> {
     }
 }
 
-/// [`UnaryAggregate::update_values`] of `value(row)` for every one of `rows`, a block at a
-/// time.
-fn update_gathered<A: UnaryAggregate>(
-    state: &mut A::State,
-    rows: &[u32],
-    value: impl Fn(u32) -> A::Input,
-) -> Result<()> {
-    const BLOCK: usize = 256;
-    let Some(&first) = rows.first() else {
-        return Ok(());
-    };
-    let mut block = [value(first); BLOCK];
-    for rows in rows.chunks(BLOCK) {
-        for (target, &row) in block.iter_mut().zip(rows) {
-            *target = value(row);
-        }
-        A::update_values(state, &block[..rows.len()])?;
+/// Adds `value(row)` for the rows of every run.
+fn update_runs<A: UnaryAggregate>(runs: StateRuns<'_>, value: impl Fn(usize) -> A::Input) -> Result<()> {
+    for (state, rows) in runs.iter() {
+        // SAFETY: per the contract of `AggregateOps::update_runs` the state is initialised and
+        // exclusive.
+        let state = unsafe { state_mut::<A::State>(state) };
+        A::update_iter(state, rows.iter().map(|&row| value(row as usize)))?;
     }
     Ok(())
 }
@@ -255,52 +266,37 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         Ok(())
     }
 
-    fn supports_update_selection(&self) -> bool {
+    fn supports_update_runs(&self) -> bool {
         true
     }
 
-    unsafe fn update_selection(
+    unsafe fn update_runs(
         &self,
         inputs: &[Vector],
         _: AggregateInput<'_>,
-        state: StatePtr,
-        sel: &[u32],
+        runs: StateRuns<'_>,
     ) -> Result<()> {
-        let flat = super::flat_inputs(inputs, || sel.iter().max().map_or(0, |&row| row as usize + 1));
-        let inputs: &[Vector] = &flat;
-        // SAFETY: per the trait contract the state is initialised and exclusive.
-        let state = unsafe { state_mut::<A::State>(state) };
-        let values = inputs[0].unified::<A::Input>();
-        // The same updates as `update` makes for these rows, in the same order
-        // (no `update_repeated`, which may round differently).
-        if values.validity.is_all_valid() {
-            return match values.sel {
-                // Unchecked reads, so that gathering has no panic path.
-                Sel::Identity => update_gathered::<A>(state, sel, |row| {
-                    // SAFETY: `row` is a row of the flat input (the caller's contract).
-                    unsafe { *values.values.get_unchecked(row as usize) }
-                }),
-                Sel::Constant => {
-                    let value = values.values[0];
-                    sel.iter().try_for_each(|_| A::update(state, value))
-                }
-                Sel::Indices(indices) => update_gathered::<A>(state, sel, |row| {
-                    // SAFETY: `row` is a row of the input, whose selection maps it to a slot
-                    // of its data.
-                    unsafe {
-                        *values
-                            .values
-                            .get_unchecked(*indices.get_unchecked(row as usize) as usize)
-                    }
-                }),
-            };
-        }
-        for &row in sel {
-            if let Some(value) = values.get(row as usize) {
-                A::update(state, value)?;
+        let flat = super::flat_inputs(inputs, || runs.count());
+        let values = flat[0].unified::<A::Input>();
+        if !values.validity.is_all_valid() {
+            for (state, rows) in runs.iter() {
+                // SAFETY: per the trait contract the state is initialised and exclusive.
+                let state = unsafe { state_mut::<A::State>(state) };
+                A::update_iter(state, rows.iter().filter_map(|&row| values.get(row as usize)))?;
             }
+            return Ok(());
         }
-        Ok(())
+        match values.sel {
+            // SAFETY: the runs hold rows of the flat input (the caller's contract).
+            Sel::Identity => update_runs::<A>(runs, |row| unsafe { *values.values.get_unchecked(row) }),
+            // Not `update_repeated`, which may round differently.
+            Sel::Constant => update_runs::<A>(runs, |_| values.values[0]),
+            Sel::Indices(slots) => update_runs::<A>(runs, |row| {
+                // SAFETY: the runs hold rows of the input, whose selection maps them to slots of
+                // its data.
+                unsafe { *values.values.get_unchecked(*slots.get_unchecked(row) as usize) }
+            }),
+        }
     }
 
     unsafe fn simple_update(
@@ -325,7 +321,7 @@ impl<A: UnaryAggregate> AggregateOps for Unary<A> {
         if values.validity.is_all_valid() {
             return match values.sel {
                 Sel::Indices(indices) => {
-                    update_gathered::<A>(state, &indices[..count], |slot| values.values[slot as usize])
+                    A::update_iter(state, Gather::new(values.values, &indices[..count]).iter())
                 }
                 Sel::Constant => A::update_repeated(state, values.values[0], count),
                 Sel::Identity => A::update_values(state, &values.values[..count]),

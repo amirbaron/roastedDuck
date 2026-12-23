@@ -156,6 +156,14 @@ impl<I: NativeType + Into<i64>> UnaryAggregate for SmallIntegerAverage<I> {
         Ok(())
     }
 
+    fn update_iter(state: &mut AvgState<i64>, values: impl Iterator<Item = I>) -> Result<()> {
+        *state = values.fold(*state, |state, value| AvgState {
+            count: state.count + 1,
+            value: state.value.wrapping_add(value.into()),
+        });
+        Ok(())
+    }
+
     fn update_repeated(state: &mut AvgState<i64>, value: I, count: usize) -> Result<()> {
         state.count += count as u64;
         state.value = state.value.wrapping_add(value.into().wrapping_mul(count as i64));
@@ -206,6 +214,14 @@ impl<I: NativeType + Into<i128>> UnaryAggregate for IntegerAverage<I> {
     fn update_values(state: &mut AvgState<i128>, values: &[I]) -> Result<()> {
         state.count += values.len() as u64;
         state.value = state.value.wrapping_add(wrapping_sum_i128(values));
+        Ok(())
+    }
+
+    fn update_iter(state: &mut AvgState<i128>, values: impl Iterator<Item = I>) -> Result<()> {
+        *state = values.fold(*state, |state, value| AvgState {
+            count: state.count + 1,
+            value: state.value.wrapping_add(value.into()),
+        });
         Ok(())
     }
 

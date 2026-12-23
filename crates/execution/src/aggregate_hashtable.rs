@@ -17,8 +17,8 @@ use roastedduck_function::FunctionData;
 use roastedduck_row::{
     ChunkFormat, GroupedUpdate, MatchPredicate, PartitionedAppendState, PartitionedTupleData, PinProperties,
     RowAggregate, RowMatcher, RowOperationsState, RowPtr, TupleDataCollection, TupleDataLayout, ValidityType,
-    combine_states, destroy_states, finalize_states, initialize_states, supports_update_selection,
-    update_states,
+    combine_states, destroy_states, finalize_states, initialize_states,
+
 };
 use roastedduck_storage::statistics::{HLL_REGISTERS, HyperLogLog};
 use roastedduck_types::{
@@ -212,10 +212,7 @@ pub struct GroupedAggregateHashTable {
     count: usize,
     matcher: RowMatcher,
     row_state: RowOperationsState,
-    /// Whether every aggregate can add a selection of rows to one state, so chunks with
-    /// few groups are added one group at a time ([`GroupedUpdate`]).
-    selection_update: bool,
-    grouped_update: GroupedUpdate,
+    grouped_update: GroupedUpdate<RowPtr>,
     /// Row of the group of each input row of the last `find_or_create_groups`.
     addresses: Vec<RowPtr>,
     /// Input rows of the last `find_or_create_groups` that created a group, in creation
@@ -309,7 +306,6 @@ impl GroupedAggregateHashTable {
             MatchPredicate::NotDistinctFrom
         };
         let matcher = RowMatcher::new(&layout, &vec![predicate; group_types.len()], None)?;
-        let selection_update = supports_update_selection(&layout);
         let mut table = Self {
             layout,
             group_types,
@@ -320,7 +316,6 @@ impl GroupedAggregateHashTable {
             count: 0,
             matcher,
             row_state: RowOperationsState::with_memory(Some(state_memory)),
-            selection_update,
             grouped_update: GroupedUpdate::default(),
             addresses: Vec::new(),
             new_group_rows: Vec::new(),
@@ -711,54 +706,18 @@ impl GroupedAggregateHashTable {
             Some(new_groups) => new_groups,
             None => self.find_or_create_groups(groups, hashes)?,
         };
-        if self.selection_update && selections.iter().all(Option::is_none) {
-            // SAFETY: the addresses are pinned rows of this layout with live states.
-            let added = unsafe {
-                self.grouped_update.update(
-                    &self.layout,
-                    &self.addresses[..groups.len()],
-                    |address| address,
-                    inputs,
-                    self.row_state.memory.as_deref(),
-                )?
-            };
-            if added {
-                return Ok(new_groups);
-            }
-        }
-        for (index, columns) in inputs.iter().enumerate() {
-            match selections.get(index).and_then(Option::as_ref) {
-                None => {
-                    // SAFETY: the addresses are pinned rows of this layout with live states.
-                    unsafe {
-                        update_states(
-                            &mut self.row_state,
-                            &self.layout,
-                            index,
-                            &self.addresses,
-                            columns,
-                            groups.len(),
-                        )?;
-                    }
-                }
-                Some(selection) if !selection.is_empty() => {
-                    let rows: Vec<RowPtr> = selection.iter().map(|&i| self.addresses[i as usize]).collect();
-                    let sel = SelectionVector::new(selection.clone());
-                    let sliced: Vec<Vector> = columns.iter().map(|column| column.slice(&sel)).collect();
-                    // SAFETY: as above.
-                    unsafe {
-                        update_states(
-                            &mut self.row_state,
-                            &self.layout,
-                            index,
-                            &rows,
-                            &sliced,
-                            rows.len(),
-                        )?;
-                    }
-                }
-                Some(_) => {}
-            }
+        let addresses = &self.addresses[..groups.len()];
+        // SAFETY: the addresses are pinned rows of this layout with live states.
+        unsafe {
+            self.grouped_update.update(
+                &mut self.row_state,
+                &self.layout,
+                addresses,
+                |address| address,
+                || addresses.into(),
+                inputs,
+                selections,
+            )?;
         }
         Ok(new_groups)
     }

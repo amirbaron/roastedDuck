@@ -34,6 +34,7 @@ mod matcher;
 mod partitioned;
 mod radix;
 mod row;
+mod row_runs;
 mod scatter;
 mod segment;
 pub mod sort;
@@ -41,7 +42,7 @@ mod state;
 
 pub use aggregate::{
     GroupedUpdate, RowOperationsState, combine_states, destroy_states, finalize_states, initialize_states,
-    supports_update_selection, update_state_selection, update_states,
+    update_states,
 };
 pub use collection::{ChunkIterator, TupleDataCollection};
 pub use column_data::{ColumnDataAppendState, ColumnDataCollection, ColumnDataScanState};

@@ -48,12 +48,19 @@ impl<T: FixedOrd, const MAX: bool> UnaryAggregate for NumericMinMax<T, MAX> {
     }
 
     /// Without a branch per value, so that the loop vectorises.
+    #[inline]
     fn update_values(state: &mut Option<T>, values: &[T]) -> Result<()> {
-        let Some(&first) = values.first() else {
+        Self::update_iter(state, values.iter().copied())
+    }
+
+    #[inline]
+    fn update_iter(state: &mut Option<T>, values: impl Iterator<Item = T>) -> Result<()> {
+        let mut values = values.peekable();
+        let Some(&first) = values.peek() else {
             return Ok(());
         };
         let current = state.unwrap_or(first);
-        *state = Some(values.iter().fold(current, |current, &value| {
+        *state = Some(values.fold(current, |current, value| {
             if Self::keeps(current, value) {
                 current
             } else {

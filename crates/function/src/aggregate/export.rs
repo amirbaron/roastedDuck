@@ -15,7 +15,7 @@ use roastedduck_types::{ExtensionTypeInfo, LogicalType, Value, Vector};
 
 use super::{
     AggregateCallbackIdentity, AggregateFunction, AggregateInput, AggregateOps, StateLayout, StatePtr,
-    StateTypeInput,
+    StateRuns, StateTypeInput,
 };
 use crate::{FunctionData, NullHandling};
 
@@ -92,19 +92,18 @@ impl AggregateOps for ExportOps {
         unsafe { self.inner.simple_update(inputs, input, state, count) }
     }
 
-    fn supports_update_selection(&self) -> bool {
-        self.inner.supports_update_selection()
+    fn supports_update_runs(&self) -> bool {
+        self.inner.supports_update_runs()
     }
 
-    unsafe fn update_selection(
+    unsafe fn update_runs(
         &self,
         inputs: &[Vector],
         input: AggregateInput<'_>,
-        state: StatePtr,
-        sel: &[u32],
+        runs: StateRuns<'_>,
     ) -> Result<()> {
         // SAFETY: forwarded under the caller's contract.
-        unsafe { self.inner.update_selection(inputs, input, state, sel) }
+        unsafe { self.inner.update_runs(inputs, input, runs) }
     }
 
     unsafe fn combine(

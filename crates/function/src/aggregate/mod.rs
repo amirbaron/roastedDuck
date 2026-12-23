@@ -64,6 +64,41 @@ impl StatePtr {
     }
 }
 
+/// A state and where the rows to add to it are in [`StateRuns`].
+#[derive(Clone, Copy, Debug)]
+pub struct StateRun {
+    pub state: StatePtr,
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Input rows gathered by the state they are added to (DuckDB's `ClusteredAggr`).
+#[derive(Clone, Copy, Debug)]
+pub struct StateRuns<'a> {
+    runs: &'a [StateRun],
+    rows: &'a [u32],
+    count: usize,
+}
+
+impl<'a> StateRuns<'a> {
+    /// The runs of `rows`, which are rows of an input of `count` rows.
+    pub fn new(runs: &'a [StateRun], rows: &'a [u32], count: usize) -> Self {
+        Self { runs, rows, count }
+    }
+
+    /// The number of rows of the input.
+    pub fn count(self) -> usize {
+        self.count
+    }
+
+    /// Every run's state and rows. A state can have several runs, in the order of their rows.
+    pub fn iter(self) -> impl Iterator<Item = (StatePtr, &'a [u32])> {
+        self.runs
+            .iter()
+            .map(move |run| (run.state, &self.rows[run.start as usize..run.end as usize]))
+    }
+}
+
 // SAFETY: a `StatePtr` is a plain address; the code holding it is responsible for not
 // using one state from several threads at once (DuckDB's ownership rules).
 unsafe impl Send for StatePtr {}
@@ -216,26 +251,25 @@ pub trait AggregateOps: Send + Sync + 'static {
         count: usize,
     ) -> Result<()>;
 
-    /// Whether [`AggregateOps::update_selection`] is implemented.
-    fn supports_update_selection(&self) -> bool {
+    /// Whether [`AggregateOps::update_runs`] is implemented (DuckDB's
+    /// `HasStateClusterUpdateCallback`).
+    fn supports_update_runs(&self) -> bool {
         false
     }
 
-    /// Adds input rows `sel` (in order) to one state. The result is the state that
-    /// [`AggregateOps::update`] leaves when those rows all point at `state`, so a grouped
-    /// aggregate may add the rows of one group at a time.
+    /// Adds the rows of every run to its state, in order. The states are those that
+    /// [`AggregateOps::update`] leaves with the state of each row.
     ///
     /// # Safety
-    /// See the trait-level contract; every entry of `sel` is a row of `inputs`.
-    unsafe fn update_selection(
+    /// See the trait-level contract; `runs` holds rows of `inputs`.
+    unsafe fn update_runs(
         &self,
         inputs: &[Vector],
         input: AggregateInput<'_>,
-        state: StatePtr,
-        sel: &[u32],
+        runs: StateRuns<'_>,
     ) -> Result<()> {
-        let _ = (inputs, input, state, sel);
-        Err(Error::internal("aggregate without a selection update"))
+        let _ = (inputs, input, runs);
+        Err(Error::internal("aggregate without an update of runs"))
     }
 
     /// Merges `source[i]` into `target[i]`.

@@ -304,8 +304,14 @@ impl StoredKind for Bytes {
         owned
     }
 
+    /// Many strings differ in their first bytes, which are compared without a call.
     #[inline]
     fn cmp(left: &[u8], right: &[u8]) -> Ordering {
+        if let (Some(first), Some(second)) = (left.first_chunk::<4>(), right.first_chunk::<4>())
+            && first != second
+        {
+            return u32::from_be_bytes(*first).cmp(&u32::from_be_bytes(*second));
+        }
         left.cmp(right)
     }
 
