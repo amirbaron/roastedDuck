@@ -58,6 +58,18 @@ A transaction adds rows to a table, creates an index over it and deletes a row t
 If the database is then recovered from its WAL, that key cannot be inserted again: "Duplicate key".
 DuckDB 2.0.1 does the same.
 
+## `STRUCT` and `UNION` rows recovered from a WAL
+
+A table has an index, and a checkpoint wrote it again after an `UPDATE` or `DELETE`. Rows are inserted, and the
+database is recovered from its WAL. While it is open, DuckDB 2.0.1 returns `NULL` for the fields of the new rows'
+`STRUCT` and `UNION` values, if the rows before them in the row group are `NULL`. The file itself is right.
+roastedDuck returns the values.
+
+## Values outside of a dictionary in a hash join
+
+When a build side column has one dictionary, a hash join keeps the entry numbers instead of the values. If a later
+chunk has another dictionary, DuckDB 2.0.1 raises an internal error. roastedDuck keeps the values from then on.
+
 ## Bundled FTS/VSS installation
 
 roastedDuck's compatible implementations of FTS and VSS ship in the engine.
