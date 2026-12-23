@@ -3,8 +3,10 @@
 
 use std::ops::Range;
 
-use roastedduck_common::{Error, Result};
-use roastedduck_types::{LogicalType, NativeType, PhysicalType, StringT, TimeTz, Vector, VectorKind};
+use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_types::{
+    ListEntry, LogicalType, NativeType, PhysicalType, StringT, TimeTz, Vector, VectorKind,
+};
 
 use crate::compare::Interval;
 use crate::format::{FormatKind, VectorFormat};
@@ -233,32 +235,32 @@ fn emit(target: &mut u64, hash: u64, combine: bool) {
     };
 }
 
-/// Hashes (or, with `combine`, combines into `out`) rows `0..out.len()` of a fixed-width
-/// vector.
+/// Hashes (or, with `combine`, combines into `out`) the `out.len()` rows from `start` on of a
+/// fixed-width vector.
 #[inline]
-fn hash_native<T: HashNative>(input: &Vector, out: &mut [u64], combine: bool) {
+fn hash_native<T: HashNative>(input: &Vector, start: usize, out: &mut [u64], combine: bool) {
     if combine {
-        hash_native_impl::<T, true>(input, out);
+        hash_native_impl::<T, true>(input, start, out);
     } else {
-        hash_native_impl::<T, false>(input, out);
+        hash_native_impl::<T, false>(input, start, out);
     }
 }
 
 /// [`hash_native`] with the combination and, without NULLs, the selection resolved
 /// outside the loop.
-fn hash_native_impl<T: HashNative, const COMBINE: bool>(input: &Vector, out: &mut [u64]) {
+fn hash_native_impl<T: HashNative, const COMBINE: bool>(input: &Vector, start: usize, out: &mut [u64]) {
     let data = input.unified::<T>();
     let combine = COMBINE;
     if data.validity.is_all_valid() {
-        let count = out.len();
+        let rows = start..start + out.len();
         match data.sel {
             roastedduck_types::Sel::Identity => {
-                for (target, value) in out.iter_mut().zip(&data.values[..count]) {
+                for (target, value) in out.iter_mut().zip(&data.values[rows]) {
                     emit(target, value.hash_value(), combine);
                 }
             }
             roastedduck_types::Sel::Indices(indices) => {
-                for (target, &slot) in out.iter_mut().zip(&indices[..count]) {
+                for (target, &slot) in out.iter_mut().zip(&indices[rows]) {
                     emit(target, data.values[slot as usize].hash_value(), combine);
                 }
             }
@@ -271,7 +273,7 @@ fn hash_native_impl<T: HashNative, const COMBINE: bool>(input: &Vector, out: &mu
         }
         return;
     }
-    for (row, target) in out.iter_mut().enumerate() {
+    for (row, target) in (start..).zip(out) {
         let slot = data.slot(row);
         let hash = if data.validity.is_valid(slot) {
             data.values[slot].hash_value()
@@ -283,9 +285,9 @@ fn hash_native_impl<T: HashNative, const COMBINE: bool>(input: &Vector, out: &mu
 }
 
 /// [`hash_native`] for VARCHAR/BLOB vectors.
-fn hash_strings(input: &Vector, out: &mut [u64], combine: bool) {
+fn hash_strings(input: &Vector, start: usize, out: &mut [u64], combine: bool) {
     let data = input.unified::<StringT>();
-    for (row, target) in out.iter_mut().enumerate() {
+    for (row, target) in (start..).zip(out) {
         let slot = data.slot(row);
         let hash = if data.validity.is_valid(slot) {
             hash_string(input, &data.values[slot])
@@ -317,6 +319,160 @@ fn hash_string(vector: &Vector, value: &StringT) -> u64 {
     murmur_hash64(h)
 }
 
+/// Hashes rows of a vector, or combines their hashes into those that are there.
+type RunHasher = fn(&Vector, usize, &mut [u64], bool);
+
+/// The loop over the values of a type, unless it is nested or needs a [`VectorFormat`].
+fn run_hasher(physical: PhysicalType) -> Option<RunHasher> {
+    Some(match physical {
+        PhysicalType::Bool => hash_native::<bool>,
+        PhysicalType::Int8 => hash_native::<i8>,
+        PhysicalType::UInt8 => hash_native::<u8>,
+        PhysicalType::Int16 => hash_native::<i16>,
+        PhysicalType::UInt16 => hash_native::<u16>,
+        PhysicalType::Int32 => hash_native::<i32>,
+        PhysicalType::UInt32 => hash_native::<u32>,
+        PhysicalType::Int64 => hash_native::<i64>,
+        PhysicalType::UInt64 => hash_native::<u64>,
+        PhysicalType::Int128 => hash_native::<i128>,
+        PhysicalType::UInt128 => hash_native::<u128>,
+        PhysicalType::Float => hash_native::<f32>,
+        PhysicalType::Double => hash_native::<f64>,
+        PhysicalType::Varchar => hash_strings,
+        _ => return None,
+    })
+}
+
+/// Whether [`hash_run`] can hash `count` rows of `input`: the rows of nested vectors must follow
+/// each other all the way down. The only row of a constant does, too.
+fn has_runs(input: &Vector, count: usize) -> bool {
+    let is_flat = match input.kind() {
+        VectorKind::Flat => true,
+        VectorKind::Constant => count == 1,
+        _ => false,
+    };
+    match input.logical_type().physical_type() {
+        PhysicalType::Struct => {
+            is_flat
+                && input
+                    .struct_children()
+                    .is_some_and(|children| children.iter().all(|child| has_runs(child, count)))
+        }
+        PhysicalType::List => {
+            is_flat
+                && input
+                    .list_child()
+                    .is_some_and(|(child, size)| has_runs(child, size.max(2)))
+        }
+        PhysicalType::Array => {
+            is_flat
+                && input
+                    .array_child()
+                    .is_some_and(|child| has_runs(child, child.row_capacity().max(2)))
+        }
+        physical => (is_flat || input.kind() == VectorKind::Dictionary) && run_hasher(physical).is_some(),
+    }
+}
+
+/// Hashes the `out.len()` rows of `input` from `start` on, column by column. The result is that of
+/// [`hash_row`] or, with `combine`, [`combine_row`] for each.
+fn hash_run(input: &Vector, start: usize, out: &mut [u64], combine: bool) {
+    match input.logical_type().physical_type() {
+        PhysicalType::Struct => {
+            let children = input.struct_children().unwrap_or_default();
+            if children.is_empty() && !combine {
+                out.fill(EMPTY_STRUCT_HASH);
+            }
+            for (i, child) in children.iter().enumerate() {
+                hash_run(child, start, out, combine || i > 0);
+            }
+        }
+        PhysicalType::List | PhysicalType::Array => hash_lists(input, start, out, combine),
+        physical => {
+            if let Some(hasher) = run_hasher(physical) {
+                hasher(input, start, out, combine);
+            }
+        }
+    }
+}
+
+/// [`hash_run`] of lists or arrays. The elements are hashed in blocks, which short lists that
+/// follow each other share.
+fn hash_lists(input: &Vector, start: usize, out: &mut [u64], combine: bool) {
+    let array_size = input.logical_type().array_child().map(|(_, size)| size as usize);
+    let list_child = input.list_child().map(|(child, _)| child);
+    let Some(child) = list_child.or_else(|| input.array_child()) else {
+        return;
+    };
+    let entries = if array_size.is_none() {
+        input.values::<ListEntry>()
+    } else {
+        &[]
+    };
+    let validity = input.validity();
+    // The elements of a list, unless it is NULL or empty.
+    let elements = |row: usize| {
+        let row = start + row;
+        if !validity.is_valid(row) {
+            return None;
+        }
+        let elements = if let Some(size) = array_size {
+            row * size..(row + 1) * size
+        } else {
+            let ListEntry { offset, length } = entries[row];
+            offset as usize..(offset + length) as usize
+        };
+        (!elements.is_empty()).then_some(elements)
+    };
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut hashed = 0..0;
+    for row in 0..out.len() {
+        let Some(elements_of_row) = elements(row) else {
+            if !combine {
+                out[row] = NULL_HASH;
+            }
+            continue;
+        };
+        let Range { start: mut next, end } = elements_of_row;
+        // An array starts from 0, a list from the hash of its first element.
+        let mut hash = match (combine, array_size) {
+            (true, _) => Some(out[row]),
+            (false, Some(_)) => Some(0),
+            (false, None) => None,
+        };
+        while next < end {
+            if !hashed.contains(&next) {
+                hashed = next..end.min(next + STANDARD_VECTOR_SIZE);
+                if hashed.end == end {
+                    for following in (row + 1..out.len()).filter_map(&elements) {
+                        if following.start != hashed.end || following.end - next > STANDARD_VECTOR_SIZE {
+                            break;
+                        }
+                        hashed.end = following.end;
+                    }
+                }
+                hashes.resize(hashed.len(), 0);
+                hash_run(child, next, &mut hashes, false);
+            }
+            let block_end = end.min(hashed.end);
+            let block = &hashes[next - hashed.start..block_end - hashed.start];
+            hash = match hash {
+                Some(hash) => Some(
+                    block
+                        .iter()
+                        .fold(hash, |hash, &element| combine_hash(hash, element)),
+                ),
+                None => block.split_first().map(|(&first, rest)| {
+                    rest.iter()
+                        .fold(first, |hash, &element| combine_hash(hash, element))
+                }),
+            };
+            next = block_end;
+        }
+        out[row] = hash.unwrap_or(NULL_HASH);
+    }
+}
+
 /// Hashes rows `0..out.len()` of `input` into `out` (combining with the hashes already
 /// there if `combine`), with a loop monomorphised per type where the vector allows one.
 fn hash_rows(input: &Vector, out: &mut [u64], combine: bool) -> Result<()> {
@@ -327,7 +483,7 @@ fn hash_rows(input: &Vector, out: &mut [u64], combine: bool) -> Result<()> {
     {
         let hashes = info.hashes(out.len(), || {
             let mut hashes = vec![0; info.size()];
-            hash_strings(dictionary, &mut hashes, false);
+            hash_strings(dictionary, 0, &mut hashes, false);
             hashes
         });
         if let Some(hashes) = hashes {
@@ -337,28 +493,9 @@ fn hash_rows(input: &Vector, out: &mut [u64], combine: bool) -> Result<()> {
             return Ok(());
         }
     }
-    if matches!(input.kind(), VectorKind::Flat | VectorKind::Dictionary) {
-        let typed: Option<fn(&Vector, &mut [u64], bool)> = match input.logical_type().physical_type() {
-            PhysicalType::Bool => Some(hash_native::<bool>),
-            PhysicalType::Int8 => Some(hash_native::<i8>),
-            PhysicalType::UInt8 => Some(hash_native::<u8>),
-            PhysicalType::Int16 => Some(hash_native::<i16>),
-            PhysicalType::UInt16 => Some(hash_native::<u16>),
-            PhysicalType::Int32 => Some(hash_native::<i32>),
-            PhysicalType::UInt32 => Some(hash_native::<u32>),
-            PhysicalType::Int64 => Some(hash_native::<i64>),
-            PhysicalType::UInt64 => Some(hash_native::<u64>),
-            PhysicalType::Int128 => Some(hash_native::<i128>),
-            PhysicalType::UInt128 => Some(hash_native::<u128>),
-            PhysicalType::Float => Some(hash_native::<f32>),
-            PhysicalType::Double => Some(hash_native::<f64>),
-            PhysicalType::Varchar => Some(hash_strings),
-            _ => None,
-        };
-        if let Some(typed) = typed {
-            typed(input, out, combine);
-            return Ok(());
-        }
+    if has_runs(input, out.len()) {
+        hash_run(input, 0, out, combine);
+        return Ok(());
     }
     let format = VectorFormat::new(input, out.len())?;
     if combine {
@@ -462,9 +599,8 @@ pub fn hash_selected(input: &Vector, rows: &[u32], out: &mut [u64]) -> Result<()
 pub fn hash_vector(input: &Vector, count: usize, result: &mut Vector) -> Result<()> {
     check_result(result)?;
     if input.kind() == VectorKind::Constant {
-        let format = VectorFormat::new(input, count)?;
         *result = Vector::flat(result.logical_type().clone(), 1);
-        result.values_mut::<u64>()[0] = hash_row(&format, 0);
+        hash_rows(input, &mut result.values_mut::<u64>()[..1], false)?;
         result.make_constant();
         return Ok(());
     }
@@ -476,10 +612,10 @@ pub fn hash_vector(input: &Vector, count: usize, result: &mut Vector) -> Result<
 pub fn combine_hash_vector(hashes: &mut Vector, input: &Vector, count: usize) -> Result<()> {
     check_result(hashes)?;
     if hashes.kind() == VectorKind::Constant && input.kind() == VectorKind::Constant {
-        let format = VectorFormat::new(input, count)?;
         let current = hashes.unified::<u64>().values[0];
         let mut constant = Vector::flat(hashes.logical_type().clone(), 1);
-        constant.values_mut::<u64>()[0] = combine_row(&format, 0, current);
+        constant.values_mut::<u64>()[0] = current;
+        hash_rows(input, &mut constant.values_mut::<u64>()[..1], true)?;
         constant.make_constant();
         *hashes = constant;
         return Ok(());
@@ -515,7 +651,7 @@ pub fn hash_columns(columns: &[&Vector], count: usize) -> Result<Vector> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roastedduck_types::{ListEntry, LogicalTypeId, TypeInfo, Value};
+    use roastedduck_types::{LogicalTypeId, TypeInfo, Value};
 
     fn hash_one(vector: &Vector) -> u64 {
         let mut result = Vector::flat(LogicalType::UBIGINT, 1);

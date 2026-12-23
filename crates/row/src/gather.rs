@@ -9,7 +9,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{ListEntry, PhysicalType, TypeInfo, Vector};
 
-use crate::heap::{Targets, ensure_capacity, mark_null, read_elements};
+use crate::heap::{Targets, ensure_capacity, mark_null, read_elements, read_lists};
 use crate::layout::TupleDataLayout;
 use crate::row::{RowPtr, copy, is_valid, load};
 
@@ -93,7 +93,10 @@ pub(crate) unsafe fn gather_column(
                 }
             }
             PhysicalType::List => {
-                let mut child_size = target.list_child().map_or(0, |(_, size)| size);
+                let start = target.list_child().map_or(0, |(_, size)| size);
+                let mut child_size = start;
+                let mut lists = Vec::with_capacity(count);
+                let entries = target.values_mut::<ListEntry>();
                 for i in 0..count {
                     let row = rows[index(scan_sel, i)];
                     let target_row = index(target_sel, i);
@@ -101,19 +104,18 @@ pub(crate) unsafe fn gather_column(
                         nulls.push(target_row);
                         continue;
                     }
-                    let mut heap = load::<u64>(row.as_ptr().add(offset)) as usize as *const u8;
+                    let heap = load::<u64>(row.as_ptr().add(offset)) as usize as *const u8;
                     let length = load::<u64>(heap) as usize;
-                    heap = heap.add(size_of::<u64>());
-                    target.values_mut::<ListEntry>()[target_row] = ListEntry {
-                        offset: child_size as u64,
-                        length: length as u64,
-                    };
-                    let child = target
-                        .list_child_mut()
-                        .ok_or_else(|| Error::internal("list vector without child"))?;
-                    read_elements(length, &mut heap, child, Targets::Contiguous(child_size))?;
+                    entries[target_row] = ListEntry::new(child_size, length);
                     child_size += length;
+                    if length > 0 {
+                        lists.push((heap.add(size_of::<u64>()), length));
+                    }
                 }
+                let child = target
+                    .list_child_mut()
+                    .ok_or_else(|| Error::internal("list vector without child"))?;
+                read_lists(&lists, start, child)?;
                 target.set_list_size(child_size);
             }
             PhysicalType::Array => {

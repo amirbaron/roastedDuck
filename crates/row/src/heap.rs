@@ -19,25 +19,55 @@
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{ListEntry, PhysicalType, StringT, TypeInfo, Vector};
 
+use crate::compare::compare_fixed;
 use crate::format::{FormatKind, VectorFormat};
 use crate::layout::validity_bytes;
 use crate::row::{copy, is_all_valid, is_valid, load, set_all_valid, set_invalid, store};
 
+/// The logical rows of the elements to encode.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Elements<'a> {
+    /// The rows of one list.
+    Run {
+        start: usize,
+        len: usize,
+    },
+    Rows(&'a [usize]),
+}
+
+impl Elements<'_> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Run { len, .. } => len,
+            Self::Rows(rows) => rows.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> {
+        (0..self.len()).map(|i| match *self {
+            Self::Run { start, .. } => start + i,
+            Self::Rows(rows) => rows[i],
+        })
+    }
+}
+
 /// Logical rows of the child of `format` holding the elements of the valid lists among
 /// `rows`.
-pub(crate) fn child_rows(format: &VectorFormat<'_>, rows: &[usize], out: &mut Vec<usize>) {
-    out.clear();
-    for &row in rows {
+fn child_rows(format: &VectorFormat<'_>, rows: Elements<'_>) -> Vec<usize> {
+    let mut out = Vec::new();
+    for row in rows.iter() {
         let slot = format.slot(row);
         if format.slot_is_valid(slot) {
             let (offset, length) = format.list_entry(slot);
             out.extend(offset..offset + length);
         }
     }
+    out
 }
 
 /// Bytes of the element block of elements `rows` of `format`.
-pub(crate) fn elements_size(format: &VectorFormat<'_>, rows: &[usize]) -> usize {
+pub(crate) fn elements_size(format: &VectorFormat<'_>, rows: Elements<'_>) -> usize {
     let n = rows.len();
     if n == 0 {
         return 0;
@@ -47,7 +77,7 @@ pub(crate) fn elements_size(format: &VectorFormat<'_>, rows: &[usize]) -> usize 
         FormatKind::Fixed(width) => size += n * width,
         FormatKind::Varchar => {
             size += n * size_of::<u32>();
-            for &row in rows {
+            for row in rows.iter() {
                 let slot = format.slot(row);
                 if format.slot_is_valid(slot) {
                     size += format.string(slot).len();
@@ -61,9 +91,8 @@ pub(crate) fn elements_size(format: &VectorFormat<'_>, rows: &[usize]) -> usize 
         }
         FormatKind::List | FormatKind::Array(_) => {
             size += n * size_of::<u64>();
-            let mut nested = Vec::new();
-            child_rows(format, rows, &mut nested);
-            size += elements_size(&format.children[0], &nested);
+            let nested = child_rows(format, rows);
+            size += elements_size(&format.children[0], Elements::Rows(&nested));
         }
     }
     size
@@ -73,7 +102,7 @@ pub(crate) fn elements_size(format: &VectorFormat<'_>, rows: &[usize]) -> usize 
 ///
 /// # Safety
 /// `*heap` must be writable for [`elements_size`] bytes.
-pub(crate) unsafe fn write_elements(format: &VectorFormat<'_>, rows: &[usize], heap: &mut *mut u8) {
+pub(crate) unsafe fn write_elements(format: &VectorFormat<'_>, rows: Elements<'_>, heap: &mut *mut u8) {
     let n = rows.len();
     if n == 0 {
         return;
@@ -85,7 +114,7 @@ pub(crate) unsafe fn write_elements(format: &VectorFormat<'_>, rows: &[usize], h
         set_all_valid(validity, validity_bytes(n));
         *heap = heap.add(validity_bytes(n));
         if !format.all_valid() {
-            for (i, &row) in rows.iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
                 if !format.row_is_valid(row) {
                     set_invalid(validity, i);
                 }
@@ -95,7 +124,13 @@ pub(crate) unsafe fn write_elements(format: &VectorFormat<'_>, rows: &[usize], h
             FormatKind::Fixed(width) => {
                 let data = *heap;
                 *heap = heap.add(n * width);
-                for (i, &row) in rows.iter().enumerate() {
+                if let Elements::Run { start, len } = rows
+                    && let Some(run) = format.run(start..start + len, width)
+                {
+                    copy(run.as_ptr(), data, run.len());
+                    return;
+                }
+                for (i, row) in rows.iter().enumerate() {
                     let slot = format.slot(row);
                     if format.slot_is_valid(slot) {
                         copy(format.slot_ptr(slot, width), data.add(i * width), width);
@@ -105,7 +140,7 @@ pub(crate) unsafe fn write_elements(format: &VectorFormat<'_>, rows: &[usize], h
             FormatKind::Varchar => {
                 let lengths = *heap;
                 *heap = heap.add(n * size_of::<u32>());
-                for (i, &row) in rows.iter().enumerate() {
+                for (i, row) in rows.iter().enumerate() {
                     let slot = format.slot(row);
                     if format.slot_is_valid(slot) {
                         let bytes = format.string_bytes(slot);
@@ -123,19 +158,77 @@ pub(crate) unsafe fn write_elements(format: &VectorFormat<'_>, rows: &[usize], h
             FormatKind::List | FormatKind::Array(_) => {
                 let lengths = *heap;
                 *heap = heap.add(n * size_of::<u64>());
-                for (i, &row) in rows.iter().enumerate() {
+                for (i, row) in rows.iter().enumerate() {
                     let slot = format.slot(row);
                     if format.slot_is_valid(slot) {
                         let (_, length) = format.list_entry(slot);
                         store(length as u64, lengths.add(i * size_of::<u64>()));
                     }
                 }
-                let mut nested = Vec::new();
-                child_rows(format, rows, &mut nested);
-                write_elements(&format.children[0], &nested, heap);
+                let nested = child_rows(format, rows);
+                write_elements(&format.children[0], Elements::Rows(&nested), heap);
             }
         }
     }
+}
+
+/// Whether the fixed-width values or strings in the rows `start..start + n` of `format` are not
+/// distinct from the element block at `heap`.
+///
+/// # Safety
+/// `heap` must point to an element block of `n` elements written for the type of `format`, which
+/// must not be nested.
+pub(crate) unsafe fn equals_elements(
+    format: &VectorFormat<'_>,
+    start: usize,
+    n: usize,
+    heap: *const u8,
+) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let validity = heap;
+    // SAFETY (whole function): reads stay within the element block, whose shape mirrors
+    // `write_elements`.
+    unsafe {
+        let mut heap = heap.add(validity_bytes(n));
+        if let FormatKind::Fixed(width) = format.kind {
+            let stored = |i: usize| std::slice::from_raw_parts(heap.add(i * width), width);
+            if let Some(run) = format.run(start..start + n, width)
+                && is_all_valid(validity, n)
+                && std::slice::from_raw_parts(heap, n * width) == run
+            {
+                return true;
+            }
+            // Different bytes may be the same value: 0.0 and -0.0, or 1 month and 30 days.
+            return (0..n).all(|i| {
+                let slot = format.slot(start + i);
+                match (format.slot_is_valid(slot), is_valid(validity, i)) {
+                    (true, true) => {
+                        compare_fixed(format.physical, format.slot_bytes(slot, width), stored(i)).is_eq()
+                    }
+                    (valid, stored_valid) => valid == stored_valid,
+                }
+            });
+        }
+        let lengths = heap;
+        heap = heap.add(n * size_of::<u32>());
+        for i in 0..n {
+            let slot = format.slot(start + i);
+            let valid = is_valid(validity, i);
+            if format.slot_is_valid(slot) != valid {
+                return false;
+            }
+            if valid {
+                let length = load::<u32>(lengths.add(i * size_of::<u32>())) as usize;
+                if format.string_bytes(slot) != std::slice::from_raw_parts(heap, length) {
+                    return false;
+                }
+                heap = heap.add(length);
+            }
+        }
+    }
+    true
 }
 
 /// Where decoded elements go in the target vector.
@@ -171,6 +264,60 @@ pub(crate) fn ensure_capacity(vector: &mut Vector, rows: usize) {
     if rows > capacity {
         vector.resize(rows.max(capacity * 2));
     }
+}
+
+/// Reads the lists at `lists`, each the element block and the number of its elements, whose
+/// elements follow each other in `target` from row `start` on, like [`read_elements`] for each.
+///
+/// # Safety
+/// As for [`read_elements`].
+pub(crate) unsafe fn read_lists(
+    lists: &[(*const u8, usize)],
+    mut start: usize,
+    target: &mut Vector,
+) -> Result<()> {
+    ensure_capacity(target, start + lists.iter().map(|&(_, n)| n).sum::<usize>());
+    let physical = target.logical_type().physical_type();
+    if matches!(
+        physical,
+        PhysicalType::Varchar
+            | PhysicalType::Struct
+            | PhysicalType::List
+            | PhysicalType::Array
+            | PhysicalType::Bit
+            | PhysicalType::Unknown
+            | PhysicalType::Invalid
+    ) {
+        for &(mut heap, n) in lists {
+            // SAFETY: guaranteed by the caller.
+            unsafe { read_elements(n, &mut heap, target, Targets::Contiguous(start))? };
+            start += n;
+        }
+        return Ok(());
+    }
+    let width = physical.size();
+    let mut nulls = Vec::new();
+    let bytes = target.data_bytes_mut().as_mut_ptr();
+    for &(validity, n) in lists {
+        // SAFETY: the target has room for all lists; reads stay within the element block.
+        unsafe {
+            let data = validity.add(validity_bytes(n));
+            if is_all_valid(validity, n) {
+                copy(data, bytes.add(start * width), n * width);
+            } else {
+                for i in 0..n {
+                    if is_valid(validity, i) {
+                        copy(data.add(i * width), bytes.add((start + i) * width), width);
+                    } else {
+                        nulls.push(start + i);
+                    }
+                }
+            }
+        }
+        start += n;
+    }
+    mark_null(target, nulls);
+    Ok(())
 }
 
 fn type_error(vector: &Vector) -> Error {

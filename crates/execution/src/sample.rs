@@ -11,7 +11,7 @@ use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use roastedduck_function::random::RandomEngine;
 use roastedduck_function::reservoir::BaseReservoirSampling;
-use roastedduck_types::{DataChunk, LogicalType, Vector};
+use roastedduck_types::{DataChunk, LogicalType, PhysicalType, SelectionVector, StringT, Vector, kernels};
 
 /// The sample size that switches fast sampling to reservoir sampling, as a number of
 /// rows seen divided by [`FIXED_SAMPLE_SIZE`] (`FAST_TO_SLOW_THRESHOLD`).
@@ -58,14 +58,41 @@ impl ReservoirMemory {
         Ok(())
     }
 
-    fn set_value(&mut self, column: &mut Vector, row: usize, value: &roastedduck_types::Value) -> Result<()> {
-        if self.manager.is_some()
-            && let Some(bytes) = value.as_bytes()
-        {
-            let growth = column.string_heap_growth(bytes.len());
-            self.reserve(self.reserved.saturating_add(growth))?;
+    /// Copies the rows `rows` of `source` to `target`, from row `start` on. The strings go into
+    /// a heap of `target`: the rows stay much longer than the chunk they are from.
+    fn copy_rows(&mut self, target: &mut Vector, start: usize, source: &Vector, rows: &[u32]) -> Result<()> {
+        let physical_type = source.logical_type().physical_type();
+        if physical_type == PhysicalType::Varchar {
+            let mut nulls = Vec::new();
+            let mut strings = Vec::with_capacity(rows.len());
+            for (position, &row) in (start..).zip(rows) {
+                if source.is_null(row as usize) {
+                    nulls.push(position);
+                    strings.push(StringT::default());
+                    continue;
+                }
+                let bytes = source.string_bytes(row as usize);
+                if bytes.len() > StringT::INLINE_LENGTH && self.manager.is_some() {
+                    let growth = target.string_heap_growth(bytes.len());
+                    self.reserve(self.reserved.saturating_add(growth))?;
+                }
+                strings.push(target.add_string(bytes));
+            }
+            target.values_mut::<StringT>()[start..start + rows.len()].copy_from_slice(&strings);
+            let capacity = target.capacity();
+            target.validity_mut().set_all_invalid(nulls, capacity);
+            return Ok(());
         }
-        column.set_value(row, value)
+        let mut copied = source.slice(&SelectionVector::new(rows));
+        if matches!(
+            physical_type,
+            PhysicalType::List | PhysicalType::Array | PhysicalType::Struct
+        ) {
+            copied = copied.compacted(rows.len());
+        }
+        #[allow(clippy::cast_possible_truncation, reason = "reservoir offsets fit u32")]
+        let positions: Vec<u32> = (start..start + rows.len()).map(|row| row as u32).collect();
+        kernels::scatter(&copied, target, &positions)
     }
 
     fn account_for_heaps(&mut self, columns: &[Vector]) -> Result<()> {
@@ -158,13 +185,7 @@ impl ReservoirSample {
         });
         for (column, source) in reservoir.iter_mut().zip(chunk.columns()) {
             column.resize(capacity);
-            for (offset, &row) in rows.iter().enumerate() {
-                self.vectors.set_value(
-                    column,
-                    self.reservoir_len + offset,
-                    &source.get_value(row as usize),
-                )?;
-            }
+            self.vectors.copy_rows(column, self.reservoir_len, source, rows)?;
         }
         self.reservoir_len += rows.len();
         self.vectors.account_for_heaps(reservoir)
@@ -237,30 +258,17 @@ impl ReservoirSample {
     /// (`GetReplacementIndexesSlow`).
     fn replacement_indexes_slow(&mut self, sample_offset: usize, chunk_length: usize) -> Vec<u32> {
         let mut remaining = chunk_length as u64;
-        // (row in the chunk, position in the returned selection), in order of discovery.
-        let mut replacements: Vec<(u64, usize)> = Vec::new();
+        let mut result = Vec::new();
         let mut base_offset = 0u64;
         while let Some((offset, slot)) = self.base.next_in_chunk(remaining) {
-            let sample_index = replacements.len();
-            let row = base_offset + offset;
-            if let Some(entry) = replacements.iter_mut().find(|(existing, _)| *existing == row) {
-                entry.1 = sample_index;
-            } else {
-                replacements.push((row, sample_index));
-            }
             #[allow(clippy::cast_possible_truncation, reason = "reservoir offsets fit u32")]
             {
-                self.sel[slot] = (sample_offset + sample_index) as u32;
+                self.sel[slot] = (sample_offset + result.len()) as u32;
             }
             remaining -= offset;
             base_offset += offset;
-        }
-        let mut result = vec![0u32; replacements.len()];
-        for (row, position) in replacements {
             #[allow(clippy::cast_possible_truncation, reason = "rows of one chunk")]
-            {
-                result[position] = row as u32;
-            }
+            result.push(base_offset as u32);
         }
         result
     }
@@ -285,9 +293,7 @@ impl ReservoirSample {
         let mut compacted = Vec::with_capacity(reservoir.len());
         for column in reservoir {
             let mut vector = Vector::flat(column.logical_type().clone(), capacity);
-            for (target, &source) in self.sel[..keep].iter().enumerate() {
-                memory.set_value(&mut vector, target, &column.get_value(source as usize))?;
-            }
+            memory.copy_rows(&mut vector, 0, column, &self.sel[..keep])?;
             compacted.push(vector);
         }
         memory.account_for_heaps(&compacted)?;
@@ -315,7 +321,7 @@ impl ReservoirSample {
         }
         if consumed != 0 {
             let rest: Vec<u32> = (consumed..chunk.len()).map(|row| row as u32).collect();
-            let sel = roastedduck_types::SelectionVector::new(rest);
+            let sel = SelectionVector::new(rest);
             let slice = DataChunk::new(
                 chunk.columns().iter().map(|column| column.slice(&sel)).collect(),
                 chunk.len() - consumed,
@@ -336,8 +342,9 @@ impl ReservoirSample {
         if !self.is_weighted()
             && self.base.num_entries_seen_total >= (FIXED_SAMPLE_SIZE * FAST_TO_SLOW_THRESHOLD) as u64
         {
-            self.indexes
-                .reserve(self.sel.capacity() * size_of::<u32>() + self.sel_size * BaseReservoirSampling::ENTRY_SIZE)?;
+            self.indexes.reserve(
+                self.sel.capacity() * size_of::<u32>() + self.sel_size * BaseReservoirSampling::ENTRY_SIZE,
+            )?;
             self.convert_to_reservoir_sample();
         }
         if self.reservoir_len + FIXED_SAMPLE_SIZE * 3 >= self.capacity() {
@@ -371,7 +378,7 @@ impl ReservoirSample {
             };
             self.sel_size -= 1;
         }
-        let sel = roastedduck_types::SelectionVector::new(selection);
+        let sel = SelectionVector::new(selection);
         Some(DataChunk::new(
             reservoir.iter().map(|column| column.slice(&sel)).collect(),
             size,
@@ -438,9 +445,7 @@ impl ReservoirSamplePercentage {
         let to_current = RESERVOIR_THRESHOLD - self.current_count;
         let to_next = input.len() - to_current;
         let slice = |from: usize, len: usize| {
-            let sel = roastedduck_types::SelectionVector::new(
-                (from..from + len).map(|row| row as u32).collect::<Vec<_>>(),
-            );
+            let sel = SelectionVector::new((from..from + len).map(|row| row as u32).collect::<Vec<_>>());
             DataChunk::new(
                 input.columns().iter().map(|column| column.slice(&sel)).collect(),
                 len,
