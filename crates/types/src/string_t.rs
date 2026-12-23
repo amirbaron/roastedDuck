@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt;
 
 /// DuckDB's 16-byte `string_t`.
@@ -117,6 +118,27 @@ impl StringT {
         Some(low & low_mask == 0 && high & high_mask == 0)
     }
 
+    /// The order decided from the 16 bytes of the two values alone: by the first four bytes,
+    /// or by all bytes if both are inlined. `None` when the heap bytes must be compared.
+    #[inline]
+    pub fn quick_cmp(&self, other: &Self) -> Option<Ordering> {
+        // The first bytes as a big-endian number, zero after the end of a short string: such
+        // numbers only differ if the strings do, and then compare like them.
+        let prefix = |s: &Self| {
+            let mask = u32::MAX.checked_shl(32 - 8 * s.len.min(4)).unwrap_or(0);
+            u32::from_be_bytes(s.prefix()) & mask
+        };
+        let (left, right) = (prefix(self), prefix(other));
+        if left != right {
+            return Some(left.cmp(&right));
+        }
+        if !self.is_inlined() || !other.is_inlined() {
+            return None;
+        }
+        let bytes = |s: &Self| s.inlined_bits().swap_bytes();
+        Some(bytes(self).cmp(&bytes(other)).then(self.len.cmp(&other.len)))
+    }
+
     /// The bytes of an inlined string as a little-endian number: byte `i` of the string
     /// in bits `8i..8i + 8`, zero above the string's length. Only meaningful for inlined
     /// strings ([`StringT::is_inlined`]).
@@ -157,6 +179,7 @@ impl StringT {
     ///
     /// # Safety
     /// For non-inlined strings the heap the value points into must still be alive.
+    #[inline]
     pub unsafe fn as_bytes(&self) -> &[u8] {
         if self.is_inlined() {
             &self.data[..self.len as usize]
@@ -181,6 +204,39 @@ impl fmt::Debug for StringT {
 #[cfg(test)]
 mod tests {
     use super::StringT;
+
+    #[test]
+    fn quick_cmp_orders_like_the_bytes() {
+        let words: [&[u8]; 12] = [
+            b"",
+            b"\0",
+            b"a",
+            b"a\0",
+            b"a\0\0\0",
+            b"ab",
+            b"abcd",
+            b"abcd\0",
+            b"abcdefghijkl",
+            b"abcdefghijkm",
+            b"abcdefghijklm",
+            b"b\xff and more bytes than fit",
+        ];
+        for a in words {
+            for b in words {
+                // SAFETY: the words live as long as the program.
+                let (mut x, mut y) = unsafe { (StringT::from_raw(a), StringT::from_raw(b)) };
+                // What follows an inlined string does not count.
+                for (string, word) in [(&mut x, a), (&mut y, b)] {
+                    if word.len() <= StringT::INLINE_LENGTH {
+                        string.data[word.len()..].fill(0x55);
+                    }
+                }
+                let decided = x.quick_cmp(&y);
+                assert!(decided.is_none_or(|order| order == a.cmp(b)), "{a:?} {b:?}");
+                assert!(decided.is_some() || a.len() > 12 || b.len() > 12, "{a:?} {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn quick_eq_ignores_padding_and_defers_long_strings() {

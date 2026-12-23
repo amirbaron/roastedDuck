@@ -5,6 +5,8 @@
 //! for `[NOT] DISTINCT FROM`. Every (type, comparison) pair gets its own monomorphised
 //! loop.
 
+use std::cmp::Ordering;
+
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::operator::JoinCondition;
@@ -35,18 +37,34 @@ impl<T: SqlOrd> SqlKey for Native<T> {
 #[derive(Clone, Copy)]
 struct Native<T>(T);
 
-/// The bytes of a string value.
+/// A string value of a vector.
 #[derive(Clone, Copy)]
-struct Bytes<'a>(&'a [u8]);
+struct Text<'a> {
+    value: &'a StringT,
+    vector: &'a Vector,
+}
 
-impl SqlKey for Bytes<'_> {
+impl Text<'_> {
+    #[inline]
+    fn order(self, other: Self) -> Ordering {
+        self.value.quick_cmp(other.value).unwrap_or_else(|| {
+            self.vector
+                .string_value(self.value)
+                .cmp(other.vector.string_value(other.value))
+        })
+    }
+}
+
+impl SqlKey for Text<'_> {
     #[inline]
     fn key_eq(self, other: Self) -> bool {
-        self.0 == other.0
+        self.value
+            .quick_eq(other.value)
+            .unwrap_or_else(|| self.vector.string_value(self.value) == other.vector.string_value(other.value))
     }
     #[inline]
     fn key_gt(self, other: Self) -> bool {
-        self.0 > other.0
+        self.order(other).is_gt()
     }
 }
 
@@ -78,7 +96,7 @@ struct StringColumn<'a> {
 }
 
 impl<'a> KeyColumn<'a> for StringColumn<'a> {
-    type Key = Bytes<'a>;
+    type Key = Text<'a>;
     fn new(vector: &'a Vector) -> Self {
         Self {
             values: vector.unified::<StringT>(),
@@ -86,13 +104,13 @@ impl<'a> KeyColumn<'a> for StringColumn<'a> {
         }
     }
     #[inline]
-    fn get(&self, row: usize) -> (Bytes<'a>, bool) {
+    fn get(&self, row: usize) -> (Text<'a>, bool) {
         let slot = self.values.slot(row);
-        let value = &self.values.values[slot];
-        (
-            Bytes(self.vector.string_value(value)),
-            !self.values.validity.is_valid(slot),
-        )
+        let text = Text {
+            value: &self.values.values[slot],
+            vector: self.vector,
+        };
+        (text, !self.values.validity.is_valid(slot))
     }
 }
 

@@ -106,18 +106,6 @@ impl SqlOrd for Interval {
     }
 }
 
-#[inline]
-fn apply_bytes(op: CompareOp, left: &[u8], right: &[u8]) -> bool {
-    match op {
-        CompareOp::Equal => left == right,
-        CompareOp::NotEqual => left != right,
-        CompareOp::GreaterThan => left > right,
-        CompareOp::LessThan => left < right,
-        CompareOp::GreaterThanOrEqual => left >= right,
-        CompareOp::LessThanOrEqual => left <= right,
-    }
-}
-
 fn compare_native<T: SqlOrd>(
     op: CompareOp,
     left: &Vector,
@@ -151,7 +139,17 @@ fn compare_strings(op: CompareOp, left: &Vector, right: &Vector, count: usize, r
             });
         }
         _ => binary::<StringT, StringT, bool>(left, right, count, result, |l, r| {
-            apply_bytes(op, left.string_value(&l), right.string_value(&r))
+            let order = l
+                .quick_cmp(&r)
+                .unwrap_or_else(|| left.string_value(&l).cmp(right.string_value(&r)));
+            match op {
+                CompareOp::GreaterThan => order.is_gt(),
+                CompareOp::LessThan => order.is_lt(),
+                CompareOp::GreaterThanOrEqual => order.is_ge(),
+                CompareOp::LessThanOrEqual => order.is_le(),
+                CompareOp::Equal => order.is_eq(),
+                CompareOp::NotEqual => order.is_ne(),
+            }
         }),
     }
 }
@@ -299,6 +297,7 @@ pub fn select(
         PhysicalType::Float => select_native::<f32>(op, args),
         PhysicalType::Double => select_native::<f64>(op, args),
         PhysicalType::Interval => select_native::<Interval>(op, args),
+        PhysicalType::Varchar => select_strings(op, args),
         _ => {
             let (left, right, count, positions, true_sel, false_sel) = args;
             let mut result = Vector::flat(LogicalType::BOOLEAN, 0);
@@ -330,6 +329,26 @@ fn select_native<T: SqlOrd>(op: CompareOp, args: SelectArgs<'_, '_>) -> usize {
         CompareOp::LessThan => select_loop::<T>(args, |l, r| r.sql_gt(l)),
         CompareOp::GreaterThanOrEqual => select_loop::<T>(args, |l, r| !r.sql_gt(l)),
         CompareOp::LessThanOrEqual => select_loop::<T>(args, |l, r| !l.sql_gt(r)),
+    }
+}
+
+fn select_strings(op: CompareOp, args: SelectArgs<'_, '_>) -> usize {
+    let (left, right) = (args.0, args.1);
+    let equal = |l: StringT, r: StringT| {
+        l.quick_eq(&r)
+            .unwrap_or_else(|| left.string_value(&l) == right.string_value(&r))
+    };
+    let order = |l: StringT, r: StringT| {
+        l.quick_cmp(&r)
+            .unwrap_or_else(|| left.string_value(&l).cmp(right.string_value(&r)))
+    };
+    match op {
+        CompareOp::Equal => select_loop(args, equal),
+        CompareOp::NotEqual => select_loop(args, |l, r| !equal(l, r)),
+        CompareOp::GreaterThan => select_loop(args, |l, r| order(l, r).is_gt()),
+        CompareOp::LessThan => select_loop(args, |l, r| order(l, r).is_lt()),
+        CompareOp::GreaterThanOrEqual => select_loop(args, |l, r| order(l, r).is_ge()),
+        CompareOp::LessThanOrEqual => select_loop(args, |l, r| order(l, r).is_le()),
     }
 }
 
@@ -451,5 +470,21 @@ mod tests {
         assert_eq!(bools(&result, 3), [Some(true), Some(false), Some(false)]);
         compare(CompareOp::Equal, &left, &right, 3, &mut result).unwrap();
         assert_eq!(bools(&result, 3), [Some(false), Some(true), Some(false)]);
+        for op in [
+            CompareOp::Equal,
+            CompareOp::NotEqual,
+            CompareOp::GreaterThan,
+            CompareOp::LessThan,
+            CompareOp::GreaterThanOrEqual,
+            CompareOp::LessThanOrEqual,
+        ] {
+            compare(op, &left, &right, 3, &mut result).unwrap();
+            let expected: Vec<u32> = (0..3)
+                .filter(|&row| result.get_value(row as usize).as_bool() == Some(true))
+                .collect();
+            let mut selected = Vec::new();
+            select(op, &left, &right, 3, None, Some(&mut selected), None).unwrap();
+            assert_eq!(selected, expected, "{op:?}");
+        }
     }
 }
