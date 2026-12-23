@@ -4,12 +4,13 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use roastedduck_common::stack::grow_to;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_function::{
     BindInput, FunctionClient, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet,
 };
 use roastedduck_optimizer::{Optimizer, OptimizerConfig};
-use roastedduck_planner::{ClientContext, ColumnBindingResolver, Planner};
+use roastedduck_planner::{ClientContext, ColumnBindingResolver, LogicalOperator, PlanDepth, Planner};
 use roastedduck_serde::SerializationOptions;
 use roastedduck_serde::json::{JsonOptions, JsonSerializer, JsonValue, write_json};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Value, Vector};
@@ -110,23 +111,25 @@ fn serialize_plans(sql: &str, data: &SerializePlanBindData) -> Result<Vec<JsonVa
             config.enabled = true;
             let mut optimizer = Optimizer::new(Arc::clone(&context), config);
             optimizer.reserve_table_indexes(planned.table_index_count);
-            plan = optimizer.optimize(plan)?;
+            let stack = PlanDepth::of(&mut plan).stack_size();
+            plan = grow_to(stack, || optimizer.optimize(plan))?;
         }
-        ColumnBindingResolver::resolve(&mut plan)?;
-        plan.resolve_operator_types()?;
-        if let Some(operator) = plan.unserializable_operator() {
-            return Err(Error::invalid_input(format!(
-                "Operator '{}' does not support serialization",
-                operator.name()
-            )));
-        }
-        plans.push(JsonSerializer::serialize(
-            &plan,
-            data.json,
-            SerializationOptions::default(),
-        )?);
+        let stack = PlanDepth::of(&mut plan).stack_size();
+        plans.push(grow_to(stack, || serialize_plan(plan, data.json))?);
     }
     Ok(plans)
+}
+
+fn serialize_plan(mut plan: LogicalOperator, options: JsonOptions) -> Result<JsonValue> {
+    ColumnBindingResolver::resolve(&mut plan)?;
+    plan.resolve_operator_types()?;
+    if let Some(operator) = plan.unserializable_operator() {
+        return Err(Error::invalid_input(format!(
+            "Operator '{}' does not support serialization",
+            operator.name()
+        )));
+    }
+    JsonSerializer::serialize(&plan, options, SerializationOptions::default())
 }
 
 /// `{"error":false,"plans":[...]}`, or the error as `{"error":true,...}`.

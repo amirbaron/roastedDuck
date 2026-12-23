@@ -177,6 +177,9 @@ impl PhysicalOperator for PhysicalHashAggregate {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }
@@ -230,8 +233,10 @@ pub struct HashAggregateGlobal {
     distinct_scheduled: AtomicBool,
     /// Whether any input row arrived (for empty grouping sets).
     saw_input: std::sync::atomic::AtomicBool,
-    /// How the threads fill their tables (`RadixHTConfig`).
-    config: RadixSinkConfig,
+    /// How the threads fill the tables of each grouping set (`RadixHTConfig`).
+    configs: Vec<RadixSinkConfig>,
+    /// Whether the tables of a grouping set went out of core.
+    external: AtomicBool,
     /// Per grouping set, per aggregate: the configuration of the tables of each
     /// `DISTINCT` aggregate's tuples (their own `RadixPartitionedHashTable`).
     distinct_configs: Vec<Vec<Option<RadixSinkConfig>>>,
@@ -252,6 +257,18 @@ struct FinalizedGroups {
 }
 
 impl HashAggregateGlobal {
+    /// Notes that tables of the grouping set with the configuration `config` go out of core.
+    fn set_external(&self, config: &RadixSinkConfig) {
+        let current_bits = config.radix_bits.load(Ordering::Acquire);
+        if !self.external.swap(true, Ordering::AcqRel)
+            && let Some(memory) = &self.memory
+            && config.external_radix_bits > current_bits
+        {
+            // `SetRadixBitsInternal`: every thread now fills that many more partitions.
+            memory.scale_minimum_reservation(1u64 << (config.external_radix_bits - current_bits));
+        }
+    }
+
     fn partitions(&self) -> &[AggregatePartition] {
         self.finalized
             .get()
@@ -314,19 +331,18 @@ impl Sink for PhysicalHashAggregate {
 
     fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<HashAggregateGlobal> {
         let external_bits = external_radix_bits(ctx, initial_radix_bits(ctx));
-        // The widest row decides how many partitions the threads can fill without too
-        // many cache misses (`MaximumSinkRadixBits`).
-        let (row_width, all_constant) = self
-            .grouping_sets
-            .iter()
-            .map(|set| {
-                self.new_table(ctx, set, initial_capacity(), 0)
-                    .map(|table| (table.layout().row_width(), table.layout().all_constant()))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max_by_key(|(row_width, _)| *row_width)
-            .unwrap_or((0, true));
+        let mut widest = (0, true);
+        let mut configs = Vec::with_capacity(self.grouping_sets.len());
+        for set in &self.grouping_sets {
+            let table = self.new_table(ctx, set, initial_capacity(), 0)?;
+            let row_width = table.layout().row_width();
+            configs.push(RadixSinkConfig::new(ctx, row_width, external_bits));
+            if row_width > widest.0 {
+                widest = (row_width, table.layout().all_constant());
+            }
+        }
+        // The sets share what the threads need for the one with the widest rows.
+        let (row_width, all_constant) = widest;
         let config = RadixSinkConfig::new(ctx, row_width, external_bits);
         let memory = RadixMemory::new(ctx, &config, row_width, all_constant);
         let distinct_configs = self
@@ -358,7 +374,7 @@ impl Sink for PhysicalHashAggregate {
                     .collect(),
             ),
             has_distinct: self.aggregates.iter().any(BoundAggregateExpression::is_distinct),
-            config,
+            configs,
             distinct_configs,
             memory: Some(memory),
             ..HashAggregateGlobal::default()
@@ -370,12 +386,12 @@ impl Sink for PhysicalHashAggregate {
         ctx: &ExecutionContext,
         global: &HashAggregateGlobal,
     ) -> Result<HashAggregateLocal> {
-        let config = &global.config;
-        let radix_bits = config.radix_bits.load(Ordering::Acquire);
         let tables = self
             .grouping_sets
             .iter()
-            .map(|set| {
+            .zip(&global.configs)
+            .map(|(set, config)| {
+                let radix_bits = config.radix_bits.load(Ordering::Acquire);
                 let table = self.new_table(ctx, set, config.sink_capacity, radix_bits)?;
                 Ok(RadixSinkTable::new(config, table))
             })
@@ -489,7 +505,7 @@ impl Sink for PhysicalHashAggregate {
                     return Ok(SinkResult::Finished);
                 }
             } else {
-                table.after_add_chunk(&global.config)?;
+                table.after_add_chunk(&global.configs[set_index])?;
             }
         }
         // A thread whose tables outgrow its share of the reservation sets their groups
@@ -501,16 +517,9 @@ impl Sink for PhysicalHashAggregate {
             .map(|table| table.table.size_in_bytes())
             .sum();
         if let Some(memory) = &global.memory
-            && memory.over_thread_limit(global.config.external.load(Ordering::Acquire), size)
+            && memory.over_thread_limit(global.external.load(Ordering::Acquire), size)
         {
             Self::go_external(global, local)?;
-            for (tables, abandoned) in local.distinct.iter_mut().zip(&mut local.distinct_abandoned) {
-                for (table, abandoned) in tables.iter_mut().zip(abandoned) {
-                    if let Some(table) = table {
-                        abandon_table(&mut table.table, abandoned, global.config.external_radix_bits)?;
-                    }
-                }
-            }
         }
         Ok(SinkResult::NeedMoreInput)
     }
@@ -521,7 +530,9 @@ impl Sink for PhysicalHashAggregate {
         global: &HashAggregateGlobal,
         mut local: HashAggregateLocal,
     ) -> Result<()> {
-        global.config.any_combined.store(true, Ordering::Release);
+        for config in &global.configs {
+            config.any_combined.store(true, Ordering::Release);
+        }
         if global.has_distinct {
             let mut distinct_parts = Vec::new();
             for (set_index, (local_set, abandoned_set)) in local
@@ -647,7 +658,7 @@ impl PhysicalHashAggregate {
             ctx,
             set,
             initial_capacity(),
-            global.config.radix_bits.load(Ordering::Acquire),
+            global.configs[unit.set_index].radix_bits.load(Ordering::Acquire),
         )?;
         let group_count = set.len();
         let selections: Vec<Option<Vec<u32>>> = (0..self.aggregates.len())
@@ -725,11 +736,11 @@ impl PhysicalHashAggregate {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         let mut units = Vec::new();
-        let external = global.config.external.load(Ordering::Acquire);
+        let external = global.external.load(Ordering::Acquire);
         for (set_index, aggregates) in collected.into_iter().enumerate() {
             for (aggregate, parts) in aggregates.into_iter().enumerate() {
                 let unique = !external
-                    && global.config.threads == 1
+                    && global.configs[set_index].threads == 1
                     && parts.iter().filter(|part| part.count() > 0).count() == 1;
                 let radix_bits = parts
                     .iter()
@@ -778,8 +789,9 @@ impl PhysicalHashAggregate {
         let collected = std::mem::take(&mut *global.collected.lock().unwrap_or_else(PoisonError::into_inner));
         let mut finalized = FinalizedGroups::default();
         let objects = self.aggregate_objects();
-        let radix_bits = global.config.radix_bits.load(Ordering::Acquire);
         for (set_index, (set, parts)) in self.grouping_sets.iter().zip(collected).enumerate() {
+            let config = &global.configs[set_index];
+            let radix_bits = config.radix_bits.load(Ordering::Acquire);
             // Threads that combined before the sink went external have fewer partitions.
             let mut parts = parts
                 .into_iter()
@@ -793,8 +805,8 @@ impl PhysicalHashAggregate {
             let rows: usize = parts.iter().map(PartitionedTupleData::count).sum();
             // Everything was aggregated by a single thread in a single table: its groups
             // are distinct already.
-            let single_table = !global.config.external.load(Ordering::Acquire)
-                && global.config.threads == 1
+            let single_table = !config.external.load(Ordering::Acquire)
+                && config.threads == 1
                 && parts.iter().filter(|part| part.count() > 0).count() == 1;
             let mut taken: Vec<Vec<TupleDataCollection>> = (0..partition_count).map(|_| Vec::new()).collect();
             for part in &mut parts {
@@ -948,29 +960,37 @@ impl PhysicalHashAggregate {
     /// enough partitions to finalize them one at a time (DuckDB's `MaybeRepartition`
     /// abandoning the hash table when going external).
     fn go_external(global: &HashAggregateGlobal, local: &mut HashAggregateLocal) -> Result<()> {
-        let config = &global.config;
-        let current_bits = config.radix_bits.load(Ordering::Acquire);
-        if !config.external.swap(true, Ordering::AcqRel)
-            && let Some(memory) = &global.memory
-            && config.external_radix_bits > current_bits
+        for (config, (table, abandoned)) in global
+            .configs
+            .iter()
+            .zip(local.tables.iter_mut().zip(&mut local.abandoned))
         {
-            // `SetRadixBitsInternal`: every thread now fills that many more partitions.
-            memory.scale_minimum_reservation(1u64 << (config.external_radix_bits - current_bits));
+            if !table.table.has_rows_to_spill() {
+                continue;
+            }
+            global.set_external(config);
+            config.external.store(true, Ordering::Release);
+            config
+                .radix_bits
+                .fetch_max(config.external_radix_bits, Ordering::AcqRel);
+            // The table keeps its few partitions (every partition pins a block while
+            // appending); the data set aside goes to the external partitions while it is
+            // still in memory.
+            abandon_table(&mut table.table, abandoned, config.external_radix_bits)?;
         }
-        config
-            .radix_bits
-            .fetch_max(config.external_radix_bits, Ordering::AcqRel);
-        // The tables keep their few partitions (every partition pins a block while
-        // appending); the data set aside goes to the external partitions while it is
-        // still in memory.
-        for (table, abandoned) in local.tables.iter_mut().zip(&mut local.abandoned) {
-            let mut data = table.table.take_partitioned_data()?;
-            let target = match abandoned {
-                Some(target) => target,
-                None => abandoned.insert(data.with_radix_bits(config.external_radix_bits)?),
-            };
-            data.repartition(target)?;
-            target.unpin();
+        for (config, (tables, abandoned)) in global
+            .configs
+            .iter()
+            .zip(local.distinct.iter_mut().zip(&mut local.distinct_abandoned))
+        {
+            for (table, abandoned) in tables.iter_mut().zip(abandoned) {
+                if let Some(table) = table
+                    && table.table.has_rows_to_spill()
+                {
+                    global.set_external(config);
+                    abandon_table(&mut table.table, abandoned, config.external_radix_bits)?;
+                }
+            }
         }
         Ok(())
     }

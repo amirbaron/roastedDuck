@@ -287,10 +287,12 @@ impl Connection {
             let client = connection.client_context(transaction);
             let mut optimizer =
                 roastedduck_optimizer::Optimizer::new(client, connection.settings.optimizer_config());
-            let mut plan = optimizer.optimize(plan)?;
-            nested(connection, &mut plan)?;
-            roastedduck_execution::verify_constant_rows(&plan)?;
-            roastedduck_execution::verify_aggregate_state_layouts(&mut plan)
+            // The optimized plan can be deeper than the bound one.
+            connection.on_plan_stack(optimizer.optimize(plan)?, RunMode::MATERIALIZE, |connection, mut plan, _| {
+                nested(connection, &mut plan)?;
+                roastedduck_execution::verify_constant_rows(&plan)?;
+                roastedduck_execution::verify_aggregate_state_layouts(&mut plan)
+            })
         })
     }
 

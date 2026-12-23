@@ -347,6 +347,12 @@ impl GroupedAggregateHashTable {
         self.partitioned.size_in_bytes() + self.entries.len() * size_of::<u64>()
     }
 
+    /// Whether the rows, which can be spilled, take a good part of the table's memory rather
+    /// than the pointer table, which cannot.
+    pub fn has_rows_to_spill(&self) -> bool {
+        self.partitioned.size_in_bytes() >= self.entries.len() * size_of::<u64>() / 2
+    }
+
     /// The input rows of the last `find_or_create_groups` that created a new group.
     pub fn new_group_rows(&self) -> &[u32] {
         &self.new_group_rows

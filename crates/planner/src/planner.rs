@@ -136,6 +136,17 @@ impl PlanDepth {
         depth
     }
 
+    /// Measures only how deeply the operators of `plan` nest.
+    pub fn of_operators(plan: &LogicalOperator) -> Self {
+        let mut depth = Self::default();
+        let mut pending = vec![(plan, 1)];
+        while let Some((op, level)) = pending.pop() {
+            depth.operators = depth.operators.max(level);
+            pending.extend(op.children.iter().map(|child| (child, level + 1)));
+        }
+        depth
+    }
+
     /// Measures `expressions` evaluated outside a plan (an index's keys), as a plan of one
     /// operator.
     pub fn of_expressions(expressions: &[crate::expression::Expression]) -> Self {

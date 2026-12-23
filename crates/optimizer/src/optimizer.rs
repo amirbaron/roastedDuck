@@ -7,9 +7,11 @@ use std::sync::Arc;
 
 use roastedduck_catalog::EntryKind;
 use roastedduck_common::string_util::candidates_error_message;
-use roastedduck_common::{Error, Result, profiling};
+use roastedduck_common::{Error, Result, profiling, stack};
 use roastedduck_planner::function_binder::FunctionBinder;
-use roastedduck_planner::{ClientContext, Expression, LogicalKind, LogicalOperator, LogicalOperatorType};
+use roastedduck_planner::{
+    ClientContext, Expression, LogicalKind, LogicalOperator, LogicalOperatorType, PlanDepth,
+};
 
 use crate::aggregate_rewrite::{self, Phase};
 use crate::build_probe_side::optimize_build_probe_side;
@@ -239,6 +241,9 @@ pub struct Optimizer {
     pub(crate) config: OptimizerConfig,
     /// The next unused table index (DuckDB's `Binder::GenerateTableIndex`).
     next_table_index: Cell<u64>,
+    /// The stack the plan's operators need. The caller measured the bound plan; a pass can
+    /// make it much deeper (grouping sets become a chain of CTEs).
+    stack: usize,
     /// Compiled-in callbacks captured for this optimizer, in registration order.
     rules: OptimizerRules,
 }
@@ -325,6 +330,7 @@ impl Optimizer {
             context,
             config,
             next_table_index: Cell::new(0),
+            stack: 0,
             rules,
         }
     }
@@ -393,9 +399,11 @@ impl Optimizer {
         let plan = self.run_built_in_optimizers(plan)?;
         let mut plan = self.run_extension_rules(plan, false)?;
         // `Planner::VerifyPlan` of the optimized plan.
-        roastedduck_planner::logical_plan_verifier::verify(&mut plan, self.config.verify_column_bindings)?;
-        roastedduck_planner::plan_serialization::verify_serialization(self.context(), &mut plan, None)?;
-        Ok(plan)
+        stack::grow_to(self.stack, || {
+            roastedduck_planner::logical_plan_verifier::verify(&mut plan, self.config.verify_column_bindings)?;
+            roastedduck_planner::plan_serialization::verify_serialization(self.context(), &mut plan, None)?;
+            Ok(plan)
+        })
     }
 
     /// DuckDB runs all pre callbacks, all built-ins, then all post callbacks.
@@ -426,13 +434,18 @@ impl Optimizer {
             return Ok(plan);
         }
         let mut timer = profiling::start_timer(ty.metric());
-        let mut result = pass(self, plan);
+        let mut result = stack::grow_to(self.stack, || pass(self, plan));
         timer.end();
+        if let Ok(plan) = &result {
+            self.stack = self.stack.max(PlanDepth::of_operators(plan).stack_size());
+        }
         // `Optimizer::Verify` after every pass.
         if self.config.verify_column_bindings
             && let Ok(plan) = &mut result
         {
-            roastedduck_planner::logical_plan_verifier::verify(plan, true)?;
+            stack::grow_to(self.stack, || {
+                roastedduck_planner::logical_plan_verifier::verify(plan, true)
+            })?;
         }
         if roastedduck_planner::operator::debug_plan_enabled()
             && let Ok(plan) = &result
