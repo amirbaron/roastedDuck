@@ -6,7 +6,8 @@
 //! buffer is DuckDB's, so buffers are written to and read from storage as they are.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use roastedduck_buffer::{BlockHandle, BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{Error, ErrorKind, Result};
@@ -65,7 +66,7 @@ pub trait BufferLoader: Send + Sync + std::fmt::Debug {
 
     /// Keeps a persisted block in use while a lazy buffer references it. In-memory
     /// loaders need no block handle; file loaders register it without reading it.
-    fn register(&self, _pointer: BufferPointer) -> Option<std::sync::Arc<BlockHandle>> {
+    fn register(&self, _pointer: BufferPointer) -> Option<Arc<BlockHandle>> {
         None
     }
 }
@@ -84,7 +85,7 @@ pub(crate) struct FixedSizeBuffer {
     /// Location on disk, if the buffer was persisted.
     pub(crate) disk: Option<BufferPointer>,
     /// Prevents a checkpoint from reusing a block whose buffer is not loaded yet.
-    block_handle: Mutex<Option<std::sync::Arc<BlockHandle>>>,
+    block_handle: Mutex<Option<Arc<BlockHandle>>>,
     /// Whether the in-memory bytes differ from the persisted ones.
     pub(crate) dirty: bool,
 }
@@ -106,7 +107,7 @@ impl FixedSizeBuffer {
         pointer: BufferPointer,
         segment_count: usize,
         allocation_size: usize,
-        block_handle: Option<std::sync::Arc<BlockHandle>>,
+        block_handle: Option<Arc<BlockHandle>>,
     ) -> Self {
         Self {
             memory: OnceLock::new(),
@@ -124,22 +125,107 @@ impl FixedSizeBuffer {
     }
 }
 
+/// Buffer ids below this are positions in a table of [`Buffers`].
+const DIRECT_BUFFER_IDS: u64 = 1 << 20;
+
+/// The buffers of an allocator by id. New buffers get the smallest ids that are free, so a
+/// buffer is found at its position in a table; only a damaged file, or one with over
+/// [`DIRECT_BUFFER_IDS`] buffers, has the larger ids that are kept in a map.
+#[derive(Debug, Default)]
+struct Buffers {
+    direct: Vec<Option<Box<FixedSizeBuffer>>>,
+    others: BTreeMap<u64, Box<FixedSizeBuffer>>,
+    count: usize,
+}
+
+impl Buffers {
+    #[inline]
+    fn get(&self, id: u64) -> Option<&FixedSizeBuffer> {
+        match self.direct.get(id as usize) {
+            Some(buffer) => buffer.as_deref(),
+            None => self.others.get(&id).map(|buffer| &**buffer),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: u64) -> Option<&mut FixedSizeBuffer> {
+        match self.direct.get_mut(id as usize) {
+            Some(buffer) => buffer.as_deref_mut(),
+            None => self.others.get_mut(&id).map(|buffer| &mut **buffer),
+        }
+    }
+
+    fn insert(&mut self, id: u64, buffer: Box<FixedSizeBuffer>) {
+        let replaced = if id < DIRECT_BUFFER_IDS {
+            let position = id as usize;
+            if position >= self.direct.len() {
+                self.direct.resize_with(position + 1, || None);
+            }
+            self.direct[position].replace(buffer)
+        } else {
+            self.others.insert(id, buffer)
+        };
+        self.count += usize::from(replaced.is_none());
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Box<FixedSizeBuffer>> {
+        let removed = match self.direct.get_mut(id as usize) {
+            Some(buffer) => buffer.take(),
+            None => self.others.remove(&id),
+        };
+        self.count -= usize::from(removed.is_some());
+        removed
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Takes all buffers out.
+    fn take(&mut self) -> impl Iterator<Item = (u64, Box<FixedSizeBuffer>)> + use<> {
+        let Self { direct, others, .. } = std::mem::take(self);
+        let direct = (0u64..).zip(direct);
+        direct
+            .filter_map(|(id, buffer)| Some((id, buffer?)))
+            .chain(others)
+    }
+
+    /// The buffers in the order of their ids.
+    fn iter(&self) -> impl Iterator<Item = (u64, &FixedSizeBuffer)> {
+        let direct = (0u64..).zip(&self.direct);
+        direct
+            .filter_map(|(id, buffer)| Some((id, buffer.as_deref()?)))
+            .chain(self.others.iter().map(|(&id, buffer)| (id, &**buffer)))
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut FixedSizeBuffer> {
+        let others = self.others.values_mut().map(|buffer| &mut **buffer);
+        self.direct
+            .iter_mut()
+            .filter_map(Option::as_deref_mut)
+            .chain(others)
+    }
+}
+
 /// Hands out segments of `segment_size` bytes from block-sized buffers.
 #[derive(Debug)]
 pub struct FixedSizeAllocator {
     buffer_manager: BufferManager,
-    loader: Option<std::sync::Arc<dyn BufferLoader>>,
+    loader: Option<Arc<dyn BufferLoader>>,
     block_size: usize,
     segment_size: usize,
     bitmask_count: usize,
     bitmask_offset: usize,
     available_segments_per_buffer: usize,
     total_segment_count: usize,
-    pub(crate) buffers: BTreeMap<u64, FixedSizeBuffer>,
+    buffers: Buffers,
     buffers_with_free_space: BTreeSet<u64>,
     buffer_with_free_space: Option<u64>,
     /// The buffers a running vacuum empties (`vacuum_buffers`).
     vacuum_buffers: BTreeSet<u64>,
+    /// Gives new buffers their ids while several allocators fill one index
+    /// ([`FixedSizeAllocator::worker`]).
+    shared_ids: Option<Arc<AtomicU64>>,
 }
 
 impl FixedSizeAllocator {
@@ -177,10 +263,11 @@ impl FixedSizeAllocator {
             bitmask_offset: bitmask_count * WORD_SIZE,
             available_segments_per_buffer: available,
             total_segment_count: 0,
-            buffers: BTreeMap::new(),
+            buffers: Buffers::default(),
             buffers_with_free_space: BTreeSet::new(),
             buffer_with_free_space: None,
             vacuum_buffers: BTreeSet::new(),
+            shared_ids: None,
         })
     }
 
@@ -198,7 +285,7 @@ impl FixedSizeAllocator {
     }
 
     /// Sets how persisted buffers are loaded.
-    pub fn set_loader(&mut self, loader: std::sync::Arc<dyn BufferLoader>) {
+    pub fn set_loader(&mut self, loader: Arc<dyn BufferLoader>) {
         self.loader = Some(loader);
     }
 
@@ -216,7 +303,7 @@ impl FixedSizeAllocator {
                 // All segments start free.
                 set_all_valid(&mut bytes, self.available_segments_per_buffer);
                 self.buffers
-                    .insert(id, FixedSizeBuffer::in_memory(bytes, reservation));
+                    .insert(id, Box::new(FixedSizeBuffer::in_memory(bytes, reservation)));
                 self.buffers_with_free_space.insert(id);
                 self.buffer_with_free_space = Some(id);
                 id
@@ -226,13 +313,13 @@ impl FixedSizeAllocator {
         let bitmask_count = self.bitmask_count;
         let segment_size = self.segment_size;
         let bitmask_offset = self.bitmask_offset;
-        let loader = self.loader.clone();
         let buffer = self
             .buffers
-            .get_mut(&buffer_id)
+            .get_mut(buffer_id)
             .ok_or_else(|| Error::internal("allocator buffer with free space is missing"))?;
         let segment_count = buffer.segment_count;
-        let bytes = buffer_bytes_mut(buffer, loader.as_deref(), &self.buffer_manager, self.block_size)?;
+        let loader = self.loader.as_deref();
+        let bytes = buffer_bytes_mut(buffer, loader, &self.buffer_manager, self.block_size)?;
         let offset = take_free_segment(bytes, segment_count, bitmask_count, available)?;
         let start = offset * segment_size + bitmask_offset;
         bytes[start..start + segment_size].fill(0);
@@ -253,9 +340,12 @@ impl FixedSizeAllocator {
         self.check_offset(ptr)?;
         let buffer_id = ptr.buffer_id();
         let offset = ptr.offset() as usize;
-        let loader = self.loader.clone();
-        let buffer = self.buffers.get_mut(&buffer_id).ok_or_else(|| Self::invalid_pointer(ptr))?;
-        let bytes = buffer_bytes_mut(buffer, loader.as_deref(), &self.buffer_manager, self.block_size)?;
+        let loader = self.loader.as_deref();
+        let buffer = self
+            .buffers
+            .get_mut(buffer_id)
+            .ok_or_else(|| Self::invalid_pointer(ptr))?;
+        let bytes = buffer_bytes_mut(buffer, loader, &self.buffer_manager, self.block_size)?;
         let word = offset / BITS_PER_WORD;
         let bit = offset % BITS_PER_WORD;
         let mut value = read_word(bytes, word);
@@ -282,7 +372,7 @@ impl FixedSizeAllocator {
             return Ok(());
         }
         self.buffers_with_free_space.remove(&buffer_id);
-        self.buffers.remove(&buffer_id);
+        self.buffers.remove(buffer_id);
         if self.buffer_with_free_space == Some(buffer_id) {
             self.next_buffer_with_free_space();
         }
@@ -298,9 +388,13 @@ impl FixedSizeAllocator {
     }
 
     /// The bytes of the segment at `ptr`.
+    #[inline]
     pub fn segment(&self, ptr: IndexPointer) -> Result<&[u8]> {
         self.check_offset(ptr)?;
-        let buffer = self.buffers.get(&ptr.buffer_id()).ok_or_else(|| Self::invalid_pointer(ptr))?;
+        let buffer = self
+            .buffers
+            .get(ptr.buffer_id())
+            .ok_or_else(|| Self::invalid_pointer(ptr))?;
         let bytes = buffer_bytes(
             buffer,
             self.loader.as_deref(),
@@ -314,16 +408,16 @@ impl FixedSizeAllocator {
     }
 
     /// The bytes of the segment at `ptr`, for modification.
+    #[inline]
     pub fn segment_mut(&mut self, ptr: IndexPointer) -> Result<&mut [u8]> {
         self.check_offset(ptr)?;
-        let loader = self.loader.clone();
-        let buffer_id = ptr.buffer_id();
         let buffer = self
             .buffers
-            .get_mut(&buffer_id)
+            .get_mut(ptr.buffer_id())
             .ok_or_else(|| Self::invalid_pointer(ptr))?;
         buffer.dirty = true;
-        let bytes = buffer_bytes_mut(buffer, loader.as_deref(), &self.buffer_manager, self.block_size)?;
+        let loader = self.loader.as_deref();
+        let bytes = buffer_bytes_mut(buffer, loader, &self.buffer_manager, self.block_size)?;
         let start = ptr.offset() as usize * self.segment_size + self.bitmask_offset;
         bytes
             .get_mut(start..start + self.segment_size)
@@ -339,24 +433,33 @@ impl FixedSizeAllocator {
         Ok(())
     }
 
+    #[cold]
     fn invalid_pointer(ptr: IndexPointer) -> Error {
-        Error::new(ErrorKind::DataCorruption, format!(
-            "Index pointer to buffer {}, segment {} does not point to an allocated segment",
-            ptr.buffer_id(), ptr.offset()
-        ))
+        Error::new(
+            ErrorKind::DataCorruption,
+            format!(
+                "Index pointer to buffer {}, segment {} does not point to an allocated segment",
+                ptr.buffer_id(),
+                ptr.offset()
+            ),
+        )
     }
 
     /// Whether the segment at `ptr` is in memory without loading it (`LoadedFromStorage`'s
     /// counterpart).
     pub fn is_loaded(&self, ptr: IndexPointer) -> bool {
         self.buffers
-            .get(&ptr.buffer_id())
+            .get(ptr.buffer_id())
             .is_some_and(FixedSizeBuffer::is_loaded)
     }
 
     /// Bytes of memory held by loaded buffers (`GetInMemorySize`).
     pub fn in_memory_size(&self) -> usize {
-        self.buffers.values().filter(|b| b.is_loaded()).count() * self.block_size
+        self.buffers
+            .iter()
+            .filter(|(_, buffer)| buffer.is_loaded())
+            .count()
+            * self.block_size
     }
 
     /// Drops buffers without segments (`RemoveEmptyBuffers`).
@@ -365,10 +468,10 @@ impl FixedSizeAllocator {
             .buffers
             .iter()
             .filter(|(_, buffer)| buffer.segment_count == 0)
-            .map(|(&id, _)| id)
+            .map(|(id, _)| id)
             .collect();
         for id in empty {
-            self.buffers.remove(&id);
+            self.buffers.remove(id);
             self.buffers_with_free_space.remove(&id);
         }
         self.next_buffer_with_free_space();
@@ -386,7 +489,7 @@ impl FixedSizeAllocator {
         // (free segments, buffer id) of every buffer in memory, least full last.
         let mut candidates: Vec<(usize, u64)> = Vec::new();
         let mut available_in_memory = 0;
-        for (&id, buffer) in &self.buffers {
+        for (id, buffer) in self.buffers.iter() {
             if buffer.is_loaded() {
                 let available = self.available_segments_per_buffer - buffer.segment_count;
                 available_in_memory += available;
@@ -436,15 +539,18 @@ impl FixedSizeAllocator {
     /// Frees the vacuumed buffers (`FinalizeVacuum`).
     pub fn finalize_vacuum(&mut self) {
         for id in std::mem::take(&mut self.vacuum_buffers) {
-            self.buffers.remove(&id);
+            self.buffers.remove(id);
         }
     }
 
     /// The smallest id not used by a buffer, searching down from the buffer count
     /// (`GetAvailableBufferId`).
     fn available_buffer_id(&self) -> u64 {
-        let mut id = self.buffers.len() as u64;
-        while self.buffers.contains_key(&id) {
+        if let Some(ids) = &self.shared_ids {
+            return ids.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut id = self.buffers.count as u64;
+        while self.buffers.get(id).is_some() {
             id -= 1;
         }
         id
@@ -452,6 +558,37 @@ impl FixedSizeAllocator {
 
     fn next_buffer_with_free_space(&mut self) {
         self.buffer_with_free_space = self.buffers_with_free_space.iter().next().copied();
+    }
+
+    /// The first id above those of all buffers (`GetUpperBoundBufferId`).
+    pub(crate) fn upper_bound_buffer_id(&self) -> u64 {
+        self.buffers.iter().last().map_or(0, |(id, _)| id + 1)
+    }
+
+    /// An empty allocator of the same segments whose buffers get their ids from `ids`, so
+    /// that they can become this one's ([`FixedSizeAllocator::absorb`]) as they are.
+    pub(crate) fn worker(&self, ids: Arc<AtomicU64>) -> Result<Self> {
+        let mut worker = Self::new(self.segment_size, self.block_size, self.buffer_manager.clone())?;
+        worker.loader.clone_from(&self.loader);
+        worker.shared_ids = Some(ids);
+        Ok(worker)
+    }
+
+    /// Takes over the buffers of a [`FixedSizeAllocator::worker`]. Pointers to its segments
+    /// stay valid, unlike those of DuckDB's `FixedSizeAllocator::Merge`, which renumbers the
+    /// buffers.
+    pub(crate) fn absorb(&mut self, mut worker: Self) -> Result<()> {
+        for (id, buffer) in worker.buffers.take() {
+            if self.buffers.get(id).is_some() {
+                return Err(Error::internal("two buffers of an index have the same id"));
+            }
+            self.buffers.insert(id, buffer);
+        }
+        self.total_segment_count += worker.total_segment_count;
+        self.buffers_with_free_space
+            .append(&mut worker.buffers_with_free_space);
+        self.next_buffer_with_free_space();
+        Ok(())
     }
 
     /// Writes dirty buffers with `write` and retains unchanged persisted blocks
@@ -462,12 +599,12 @@ impl FixedSizeAllocator {
         keep: &mut dyn FnMut(roastedduck_buffer::BlockId),
     ) -> Result<()> {
         self.update_allocation_sizes();
-        let ids: Vec<u64> = self.buffers.keys().copied().collect();
+        let ids: Vec<u64> = self.buffers.iter().map(|(id, _)| id).collect();
         for id in ids {
             let pointer = {
                 let buffer = self
                     .buffers
-                    .get(&id)
+                    .get(id)
                     .ok_or_else(|| Error::internal("index buffer disappeared"))?;
                 // `FixedSizeBuffer::Serialize`: a buffer on disk that did not change keeps
                 // its block.
@@ -493,8 +630,8 @@ impl FixedSizeAllocator {
     pub(crate) fn wal_buffers(&mut self) -> Result<Vec<Vec<u8>>> {
         self.update_allocation_sizes();
         self.buffers
-            .values()
-            .map(|buffer| {
+            .iter()
+            .map(|(_, buffer)| {
                 let bytes = buffer_bytes(
                     buffer,
                     self.loader.as_deref(),
@@ -535,7 +672,7 @@ impl FixedSizeAllocator {
             segment_size: self.segment_size as u64,
             ..FixedSizeAllocatorInfo::default()
         };
-        for (&id, buffer) in &self.buffers {
+        for (id, buffer) in self.buffers.iter() {
             info.buffer_ids.push(id);
             info.block_pointers.push(buffer.disk.unwrap_or(BufferPointer {
                 block_id: -1,
@@ -574,7 +711,12 @@ impl FixedSizeAllocator {
             let handle = self.loader.as_ref().and_then(|loader| loader.register(pointer));
             self.buffers.insert(
                 id,
-                FixedSizeBuffer::on_disk(pointer, segment_count, allocation_size, handle),
+                Box::new(FixedSizeBuffer::on_disk(
+                    pointer,
+                    segment_count,
+                    allocation_size,
+                    handle,
+                )),
             );
             self.total_segment_count += segment_count;
         }
@@ -591,7 +733,7 @@ impl FixedSizeAllocator {
         let mut bytes = vec![0u8; self.block_size].into_boxed_slice();
         let len = data.len().min(self.block_size);
         bytes[..len].copy_from_slice(&data[..len]);
-        let mut buffer = FixedSizeBuffer::in_memory(bytes, reservation);
+        let mut buffer = Box::new(FixedSizeBuffer::in_memory(bytes, reservation));
         buffer.segment_count = segment_count;
         buffer.allocation_size = len;
         self.buffers.insert(id, buffer);
@@ -601,7 +743,7 @@ impl FixedSizeAllocator {
 
     /// Records where a buffer was written.
     pub(crate) fn set_persisted(&mut self, id: u64, pointer: BufferPointer) {
-        if let Some(buffer) = self.buffers.get_mut(&id) {
+        if let Some(buffer) = self.buffers.get_mut(id) {
             buffer.disk = Some(pointer);
             *buffer
                 .block_handle
@@ -639,15 +781,13 @@ pub struct FixedSizeAllocatorInfo {
     pub buffers_with_free_space: Vec<u64>,
 }
 
+#[cold]
 fn load_buffer(
     buffer: &FixedSizeBuffer,
     loader: Option<&dyn BufferLoader>,
     buffer_manager: &BufferManager,
     block_size: usize,
 ) -> Result<()> {
-    if buffer.memory.get().is_some() {
-        return Ok(());
-    }
     let pointer = buffer
         .disk
         .ok_or_else(|| Error::internal("invalid or missing buffer in FixedSizeAllocator"))?;
@@ -681,12 +821,16 @@ fn buffer_memory_size(block_size: usize) -> u64 {
     (block_size + crate::storage_info::DEFAULT_BLOCK_HEADER_SIZE) as u64
 }
 
+#[inline]
 fn buffer_bytes<'a>(
     buffer: &'a FixedSizeBuffer,
     loader: Option<&dyn BufferLoader>,
     buffer_manager: &BufferManager,
     block_size: usize,
 ) -> Result<&'a [u8]> {
+    if let Some(memory) = buffer.memory.get() {
+        return Ok(memory);
+    }
     load_buffer(buffer, loader, buffer_manager, block_size)?;
     buffer
         .memory
@@ -695,13 +839,16 @@ fn buffer_bytes<'a>(
         .ok_or_else(|| Error::internal("index buffer failed to load"))
 }
 
+#[inline]
 fn buffer_bytes_mut<'a>(
     buffer: &'a mut FixedSizeBuffer,
     loader: Option<&dyn BufferLoader>,
     buffer_manager: &BufferManager,
     block_size: usize,
 ) -> Result<&'a mut [u8]> {
-    load_buffer(buffer, loader, buffer_manager, block_size)?;
+    if !buffer.is_loaded() {
+        load_buffer(buffer, loader, buffer_manager, block_size)?;
+    }
     buffer
         .memory
         .get_mut()
@@ -792,11 +939,56 @@ mod tests {
             IndexPointer::new(1, 0),
         ] {
             assert_eq!(a.segment(invalid).unwrap_err().kind(), ErrorKind::DataCorruption);
-            assert_eq!(a.segment_mut(invalid).unwrap_err().kind(), ErrorKind::DataCorruption);
+            assert_eq!(
+                a.segment_mut(invalid).unwrap_err().kind(),
+                ErrorKind::DataCorruption
+            );
             assert_eq!(a.free(invalid).unwrap_err().kind(), ErrorKind::DataCorruption);
         }
         assert_eq!(a.segment_count(), 1);
         a.free(valid).unwrap();
+    }
+
+    #[test]
+    fn buffers_by_id() {
+        let mut a = allocator(40);
+        let far = u64::from(u32::MAX);
+        a.insert_buffer(far, &[1], 1).unwrap();
+        a.insert_buffer(3, &[2], 2).unwrap();
+        let ids = |a: &FixedSizeAllocator| a.buffers.iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(ids(&a), [3, far]);
+        assert_eq!((a.buffers.count, a.upper_bound_buffer_id()), (2, far + 1));
+        assert!(a.buffers.direct.len() < 5);
+        // The search for an id begins at the number of buffers.
+        assert_eq!(a.available_buffer_id(), 2);
+        assert!(a.buffers.remove(far).is_some() && a.buffers.remove(far).is_none());
+        assert!(a.buffers.remove(1).is_none());
+        assert_eq!((ids(&a), a.buffers.count), (vec![3], 1));
+    }
+
+    #[test]
+    fn absorbs_the_buffers_of_workers() {
+        let mut a = allocator(40);
+        let first = a.new_segment().unwrap();
+        let ids = Arc::new(AtomicU64::new(a.upper_bound_buffer_id()));
+        let mut workers = [a.worker(Arc::clone(&ids)).unwrap(), a.worker(ids).unwrap()];
+        let pointers = workers.each_mut().map(|worker| {
+            let pointer = worker.new_segment().unwrap();
+            worker.segment_mut(pointer).unwrap()[0] = 7;
+            pointer
+        });
+        assert_eq!(pointers.map(IndexPointer::buffer_id), [1, 2]);
+        for worker in workers {
+            a.absorb(worker).unwrap();
+        }
+        assert_eq!(a.segment_count(), 3);
+        assert_eq!(a.info().buffers_with_free_space, [0, 1, 2]);
+        for pointer in pointers {
+            assert_eq!(a.segment(pointer).unwrap()[0], 7);
+            a.free(pointer).unwrap();
+        }
+        assert_eq!(a.info().buffer_ids, [0]);
+        a.free(first).unwrap();
     }
 
     #[test]

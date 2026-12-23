@@ -40,6 +40,10 @@ fn art(constraint: IndexConstraintType, ty: LogicalType) -> Art {
     .unwrap()
 }
 
+fn keys_of(keys: &[Option<ArtKey>]) -> ArtKeys {
+    keys.into()
+}
+
 type Model = BTreeMap<Vec<u8>, BTreeSet<i64>>;
 
 /// Counts the segments reachable from the root per allocator (`VerifyAllocations`).
@@ -148,7 +152,7 @@ fn run_random(keys: &[Vec<u8>], unique: bool, seed: u64, operations: usize) {
                 continue;
             }
             let result = art.insert_keys(
-                &[Some(key.clone())],
+                &keys_of(&[Some(key.clone())]),
                 &[row_id],
                 &[],
                 IndexAppendMode::Default,
@@ -247,11 +251,11 @@ fn string_keys_with_long_prefixes() {
 fn unique_conflict_rolls_back_the_batch() {
     let mut art = art(IndexConstraintType::Primary, LogicalType::BIGINT);
     let k = |v: i64| Some(row_id_key(v).to_vec());
-    art.insert_keys(&[k(1)], &[100], &[], IndexAppendMode::Default, None)
+    art.insert_keys(&keys_of(&[k(1)]), &[100], &[], IndexAppendMode::Default, None)
         .unwrap();
     let err = art
         .insert_keys(
-            &[k(2), k(3), k(1)],
+            &keys_of(&[k(2), k(3), k(1)]),
             &[0, 1, 2],
             &[],
             IndexAppendMode::Default,
@@ -267,7 +271,7 @@ fn unique_conflict_rolls_back_the_batch() {
     assert_eq!(all, BTreeSet::from([100]));
     // ignore duplicates
     art.insert_keys(
-        &[k(1), k(5)],
+        &keys_of(&[k(1), k(5)]),
         &[7, 8],
         &[],
         IndexAppendMode::IgnoreDuplicates,
@@ -284,13 +288,19 @@ fn delete_index_allows_reinsert() {
     let mut main = art(IndexConstraintType::Unique, LogicalType::BIGINT);
     let mut deleted = art(IndexConstraintType::Unique, LogicalType::BIGINT);
     let k = |v: i64| Some(row_id_key(v).to_vec());
-    main.insert_keys(&[k(1)], &[10], &[], IndexAppendMode::Default, None)
+    main.insert_keys(&keys_of(&[k(1)]), &[10], &[], IndexAppendMode::Default, None)
         .unwrap();
     deleted
-        .insert_keys(&[k(1)], &[10], &[], IndexAppendMode::Default, None)
+        .insert_keys(&keys_of(&[k(1)]), &[10], &[], IndexAppendMode::Default, None)
         .unwrap();
-    main.insert_keys(&[k(1)], &[11], &[&deleted], IndexAppendMode::Default, None)
-        .unwrap();
+    main.insert_keys(
+        &keys_of(&[k(1)]),
+        &[11],
+        &[&deleted],
+        IndexAppendMode::Default,
+        None,
+    )
+    .unwrap();
     let mut found = BTreeSet::new();
     main.search_equal(&row_id_key(1), usize::MAX, &mut found).unwrap();
     assert_eq!(found, BTreeSet::from([10, 11]));
@@ -306,7 +316,7 @@ fn paused_scans_resume() {
     let key = row_id_key(42).to_vec();
     let row_ids: Vec<i64> = (0..600).map(|i| i * 3).collect();
     let keys: Vec<Option<ArtKey>> = row_ids.iter().map(|_| Some(key.clone())).collect();
-    art.insert_keys(&keys, &row_ids, &[], IndexAppendMode::Default, None)
+    art.insert_keys(&keys_of(&keys), &row_ids, &[], IndexAppendMode::Default, None)
         .unwrap();
     let mut found = BTreeSet::new();
     assert!(!art.search_equal(&key, 100, &mut found).unwrap());
@@ -352,7 +362,13 @@ fn stored_art_round_trip(deprecated: bool) {
         let duplicates = if row % 3 == 0 { 25 } else { 1 };
         for _ in 0..duplicates {
             source
-                .insert_keys(&[Some(key.clone())], &[row], &[], IndexAppendMode::Default, None)
+                .insert_keys(
+                    &keys_of(&[Some(key.clone())]),
+                    &[row],
+                    &[],
+                    IndexAppendMode::Default,
+                    None,
+                )
                 .unwrap();
             model.entry(key.clone()).or_default().insert(row);
             row += 1;
@@ -407,7 +423,13 @@ fn stored_art_round_trip(deprecated: bool) {
     }
     let key = row_id_key(100_000).to_vec();
     restored
-        .insert_keys(&[Some(key.clone())], &[row], &[], IndexAppendMode::Default, None)
+        .insert_keys(
+            &keys_of(&[Some(key.clone())]),
+            &[row],
+            &[],
+            IndexAppendMode::Default,
+            None,
+        )
         .unwrap();
     model.insert(key, BTreeSet::from([row]));
     let mut kept = 0;
@@ -485,7 +507,7 @@ fn one_key_index() -> Art {
     let mut source = art(IndexConstraintType::None, LogicalType::BIGINT);
     source
         .insert_keys(
-            &[Some(row_id_key(42).to_vec())],
+            &keys_of(&[Some(row_id_key(42).to_vec())]),
             &[17],
             &[],
             IndexAppendMode::Default,
@@ -576,7 +598,7 @@ fn cold_modern_to_deprecated_conversion_still_loads_and_converts_gates() {
     let rows: Vec<i64> = (0..64).collect();
     source
         .insert_keys(
-            &vec![Some(row_id_key(42).to_vec()); rows.len()],
+            &keys_of(&vec![Some(row_id_key(42).to_vec()); rows.len()]),
             &rows,
             &[],
             IndexAppendMode::Default,
@@ -618,7 +640,7 @@ fn partial_persisted_mutation_converts_new_gates_and_preserves_other_keys() {
     for i in 0..256 {
         source
             .insert_keys(
-                &[Some(row_id_key(i).to_vec())],
+                &keys_of(&[Some(row_id_key(i).to_vec())]),
                 &[i],
                 &[],
                 IndexAppendMode::Default,
@@ -633,7 +655,7 @@ fn partial_persisted_mutation_converts_new_gates_and_preserves_other_keys() {
     restored.load_from_storage(&info, store.clone()).unwrap();
     restored
         .insert_keys(
-            &[Some(row_id_key(42).to_vec()), Some(row_id_key(42).to_vec())],
+            &keys_of(&[Some(row_id_key(42).to_vec()), Some(row_id_key(42).to_vec())]),
             &[10_000, 10_001],
             &[],
             IndexAppendMode::Default,
@@ -727,5 +749,110 @@ fn unbound_replays_keep_physical_columns_ownership_order_and_retry_state() {
             .search_equal(&row_id_key(43), usize::MAX, &mut rows)
             .unwrap();
         assert_eq!(rows, BTreeSet::from([19]));
+    }
+}
+
+/// Builds an index from `rows` in one batch, in runs of `run_size` rows.
+fn build_sorted(rows: &[(Vec<u8>, i64)], unique: bool, key_size: Option<usize>) -> (Art, ConflictType) {
+    use builder::{KeyBytes, KeyRow, LongKey, ShortKey, SortedRows};
+    fn build<R: KeyRow>(rows: &[(Vec<u8>, i64)], short_size: usize, art: &mut Art) -> ConflictType {
+        let mut bytes = KeyBytes {
+            short_size,
+            runs: vec![Vec::new()],
+        };
+        let mut run = std::mem::take(&mut bytes.runs[0]);
+        let mut sorted: Vec<R> = rows
+            .iter()
+            .map(|(key, row_id)| R::new(key, *row_id, &mut run).unwrap())
+            .collect();
+        bytes.runs[0] = run;
+        sorted.sort_unstable_by(|a, b| a.compare(b, &bytes));
+        // Parts of uneven sizes: ranges to build span several of them.
+        let mut parts = Vec::new();
+        let mut rest = &sorted[..];
+        while !rest.is_empty() {
+            let (part, others) = rest.split_at(rest.len().min(1 + parts.len() * 701));
+            parts.push(part.to_vec());
+            rest = others;
+        }
+        let rows = SortedRows::new(Arc::new(bytes), parts);
+        art.insert_sorted(rows, &crate::index::BuildOptions::default().workers())
+            .unwrap()
+    }
+    let constraint = if unique {
+        IndexConstraintType::Unique
+    } else {
+        IndexConstraintType::None
+    };
+    let mut art = art(constraint, LogicalType::BIGINT);
+    let conflict = match key_size {
+        Some(size) => build::<ShortKey>(rows, size, &mut art),
+        None => build::<LongKey>(rows, 0, &mut art),
+    };
+    (art, conflict)
+}
+
+#[test]
+fn a_built_tree_equals_an_inserted_one() {
+    let mut rng = Rng(41);
+    let few = int_keys(5, 100, &mut rng);
+    let dense = int_keys(20_000, 30_000, &mut rng);
+    let sparse = int_keys(20_000, 1 << 50, &mut rng);
+    let strings = string_keys(3_000, &mut rng);
+    for (keys, key_size) in [
+        (&few, Some(8)),
+        (&dense, Some(8)),
+        (&sparse, Some(8)),
+        (&sparse, None),
+        (&strings, None),
+    ] {
+        let rows: Vec<(Vec<u8>, i64)> = (0..20_000i64)
+            .map(|row| {
+                let key = keys[rng.below(keys.len() as u64) as usize].clone();
+                (key, if row % 3 == 0 { row << 20 } else { row })
+            })
+            .collect();
+        let mut model = Model::new();
+        for (key, row_id) in &rows {
+            model.entry(key.clone()).or_default().insert(*row_id);
+        }
+        let (mut art, conflict) = build_sorted(&rows, false, key_size);
+        assert_eq!(conflict, ConflictType::NoConflict);
+        check(&art, &model);
+        check_ranges(&art, &model, &mut rng, keys);
+
+        // The same nodes as after single inserts, whose nodes may only be larger.
+        let mut inserted = self::art(IndexConstraintType::None, LogicalType::BIGINT);
+        for (key, row_id) in &rows {
+            let keys = keys_of(&[Some(key.clone())]);
+            inserted
+                .insert_keys(&keys, &[*row_id], &[], IndexAppendMode::Default, None)
+                .unwrap();
+        }
+        assert_eq!(count_segments(&art), count_segments(&inserted));
+
+        // The tree can be changed like any other.
+        for (key, row_id) in &rows {
+            assert!(art.delete_key(key, row_id_key(*row_id)).unwrap());
+        }
+        assert!(art.is_empty());
+        assert!(
+            art.allocators
+                .iter()
+                .all(|allocator| allocator.segment_count() == 0)
+        );
+
+        let (_, conflict) = build_sorted(&rows, true, key_size);
+        assert_eq!(conflict, ConflictType::Constraint);
+        let unique: Vec<(Vec<u8>, i64)> = model.keys().cloned().zip(0..).collect();
+        let (art, conflict) = build_sorted(&unique, true, key_size);
+        assert_eq!(conflict, ConflictType::NoConflict);
+        check(
+            &art,
+            &unique
+                .into_iter()
+                .map(|(key, row)| (key, BTreeSet::from([row])))
+                .collect(),
+        );
     }
 }

@@ -357,7 +357,7 @@ impl DataTable {
         let name =
             roastedduck_common::byte_format!("{}_{}_{constraint_index}", constraint.name(), self.name());
         let mut art = self.new_art(&name, constraint, column_ids)?;
-        self.build_index(&Transaction::system(), &mut art, false)?;
+        self.build_index(&Transaction::system(), &mut art, false, &BuildOptions::default())?;
         self.add_index(art)
     }
 
@@ -485,12 +485,14 @@ impl DataTable {
 
     /// Fills `index` with the table's committed rows. With `reject_nulls` (ALTER TABLE
     /// ADD PRIMARY KEY), a NULL key is an error naming the index.
-    pub fn build_index(&self, transaction: &Transaction, index: &mut Art, reject_nulls: bool) -> Result<()> {
-        let columns = Self::index_columns(index.column_ids());
-        let name = index.name().clone();
-        self.scan_index_rows(transaction, &name, &columns, reject_nulls, &mut |chunk, rows| {
-            index.append(chunk, rows, &[], IndexAppendMode::Default)
-        })?;
+    pub fn build_index(
+        &self,
+        transaction: &Transaction,
+        index: &mut Art,
+        reject_nulls: bool,
+        options: &BuildOptions,
+    ) -> Result<()> {
+        self.fill_art(transaction, index, reject_nulls, options)?;
         index.vacuum()
     }
 
@@ -502,36 +504,35 @@ impl DataTable {
         reject_nulls: bool,
         options: &BuildOptions,
     ) -> Result<()> {
-        let columns = Self::index_columns(index.column_ids());
-        let name = index.name().clone();
-        if let Some(secondary) = index.as_secondary_mut() {
-            secondary.begin_build();
-        }
+        let secondary = match index {
+            BoundIndex::Art(art) => return self.build_index(transaction, art, reject_nulls, options),
+            BoundIndex::Secondary(secondary) => secondary,
+        };
+        let spec = secondary.spec();
+        let columns = Self::index_columns(&spec.column_ids);
+        let name = spec.name.clone();
+        secondary.begin_build();
         // These deletes predate this index, so its normal MainIndex callback never observed
         // them. Retain their old-visible keys, but register retirement before publishing the
         // new index.
         let mut retired = Vec::new();
         self.scan_index_rows(transaction, &name, &columns, reject_nulls, &mut |chunk, rows| {
-            index.append(chunk, rows, &[], IndexAppendMode::Default)?;
-            if index.as_secondary().is_some() {
-                let positions = self.row_groups.committed_deleted_positions(rows)?;
-                if !positions.is_empty() {
-                    let rows: Vec<i64> = positions
-                        .iter()
-                        .map(|&position| rows[position as usize])
-                        .collect();
-                    let selection = roastedduck_types::SelectionVector::new(positions);
-                    let keys = DataChunk::new(Vector::slice_all(chunk.columns(), &selection), rows.len());
-                    retired.push((keys, rows));
-                }
+            secondary.append(chunk, rows)?;
+            let positions = self.row_groups.committed_deleted_positions(rows)?;
+            if !positions.is_empty() {
+                let rows: Vec<i64> = positions
+                    .iter()
+                    .map(|&position| rows[position as usize])
+                    .collect();
+                let selection = roastedduck_types::SelectionVector::new(positions);
+                let keys = DataChunk::new(Vector::slice_all(chunk.columns(), &selection), rows.len());
+                retired.push((keys, rows));
             }
             Ok(())
         })?;
-        if let Some(secondary) = index.as_secondary_mut() {
-            secondary.finish_build(options)?;
-            for (keys, rows) in retired {
-                secondary.remove(&keys, &rows, IndexRemovalType::MainIndex)?;
-            }
+        secondary.finish_build(options)?;
+        for (keys, rows) in retired {
+            secondary.remove(&keys, &rows, IndexRemovalType::MainIndex)?;
         }
         index.vacuum()
     }
@@ -742,7 +743,7 @@ impl DataTable {
     }
 
     /// The distinct columns an index reads, sorted.
-    fn index_columns(column_ids: &[usize]) -> Vec<usize> {
+    pub(super) fn index_columns(column_ids: &[usize]) -> Vec<usize> {
         let mut columns = column_ids.to_vec();
         columns.sort_unstable();
         columns.dedup();

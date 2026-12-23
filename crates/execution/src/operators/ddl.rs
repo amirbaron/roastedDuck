@@ -633,12 +633,12 @@ struct IndexExpressionExecutor {
     /// evaluated by whatever statement or checkpoint touches its table.
     stack: usize,
     names: Vec<roastedduck_common::ByteString>,
+    /// The key expressions, with the physical numbers of their columns.
+    keys: Vec<Expression>,
     /// The single key expression with its column read as `BOUND_REF #0`, the form of
     /// a pushed-down expression filter; `None` for compound keys or keys over several
     /// columns.
     scan_key: Option<Expression>,
-    /// The original single key, retaining physical column reference numbers.
-    key: Option<Expression>,
 }
 
 impl IndexExpressionExecutor {
@@ -649,10 +649,7 @@ impl IndexExpressionExecutor {
             executor: std::sync::Mutex::new(ExpressionExecutor::new(expressions.to_vec())),
             stack,
             names: expressions.iter().map(Expression::name).collect(),
-            key: match expressions {
-                [expression] => Some(expression.clone()),
-                _ => None,
-            },
+            keys: expressions.to_vec(),
             scan_key: match expressions {
                 [expression] => single_column_key(expression),
                 _ => None,
@@ -733,7 +730,12 @@ impl IndexKeyExecutor for IndexExpressionExecutor {
     fn matches_expression(&self, expression: &dyn std::any::Any) -> bool {
         expression
             .downcast_ref::<Expression>()
-            .is_some_and(|expression| self.key.as_ref().is_some_and(|key| key.equals(expression)))
+            .is_some_and(|expression| matches!(&self.keys[..], [key] if key.equals(expression)))
+    }
+
+    /// `ExpressionExecutor`s belong to a thread, as each of DuckDB's projections has its own.
+    fn for_thread(&self) -> Option<Arc<dyn IndexKeyExecutor>> {
+        Some(Arc::new(Self::new(&self.keys)))
     }
 
     /// `ART::TryInitializeScan` with the filter's `ToExpression`: a comparison of the key
@@ -817,7 +819,7 @@ fn index_types(client: &FunctionClient) -> Option<Arc<IndexTypeRegistry>> {
         .and_then(|cache| IndexTypeRegistry::from_cache(&cache))
 }
 
-fn build_options(client: &FunctionClient) -> BuildOptions {
+pub(crate) fn build_options(client: &FunctionClient) -> BuildOptions {
     BuildOptions {
         scheduler: client.scheduler(),
         interrupt: client.interrupt_flag(),

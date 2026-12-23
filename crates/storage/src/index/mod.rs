@@ -16,6 +16,7 @@ pub use fixed_size_allocator::{
     BufferLoader, BufferPointer, FixedSizeAllocator, FixedSizeAllocatorInfo, IndexBufferWriter,
 };
 pub use hnsw::{HnswIndex, HnswIndexType, HnswSearcher};
+pub(crate) use secondary::Workers;
 pub use secondary::{
     BoundIndex, BuildOptions, IndexBlocks, IndexType, IndexTypeRegistry, SecondaryIndex, SecondaryIndexSpec,
 };

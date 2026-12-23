@@ -175,8 +175,8 @@ fn execute(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> 
     let mut output = Vector::flat(LogicalType::BLOB, keys.len());
     for (row, key) in keys.iter().enumerate() {
         let value = match key {
-            Some(bytes) if !bytes.is_empty() => Value::blob(bytes),
-            _ => Value::null(LogicalType::BLOB),
+            Some(bytes) => Value::blob(bytes),
+            None => Value::null(LogicalType::BLOB),
         };
         output.set_value(row, &value)?;
     }

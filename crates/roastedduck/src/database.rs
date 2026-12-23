@@ -4500,6 +4500,7 @@ impl Connection {
             schema: alter.schema,
             entry: alter.entry,
             action: alter.action,
+            build: roastedduck_storage::index::BuildOptions::default(),
             dependents_allowed: alter.dependents_allowed,
             info: alter.info,
             dependencies: alter.dependencies,

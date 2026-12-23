@@ -66,6 +66,7 @@ pub use cross_product::{CrossProductExecutor, CrossProductGlobal, PhysicalCrossP
 pub(crate) use kept_rows::KeptRows;
 pub(crate) use cte::{Preaggregation, ProbeMetrics, RecursiveKeys, try_key_join};
 pub use cte::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte, RecursiveCteState};
+pub(crate) use ddl::build_options;
 pub use ddl::{
     BackendAlterAction, BackendCreateAction, BackendDropAction, CatalogTableCreator, CreateEntryAction,
     CreateTriggerAction,

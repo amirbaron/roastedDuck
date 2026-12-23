@@ -24,6 +24,8 @@ pub struct AlterEntryAction {
     pub entry: Option<Arc<CatalogEntry>>,
     pub action: AlterAction,
     pub dependents_allowed: bool,
+    /// The query, for the index of a new constraint.
+    pub build: roastedduck_storage::index::BuildOptions,
     /// The statement the WAL logs.
     pub info: Option<Box<roastedduck_ast::AlterInfo>>,
     /// The dependencies the altered table stores when the `ALTER` binds it again; `None`
@@ -471,7 +473,7 @@ impl AlterEntryAction {
                     None
                 } else {
                     let mut art = unique_constraint_art(&storage, definition, keys, index_name, *is_primary)?;
-                    storage.build_index(transaction, &mut art, *is_primary)?;
+                    storage.build_index(transaction, &mut art, *is_primary, &self.build)?;
                     Some(art)
                 };
                 storage.check_main_table_for_index_creation()?;

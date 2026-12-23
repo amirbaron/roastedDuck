@@ -1,5 +1,6 @@
 //! The storage of one table (DuckDB's `DataTable` and `DataTableInfo`).
 
+mod index_build;
 mod indexes;
 mod optimistic;
 

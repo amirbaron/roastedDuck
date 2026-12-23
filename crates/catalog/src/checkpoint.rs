@@ -28,7 +28,7 @@ use roastedduck_storage::checkpoint::table_writer::{
 };
 use roastedduck_storage::checkpoint_lock::ExclusiveCheckpointGuard;
 use roastedduck_storage::index::art::ArtStorageInfo;
-use roastedduck_storage::index::{IndexConstraintType, IndexId, IndexSlot, UnboundIndex, UnboundIndexStorage};
+use roastedduck_storage::index::{BuildOptions, IndexConstraintType, IndexId, IndexSlot, UnboundIndex, UnboundIndexStorage};
 use roastedduck_storage::metadata::{MetaBlockPointer, MetadataReader, MetadataWriter};
 use roastedduck_storage::storage_info::{DatabaseHeader, STANDARD_VECTOR_SIZE};
 use roastedduck_storage::storage_manager::{CheckpointAbort, InMemoryStorageManager, StorageManager};
@@ -1693,7 +1693,7 @@ fn build_index_entry(
                 UnboundIndexStorage::Deprecated => false,
             };
             if !restored {
-                storage.build_index(transaction, &mut art, false)?;
+                storage.build_index(transaction, &mut art, false, &BuildOptions::default())?;
             }
             storage.add_index_with_id(IndexId::Catalog(entry.oid), art)?;
         }

@@ -5,11 +5,11 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use roastedduck_buffer::{BlockId, BufferManager};
-use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, Result, byte_format};
+use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::{FunctionScheduler, ObjectCache, SettingsSource};
 use roastedduck_types::{DataChunk, LogicalType, Value};
 
@@ -32,6 +32,80 @@ pub struct BuildOptions {
     pub scheduler: Option<Arc<dyn FunctionScheduler>>,
     /// Set when the query is interrupted. The index is discarded then, finished or not.
     pub interrupt: Option<Arc<AtomicBool>>,
+}
+
+impl BuildOptions {
+    /// The threads the query may use.
+    pub(crate) fn workers(&self) -> Workers {
+        Workers {
+            count: self
+                .scheduler
+                .as_ref()
+                .map_or(1, |scheduler| scheduler.parallelism().max(1)),
+            options: self.clone(),
+        }
+    }
+
+    /// Fails once the query is interrupted.
+    pub(crate) fn check_interrupt(&self) -> Result<()> {
+        let interrupted = self
+            .interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if interrupted {
+            return Err(Error::new(ErrorKind::Interrupt, "Interrupted!"));
+        }
+        Ok(())
+    }
+}
+
+/// The threads that build an index together.
+#[derive(Clone, Debug)]
+pub(crate) struct Workers {
+    count: usize,
+    options: BuildOptions,
+}
+
+impl Workers {
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn at_most(&self, count: usize) -> Self {
+        Self {
+            count: self.count.min(count),
+            options: self.options.clone(),
+        }
+    }
+
+    /// Runs `work` once on every thread and returns what each made.
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        work: impl Fn(&BuildOptions) -> Result<T> + Send + Sync + 'static,
+    ) -> Result<Vec<T>> {
+        let scheduler = match &self.options.scheduler {
+            Some(scheduler) if self.count > 1 => scheduler,
+            _ => return Ok(vec![work(&self.options)?]),
+        };
+        let work = Arc::new(work);
+        let results = Arc::new(Mutex::new(Vec::with_capacity(self.count)));
+        let mut tasks = scheduler.task_group();
+        for _ in 0..self.count {
+            let (work, results) = (Arc::clone(&work), Arc::clone(&results));
+            let options = self.options.clone();
+            tasks.schedule(Box::new(move || {
+                let result = work(&options)?;
+                results
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(result);
+                Ok(())
+            }));
+        }
+        tasks.work_on_tasks()?;
+        let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(std::mem::take(&mut *results))
+    }
 }
 
 /// Validated/bound key expressions and storage metadata for a secondary index.

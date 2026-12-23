@@ -6,6 +6,7 @@
 //! in `Node7Leaf`/`Node15Leaf`/`Node256Leaf` nodes. All nodes are stored in DuckDB's byte
 //! layout (see [`node`]) in fixed-size allocators, so the index serializes as is.
 
+pub(crate) mod builder;
 mod iterator;
 mod key;
 mod leaf;
@@ -28,7 +29,7 @@ use roastedduck_types::{DataChunk, LogicalType, Value};
 
 pub use iterator::{ArtIterator, RowIdSetOutput, ScanOutput, ScanResult};
 pub use key::{
-    ArtKey, ROW_ID_SIZE, create_key, decode_row_id, generate_keys, is_supported_key_type, row_id_key,
+    ArtKey, ArtKeys, ROW_ID_SIZE, create_key, decode_row_id, generate_keys, is_supported_key_type, row_id_key,
 };
 pub use node::{GateStatus, NType, Node, Slot};
 pub use storage::{ArtStorageInfo, read_legacy_index_storage};
@@ -53,6 +54,12 @@ pub trait IndexKeyExecutor: Send + Sync + fmt::Debug {
     /// The display names of the key expressions (`Expression::GetName`).
     fn names(&self) -> &[roastedduck_common::ByteString];
 
+    /// The same expressions for another thread, if threads would wait for each other in
+    /// [`IndexKeyExecutor::execute`].
+    fn for_thread(&self) -> Option<Arc<dyn IndexKeyExecutor>> {
+        None
+    }
+
     /// Internal planner expression matching, with references normalized to physical
     /// table columns. Storage does not depend on planner expression types.
     fn matches_expression(&self, _expression: &dyn std::any::Any) -> bool {
@@ -76,6 +83,18 @@ pub enum IndexKeyExpressions {
     Columns(Vec<roastedduck_common::ByteString>),
     /// Arbitrary expressions.
     Custom(Arc<dyn IndexKeyExecutor>),
+}
+
+impl IndexKeyExpressions {
+    /// The expressions for another thread that computes keys at the same time.
+    pub(crate) fn for_thread(&self) -> Self {
+        match self {
+            Self::Columns(names) => Self::Columns(names.clone()),
+            Self::Custom(executor) => {
+                Self::Custom(executor.for_thread().unwrap_or_else(|| Arc::clone(executor)))
+            }
+        }
+    }
 }
 
 /// The outcome of inserting one key (`ARTConflictType`).
@@ -330,6 +349,10 @@ impl Art {
         self.storage_version = version;
     }
 
+    pub(crate) fn buffer_manager(&self) -> &BufferManager {
+        &self.buffer_manager
+    }
+
     /// Whether the index holds no keys.
     pub fn is_empty(&self) -> bool {
         !self.tree.has_metadata()
@@ -470,7 +493,7 @@ impl Art {
 
     /// Whether the index predates v1.5.0 (or does not know its version), when GEOMETRY
     /// keys were the spatial extension's representation.
-    fn has_legacy_geometry_keys(&self) -> bool {
+    pub(crate) fn has_legacy_geometry_keys(&self) -> bool {
         self.storage_version
             .is_none_or(|v| v < GEOMETRY_KEY_STORAGE_VERSION)
     }
@@ -486,20 +509,23 @@ impl Art {
                 .any(|ty| ty.id() == roastedduck_types::LogicalTypeId::Geometry)
     }
 
-    /// `KeyInputNeedConversion`: GEOMETRY keys of old indexes are built from the legacy
-    /// representation.
-    fn key_input_needs_conversion(&self, chunk: &DataChunk) -> bool {
-        self.has_legacy_geometry_keys()
-            && chunk
-                .columns()
-                .iter()
-                .any(|column| column.logical_type().id() == roastedduck_types::LogicalTypeId::Geometry)
+    /// The size of every key, if it is the same for all.
+    pub(crate) fn fixed_key_size(&self) -> Option<usize> {
+        self.key_types.iter().map(key::fixed_key_size).sum()
+    }
+
+    fn generate_key_vectors(&self, key_chunk: &DataChunk) -> Result<ArtKeys> {
+        Self::keys_of(key_chunk, self.has_legacy_geometry_keys())
     }
 
     /// The keys of `key_chunk` (`GenerateKeyVectors`), its GEOMETRY columns converted to
-    /// the legacy representation when the index needs them (`ConvertKeyInput`).
-    fn generate_key_vectors(&self, key_chunk: &DataChunk) -> Result<Vec<Option<ArtKey>>> {
-        if !self.key_input_needs_conversion(key_chunk) {
+    /// the legacy representation if the index has it (`KeyInputNeedConversion` and
+    /// `ConvertKeyInput`).
+    pub(crate) fn keys_of(key_chunk: &DataChunk, legacy_geometry: bool) -> Result<ArtKeys> {
+        let mut columns = key_chunk.columns().iter();
+        if !legacy_geometry
+            || !columns.any(|column| column.logical_type().id() == roastedduck_types::LogicalTypeId::Geometry)
+        {
             return generate_keys(key_chunk);
         }
         let count = key_chunk.len();
@@ -568,7 +594,7 @@ impl Art {
     /// `ART::InsertKeys`.
     pub(crate) fn insert_keys(
         &mut self,
-        keys: &[Option<ArtKey>],
+        keys: &ArtKeys,
         row_ids: &[i64],
         delete_arts: &[&Self],
         mode: IndexAppendMode,

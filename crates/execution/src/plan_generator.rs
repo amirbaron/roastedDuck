@@ -1873,7 +1873,8 @@ impl PlanGenerator {
             }
             LogicalKind::Alter(alter) => {
                 let alter = *alter;
-                let catalog = self.context()?.catalog(&alter.catalog)?;
+                let context = self.context()?;
+                let catalog = context.catalog(&alter.catalog)?;
                 self.ddl(
                     "ALTER",
                     types,
@@ -1883,6 +1884,7 @@ impl PlanGenerator {
                         entry: alter.entry,
                         action: alter.action,
                         dependents_allowed: alter.dependents_allowed,
+                        build: crate::operators::build_options(&context.client.function_client),
                         info: alter.info,
                         dependencies: alter.dependencies,
                     }),
