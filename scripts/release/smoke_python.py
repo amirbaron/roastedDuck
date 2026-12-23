@@ -100,7 +100,7 @@ with tempfile.TemporaryDirectory() as temp, duckdb.connect(":memory:") as con:
                     "AccountName=devstoreaccount1;AccountKey=c21va2U=;BlobEndpoint=http://127.0.0.1:1/devstoreaccount1;')")
         assert con.execute("SELECT name, type, provider FROM duckdb_secrets() WHERE name LIKE 'smoke_%' ORDER BY name").fetchall() == [
             ("smoke_azure", "azure", "config"), ("smoke_chain", "s3", "credential_chain"), ("smoke_s3", "s3", "config")]
-        assert con.execute("SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'postgres_scan'").fetchone() == (True,)
+        assert con.execute("SELECT count(*) > 0 FROM duckdb_functions() WHERE function_name = 'postgres_query'").fetchone() == (True,)
         assert con.execute("SELECT count(*) FROM duckdb_extensions() WHERE loaded AND extension_name IN "
                            "('aws', 'azure', 'httpfs', 'icu', 'postgres_scanner')").fetchone() == (5,)
     finally:
