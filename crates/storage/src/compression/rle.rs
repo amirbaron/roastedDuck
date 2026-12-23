@@ -47,6 +47,16 @@ pub(crate) struct RleScanState<T> {
     rle_count_offset: usize,
     /// Number of value/run-count pairs that fit in both segment regions (`entry_capacity`).
     entry_capacity: usize,
+    position: RunPosition,
+    /// For the filter last evaluated (by address): which runs pass it, and how many
+    /// (DuckDB's `matching_runs` / `matching_run_count`).
+    matching_runs: Option<MatchingRuns>,
+    _marker: std::marker::PhantomData<T>,
+}
+
+/// How far a segment's runs were validated and read.
+#[derive(Clone, Copy, Debug)]
+struct RunPosition {
     /// Number of run counts already validated against the segment row count.
     validated_entry_count: usize,
     /// Segment rows not yet covered by validated run counts.
@@ -55,10 +65,108 @@ pub(crate) struct RleScanState<T> {
     entry_pos: usize,
     /// How many rows of the run were read.
     position_in_entry: usize,
-    /// For the filter last evaluated (by address): which runs pass it, and how many
-    /// (DuckDB's `matching_runs` / `matching_run_count`).
-    matching_runs: Option<MatchingRuns>,
+}
+
+/// The runs of a segment, read from `at` on. A scan works on this copy of its position and
+/// stores it back, so that the position can stay in registers while short runs are read.
+struct Runs<'a, T> {
+    values: &'a [u8],
+    counts: &'a [[u8; size_of::<RleCount>()]],
+    at: RunPosition,
     _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: Primitive> Runs<'_, T> {
+    /// `SegmentLayout::ValidateThrough`: validates the next run count.
+    #[inline]
+    fn validate_next(&mut self) -> Result<()> {
+        let run_count = self
+            .counts
+            .get(self.at.validated_entry_count)
+            .map(|&raw| RleCount::from_le_bytes(raw))
+            .ok_or_else(run_count_array_exhausted)?;
+        self.at.unvalidated_row_count = self
+            .at
+            .unvalidated_row_count
+            .checked_sub(usize::from(run_count))
+            .ok_or_else(|| run_count_exceeds_remaining(run_count, self.at.unvalidated_row_count))?;
+        self.at.validated_entry_count += 1;
+        Ok(())
+    }
+
+    /// `ValidateAllRuns`: the number of runs covering the segment.
+    fn validate_all(&mut self) -> Result<usize> {
+        while self.at.unvalidated_row_count > 0 {
+            self.validate_next()?;
+        }
+        Ok(self.at.validated_entry_count)
+    }
+
+    /// `ValidateAndGetCurrentRun`: the value and the length of the current run, past empty runs.
+    #[inline]
+    fn current(&mut self) -> Result<(T, usize)> {
+        loop {
+            while self.at.validated_entry_count <= self.at.entry_pos {
+                self.validate_next()?;
+            }
+            let entry = self.at.entry_pos;
+            let run_count = RleCount::from_le_bytes(self.counts[entry]);
+            if run_count != 0 {
+                let value = T::load(&self.values[entry * T::SIZE..(entry + 1) * T::SIZE]);
+                return Ok((value, usize::from(run_count)));
+            }
+            self.forward();
+        }
+    }
+
+    /// `ForwardToNextRun`; [`Self::current`] fails when there is none.
+    #[inline]
+    fn forward(&mut self) {
+        self.at.entry_pos += 1;
+        self.at.position_in_entry = 0;
+    }
+
+    /// Reads the current run up to `limit` rows: its value and the number of rows.
+    #[inline]
+    fn take(&mut self, limit: usize) -> Result<(T, usize)> {
+        let (value, run_length) = self.current()?;
+        let run_count = run_length - self.at.position_in_entry;
+        if run_count > limit {
+            self.at.position_in_entry += limit;
+            return Ok((value, limit));
+        }
+        self.forward();
+        Ok((value, run_count))
+    }
+
+    /// `SkipInternal`.
+    fn skip(&mut self, mut skip_count: usize) -> Result<()> {
+        while skip_count > 0 {
+            skip_count -= self.take(skip_count)?.1;
+        }
+        Ok(())
+    }
+}
+
+/// Writes `value` to the first `count` slots of `target`. Runs are often short, so while there
+/// is room a fixed number of slots is written, up to 7 past `count`: a scan calls this from the
+/// first run to the last one, and the next run overwrites them.
+#[inline]
+fn fill_run<T: Primitive>(target: &mut [u8], value: T, count: usize) {
+    const FIXED: usize = 8;
+    let mut written = 0;
+    if let Some(head) = target.get_mut(..FIXED * T::SIZE) {
+        for slot in head.chunks_exact_mut(T::SIZE) {
+            value.store(slot);
+        }
+        if count <= FIXED {
+            return;
+        }
+        written = FIXED;
+    }
+    for slot in target[written * T::SIZE..count * T::SIZE].chunks_exact_mut(T::SIZE) {
+        value.store(slot);
+    }
 }
 
 /// Which runs of a segment pass a filter.
@@ -71,74 +179,27 @@ struct MatchingRuns {
 }
 
 impl<T: Primitive> RleScanState<T> {
-    /// `SegmentLayout::ValidateThrough`: validates the run counts through `entry_index`.
-    fn validate_through(&mut self, entry_index: usize) -> Result<()> {
-        while self.validated_entry_count <= entry_index {
-            if self.validated_entry_count >= self.entry_capacity {
-                return Err(run_count_array_exhausted());
-            }
-            let run_count = self.stored_length(self.validated_entry_count);
-            if usize::from(run_count) > self.unvalidated_row_count {
-                return Err(run_count_exceeds_remaining(run_count, self.unvalidated_row_count));
-            }
-            self.unvalidated_row_count -= usize::from(run_count);
-            self.validated_entry_count += 1;
+    /// The segment's runs from the current position on.
+    fn runs(&self) -> Runs<'_, T> {
+        let bytes = self.data.bytes();
+        let counts = bytes[self.rle_count_offset..]
+            .as_chunks::<{ size_of::<RleCount>() }>()
+            .0;
+        Runs {
+            values: &bytes[RLE_HEADER_SIZE..RLE_HEADER_SIZE + self.entry_capacity * T::SIZE],
+            counts: &counts[..self.entry_capacity],
+            at: self.position,
+            _marker: std::marker::PhantomData,
         }
-        Ok(())
-    }
-
-    /// `ValidateAllRuns`: the number of runs covering the segment.
-    fn validate_all_runs(&mut self) -> Result<usize> {
-        let counts = &self.data.bytes()[self.rle_count_offset..];
-        let counts = &counts.as_chunks::<{ size_of::<RleCount>() }>().0[..self.entry_capacity];
-        while self.unvalidated_row_count > 0 {
-            let run_count = counts
-                .get(self.validated_entry_count)
-                .map(|&raw| RleCount::from_le_bytes(raw))
-                .ok_or_else(run_count_array_exhausted)?;
-            if usize::from(run_count) > self.unvalidated_row_count {
-                return Err(run_count_exceeds_remaining(run_count, self.unvalidated_row_count));
-            }
-            self.unvalidated_row_count -= usize::from(run_count);
-            self.validated_entry_count += 1;
-        }
-        Ok(self.validated_entry_count)
-    }
-
-    /// The stored length of run `entry` (below `entry_capacity`).
-    #[inline]
-    fn stored_length(&self, entry: usize) -> RleCount {
-        RleCount::load(&self.data.bytes()[self.rle_count_offset + entry * size_of::<RleCount>()..])
-    }
-
-    /// The stored value of run `entry` (below `entry_capacity`).
-    #[inline]
-    fn stored_value(&self, entry: usize) -> T {
-        T::load(&self.data.bytes()[RLE_HEADER_SIZE + entry * T::SIZE..])
-    }
-
-    /// `ValidateAndGetRun`.
-    #[inline]
-    fn validate_and_get_run(&mut self, entry: usize) -> Result<(T, usize)> {
-        self.validate_through(entry)?;
-        Ok((self.stored_value(entry), usize::from(self.stored_length(entry))))
-    }
-
-    /// `ValidateAndGetCurrentRun`: the current run, past empty runs.
-    fn current_run(&mut self) -> Result<(T, usize)> {
-        let mut run = self.validate_and_get_run(self.entry_pos)?;
-        while run.1 == 0 {
-            self.forward_to_next_run()?;
-            run = self.validate_and_get_run(self.entry_pos)?;
-        }
-        Ok(run)
     }
 
     /// Evaluates `filter` on every run value once per segment (the first part of `RLEFilter`).
     fn matching_runs(&mut self, segment: &ColumnSegment, filter: &TableFilter) -> Result<&MatchingRuns> {
         let key = std::ptr::from_ref(filter) as usize;
         if self.matching_runs.as_ref().is_none_or(|m| m.filter != key) {
-            let total = self.validate_all_runs()?;
+            let mut runs = self.runs();
+            let total = runs.validate_all()?;
+            self.position = runs.at;
             let mut values = Vector::flat(segment.logical_type().clone(), total.max(1));
             let stored = &self.data.bytes()[RLE_HEADER_SIZE..RLE_HEADER_SIZE + total * T::SIZE];
             result_bytes::<T>(&mut values, 0, total)?.copy_from_slice(stored);
@@ -157,30 +218,6 @@ impl<T: Primitive> RleScanState<T> {
         self.matching_runs
             .as_ref()
             .ok_or_else(|| Error::internal("RLE filter state missing"))
-    }
-
-    /// `ForwardToNextRun`.
-    fn forward_to_next_run(&mut self) -> Result<()> {
-        self.entry_pos += 1;
-        if self.entry_pos > self.entry_capacity {
-            return Err(run_count_array_exhausted());
-        }
-        self.position_in_entry = 0;
-        Ok(())
-    }
-
-    /// `SkipInternal`.
-    fn skip_internal(&mut self, mut skip_count: usize) -> Result<()> {
-        while skip_count > 0 {
-            let (_, run_count) = self.current_run()?;
-            let skip_amount = skip_count.min(run_count - self.position_in_entry);
-            skip_count -= skip_amount;
-            self.position_in_entry += skip_amount;
-            if self.position_in_entry >= run_count {
-                self.forward_to_next_run()?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -205,10 +242,12 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
             data,
             rle_count_offset,
             entry_capacity,
-            validated_entry_count: 0,
-            unvalidated_row_count: segment.count() as usize,
-            entry_pos: 0,
-            position_in_entry: 0,
+            position: RunPosition {
+                validated_entry_count: 0,
+                unvalidated_row_count: segment.count() as usize,
+                entry_pos: 0,
+                position_in_entry: 0,
+            },
             matching_runs: None,
             _marker: std::marker::PhantomData,
         })
@@ -230,37 +269,33 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         filter: &TableFilter,
     ) -> Result<()> {
         self.matching_runs(segment, filter)?;
-        let matching = std::mem::take(&mut self.matching_runs);
-        let runs = matching.as_ref().map_or(&[][..], |m| m.runs.as_slice());
+        let matching = self
+            .matching_runs
+            .as_ref()
+            .map_or(&[][..], |matching| matching.runs.as_slice());
+        let mut runs = self.runs();
         sel.clear();
         let target = result_bytes::<T>(result, 0, count)?;
         let mut row = 0;
-        let outcome = (|| {
-            while row < count {
-                let (value, run_length) = self.current_run()?;
-                let run_count = run_length - self.position_in_entry;
-                let take = run_count.min(count - row);
-                if runs.get(self.entry_pos).copied().unwrap_or(false) {
-                    for slot in target[row * T::SIZE..(row + take) * T::SIZE].chunks_exact_mut(T::SIZE) {
-                        value.store(slot);
-                    }
-                    sel.extend(row as u32..(row + take) as u32);
-                }
-                row += take;
-                if take == run_count {
-                    self.forward_to_next_run()?;
-                } else {
-                    self.position_in_entry += take;
-                }
+        while row < count {
+            let (value, _) = runs.current()?;
+            let matches = matching.get(runs.at.entry_pos).copied().unwrap_or(false);
+            let (_, taken) = runs.take(count - row)?;
+            if matches {
+                fill_run(&mut target[row * T::SIZE..], value, taken);
+                sel.extend(row as u32..(row + taken) as u32);
             }
-            Ok(())
-        })();
-        self.matching_runs = matching;
-        outcome
+            row += taken;
+        }
+        self.position = runs.at;
+        Ok(())
     }
 
     fn skip(&mut self, _segment: &ColumnSegment, count: usize) -> Result<()> {
-        self.skip_internal(count)
+        let mut runs = self.runs();
+        runs.skip(count)?;
+        self.position = runs.at;
+        Ok(())
     }
 
     /// `CanEmitConstantVector` + `RLEScanConstant`: a whole vector inside one run is a
@@ -269,17 +304,16 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         if count != roastedduck_common::STANDARD_VECTOR_SIZE {
             return Ok(None);
         }
-        let (value, run_length) = self.current_run()?;
-        if run_length - self.position_in_entry < count {
+        let mut runs = self.runs();
+        let (value, run_length) = runs.current()?;
+        if run_length - runs.at.position_in_entry < count {
             return Ok(None);
         }
+        runs.skip(count)?;
+        self.position = runs.at;
         let mut result = Vector::flat(segment.logical_type().clone(), 1);
         write_values(&mut result, 0, &[value])?;
         result.make_constant();
-        self.position_in_entry += count;
-        if self.position_in_entry >= run_length {
-            self.forward_to_next_run()?;
-        }
         Ok(Some(result))
     }
 
@@ -291,24 +325,14 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         result: &mut Vector,
         result_offset: usize,
     ) -> Result<()> {
-        // The target is taken once: runs are often short.
+        let mut runs = self.runs();
         let mut target = result_bytes::<T>(result, result_offset, count)?;
         while !target.is_empty() {
-            let (element, run_length) = self.current_run()?;
-            let run_count = run_length - self.position_in_entry;
-            let remaining = target.len() / T::SIZE;
-            let take = run_count.min(remaining);
-            let (run, rest) = target.split_at_mut(take * T::SIZE);
-            for slot in run.chunks_exact_mut(T::SIZE) {
-                element.store(slot);
-            }
-            target = rest;
-            if run_count > remaining {
-                self.position_in_entry += remaining;
-                break;
-            }
-            self.forward_to_next_run()?;
+            let (value, taken) = runs.take(target.len() / T::SIZE)?;
+            fill_run(target, value, taken);
+            target = &mut target[taken * T::SIZE..];
         }
+        self.position = runs.at;
         Ok(())
     }
 
@@ -323,23 +347,30 @@ impl<T: Primitive> CodecScan for RleScanState<T> {
         sel: &[u32],
     ) -> Result<()> {
         let target = result_bytes::<T>(result, 0, count)?;
-        let mut row = 0;
-        let mut selected = sel.iter().map(|&row| row as usize).peekable();
-        while row < count {
-            let (element, run_length) = self.current_run()?;
-            let run_count = run_length - self.position_in_entry;
-            let remaining = count - row;
-            let end = row + run_count.min(remaining);
-            while let Some(next) = selected.next_if(|&next| next < end) {
-                element.store(&mut target[next * T::SIZE..(next + 1) * T::SIZE]);
+        let mut runs = self.runs();
+        let Some(&last) = sel.last() else {
+            runs.skip(count)?;
+            self.position = runs.at;
+            return Ok(());
+        };
+        let (mut value, run_length) = runs.current()?;
+        // Keep the current run until the selection advances past it.
+        let mut run_end = run_length - runs.at.position_in_entry;
+        for &row in sel {
+            let row = row as usize;
+            while row >= run_end {
+                runs.forward();
+                let run_length;
+                (value, run_length) = runs.current()?;
+                run_end += run_length;
             }
-            row = end;
-            if run_count > remaining {
-                self.position_in_entry += remaining;
-                break;
-            }
-            self.forward_to_next_run()?;
+            value.store(&mut target[row * T::SIZE..(row + 1) * T::SIZE]);
         }
+        // Back to the last selected row before skipping the tail.
+        let (_, run_length) = runs.current()?;
+        runs.at.position_in_entry = run_length - (run_end - last as usize);
+        runs.skip(count - last as usize)?;
+        self.position = runs.at;
         Ok(())
     }
 }

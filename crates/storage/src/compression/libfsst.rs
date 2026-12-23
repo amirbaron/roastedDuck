@@ -918,7 +918,9 @@ pub(crate) enum FsstImport {
 
 /// `FSSTPrimitives::ThrowInvalidCompressedString`.
 pub(crate) fn invalid_compressed_string() -> roastedduck_common::Error {
-    super::segment_reader::data_corruption("Failed to decompress FSST string - escape code has no following byte")
+    super::segment_reader::data_corruption(
+        "Failed to decompress FSST string - escape code has no following byte",
+    )
 }
 
 /// `FSST_CORRUPT`: "corrupt" in little endian, the symbol of unused codes.
@@ -1010,50 +1012,55 @@ impl FsstDecoder {
     #[inline]
     pub(crate) unsafe fn decompress_to(&self, input: &[u8], out: *mut u8) -> usize {
         let mut written = 0;
-        let mut pos = 0;
-        let store = |at: usize, symbol: u64| {
-            // SAFETY: every code advances `written` by at most 8 (lengths are 1..=8), so
-            // `at + 8 <= input.len() * 8 + 8`, within `out` (the caller's contract).
-            unsafe { out.add(at).cast::<u64>().write_unaligned(symbol.to_le()) };
+        let mut emit = |symbol: u64, length: u8| {
+            // SAFETY: every input byte emits at most one symbol and advances `written` by at
+            // most 8 (lengths are 1..=8), so `written + 8 <= input.len() * 8 + 8`, within `out`
+            // (the caller's contract).
+            unsafe { out.add(written).cast::<u64>().write_unaligned(symbol.to_le()) };
+            written += usize::from(length);
         };
-        loop {
-            // Four codes at a time while none of them is an escape (`fsst_decompress`'s
-            // unrolled loop with its `escapeMask` test, which flags 0xFF bytes).
-            while let Some(block) = input.get(pos..pos + 4) {
-                let codes = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-                let escapes =
-                    (codes & 0x8080_8080) & ((!codes & 0x7F7F_7F7F).wrapping_add(0x7F7F_7F7F) ^ 0x8080_8080);
-                if escapes != 0 {
-                    break;
+        let symbol = |code: u8| (self.symbol[usize::from(code)], self.len[usize::from(code)]);
+        let mut rest = input;
+        // Four codes at a time (`fsst_decompress`'s unrolled loop); `escapes` flags the 0xFF
+        // bytes.
+        while let Some((&block, after)) = rest.split_first_chunk::<4>() {
+            let codes = u32::from_le_bytes(block);
+            let escapes =
+                (codes & 0x8080_8080) & ((!codes & 0x7F7F_7F7F).wrapping_add(0x7F7F_7F7F) ^ 0x8080_8080);
+            if escapes == 0 {
+                for code in block {
+                    let (symbol, length) = symbol(code);
+                    emit(symbol, length);
                 }
-                for &code in block {
-                    let index = usize::from(code);
-                    store(written, self.symbol[index]);
-                    written += usize::from(self.len[index]);
-                }
-                pos += 4;
+                rest = after;
+                continue;
             }
-            if pos >= input.len() {
-                break;
+            // The codes before the first escape, then the literal byte after it.
+            let first = escapes.trailing_zeros() as usize / 8;
+            for &code in &block[..first] {
+                let (symbol, length) = symbol(code);
+                emit(symbol, length);
             }
-            // One code (an escape among the next four, or the last few codes).
-            let code = input[pos];
-            pos += 1;
+            let Some(&byte) = rest.get(first + 1) else {
+                return FSST_DECOMPRESS_INVALID_INPUT;
+            };
+            emit(u64::from(byte), 1);
+            rest = &rest[first + 2..];
+        }
+        while let Some((&code, after)) = rest.split_first() {
+            rest = after;
             if code < FSST_ESC {
-                let index = usize::from(code);
-                store(written, self.symbol[index]);
-                written += usize::from(self.len[index]);
-            } else {
-                // An escaped literal byte; an escape without one is invalid input
-                // (`DUCKDB_FSST_DECOMPRESS_INVALID_INPUT`).
-                let Some(&byte) = input.get(pos) else {
-                    return FSST_DECOMPRESS_INVALID_INPUT;
-                };
-                // SAFETY: as in `store`, `written < input.len() * 8 + 8`.
-                unsafe { out.add(written).write(byte) };
-                written += 1;
-                pos += 1;
+                let (symbol, length) = symbol(code);
+                emit(symbol, length);
+                continue;
             }
+            // An escaped literal byte; an escape without one is invalid input
+            // (`DUCKDB_FSST_DECOMPRESS_INVALID_INPUT`).
+            let Some((&byte, after)) = rest.split_first() else {
+                return FSST_DECOMPRESS_INVALID_INPUT;
+            };
+            emit(u64::from(byte), 1);
+            rest = after;
         }
         let _ = self.zero_terminated;
         written

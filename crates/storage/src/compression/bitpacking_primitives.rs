@@ -214,7 +214,6 @@ pub(crate) fn unpack_buffer_u64(src: &[u8], count: usize, width: u8, out: &mut [
 /// Like [`unpack_buffer_u64`], narrowing every value to `u32` (`UnPackBuffer<uint32_t>`).
 pub(crate) fn unpack_buffer_u32(src: &[u8], count: usize, width: u8, out: &mut [u32]) {
     let group_bytes = GROUP_SIZE * width as usize / 8;
-    let mut group = [0u64; GROUP_SIZE];
     for (index, target) in out[..round_up_to_group(count)]
         .as_chunks_mut::<GROUP_SIZE>()
         .0
@@ -222,6 +221,10 @@ pub(crate) fn unpack_buffer_u32(src: &[u8], count: usize, width: u8, out: &mut [
         .enumerate()
     {
         let start = (index * group_bytes).min(src.len());
+        if unpack_group_for(&src[start..], width, 0, target, |value| value as u32) {
+            continue;
+        }
+        let mut group = [0u64; GROUP_SIZE];
         unpack_group_u64(&src[start..], width, &mut group);
         for (target, value) in target.iter_mut().zip(group) {
             *target = value as u32;

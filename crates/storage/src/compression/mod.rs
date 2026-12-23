@@ -144,6 +144,23 @@ pub trait SegmentScan: fmt::Debug + Send + Sync {
         Ok(false)
     }
 
+    /// Scans rows `start..start + count` into `result` from `result_offset` on like
+    /// [`SegmentScan::scan`], decoding only the rows of `sel` (ascending, relative to `start`);
+    /// the others are left empty. Returns `false`, doing nothing, if the codec cannot do
+    /// better than a full scan. For the parts of a vector that spans segments.
+    fn select_part(
+        &mut self,
+        segment: &ColumnSegment,
+        start: usize,
+        count: usize,
+        result: &mut Vector,
+        result_offset: usize,
+        sel: &[u32],
+    ) -> Result<bool> {
+        let _ = (segment, start, count, result, result_offset, sel);
+        Ok(false)
+    }
+
     /// Scans rows `start..start + count` into row 0 of `result` like
     /// [`SegmentScan::scan`], decoding only the rows of `sel` (ascending, relative to
     /// `start`); the others may hold anything (DuckDB's `CompressionFunction::select`).

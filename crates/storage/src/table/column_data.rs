@@ -1638,20 +1638,41 @@ impl ColumnData {
                     node.node
                         .fetch_row(segment_row + row as u64, result, target_offset + row)?;
                 }
-            } else if let (Some(rows), SegmentScanState::Pinned(buffer)) = (selection, &*segment_state) {
-                let begin = rows.partition_point(|&row| (row as usize) < target_offset);
-                let end = rows.partition_point(|&row| (row as usize) < target_offset + scan_count);
-                crate::compression::uncompressed::select_strings(
-                    &node.node,
-                    buffer,
-                    segment_row as usize,
-                    result,
-                    target_offset,
-                    &rows[begin..end],
-                )?;
             } else {
-                node.node
-                    .scan(segment_state, segment_row, scan_count, result, target_offset)?;
+                let selected = selection.map(|rows| {
+                    let begin = rows.partition_point(|&row| (row as usize) < target_offset);
+                    let end = rows.partition_point(|&row| (row as usize) < target_offset + scan_count);
+                    &rows[begin..end]
+                });
+                let done = match (selected, &mut *segment_state) {
+                    (Some(rows), SegmentScanState::Pinned(buffer)) => {
+                        crate::compression::uncompressed::select_strings(
+                            &node.node,
+                            buffer,
+                            segment_row as usize,
+                            result,
+                            target_offset,
+                            rows,
+                        )?;
+                        true
+                    }
+                    (Some(rows), SegmentScanState::Compressed(scan)) => {
+                        let rows: Vec<u32> = rows.iter().map(|&row| row - target_offset as u32).collect();
+                        scan.select_part(
+                            &node.node,
+                            segment_row as usize,
+                            scan_count,
+                            result,
+                            target_offset,
+                            &rows,
+                        )?
+                    }
+                    _ => false,
+                };
+                if !done {
+                    node.node
+                        .scan(segment_state, segment_row, scan_count, result, target_offset)?;
+                }
             }
             state.offset_in_column += scan_count as u64;
             remaining -= scan_count;
