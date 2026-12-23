@@ -14,7 +14,7 @@ use roastedduck_types::DataChunk;
 use super::{MetaPipelineType, OperatorStates, Pipeline, PipelineGraph, SinkSlot, operator_key};
 use crate::operators::join::HashJoinGlobalSinkState;
 use crate::operators::{
-    PhysicalBlockwiseNLJoin, PhysicalCrossProduct, PhysicalCteScan, PhysicalHashJoin, PhysicalNestedLoopJoin,
+    CteRows, PhysicalBlockwiseNLJoin, PhysicalCrossProduct, PhysicalCteScan, PhysicalHashJoin, PhysicalNestedLoopJoin,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,9 +257,9 @@ impl RecursiveExecution {
         }
     }
 
-    pub(crate) fn begin(&mut self, chunks: &[DataChunk]) {
-        self.frontier_chunks = chunks.len();
-        self.frontier_rows = chunks.iter().map(DataChunk::len).sum();
+    pub(crate) fn begin(&mut self, rows: &CteRows) {
+        self.frontier_chunks = rows.chunk_count();
+        self.frontier_rows = rows.count();
         if self.logger.is_none() {
             return;
         }
@@ -267,13 +267,18 @@ impl RecursiveExecution {
         let frontier = self.frontier_rows;
         self.metrics.epochs.add(frontier as u64);
         self.metrics.rows += frontier;
-        self.metrics.chunks += chunks.len();
-        let bytes = chunks.iter().map(DataChunk::allocation_size).sum::<usize>();
-        let storage = chunks
-            .iter()
-            .flat_map(DataChunk::columns)
-            .map(roastedduck_types::Vector::retained_buffer_bytes)
-            .sum::<usize>();
+        self.metrics.chunks += rows.chunk_count();
+        let (bytes, storage) = match rows {
+            CteRows::Chunks(chunks) => (
+                chunks.iter().map(DataChunk::allocation_size).sum::<usize>(),
+                chunks
+                    .iter()
+                    .flat_map(DataChunk::columns)
+                    .map(roastedduck_types::Vector::retained_buffer_bytes)
+                    .sum::<usize>(),
+            ),
+            CteRows::Collection(collection) => (collection.size_in_bytes(), collection.allocation_size()),
+        };
         self.metrics.storage += storage;
         self.metrics.peak_storage = self.metrics.peak_storage.max(storage);
         self.metrics.bytes += bytes;
@@ -414,16 +419,16 @@ impl RecursiveExecution {
         Ok(())
     }
 
-    pub(crate) fn hash_input(&mut self, chunks: &[DataChunk]) -> Option<Instant> {
+    pub(crate) fn hash_input(&mut self, rows: usize) -> Option<Instant> {
         self.logger.as_ref()?;
-        self.metrics.hash_rows += chunks.iter().map(DataChunk::len).sum::<usize>();
+        self.metrics.hash_rows += rows;
         Some(Instant::now())
     }
 
-    pub(crate) fn distinct(&mut self, start: Instant, inserted: &[DataChunk]) {
+    pub(crate) fn distinct(&mut self, start: Instant, inserted: usize) {
         self.metrics.distinct_ns += start.elapsed().as_nanos() as u64;
         self.metrics.distinct_candidates = self.metrics.hash_rows;
-        self.metrics.distinct_insertions += inserted.iter().map(DataChunk::len).sum::<usize>();
+        self.metrics.distinct_insertions += inserted;
     }
 
     pub(crate) fn commit(&mut self, start: Instant) {

@@ -98,6 +98,9 @@ pub struct PhysicalResultCollector {
     kind: CollectorKind,
     /// Where a materialized result keeps its rows (`PhysicalResultCollector::memory_type`).
     memory_type: QueryResultMemoryType,
+    /// How many chunks a thread of a materialized in-memory collector keeps before it moves
+    /// its rows to a buffer-managed collection; all of them if unset.
+    max_heap_chunks: Option<usize>,
     /// The bytes a streaming collector buffers before its sink blocks
     /// (`streaming_buffer_size`).
     buffer_size: usize,
@@ -118,6 +121,7 @@ impl PhysicalResultCollector {
             types: child.types().to_vec(),
             kind,
             memory_type: QueryResultMemoryType::InMemory,
+            max_heap_chunks: None,
             buffer_size: DEFAULT_STREAMING_BUFFER_SIZE,
             format: None,
             children: [child],
@@ -128,6 +132,15 @@ impl PhysicalResultCollector {
     #[must_use]
     pub fn with_memory_type(mut self, memory_type: QueryResultMemoryType) -> Self {
         self.memory_type = memory_type;
+        self
+    }
+
+    /// The materialized collector that keeps a small result in chunks on the heap, and one of
+    /// more than `chunks` chunks per thread in a buffer-managed collection.
+    #[must_use]
+    pub(crate) fn with_max_heap_chunks(mut self, chunks: usize) -> Self {
+        debug_assert!(matches!(self.kind, CollectorKind::Materialized { .. }));
+        self.max_heap_chunks = Some(chunks);
         self
     }
 
@@ -223,6 +236,24 @@ impl PhysicalResultCollector {
         let mut append = ColumnDataAppendState::default();
         collection.initialize_append(&mut append)?;
         Ok((collection, append))
+    }
+
+    /// Moves `chunks` to the end of `collection`, creating it if there is none.
+    fn move_to_collection(
+        &self,
+        ctx: &ExecutionContext,
+        collection: &mut Option<(ColumnDataCollection, ColumnDataAppendState)>,
+        chunks: &mut Vec<DataChunk>,
+    ) -> Result<()> {
+        if collection.is_none() {
+            *collection = Some(self.create_collection(ctx)?);
+        }
+        if let Some((collection, append)) = collection {
+            for chunk in chunks.drain(..) {
+                collection.append(append, &chunk)?;
+            }
+        }
+        Ok(())
     }
 
     /// Takes the chunks collected so far from the collector's global state: those a
@@ -491,8 +522,11 @@ impl Sink for PhysicalResultCollector {
                 SinkResult::Blocked
             });
         }
-        if !self.buffer_managed() {
+        if !self.buffer_managed() && local.collection.is_none() {
             local.chunks.push(chunk.compacted());
+            if self.max_heap_chunks.is_some_and(|max| local.chunks.len() > max) {
+                self.move_to_collection(ctx, &mut local.collection, &mut local.chunks)?;
+            }
         } else if self.kind == CollectorKind::Batch {
             local.append_batch(self, ctx, chunk)?;
         } else if let Some((collection, append)) = local.collection.as_mut() {
@@ -557,7 +591,25 @@ impl Sink for PhysicalResultCollector {
         }
         let mut global = global.lock().map_err(|_| poisoned())?;
         if self.kind != CollectorKind::Batch {
-            global.chunks.append(&mut local.chunks);
+            if local.collection.is_none() && global.collection.is_none() {
+                global.chunks.append(&mut local.chunks);
+                return Ok(());
+            }
+            // Rows that are in chunks still go to a collection too, in the order of arrival.
+            let mut rows = None;
+            if !global.chunks.is_empty() {
+                self.move_to_collection(ctx, &mut rows, &mut global.chunks)?;
+            }
+            if local.collection.is_none() {
+                self.move_to_collection(ctx, &mut local.collection, &mut local.chunks)?;
+            }
+            for (collection, append) in rows.into_iter().chain(local.collection.take()) {
+                drop(append);
+                match global.collection.as_mut() {
+                    Some(existing) => existing.combine(collection)?,
+                    None => global.collection = Some(collection),
+                }
+            }
             return Ok(());
         }
         local.flush_batch();
