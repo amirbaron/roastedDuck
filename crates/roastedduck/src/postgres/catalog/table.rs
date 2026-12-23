@@ -36,11 +36,16 @@ pub(in crate::postgres) struct PgColumn {
 }
 
 impl PgColumn {
-    /// The type a value has to be cast to for this column. The server assigns most values
-    /// itself, but not a string to a JSONB, a UUID or an array of them.
-    pub fn assignment_type(&self) -> Option<&str> {
+    /// The type of the column at the server, if the server does not assign a value of the type that
+    /// DuckDB reads the column as: a string to a JSONB, a UUID or an enum, or an array of them.
+    ///
+    /// Read values into a column of this type. A cast to it would cut off text that is too long for a
+    /// domain over `varchar(n)`, where an assignment is an error.
+    pub fn server_type(&self) -> Option<&str> {
         let reads_other = self.postgres.annotation != Annotation::Standard
-            || self.logical_type.contains_type(|ty| ty.id() == LogicalTypeId::Enum)
+            || self
+                .logical_type
+                .contains_type(|ty| matches!(ty.id(), LogicalTypeId::Enum | LogicalTypeId::Struct))
             || (self.logical_type.id() == LogicalTypeId::Varchar && !self.is_text())
             || self.has_other_elements();
         self.type_name.as_deref().filter(|_| reads_other)

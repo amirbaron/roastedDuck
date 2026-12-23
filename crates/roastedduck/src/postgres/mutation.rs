@@ -417,13 +417,9 @@ impl Update {
         ));
         let mut definitions = String::new();
         for column in columns {
-            // The types that only the server has a name for.
-            let is_named = column
-                .logical_type
-                .contains_type(|ty| matches!(ty.id(), L::Enum | L::Struct));
-            let ty = match &column.type_name {
-                Some(name) if is_named => name.clone(),
-                _ => type_sql(&column.logical_type)?,
+            let ty = match column.server_type() {
+                Some(name) => name.to_owned(),
+                None => type_sql(&column.logical_type)?,
             };
             definitions += &format!("{} {ty}, ", identifier(&column.name));
         }
@@ -435,10 +431,10 @@ impl Update {
             .zip(defaults)
             .map(|(column, is_default)| {
                 let name = identifier(&column.name);
-                match column.assignment_type() {
-                    _ if *is_default => format!("{name} = DEFAULT"),
-                    Some(ty) => format!("{name} = CAST({updates}.{name} AS {ty})"),
-                    None => format!("{name} = {updates}.{name}"),
+                if *is_default {
+                    format!("{name} = DEFAULT")
+                } else {
+                    format!("{name} = {updates}.{name}")
                 }
             })
             .collect();
