@@ -980,6 +980,7 @@ impl<'a> FunctionBinder<'a> {
             });
             let mut constant_errors = Vec::new();
             let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
+            let expression_types = Self::argument_types(&children);
             let locations = argument_locations(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
@@ -988,6 +989,7 @@ impl<'a> FunctionBinder<'a> {
                 &mut function,
                 &BindInput {
                     argument_types: &argument_types,
+                    expression_types: &expression_types,
                     constants: &constants,
                     constant_errors: &constant_errors,
                     locations: &locations,
@@ -1129,6 +1131,7 @@ impl<'a> FunctionBinder<'a> {
         if let Some(bind) = function.bind.clone() {
             let mut constant_errors = Vec::new();
             let (argument_types, constants) = self.bind_input(&children, &mut constant_errors);
+            let expression_types = Self::argument_types(&children);
             let locations = argument_locations(&children);
             let aliases: Vec<roastedduck_common::ByteString> =
                 children.iter().map(|child| child.alias.clone()).collect();
@@ -1137,6 +1140,7 @@ impl<'a> FunctionBinder<'a> {
                 &mut function,
                 &BindInput {
                     argument_types: &argument_types,
+                    expression_types: &expression_types,
                     constants: &constants,
                     constant_errors: &constant_errors,
                     locations: &locations,

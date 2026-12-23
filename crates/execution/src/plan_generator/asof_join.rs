@@ -95,6 +95,7 @@ fn bind_arg_min_max(
             &BindInput {
                 argument_types: arguments,
                 constants: &constants,
+                expression_types: &[],
                 constant_errors: &[],
                 locations: &[],
                 aliases: &names,

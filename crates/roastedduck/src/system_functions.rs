@@ -864,8 +864,12 @@ pub(crate) fn default_macro_function(
             query_node: select.node,
         })
     } else {
+        // DuckDB parses `CREATE MACRO __dummy__(parameters) AS body`, and the error of a call
+        // in the body has its position there.
+        let definition = "CREATE MACRO __dummy__() AS ".len() + default.parameters.join(", ").len();
+        let padding = definition - "SELECT ".len();
         let mut expressions = roastedduck_parser::parse_expression_list(
-            default.body,
+            &format!("{:padding$}{}", "", default.body),
             &roastedduck_parser::ParserOptions::default(),
         )?;
         let (Some(expression), true) = (expressions.pop(), expressions.is_empty()) else {

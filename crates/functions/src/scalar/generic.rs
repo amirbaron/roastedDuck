@@ -484,12 +484,14 @@ fn least_greatest(name: &'static str, greatest: bool) -> ScalarFunctionSet {
         },
     )
     .with_bind(|function, input| {
-        let mut child_type = input.argument_types[0].clone();
-        for ty in &input.argument_types[1..] {
+        let mut child_type = input.expression_type(0).clone();
+        for index in 1..input.argument_types.len() {
+            let ty = input.expression_type(index);
             child_type = LogicalType::try_max_logical_type(&child_type, ty).ok_or_else(|| {
-                Error::binder(format!(
-                    "Cannot combine types of {child_type} and {ty} - an explicit cast is required"
-                ))
+                input.argument_error(
+                    index,
+                    format!("Cannot combine types of {child_type} and {ty} - an explicit cast is required"),
+                )
             })?;
         }
         if child_type.id() == LogicalTypeId::Unknown {

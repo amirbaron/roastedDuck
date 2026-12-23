@@ -1,0 +1,68 @@
+# name: conformance/regressions/greatest_literals.test
+# description: A constant argument of least and greatest takes the type of the other arguments
+# group: [regressions]
+
+statement ok
+PRAGMA enable_verification
+
+query II
+SELECT greatest(DATE '2020-01-01', '2021-01-01'), least('2019-12-31', DATE '2020-01-01');
+----
+2021-01-01	2019-12-31
+
+query IIII
+SELECT greatest(1, '5'), least('5', 1.5), greatest(NULL, '5'), greatest(i, '5') FROM range(1) t(i);
+----
+5	1.5	5	5
+
+query IIII
+SELECT typeof(greatest(1::TINYINT, 2)), typeof(greatest(1::TINYINT, 300)), typeof(least(1::UTINYINT, -1)), typeof(greatest('a', 'b'));
+----
+TINYINT	INTEGER	INTEGER	VARCHAR
+
+statement ok
+CREATE TABLE events (d DATE, n SMALLINT);
+
+statement ok
+INSERT INTO events VALUES ('2024-05-01', 3), ('2024-07-01', 30), (NULL, NULL);
+
+query III
+SELECT greatest(d, '2024-06-01'), least(n, '7'), typeof(least(n, 7)) FROM events ORDER BY ALL;
+----
+2024-06-01	3	SMALLINT
+2024-06-01	7	SMALLINT
+2024-07-01	7	SMALLINT
+
+statement ok
+PREPARE p AS SELECT greatest(?, '5');
+
+query I
+EXECUTE p(7);
+----
+7
+
+statement error
+SELECT greatest('a', 1);
+----
+Could not convert string 'a' to INT32
+
+statement error
+SELECT greatest(1, 'x'::VARCHAR);
+----
+Cannot combine types of INTEGER_LITERAL and VARCHAR - an explicit cast is required
+
+statement error
+SELECT greatest([1], ['2']);
+----
+Cannot combine types of INTEGER[] and VARCHAR[] - an explicit cast is required
+
+# list errors name the argument they are about
+statement error
+SELECT list_concat([1], ['2']);
+----
+Cannot concatenate lists of types INTEGER[] and VARCHAR[] - an explicit cast is required
+
+statement error
+SELECT bitstring_agg(i, NULL, 5) FROM range(3) t(i);
+----
+Could not retrieve required statistics

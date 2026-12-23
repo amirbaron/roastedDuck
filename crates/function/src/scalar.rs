@@ -324,6 +324,9 @@ pub type BindLambda = fn(&[LogicalType], usize) -> Result<LogicalType>;
 pub struct BindInput<'a> {
     /// Types of the bound argument expressions, before casting to the overload.
     pub argument_types: &'a [LogicalType],
+    /// The same types, but a constant is an untyped literal, as `1 + x` sees it (DuckDB's
+    /// `ExpressionBinder::GetExpressionReturnType`). Read with [`BindInput::expression_type`].
+    pub expression_types: &'a [LogicalType],
     /// The value of each argument that is a foldable constant, `None` otherwise.
     pub constants: &'a [Option<Value>],
     /// Errors evaluating foldable arguments. A bind callback that requires a
@@ -360,6 +363,14 @@ impl BindInput<'_> {
             return Err(error.clone());
         }
         Ok(self.constants.get(index).and_then(Option::as_ref))
+    }
+
+    /// The type of argument `index` for finding a common type: a constant is a literal, which
+    /// takes the type of what it is combined with (`GetExpressionReturnType`).
+    pub fn expression_type(&self, index: usize) -> &LogicalType {
+        self.expression_types
+            .get(index)
+            .unwrap_or(&self.argument_types[index])
     }
 
     /// The value of argument `index`, called `parameter`, of `function`, which must be

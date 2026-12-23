@@ -132,7 +132,11 @@ struct BitstringAgg<T>(PhantomData<T>);
 impl<T: BitInput + 'static> BitstringAgg<T> {
     /// The first value's state: the empty bit string of the range.
     fn start(bounds: &Bounds, input: AggregateInput<'_>) -> Result<BitAggState<T>> {
-        let Some((min, max)) = &bounds.0 else {
+        let Some((min, max)) = bounds
+            .0
+            .as_ref()
+            .filter(|(min, max)| !min.is_null() && !max.is_null())
+        else {
             return Err(Error::binder(
                 "Could not retrieve required statistics. Alternatively, try by providing the statistics explicitly: \
                  BITSTRING_AGG(col, min, max) ",

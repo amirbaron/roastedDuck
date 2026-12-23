@@ -89,12 +89,12 @@ fn bind_unpivot(
     function: &mut ScalarFunction,
     input: &BindInput<'_>,
 ) -> Result<Option<Arc<dyn FunctionData>>> {
-    let mut child_type = input
-        .argument_types
-        .first()
-        .cloned()
-        .unwrap_or(LogicalType::SQLNULL);
-    for ty in input.argument_types.iter().skip(1) {
+    let mut child_type = match input.argument_types {
+        [] => LogicalType::SQLNULL,
+        _ => input.expression_type(0).clone(),
+    };
+    for index in 1..input.argument_types.len() {
+        let ty = input.expression_type(index);
         child_type = LogicalType::try_max_logical_type(&child_type, ty).ok_or_else(|| {
             Error::binder(format!(
                 "Cannot unpivot columns of types {child_type} and {ty} - an explicit cast is required"

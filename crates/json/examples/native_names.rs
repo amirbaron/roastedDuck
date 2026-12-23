@@ -59,6 +59,7 @@ fn outcome(mode: &str, name: ByteString) -> Result<ByteString> {
             &BindInput {
                 argument_types: &types,
                 constants: &constants,
+                expression_types: &[],
                 constant_errors: &[],
                 locations: &[],
                 aliases: &[],

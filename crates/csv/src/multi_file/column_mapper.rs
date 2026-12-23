@@ -291,6 +291,7 @@ impl ColumnRemap {
             &BindInput {
                 argument_types: &argument_types,
                 constants: &values,
+                expression_types: &[],
                 constant_errors: &[],
                 locations: &[],
                 aliases: &[],

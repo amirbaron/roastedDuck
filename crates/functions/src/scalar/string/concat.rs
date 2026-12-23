@@ -120,10 +120,11 @@ fn set_kernel(function: &mut ScalarFunction, is_operator: bool) {
 }
 
 /// DuckDB's `BindListConcat`.
-fn bind_list_concat(function: &mut ScalarFunction, types: &[LogicalType], is_operator: bool) -> Result<()> {
+fn bind_list_concat(function: &mut ScalarFunction, input: &BindInput<'_>, is_operator: bool) -> Result<()> {
+    let types = input.argument_types;
     let mut child_type = LogicalType::SQLNULL;
     let mut all_null = true;
-    for ty in types {
+    for (argument, ty) in types.iter().enumerate() {
         if ty.id() == LogicalTypeId::SqlNull {
             continue;
         }
@@ -139,15 +140,19 @@ fn bind_list_concat(function: &mut ScalarFunction, types: &[LogicalType], is_ope
                     }
                     list.push_str(&ty.to_string());
                 }
-                return Err(Error::binder(format!(
-                    "Cannot concatenate types {list} - an explicit cast is required"
-                )));
+                return Err(input.argument_error(
+                    argument,
+                    format!("Cannot concatenate types {list} - an explicit cast is required"),
+                ));
             }
         };
         child_type = LogicalType::try_max_logical_type(&child_type, &next).ok_or_else(|| {
-            Error::binder(format!(
-                "Cannot concatenate lists of types {child_type}[] and {next}[] - an explicit cast is required"
-            ))
+            input.argument_error(
+                argument,
+                format!(
+                    "Cannot concatenate lists of types {child_type}[] and {next}[] - an explicit cast is required"
+                ),
+            )
         })?;
     }
     let ty = if all_null {
@@ -179,7 +184,7 @@ fn bind_concat(function: &mut ScalarFunction, input: &BindInput<'_>, is_operator
         }
     }
     if is_list {
-        bind_list_concat(function, types, is_operator)?;
+        bind_list_concat(function, input, is_operator)?;
     } else if all_null {
         let list_varargs = function
             .varargs
