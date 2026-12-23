@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used, reason = "Test fixture and synchronization assertions")]
 
 use std::io::Write as _;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use roastedduck::{Connection, Database, Error, ErrorKind, Result};
@@ -178,6 +178,9 @@ fn sum(connection: &mut Connection, file: &Fixture) -> Result<()> {
     Ok(())
 }
 
+/// The count of helper threads is one for the process: the tests that check it run alone.
+static HELPERS: RwLock<()> = RwLock::new(());
+
 fn connect() -> Result<Connection> {
     let mut connection = Database::open_in_memory()?.connect()?;
     connection.query("SET threads=1; SET async_threads=4; SET autoload_known_extensions=false")?;
@@ -194,6 +197,7 @@ fn blocks(length: usize) -> Vec<(u64, usize)> {
 
 #[test]
 fn blocks_are_fetched_in_parallel_and_kept() -> Result<()> {
+    let _helpers = HELPERS.write().unwrap_or_else(PoisonError::into_inner);
     let mut connection = connect()?;
     let file = Fixture::register(&connection, "plain.csv", csv())?;
     let helpers = HELPER_THREADS.used();
@@ -219,6 +223,7 @@ fn blocks_are_fetched_in_parallel_and_kept() -> Result<()> {
 
 #[test]
 fn without_async_threads_blocks_are_fetched_in_order() -> Result<()> {
+    let _helpers = HELPERS.read().unwrap_or_else(PoisonError::into_inner);
     let mut connection = connect()?;
     connection.query("SET async_threads=0")?;
     let file = Fixture::register(&connection, "plain.csv", csv())?;
@@ -231,6 +236,7 @@ fn without_async_threads_blocks_are_fetched_in_order() -> Result<()> {
 
 #[test]
 fn a_failed_read_fails_the_query_and_leaves_nothing_behind() -> Result<()> {
+    let _helpers = HELPERS.write().unwrap_or_else(PoisonError::into_inner);
     let mut connection = connect()?;
     let file = Fixture::register(&connection, "plain.csv", csv())?;
     let helpers = HELPER_THREADS.used();
@@ -247,6 +253,7 @@ fn a_failed_read_fails_the_query_and_leaves_nothing_behind() -> Result<()> {
 
 #[test]
 fn a_compressed_file_is_read_in_growing_windows() -> Result<()> {
+    let _helpers = HELPERS.read().unwrap_or_else(PoisonError::into_inner);
     let mut connection = connect()?;
     // Stored without compression, so that the file has several blocks.
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
@@ -283,6 +290,7 @@ fn is_cached(connection: &mut Connection, file: &Fixture) -> Result<bool> {
 
 #[test]
 fn cached_data_lasts_as_long_as_the_server_allows() -> Result<()> {
+    let _helpers = HELPERS.read().unwrap_or_else(PoisonError::into_inner);
     let fresh = seconds_from_now(3600);
     let stale = seconds_from_now(-1);
     let never = Some(Freshness::Never);
