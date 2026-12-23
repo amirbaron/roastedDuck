@@ -377,9 +377,22 @@ fn replace_set() -> ScalarFunctionSet {
 // regexp_extract
 // ---------------------------------------------------------------------------------------
 
+/// The text of `group` in the match `captures` holds, if the group took part in it.
+fn captured<'a>(input: &'a [u8], captures: &CaptureLocations, group: usize) -> Option<&'a [u8]> {
+    captures.get(group).map(|(start, end)| &input[start..end])
+}
+
 /// 2.0.1's `ExtractCaptureGroup`: group `N` of the first match; without one (or for a NULL
-/// or missing group) the empty string, or the input with the `k` option.
-fn extract<'a>(input: &'a [u8], regex: &Regex, group: Option<usize>, keep_input: bool) -> &'a [u8] {
+/// or missing group) the empty string, or the input with the `k` option. `captures` is
+/// scratch space from `regex.capture_locations()`: allocating it for every string would make
+/// the threads contend for the reference count of the pattern's group table.
+fn extract<'a>(
+    input: &'a [u8],
+    regex: &Regex,
+    group: Option<usize>,
+    keep_input: bool,
+    captures: &mut CaptureLocations,
+) -> &'a [u8] {
     let no_match: &'a [u8] = if keep_input { input } else { &[] };
     let Some(group) = group else {
         return no_match;
@@ -390,8 +403,8 @@ fn extract<'a>(input: &'a [u8], regex: &Regex, group: Option<usize>, keep_input:
     if group == 0 {
         return regex.find(input).map_or(no_match, |found| found.as_bytes());
     }
-    match regex.captures(input) {
-        Some(captures) => captures.get(group).map_or(&[], |found| found.as_bytes()),
+    match regex.captures_read(captures, input) {
+        Some(_) => captured(input, captures, group).unwrap_or_default(),
         None => no_match,
     }
 }
@@ -550,8 +563,9 @@ fn extract_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vect
     let (group, keep_input) = (data.group, data.keep_input);
     if let Some(regex) = constant {
         let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
+        let mut captures = regex.capture_locations();
         return unary::<Str, StrOut>(&strings, result, |input, out| {
-            out.extend_from_slice(extract(input, regex, group, keep_input));
+            out.extend_from_slice(extract(input, regex, group, keep_input, &mut captures));
             util::verify_result(out)?;
             Ok(true)
         });
@@ -562,7 +576,8 @@ fn extract_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut Vect
     binary::<Str, Str, StrOut>(&inputs, result, |input, pattern, out| {
         // 2.0.1 raises the parse error of a non-constant pattern
         let regex = cache.get(pattern, options, false)?;
-        out.extend_from_slice(extract(input, regex, group, keep_input));
+        let mut captures = regex.capture_locations();
+        out.extend_from_slice(extract(input, regex, group, keep_input, &mut captures));
         util::verify_result(out)?;
         Ok(true)
     })
@@ -598,6 +613,7 @@ fn extract_struct_kernel(args: &DataChunk, state: &mut FunctionState, result: &m
     let unified = strings.unified::<roastedduck_types::StringT>();
     let mut fields: Vec<Vec<Option<Vec<u8>>>> = vec![Vec::with_capacity(rows); data.names.len()];
     let mut nulls = Vec::new();
+    let mut captures = regex.capture_locations();
     for row in 0..rows {
         let Some(value) = unified.get(row) else {
             nulls.push(row);
@@ -607,12 +623,12 @@ fn extract_struct_kernel(args: &DataChunk, state: &mut FunctionState, result: &m
             continue;
         };
         let input = strings.string_value(&value);
-        let captures = regex.captures(input);
+        let matched = regex.captures_read(&mut captures, input).is_some();
         for (index, field) in fields.iter_mut().enumerate() {
-            let text = captures
-                .as_ref()
-                .and_then(|captures| captures.get(index + 1))
-                .map_or(&[][..], |found| found.as_bytes());
+            let text = matched
+                .then(|| captured(input, &captures, index + 1))
+                .flatten()
+                .unwrap_or_default();
             field.push(Some(text.to_vec()));
         }
     }
@@ -660,16 +676,14 @@ fn extract_set() -> ScalarFunctionSet {
 fn for_each_match(
     input: &[u8],
     regex: &Regex,
-    mut each: impl FnMut(&regex::bytes::Captures<'_>) -> Result<()>,
+    mut each: impl FnMut(&CaptureLocations) -> Result<()>,
 ) -> Result<()> {
     let mut start = 0usize;
+    let mut captures = regex.capture_locations();
     loop {
-        let Some(captures) = regex.captures_at(input, start) else {
+        let Some(whole) = regex.captures_read_at(&mut captures, input, start) else {
             return Ok(());
         };
-        let whole = captures
-            .get(0)
-            .ok_or_else(|| Error::internal("match without group 0"))?;
         // 2.0.1's `ExtractAll`: an empty match advances one UTF-8 character past it
         start = whole.end();
         if whole.start() == whole.end() {
@@ -781,7 +795,7 @@ fn extract_all_kernel(args: &DataChunk, state: &mut FunctionState, result: &mut 
                         "Pattern has {available} groups. Cannot access group {group}"
                     )));
                 }
-                items.push(captures.get(group).map(|found| found.as_bytes().to_vec()));
+                items.push(captured(input, captures, group).map(<[u8]>::to_vec));
                 Ok(())
             })?;
         }
@@ -843,7 +857,7 @@ fn extract_all_struct_kernel(args: &DataChunk, state: &mut FunctionState, result
         let start = size;
         for_each_match(input, regex, |captures| {
             for (index, field) in fields.iter_mut().enumerate() {
-                field.push(captures.get(index + 1).map(|found| found.as_bytes().to_vec()));
+                field.push(captured(input, captures, index + 1).map(<[u8]>::to_vec));
             }
             size += 1;
             Ok(())
