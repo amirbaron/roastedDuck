@@ -985,9 +985,36 @@ impl DataTable {
         })
     }
 
-    /// Verifies NOT NULL and CHECK constraints of rows about to be inserted
-    /// (`VerifyAppendConstraints`).
-    pub fn verify_append_constraints(&self, constraints: &TableConstraints, chunk: &DataChunk) -> Result<()> {
+    /// Verifies every constraint for rows that a thread of a parallel insert appends to a
+    /// collection of its own. Unique keys are compared with the committed rows; those of the
+    /// transaction follow when the collection joins the local storage.
+    pub fn verify_append(
+        self: &Arc<Self>,
+        transaction: &Transaction,
+        constraints: &TableConstraints,
+        chunk: &DataChunk,
+    ) -> Result<()> {
+        let local_storage = transaction.local_storage();
+        let storage = if self.has_unique_indexes() {
+            local_storage.storage(self)
+        } else {
+            None
+        };
+        self.verify_append_constraints(local_storage, storage.as_deref(), constraints, chunk)
+    }
+
+    /// Verifies the unique indexes and the NOT NULL, CHECK and foreign key constraints of
+    /// rows about to be inserted (`VerifyAppendConstraints`).
+    fn verify_append_constraints(
+        &self,
+        local_storage: &LocalStorage,
+        storage: Option<&LocalTableStorage>,
+        constraints: &TableConstraints,
+        chunk: &DataChunk,
+    ) -> Result<()> {
+        if self.has_unique_indexes() {
+            self.verify_unique_indexes(storage, chunk)?;
+        }
         for &column in &constraints.not_null {
             if has_null(chunk.column(column), chunk.len()) {
                 return Err(self.not_null_error(column, &constraints.column_names));
@@ -996,7 +1023,7 @@ impl DataTable {
         if let Some(verifier) = &constraints.verifier {
             verifier.verify_append(chunk)?;
         }
-        Ok(())
+        Self::verify_append_foreign_keys(local_storage, constraints, chunk)
     }
 
     /// "NOT NULL constraint failed: t.c", naming the column by `names` if given.
@@ -1037,12 +1064,9 @@ impl DataTable {
         }
         self.check_main_table("insert into")?;
         if verify_constraints {
-            if self.has_unique_indexes() {
-                self.verify_unique_indexes(Some(&state.storage), chunk)?;
-            }
-            self.verify_append_constraints(&state.constraints, chunk)?;
-            Self::verify_append_foreign_keys(
+            self.verify_append_constraints(
                 &state.local_storage,
+                Some(&state.storage),
                 &state.constraints,
                 chunk,
             )?;

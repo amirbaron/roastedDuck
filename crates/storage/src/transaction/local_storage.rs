@@ -237,10 +237,32 @@ impl LocalTableStorage {
         self.optimistic_writer().final_flush()
     }
 
-    /// Moves the row groups of a thread's collection to the end of the local rows
-    /// (`LocalStorage::LocalMerge`).
-    pub(crate) fn local_merge(&self, collection: &OptimisticWriteCollection) -> Result<()> {
-        self.row_groups().merge_storage(collection)
+    /// Moves the row groups of a thread's collection to the end of the local rows and adds
+    /// the rows to the local indexes (`LocalStorage::LocalMerge`).
+    pub(crate) fn local_merge(
+        &self,
+        transaction: TransactionData,
+        collection: &OptimisticWriteCollection,
+    ) -> Result<()> {
+        let mut row_groups = self.row_groups();
+        if !self.append_indexes.is_empty() {
+            let table = self.table();
+            let columns = self.append_indexes.required_columns();
+            let mode = self.index_append_mode();
+            let mut row_id = (MAX_ROW_ID + row_groups.collection().next_row_id()) as i64;
+            Self::scan_columns(transaction, collection.collection(), &columns, |chunk| {
+                DataTable::append_to_indexes(
+                    &self.append_indexes,
+                    Some(&self.delete_indexes),
+                    &table.index_table_chunk(&columns, chunk),
+                    row_id,
+                    mode,
+                )?;
+                row_id += chunk.len() as i64;
+                Ok(())
+            })?;
+        }
+        row_groups.merge_storage(collection)
     }
 
     /// Discards what optimistic writes stored for the local rows: the partially filled

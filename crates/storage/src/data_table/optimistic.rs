@@ -145,8 +145,7 @@ impl DataTable {
     }
 
     /// Moves the row groups of a finalized thread-local collection to the end of the
-    /// transaction-local storage (`LocalStorage::LocalMerge`). The table must have no
-    /// indexes: parallel inserts are only planned for tables without them.
+    /// transaction-local storage (`LocalStorage::LocalMerge`).
     pub fn local_merge(
         self: &Arc<Self>,
         transaction: &Transaction,
@@ -154,16 +153,17 @@ impl DataTable {
     ) -> Result<()> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        storage.local_merge(&collection.row_groups)
+        storage.local_merge(transaction.data(), &collection.row_groups)
     }
 
-    /// Appends the rows of a thread-local collection through a local append, for
-    /// collections smaller than a row group (`PhysicalInsert::Combine`).
+    /// Appends the rows of a thread-local collection, whose constraints were verified when
+    /// the thread appended them, through a local append, for collections smaller than a row
+    /// group (`PhysicalInsert::Combine`).
     pub fn local_append_collection(
         &self,
         state: &mut LocalAppendState,
         collection: &OptimisticCollection,
     ) -> Result<()> {
-        collection.scan(|chunk| self.local_append(state, chunk))
+        collection.scan(|chunk| self.local_append_internal(state, chunk, false))
     }
 }

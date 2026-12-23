@@ -454,7 +454,7 @@ impl Sink for PhysicalBatchInsert {
                 "Current batch differs from batch - but NextBatch was not called!?",
             ));
         }
-        table.verify_append_constraints(&self.constraints, chunk)?;
+        table.verify_append(&self.transaction, &self.constraints, chunk)?;
         if local.collection.is_none() {
             local.collection = Some(table.create_optimistic_collection(&self.transaction)?);
         }

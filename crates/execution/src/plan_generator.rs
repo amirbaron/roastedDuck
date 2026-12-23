@@ -623,8 +623,11 @@ impl PlanGenerator {
             &storage,
             &insert.bound_constraints,
         )?;
-        let parallel_ok =
-            !insert.return_chunk && !storage.has_indexes() && constraints.foreign_keys.is_empty();
+        let refers_to_itself = constraints
+            .foreign_keys
+            .iter()
+            .any(|foreign_key| Arc::ptr_eq(&foreign_key.other, &storage));
+        let parallel_ok = !insert.return_chunk && !refers_to_itself;
         Ok(insert_operator(
             context,
             child,
@@ -2995,8 +2998,9 @@ fn remote_insert(
 /// The insert DuckDB plans for `child` (`DuckCatalog::PlanInsert`, `PlanCreateTableAs`): a
 /// batch insert when the order must be kept and every source numbers its batches, a
 /// parallel insert when the order does not matter (and there are several threads), a
-/// serial one otherwise. `parallel_ok` is false for `RETURNING` and, unlike DuckDB, for
-/// tables with indexes or foreign keys, which always insert serially here.
+/// serial one otherwise. `parallel_ok` is false for `RETURNING` and, unlike DuckDB, for a
+/// table with a foreign key to itself: its rows may refer to rows inserted before them,
+/// which threads do not see until the insert finishes.
 fn insert_operator(
     context: &PlanContext,
     child: PhysicalRef,

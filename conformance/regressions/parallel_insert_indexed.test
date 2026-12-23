@@ -1,0 +1,157 @@
+# name: conformance/regressions/parallel_insert_indexed.test
+# description: Threads insert into tables with indexes and foreign keys: the rows keep their order, every index finds them, and violations inside the insert, against the table and against the transaction are found.
+# group: [regressions]
+
+statement ok
+SET threads = 4
+
+statement ok
+CREATE TABLE source AS SELECT i, (i * 7919) % 400000 AS k, 'v' || i AS v FROM range(400000) t(i)
+
+query II
+EXPLAIN CREATE TABLE copied AS FROM source
+----
+physical_plan	<REGEX>:.*Batch.*
+
+statement ok
+CREATE TABLE target (i BIGINT PRIMARY KEY, k BIGINT, v VARCHAR)
+
+statement ok
+CREATE UNIQUE INDEX target_k ON target (k)
+
+statement ok
+CREATE INDEX target_v ON target (lower(v))
+
+query II
+EXPLAIN INSERT INTO target FROM source
+----
+physical_plan	<REGEX>:.*Batch Insert.*
+
+query I
+INSERT INTO target FROM source
+----
+400000
+
+# The insertion order.
+query I
+SELECT count(*) FROM (SELECT i, rowid AS r FROM target) WHERE i <> r
+----
+0
+
+query III
+SELECT * FROM target WHERE i = 399999
+----
+399999	392081	v399999
+
+query I
+SELECT i FROM target WHERE k = 392081
+----
+399999
+
+query I
+SELECT i FROM target WHERE lower(v) = 'v131072'
+----
+131072
+
+# Against the table.
+statement error
+INSERT INTO target SELECT i + 399999, i + 400000, v FROM source
+----
+<REGEX>:Constraint Error.*Duplicate key "i: 399999" violates primary key constraint.*
+
+# Inside the insert.
+statement error
+INSERT INTO target SELECT 400000 + i, 400000 + (i % 399999), v FROM source
+----
+<REGEX>:Constraint Error.*duplicate key "400000".*
+
+query II
+SELECT count(*), max(k) FROM target
+----
+400000	399999
+
+# Against rows of the transaction; rows it deleted can be inserted again.
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM target WHERE i >= 200000
+
+query I
+INSERT INTO target FROM source WHERE i >= 200000
+----
+200000
+
+query I
+INSERT INTO target SELECT i + 400000, k + 400000, 'w' || i FROM source
+----
+400000
+
+query I
+SELECT v FROM target WHERE i = 799999
+----
+w399999
+
+statement error
+INSERT INTO target SELECT i + 500000, i + 900000, v FROM source
+----
+<REGEX>:Constraint Error.*PRIMARY KEY or UNIQUE constraint violation: duplicate key.*
+
+statement ok
+ROLLBACK
+
+query II
+SELECT count(*), max(i) FROM target
+----
+400000	399999
+
+# Without the insertion order every thread hands its own rows over.
+statement ok
+SET preserve_insertion_order = false
+
+query I
+INSERT INTO target SELECT i + 400000, k + 400000, 'w' || i FROM source
+----
+400000
+
+query III
+SELECT * FROM target WHERE i = 654321
+----
+654321	767999	w254321
+
+query I
+SELECT i FROM target WHERE k = 767999
+----
+654321
+
+statement ok
+RESET preserve_insertion_order
+
+# Foreign keys.
+statement ok
+CREATE TABLE child (i BIGINT REFERENCES target (i), n INTEGER NOT NULL, CHECK (n < 400000))
+
+query I
+INSERT INTO child SELECT i, i FROM source
+----
+400000
+
+statement error
+INSERT INTO child SELECT i + 400001, i FROM source
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint because key "i: 800000" does not exist in the referenced table.*
+
+statement error
+INSERT INTO child SELECT i, i + 1 FROM source
+----
+<REGEX>:Constraint Error.*CHECK constraint failed on table "child".*
+
+statement error
+INSERT INTO child SELECT i, nullif(i, 300000) FROM source
+----
+<REGEX>:Constraint Error.*NOT NULL constraint failed: child.n.*
+
+statement error
+DELETE FROM target WHERE i = 5
+----
+<REGEX>:Constraint Error.*Violates foreign key constraint because key "i: 5" is still referenced.*

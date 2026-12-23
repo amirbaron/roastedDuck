@@ -98,8 +98,8 @@ impl PhysicalInsert {
         self
     }
 
-    /// Lets threads append in parallel. Only planned for inserts without `RETURNING`
-    /// into tables without indexes or foreign keys, whose input order does not matter.
+    /// Lets threads append in parallel. Only planned for inserts without `RETURNING` whose
+    /// input order does not matter.
     #[must_use]
     pub fn with_parallel(mut self, parallel: bool) -> Self {
         self.parallel = parallel && !self.return_chunk && self.shared_append.is_none();
@@ -190,7 +190,7 @@ impl Sink for PhysicalInsert {
             return Ok(SinkResult::Finished);
         };
         if self.parallel {
-            table.verify_append_constraints(&self.constraints, chunk)?;
+            table.verify_append(&self.transaction, &self.constraints, chunk)?;
             if local.collection.is_none() {
                 local.writer = Some(table.create_optimistic_writer(&self.transaction)?);
                 local.collection = Some(table.create_optimistic_collection(&self.transaction)?);
