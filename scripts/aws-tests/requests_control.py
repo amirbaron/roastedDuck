@@ -49,6 +49,7 @@ DIFFERENCES = {
     "external resources/stack status mock none": "an error in place of an internal one",
     "external resources/tb create": "NULL in place of an internal error",
     "external resources/bucket lifecycle": "the words of the operating system, not of curl",
+    "attach/redshift port text": "the password is not shown",
 }
 SANDBOX = ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network-outbound)"
            '(allow network-outbound (remote ip "localhost:*"))'

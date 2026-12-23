@@ -525,7 +525,10 @@ fn the_next_host_is_tried() {
         connection,
         &format!("ATTACH '{hosts} target_session_attrs=primary' AS a (TYPE postgres)"),
     );
-    let answer = rows(connection, "FROM postgres_query('a', 'SELECT 42')");
+    let answer = rows(
+        connection,
+        "FROM postgres_query(sql := 'SELECT 42', database := 'a')",
+    );
     assert_eq!(answer.unwrap(), ["42"]);
     let error = rows(
         connection,

@@ -1,7 +1,7 @@
 //! The parameters of the signature of every built-in scalar, aggregate, table function and
 //! pragma overload, recorded from the catalog of DuckDB 2.0.1 with FTS, ICU, JSON, Parquet
 //! and VSS loaded (`FunctionSignature`), `getenv` of its shell and the table functions of its
-//! quack and aws extensions.
+//! quack, aws and postgres_scanner extensions.
 //!
 //! Each row is `(name, kind, types, parameters)`: the parameter types as displayed, separated
 //! by `\u{1}`, and the comma-separated parameter names. A name ends in `/` if the parameter can
@@ -4990,6 +4990,8 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
         "VARCHAR\u{1}VARCHAR",
         "string,search_string",
     ),
+    ("postgres_execute", "table", "VARCHAR\u{1}VARCHAR", "database,sql"),
+    ("postgres_query", "table", "VARCHAR\u{1}VARCHAR", "database,sql"),
     ("pow", "scalar", "DOUBLE\u{1}DOUBLE", "x,y"),
     ("power", "scalar", "DOUBLE\u{1}DOUBLE", "x,y"),
     ("pragma_metadata_info", "table", "VARCHAR", "database/"),
@@ -5215,6 +5217,7 @@ pub(super) const SIGNATURE_PARAMETERS: &[(&str, &str, &str, &str)] = &[
     ("read_parquet", "table", "VARCHAR", "path/"),
     ("read_parquet", "table", "ANY[]", "paths/"),
     ("read_parquet", "table", "VARIANT", "path/"),
+    ("read_postgres_binary", "table", "VARCHAR", "file_path"),
     ("read_single_avro_file", "table", "ANY", "file/"),
     ("read_single_csv_file", "table", "ANY", "file/"),
     ("read_single_json_file", "table", "ANY", "file/"),

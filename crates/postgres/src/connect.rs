@@ -119,14 +119,22 @@ fn hosts<'a>(names: &'a str, addresses: &'a str, ports: &str) -> Result<Vec<Host
         .map(|index| {
             let port = ports.get(index).unwrap_or(&ports[0]);
             let number = if port.is_empty() {
-                Some(5432)
+                5432
             } else {
-                port.parse().ok().filter(|port| *port > 0)
+                port.parse::<i32>().map_err(|_| {
+                    connection_error(format!(
+                        "invalid integer value \"{port}\" for connection option \"port\"\n"
+                    ))
+                })?
             };
+            let port = u16::try_from(number)
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or_else(|| connection_error(format!("invalid port number: \"{port}\"\n")))?;
             Ok(Host {
                 name: names.get(index).copied().unwrap_or_default(),
                 address: addresses.get(index).copied().unwrap_or_default(),
-                port: number.ok_or_else(|| connection_error(format!("invalid port number: \"{port}\"\n")))?,
+                port,
             })
         })
         .collect()
