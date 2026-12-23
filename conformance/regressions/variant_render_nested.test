@@ -26,3 +26,19 @@ statement error
 SELECT '{"a": 1, "A": 2}'::JSON::VARIANT::VARCHAR;
 ----
 Not implemented Error: Error while casting - duplicate name "a" in struct
+
+# Elements whose types only differ by the case of the names have the names of the first one.
+query T
+SELECT v::JSON::VARIANT::VARCHAR FROM (VALUES
+  (1, '[{"a": 1}, {"A": 2}]'),
+  (2, '[{"x": [{"a": 1}]}, {"X": [{"A": 2}, {"a": 3}]}]'),
+  (3, '[{"a": 1}, {"A": "b"}]')) t(i, v) ORDER BY i;
+----
+[{'a': 1}, {'a': 2}]
+[{'x': [{'a': 1}]}, {'x': [{'a': 2}, {'a': 3}]}]
+[{'a': 1}, {'A': b}]
+
+query T
+SELECT '[{"a": 1}, {"A": 2}]'::JSON::VARIANT::JSON;
+----
+[{"a":1},{"A":2}]
