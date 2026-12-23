@@ -68,9 +68,9 @@ fn int64_of(data: &VariantData, index: u32, type_id: V) -> Result<i64> {
         _ => value.as_i128(),
     };
     wide.and_then(|wide| i64::try_from(wide).ok()).ok_or_else(|| {
-        Error::conversion(format!(
+        Error::invalid_input(format!(
             "Type {} with value {} can't be cast because the value is out of range for the destination type INT64",
-            value.logical_type(),
+            value.logical_type().physical_type().name(),
             value.to_varchar().unwrap_or_default()
         ))
     })
