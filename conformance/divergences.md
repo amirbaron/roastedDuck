@@ -590,8 +590,8 @@ The join order optimizer has the join orders and estimates of DuckDB 2.0.1, with
 
 - An `INSERT`, `UPDATE`, `DELETE` or `MERGE` in a CTE, and the transition table of a trigger, are
   estimated at the rows they write. DuckDB takes none and builds a hash table on them.
-- If both inputs of a join are estimated empty, the one with the narrower rows is built. DuckDB takes
-  them for equally small and builds the right one, or the joined one.
+- If both inputs of a join are estimated empty, or one is a join whose inputs are not, these count as one
+  row when the side to build is chosen. DuckDB takes them for smaller than anything else.
 - Operators on empty inputs are removed in more cases.
 - A SEMI or ANTI join without an equality that has a comparison and another condition, such as
   `x.i < y.i AND (x.k = 1 OR y.k = 2)`, is a blockwise nested loop join; DuckDB's is a nested loop join.
