@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{ContractedMulAdd, Error, Result};
 use roastedduck_function::aggregate::{
     Aggregate, AggregateInput, AggregateOps, StateExport, StateImport, StateLayout, StateTypeInput, States,
     Typed,
@@ -323,7 +323,7 @@ impl<C: Continuous> QuantileKind for ContinuousQuantile<C> {
 /// multiply-add).
 #[inline]
 fn lerp(lo: f64, d: f64, hi: f64) -> f64 {
-    lo.mul_add(1.0 - d, hi * d)
+    lo.contracted_mul_add(1.0 - d, hi * d)
 }
 
 /// Integers interpolated as DOUBLE.

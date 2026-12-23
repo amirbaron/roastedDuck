@@ -6,7 +6,7 @@
 //! (or that the default / NULL applies), then gathers all values with one vectorised
 //! selection.
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{ContractedMulAdd, Error, Result};
 use roastedduck_function::cast::numeric::{interpolate_f64, interpolate_i128};
 use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::kernels::scatter;
@@ -946,7 +946,7 @@ macro_rules! fill_integer {
 fill_integer!(i8, i16, i32, i64, u8, u16, u32, u64);
 
 fn weighted_sum(lo: f64, d: f64, hi: f64) -> f64 {
-    lo.mul_add(1.0 - d, hi * d)
+    lo.contracted_mul_add(1.0 - d, hi * d)
 }
 
 impl FillValue for i128 {

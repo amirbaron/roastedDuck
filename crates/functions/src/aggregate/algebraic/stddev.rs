@@ -3,7 +3,7 @@
 //! with the parallel merge formulas of DuckDB, operation for operation (including the fused
 //! multiply-adds the reference build's compiler forms from `a * b + c` expressions).
 
-use roastedduck_common::{Error, Result};
+use roastedduck_common::{ContractedMulAdd, Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
     Binary, BinaryAggregate, ExportableState, StateExport, StateImport, StateTypeInput, Unary, UnaryAggregate,
@@ -41,7 +41,7 @@ impl StddevState {
             let source_count = source.count as f64;
             let total_count = count as f64;
             let delta = source.mean - self.mean;
-            let mean = (source_count / total_count).mul_add(delta, self.mean);
+            let mean = (source_count / total_count).contracted_mul_add(delta, self.mean);
             self.dsquared =
                 source.dsquared + self.dsquared + delta * delta * source_count * target_count / total_count;
             self.mean = mean;
@@ -245,7 +245,7 @@ impl CovarState {
         let meanx = self.meanx + dx / n;
         let dy = y - self.meany;
         let meany = self.meany + dy / n;
-        let co_moment = dx.mul_add(y - meany, self.co_moment);
+        let co_moment = dx.contracted_mul_add(y - meany, self.co_moment);
         self.meanx = meanx;
         self.meany = meany;
         self.co_moment = co_moment;
@@ -260,8 +260,10 @@ impl CovarState {
             let target_count = self.count as f64;
             let source_count = source.count as f64;
             let total_count = count as f64;
-            let meanx = source_count.mul_add(source.meanx, target_count * self.meanx) / total_count;
-            let meany = source_count.mul_add(source.meany, target_count * self.meany) / total_count;
+            let meanx =
+                source_count.contracted_mul_add(source.meanx, target_count * self.meanx) / total_count;
+            let meany =
+                source_count.contracted_mul_add(source.meany, target_count * self.meany) / total_count;
             let deltax = self.meanx - source.meanx;
             let deltay = self.meany - source.meany;
             self.co_moment = source.co_moment
@@ -402,7 +404,10 @@ impl CorrState {
 
     /// DuckDB 2.0.1's `CorrOperation::Finalize` (without the 1.5 range checks of the
     /// standard deviations).
-    #[allow(clippy::unnecessary_wraps, reason = "the signature of the finalize operations")]
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "the signature of the finalize operations"
+    )]
     pub(crate) fn corr(&self) -> Result<Option<f64>> {
         if self.cov_pop.count == 0 || self.dev_pop_x.count == 0 || self.dev_pop_y.count == 0 {
             return Ok(None);

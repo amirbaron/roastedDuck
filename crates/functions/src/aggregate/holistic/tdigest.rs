@@ -6,6 +6,8 @@
 
 use std::f64::consts::PI;
 
+use roastedduck_common::ContractedMulAdd;
+
 /// A cluster of values (`Centroid`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Centroid {
@@ -130,7 +132,9 @@ impl TDigest {
 
     /// The processed centroids as `(mean, weight)` (`processed()`).
     pub(crate) fn processed_centroids(&self) -> impl Iterator<Item = (f64, f64)> + '_ {
-        self.processed.iter().map(|centroid| (centroid.mean, centroid.weight))
+        self.processed
+            .iter()
+            .map(|centroid| (centroid.mean, centroid.weight))
     }
 
     fn is_dirty(&self) -> bool {
@@ -225,7 +229,7 @@ impl TDigest {
     }
 
     fn integrated_location(&self, q: f64) -> f64 {
-        self.compression * (2.0f64.mul_add(q, -1.0).asin() + PI / 2.0) / PI
+        self.compression * (2.0f64.contracted_mul_add(q, -1.0).asin() + PI / 2.0) / PI
     }
 
     #[allow(clippy::manual_midpoint, reason = "the reference's arithmetic")]
@@ -292,7 +296,7 @@ impl TDigest {
     }
 
     fn weighted_average_sorted(x1: f64, w1: f64, x2: f64, w2: f64) -> f64 {
-        let x = x1.mul_add(w1, x2 * w2) / (w1 + w2);
+        let x = x1.contracted_mul_add(w1, x2 * w2) / (w1 + w2);
         x1.max(x.min(x2))
     }
 
@@ -317,7 +321,7 @@ impl TDigest {
         let index = q * self.processed_weight;
         let (mean0, weight0) = (self.processed[0].mean, self.processed[0].weight);
         if index <= weight0 / 2.0 {
-            return (2.0 * index / weight0).mul_add(mean0 - self.min, self.min);
+            return (2.0 * index / weight0).contracted_mul_add(mean0 - self.min, self.min);
         }
         let position = self.cumulative.partition_point(|&value| value < index);
         if position + 1 < self.cumulative.len() {

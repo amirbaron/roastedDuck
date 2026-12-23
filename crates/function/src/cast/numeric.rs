@@ -1,6 +1,7 @@
 //! Casts from BOOLEAN, integer and floating point types (DuckDB's `numeric_casts.cpp`,
 //! `numeric_cast.hpp` and the `TryCastWithOverflowCheck` family).
 
+use roastedduck_common::ContractedMulAdd;
 use roastedduck_types::bit::{self, BitNumeric};
 use roastedduck_types::format;
 use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, StringHeap, StringT};
@@ -209,7 +210,7 @@ pub fn f64_to_i128(value: f64) -> Option<i128> {
 /// reference build's fused multiply-add. The caller narrows the sum, not the displacement.
 #[inline]
 pub fn interpolate_f64(lo: f64, d: f64, hi: f64) -> f64 {
-    (hi - lo).mul_add(d, lo)
+    (hi - lo).contracted_mul_add(d, lo)
 }
 
 /// DuckDB's HUGEINT `InterpolateOperator` for fill, quantiles and MAD.
@@ -227,7 +228,7 @@ pub fn interpolate_i128(lo: i128, d: f64, hi: i128) -> roastedduck_common::Resul
             Error::out_of_range(format!("Overflow in HUGEINT addition: {lo} + {offset}"))
         })
     } else {
-        convert((lo as f64).mul_add(1.0 - d, hi as f64 * d))
+        convert((lo as f64).contracted_mul_add(1.0 - d, hi as f64 * d))
     }
 }
 

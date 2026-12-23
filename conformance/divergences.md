@@ -485,6 +485,12 @@ SELECT count(x.id) FROM a LEFT JOIN (a x SEMI JOIN (SELECT id, count(*) c FROM h
 ON y.id = y.c + 7) ON a.id = x.id WHERE x.id < 2 OR a.id = a.id;  -- 3; DuckDB: 0
 ```
 
+## Last digit of `entropy` in a window
+
+`entropy` adds one term per distinct value. DuckDB adds them in the order of a hash map,
+roastedDuck in the order of the values, so the last digit can differ in window functions and
+`list_aggregate`. With `GROUP BY` and without, both compute it by the same rewrite and agree.
+
 ## Plans that differ from those of DuckDB 2.0.1
 
 The join order optimizer has the join orders and estimates of DuckDB 2.0.1 in all queries of TPC-H, JOB

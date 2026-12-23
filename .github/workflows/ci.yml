@@ -74,7 +74,8 @@ jobs:
           SLT=target/release/slt ENGINES=rust scripts/regressions.sh
   corpus:
     # DuckDB's sqllogictest corpus on roastedDuck alone: every file that conformance/passing.txt
-    # lists has to pass.
+    # lists has to pass. Then the answers that depend on the platform, next to those of DuckDB's
+    # own release for it.
     if: inputs.corpus
     strategy:
       fail-fast: false
@@ -86,7 +87,8 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       CARGO_PROFILE_RELEASE_DEBUG: 0
-      SLT_MEMORY_LIMIT: 4GB
+      # Two files need more than 4 GB, in DuckDB as well.
+      SLT_MEMORY_LIMIT: 6GB
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -97,9 +99,13 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust
         run: rustup show
-      - name: Build the runner
-        run: cargo build --locked --release -p slt -j 2
+      - name: Build the runner and the shell
+        id: build
+        run: cargo build --locked --release -p slt -p roastedduck-cli -j 2
+      - name: Answers that depend on the platform
+        run: python3 -I scripts/platform-answers.py --binary target/release/roastedDuck --out platform-answers
       - name: SQL corpus
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           target/release/slt run --engine rust --root "$PWD/duckdb" --jobs 3 --timeout-secs 600 --out corpus.jsonl test > corpus.log 2>&1 || true
           sed -n '/^group/,$p' corpus.log
@@ -111,6 +117,7 @@ jobs:
           path: |
             corpus.jsonl
             corpus.log
+            platform-answers/*.txt
           retention-days: 14
   packaging:
     runs-on: ubuntu-24.04

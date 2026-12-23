@@ -2,3 +2,7 @@ doc-valid-idents = ["NumPy", "PyArrow", "DuckDB", "DuckDB's", "SQLite", "Postgre
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+disallowed-methods = [
+    { path = "f64::mul_add", reason = "use ContractedMulAdd, which fuses where DuckDB's builds do" },
+    { path = "f32::mul_add", reason = "use ContractedMulAdd, which fuses where DuckDB's builds do" },
+]
