@@ -134,6 +134,9 @@ pub struct ReadCsvData {
     pub types: Vec<LogicalType>,
     pub reader_bind: MultiFileBindData,
     pub csv_schema: CsvSchema,
+    /// The options of a `COPY` before any file was sniffed. The table has the columns, and each file
+    /// its own dialect.
+    copy_options: Option<CsvReaderOptions>,
     pub union_readers: Vec<CsvUnionData>,
     /// Retain the first reader's estimate across pruning and scan initialization.
     rows_per_file: u64,
@@ -183,6 +186,7 @@ impl ReadCsvData {
             types,
             reader_bind: self.reader_bind.clone(),
             csv_schema: self.csv_schema.clone(),
+            copy_options: self.copy_options.clone(),
             union_readers: self.union_readers.clone(),
             rows_per_file: self.rows_per_file,
             buffer_manager: Mutex::new(
@@ -333,6 +337,27 @@ fn sniff_file(
     })
 }
 
+/// Finds the dialect of a file whose columns are known (`SniffCSVFile` without a schema).
+fn sniff_dialect(
+    casts: &Arc<CastFunctionSet>,
+    mut options: CsvReaderOptions,
+    file_options: &MultiFileOptionsView,
+    path: &ByteString,
+) -> Result<(CsvReaderOptions, Arc<CsvBufferManager>)> {
+    options.file_path.clone_from(path);
+    let buffer_manager = Arc::new(CsvBufferManager::new(&options, path)?);
+    CsvSniffer::new(
+        &mut options,
+        file_options,
+        Arc::clone(&buffer_manager),
+        Arc::clone(casts),
+        true,
+    )
+    .sniff_csv(false)?;
+    options.dialect_options.num_cols = options.name_list.len() as u64;
+    Ok((options, buffer_manager))
+}
+
 fn no_columns_error() -> Error {
     Error::invalid_input(
         "No columns found in CSV files. Provide the columns option or ensure at least one file contains a header or data row.",
@@ -435,6 +460,7 @@ pub fn bind_csv_files(
     let mut csv_schema = CsvSchema::default();
     let mut union_readers = Vec::new();
     let mut first_buffer_manager = None;
+    let mut copy_options = None;
     let mut rows_per_file = 42; // ReadSingleCSVFileCardinality without a sniffer
     let reader_bind;
     if file_options.union_by_name || !file_options.schema.is_empty() {
@@ -485,10 +511,20 @@ pub fn bind_csv_files(
             }
         }
     } else {
-        if options.auto_detect {
+        if let Some((expected_names, expected_types)) = expected {
+            names = expected_names.to_vec();
+            types = expected_types.to_vec();
+            if options.auto_detect {
+                // The other files are sniffed when they are opened.
+                let (sniffed, buffer_manager) = sniff_dialect(casts, options.clone(), &view, &files.files[0])?;
+                if !types.is_empty() {
+                    rows_per_file = buffer_manager.estimated_file_size() / (5 * types.len() as u64);
+                }
+                first_buffer_manager = Some(buffer_manager);
+                copy_options = Some(std::mem::replace(&mut options, sniffed));
+            }
+        } else if options.auto_detect {
             let sampled = match options.files_to_sniff {
-                // The columns are known (COPY).
-                _ if expected.is_some() => 1,
                 -1 => files.files.len(),
                 limit => usize::try_from(limit).unwrap_or(1).min(files.files.len()),
             };
@@ -540,18 +576,6 @@ pub fn bind_csv_files(
         }
     }
     options.finalize()?;
-    if let Some((expected_names, expected_types)) = expected {
-        if expected_types.len() != types.len() {
-            return Err(Error::conversion(roastedduck_common::byte_format!(
-                "Failed to read file(s) \"{}\" - column count mismatch: expected {} columns but found {}",
-                files.first_file().unwrap_or_default(),
-                expected_types.len(),
-                types.len()
-            )));
-        }
-        types = expected_types.to_vec();
-        let _ = expected_names;
-    }
     file_options.verify_column_statistics(&names, &types, casts)?;
     Ok(ReadCsvData {
         files,
@@ -561,6 +585,7 @@ pub fn bind_csv_files(
         types,
         reader_bind,
         csv_schema,
+        copy_options,
         union_readers,
         rows_per_file,
         buffer_manager: Mutex::new(first_buffer_manager),
@@ -618,6 +643,7 @@ fn read_csv_bind(function_name: &str, input: &TableFunctionBindInput<'_>) -> Res
             types: vec![LogicalType::BOOLEAN],
             reader_bind: MultiFileBindData::default(),
             csv_schema: CsvSchema::default(),
+            copy_options: None,
             union_readers: Vec::new(),
             rows_per_file: 0,
             buffer_manager: Mutex::new(None),
@@ -698,13 +724,9 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
             &union_data.types,
             &data.csv_schema,
             None,
-            false,
         )?
     } else {
         let mut options = data.options.clone();
-        if data.files.expand_result() == FileExpandResult::SingleFile {
-            options.auto_detect = false;
-        }
         let mut buffer_manager = None;
         if file_idx == 0 {
             buffer_manager = data
@@ -713,6 +735,14 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
                 .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .filter(|manager| manager.file_path() == file.as_bytes());
+        } else if let Some(copy_options) = &data.copy_options {
+            let (sniffed, manager) = sniff_dialect(&data.casts, copy_options.clone(), &view, file)?;
+            sniffed.finalize()?;
+            options = sniffed;
+            buffer_manager = Some(manager);
+        }
+        if data.copy_options.is_some() || data.files.expand_result() == FileExpandResult::SingleFile {
+            options.auto_detect = false;
         }
         let csv_count = usize::try_from(data.options.dialect_options.num_cols).unwrap_or(usize::MAX);
         CsvFileScan::new(
@@ -725,7 +755,6 @@ fn open_file(data: &ReadCsvData, file_idx: usize, column_ids: &[u64]) -> Result<
             &data.types[..csv_count.min(data.types.len())],
             &data.csv_schema,
             buffer_manager,
-            false,
         )?
     };
     // CreateMapping: by name, the reader converting types itself (`UseCastMap`).
