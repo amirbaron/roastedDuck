@@ -7,6 +7,7 @@
 use roastedduck_common::{Error, Result};
 
 use crate::kernels::binary;
+use crate::row_order::row_order;
 use crate::{
     Interval, LogicalType, NativeType, PhysicalType, Sel, StringT, Vector, VectorKind, partition_rows,
 };
@@ -176,39 +177,45 @@ pub fn union_comparison_unknown(left: &Vector, l: usize, right: &Vector, r: usiz
 
 /// LIST/STRUCT/ARRAY comparisons: NULL at the top level gives NULL; inside, values
 /// compare element-wise with NULLs last and a shorter list before a longer one sharing
-/// its prefix (DuckDB's nested `PositionComparator`). Row by row through `Value`s.
-fn compare_nested(
+/// its prefix (DuckDB's nested `PositionComparator`).
+fn nested_test<'a>(
     op: CompareOp,
-    left: &Vector,
-    right: &Vector,
-    count: usize,
-    result: &mut Vector,
-) -> Result<()> {
-    let mut out = Vector::flat(LogicalType::BOOLEAN, count);
-    for row in 0..count {
+    left: &'a Vector,
+    right: &'a Vector,
+) -> Result<impl Fn(usize) -> Option<bool> + 'a> {
+    let order = row_order(left, right)?;
+    let is_union = left.logical_type().id() == crate::LogicalTypeId::Union;
+    Ok(move |row| {
         if left.is_null(row)
             || right.is_null(row)
-            || (left.logical_type().id() == crate::LogicalTypeId::Union
-                && union_comparison_unknown(left, row, right, row))
+            || (is_union && union_comparison_unknown(left, row, right, row))
         {
-            out.validity_mut().set_invalid(row, count);
-            continue;
+            return None;
         }
-        let ordering = left
-            .get_value(row)
-            .compare_not_distinct(&right.get_value(row))
-            .ok_or_else(|| Error::internal("comparison of differently stored nested values"))?;
-        out.values_mut::<bool>()[row] = match op {
+        let ordering = order(row, row);
+        Some(match op {
             CompareOp::Equal => ordering.is_eq(),
             CompareOp::NotEqual => ordering.is_ne(),
             CompareOp::LessThan => ordering.is_lt(),
             CompareOp::LessThanOrEqual => ordering.is_le(),
             CompareOp::GreaterThan => ordering.is_gt(),
             CompareOp::GreaterThanOrEqual => ordering.is_ge(),
-        };
+        })
+    })
+}
+
+fn compare_nested(op: CompareOp, left: &Vector, right: &Vector, count: usize) -> Result<Vector> {
+    let test = nested_test(op, left, right)?;
+    let mut out = Vector::flat(LogicalType::BOOLEAN, count);
+    let mut nulls = Vec::new();
+    for (row, value) in out.values_mut::<bool>()[..count].iter_mut().enumerate() {
+        match test(row) {
+            Some(result) => *value = result,
+            None => nulls.push(row),
+        }
     }
-    *result = out;
-    Ok(())
+    out.validity_mut().set_all_invalid(nulls, count);
+    Ok(out)
 }
 
 /// Computes `left <op> right` into a BOOLEAN vector; NULL inputs give NULL.
@@ -244,7 +251,7 @@ pub fn compare(
         PhysicalType::Interval => compare_native::<Interval>(op, left, right, count, result),
         PhysicalType::Varchar => compare_strings(op, left, right, count, result),
         PhysicalType::List | PhysicalType::Struct | PhysicalType::Array => {
-            compare_nested(op, left, right, count, result)?;
+            *result = compare_nested(op, left, right, count)?;
         }
         other => {
             return Err(Error::not_implemented(format!(
@@ -300,11 +307,9 @@ pub fn select(
         PhysicalType::Varchar => select_strings(op, args),
         _ => {
             let (left, right, count, positions, true_sel, false_sel) = args;
-            let mut result = Vector::flat(LogicalType::BOOLEAN, 0);
-            compare(op, left, right, count, &mut result)?;
-            let values = result.unified::<bool>();
+            let test = nested_test(op, left, right)?;
             partition_rows(count, positions, true_sel, false_sel, |row| {
-                values.get(row) == Some(true)
+                test(row) == Some(true)
             })
         }
     })

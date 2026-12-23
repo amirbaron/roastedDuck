@@ -30,6 +30,7 @@ mod logical_type;
 mod native;
 pub mod parquet_variant;
 mod physical_type;
+mod row_order;
 pub mod schema_key;
 mod selection;
 mod string_t;
