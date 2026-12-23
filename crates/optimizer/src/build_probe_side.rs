@@ -16,6 +16,8 @@ const COLUMN_COUNT_PENALTY: usize = 2;
 /// Extra build cost of a base table when the other side already has joins (DuckDB's
 /// `PREFER_RIGHT_DEEP_PENALTY`).
 const PREFER_RIGHT_DEEP_PENALTY: f64 = 0.15;
+/// The size of a hash table without rows.
+const MIN_BUILD_SIZE: f64 = 8.0;
 /// `sizeof(ht_entry_t)`.
 const HT_ENTRY_SIZE: usize = 8;
 
@@ -270,8 +272,16 @@ impl BuildProbeSideOptimizer {
         }
         let lhs_cardinality = known_or_estimated_cardinality(&mut op.children[0]);
         let rhs_cardinality = known_or_estimated_cardinality(&mut op.children[1]);
-        let mut left_side_build_cost = build_size(&op.children[0].types, lhs_cardinality);
-        let mut right_side_build_cost = build_size(&op.children[1].types, rhs_cardinality);
+        // If both sides are estimated empty, at least one often is not: the estimate rounds down,
+        // also for the few rows of a parameter table. DuckDB takes them for equally small and
+        // builds on what the larger tables are joined to; here, the narrower rows are built.
+        let is_estimated = lhs_cardinality.max(rhs_cardinality) > 0;
+        let build_size_of = |side: usize, rows: u64| {
+            let rows = if is_estimated { rows } else { 1 };
+            build_size(&op.children[side].types, rows)
+        };
+        let mut left_side_build_cost = build_size_of(0, lhs_cardinality);
+        let mut right_side_build_cost = build_size_of(1, rhs_cardinality);
         let mut swap = false;
         if let LogicalKind::ComparisonJoin(join) = &op.kind
             && join.operator_type == LogicalOperatorType::LogicalComparisonJoin
@@ -297,9 +307,8 @@ impl BuildProbeSideOptimizer {
         let left_child_joins = child_has_joins(&op.children[0]);
         let right_child_joins = child_has_joins(&op.children[1]);
         // A base table on the right against joins on the left: building on the
-        // already-joined tuples is cheaper. Not if nothing is known about either size: what
-        // was joined is then more likely to be large.
-        let is_estimated = lhs_cardinality.max(rhs_cardinality) > 0;
+        // already-joined tuples is cheaper. Not if both are estimated empty: what was joined is
+        // then more likely to be large.
         if is_estimated && right_child_joins == 0 && left_child_joins > 0 {
             right_side_build_cost *= 1.0 + PREFER_RIGHT_DEEP_PENALTY;
         }
@@ -479,10 +488,7 @@ fn child_has_joins(op: &LogicalOperator) -> usize {
 
 /// The estimated size of a hash table on rows of `types` (DuckDB's `GetBuildSize`): the
 /// row width of the tuple layout, penalties for variable-size and nested columns, and
-/// the hash table entries. An input estimated to be empty often is not (the estimate rounds down,
-/// also for the few rows of a parameter table), so it counts as one row and the narrower input
-/// is built; DuckDB takes all of them for equally small and builds on what the larger tables
-/// joined to.
+/// the hash table entries.
 #[allow(clippy::cast_precision_loss)]
 fn build_size(types: &[LogicalType], cardinality: u64) -> f64 {
     let mut types = types.to_vec();
@@ -499,7 +505,7 @@ fn build_size(types: &[LogicalType], cardinality: u64) -> f64 {
         });
     }
     row_width += 3 * HT_ENTRY_SIZE;
-    row_width as f64 * cardinality.max(1) as f64
+    (row_width as f64 * cardinality as f64).max(MIN_BUILD_SIZE)
 }
 
 /// DuckDB's physical type, where BIT values are strings.
