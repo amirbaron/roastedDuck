@@ -424,9 +424,8 @@ impl PartitionedCopy {
         member.append_count += count;
         member.generation.total.fetch_add(count, Ordering::Relaxed);
         if self.should_flush(op, member) {
-            member.generation.full.store(true, Ordering::Release);
             let generation = Arc::clone(&member.generation);
-            self.start_flush(run, &generation)?;
+            self.close_generation(run, &generation)?;
         }
         if self.flushing.load(Ordering::Acquire) {
             self.help_flush(run, local)?;
@@ -502,28 +501,48 @@ impl PartitionedCopy {
         generation.total.load(Ordering::Relaxed) / partitions >= 2 * self.flush_threshold
     }
 
-    /// `InitializeFlush`: writes the generation next, unless another one is being written.
-    fn start_flush(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
+    /// Closes a generation that has enough rows, and writes it next (`CloseInput`,
+    /// `InitializeFlush`).
+    fn close_generation(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
         let complete = {
             let mut schedule = lock(&self.schedule);
-            if schedule.flushing.is_some()
-                || !schedule
-                    .sinking
-                    .as_ref()
-                    .is_some_and(|sinking| Arc::ptr_eq(sinking, generation))
-            {
-                return Ok(());
-            }
-            schedule.flushing = schedule.sinking.take();
-            self.flushing.store(true, Ordering::Release);
-            let mut members = lock(&generation.members);
-            members.closed = true;
-            members.combined == members.joined
+            // Under the lock, together with the start of the flush: a member that finds the
+            // generation full, but no flush to hand its rows in to, blocks until a flush makes
+            // progress, and this one waits for that member.
+            generation.full.store(true, Ordering::Release);
+            self.schedule_flush(&mut schedule, generation)
         };
         if complete {
             self.prepare_flush(run, generation)?;
         }
         Ok(())
+    }
+
+    /// Writes a full generation, or the last one, unless another one is being written.
+    fn start_flush(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
+        let complete = self.schedule_flush(&mut lock(&self.schedule), generation);
+        if complete {
+            self.prepare_flush(run, generation)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the generation the one being written, unless there is one; whether every member
+    /// has handed in its rows already, so that the caller has to prepare the flush.
+    fn schedule_flush(&self, schedule: &mut Schedule, generation: &Arc<Generation>) -> bool {
+        if schedule.flushing.is_some()
+            || !schedule
+                .sinking
+                .as_ref()
+                .is_some_and(|sinking| Arc::ptr_eq(sinking, generation))
+        {
+            return false;
+        }
+        schedule.flushing = schedule.sinking.take();
+        self.flushing.store(true, Ordering::Release);
+        let mut members = lock(&generation.members);
+        members.closed = true;
+        members.combined == members.joined
     }
 
     /// Hands in the thread's part of the generation being written, and works on what there is
