@@ -1,7 +1,9 @@
+use std::sync::Arc;
+
 use crate::operator::{expression_names, set_estimated_cardinality};
 use roastedduck_common::Result;
 use roastedduck_common::tree_renderer::RenderParams;
-use roastedduck_planner::Expression;
+use roastedduck_planner::{Expression, ExpressionKind};
 use roastedduck_types::{DataChunk, LogicalType};
 
 use crate::operator::{ErasedOperator, PhysicalOperator, PhysicalRef};
@@ -11,7 +13,7 @@ use crate::{ExecutionContext, ExpressionExecutor, Operator, OperatorResult};
 #[derive(Debug)]
 pub struct PhysicalProjection {
     types: Vec<LogicalType>,
-    expressions: Vec<Expression>,
+    expressions: Arc<[Expression]>,
     children: [PhysicalRef; 1],
 }
 
@@ -24,7 +26,7 @@ impl PhysicalProjection {
     pub fn new(types: Vec<LogicalType>, expressions: Vec<Expression>, child: PhysicalRef) -> Self {
         Self {
             types,
-            expressions,
+            expressions: expressions.into(),
             children: [child],
         }
     }
@@ -42,6 +44,12 @@ impl PhysicalOperator for PhysicalProjection {
     }
     fn children(&self) -> &[PhysicalRef] {
         &self.children
+    }
+    fn passes_dictionary(&self, column: usize) -> bool {
+        self.select_list().get(column).is_some_and(|expression| {
+            matches!(&expression.kind, ExpressionKind::Reference(reference)
+                if self.children[0].passes_dictionary(reference.index as usize))
+        })
     }
     fn preallocate_output(&self) -> bool {
         false
@@ -70,7 +78,7 @@ impl Operator for PhysicalProjection {
     }
 
     fn local_operator_state(&self, _: &ExecutionContext, (): &()) -> Result<ExpressionExecutor> {
-        ExpressionExecutor::try_new(self.expressions.clone())
+        ExpressionExecutor::try_new(Arc::clone(&self.expressions))
     }
 
     fn execute(

@@ -17,12 +17,12 @@ use roastedduck_row::hash::hash_columns;
 use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection};
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Value, Vector};
 
-use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
-use roastedduck_planner::{Expression, ExpressionKind};
 use crate::ExpressionExecutor;
+use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use crate::parallel::RecursiveExecution;
 use crate::window::collection::copy_into;
 use roastedduck_common::tree_renderer::RenderParams;
+use roastedduck_planner::{Expression, ExpressionKind};
 
 use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
@@ -141,6 +141,9 @@ impl PhysicalOperator for PhysicalCte {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }
@@ -214,7 +217,6 @@ impl CteLocal {
         packed.flush();
         Ok(packed.chunks)
     }
-
 
     /// Adds the rows of `chunk`, whose columns have `types`.
     fn push(&mut self, chunk: &DataChunk, types: &[LogicalType]) -> Result<()> {
@@ -510,6 +512,9 @@ impl PhysicalOperator for PhysicalCteScan {
     fn children(&self) -> &[PhysicalRef] {
         &[]
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
@@ -580,7 +585,11 @@ impl Source for PhysicalCteScan {
                 }
             }
         });
-        Ok(CteScanGlobal {rows, next: AtomicUsize::new(0), offsets})
+        Ok(CteScanGlobal {
+            rows,
+            next: AtomicUsize::new(0),
+            offsets,
+        })
     }
 
     fn local_source_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<Self::Local> {
@@ -728,7 +737,9 @@ impl PhysicalRecursiveCte {
         // publishes the chunks at combine, before the next epoch starts.
         let mut collector = PhysicalResultCollector::with_kind(
             Arc::clone(plan),
-            CollectorKind::Materialized { parallel: recursive.is_some() },
+            CollectorKind::Materialized {
+                parallel: recursive.is_some(),
+            },
         );
         if self.supports_collections() {
             collector = collector.with_max_heap_chunks(MAX_HEAP_CHUNKS);
@@ -775,7 +786,12 @@ impl PhysicalRecursiveCte {
     ) -> Result<KeptRows> {
         let collection = match produced {
             KeptRows::Chunks(chunks) => {
-                return Ok(KeptRows::Chunks(seen.new_rows(ctx, &self.types, chunks, execution)?));
+                return Ok(KeptRows::Chunks(seen.new_rows(
+                    ctx,
+                    &self.types,
+                    chunks,
+                    execution,
+                )?));
             }
             KeptRows::Collection(collection) => collection,
         };
@@ -828,6 +844,9 @@ impl PhysicalOperator for PhysicalRecursiveCte {
     }
     fn children(&self) -> &[PhysicalRef] {
         &[]
+    }
+    fn preallocate_output(&self) -> bool {
+        false
     }
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
@@ -934,9 +953,11 @@ impl KeyDelta {
     /// equal and therefore does not trigger another iteration.
     fn changed(self, keyed: &KeyedRows, plan: &RecursiveKeys) -> Result<Vec<usize>> {
         let mut changed = Vec::new();
-        let mut comparisons: Vec<_> = plan.comparisons.iter().map(|expr| {
-            expr.as_ref().map(|e| ExpressionExecutor::new(vec![e.clone()]))
-        }).collect();
+        let mut comparisons: Vec<_> = plan
+            .comparisons
+            .iter()
+            .map(|expr| expr.as_ref().map(|e| ExpressionExecutor::new(vec![e.clone()])))
+            .collect();
         for batch in self.slots.chunks(STANDARD_VECTOR_SIZE / 2) {
             let mut dirty: Vec<_> = batch.iter().map(|slot| self.before[slot].is_none()).collect();
             for (&index, comparison) in plan.payload.iter().zip(&mut comparisons) {
@@ -1041,7 +1062,14 @@ impl RecursiveKeys {
             aggregates.clear();
             arguments.clear();
         }
-        Ok(Self { columns: columns.to_vec(), keys, payload, comparisons, aggregates, arguments })
+        Ok(Self {
+            columns: columns.to_vec(),
+            keys,
+            payload,
+            comparisons,
+            aggregates,
+            arguments,
+        })
     }
 }
 
@@ -1182,13 +1210,7 @@ impl PhysicalRecursiveCte {
                     };
                     let changed = changes.changed(keyed, keys)?;
                     if let Some(start) = start {
-                        execution.delta(
-                            start,
-                            count,
-                            touched,
-                            new_keys,
-                            changed.len(),
-                        );
+                        execution.delta(start, count, touched, new_keys, changed.len());
                     }
                     return keyed
                         .selected_chunks(&self.types, changed.into_iter())
@@ -1299,9 +1321,7 @@ impl Source for PhysicalRecursiveCte {
         // With `USING KEY` the rows are only returned once the recursion ends.
         let returns_iterations = self.key_columns.is_none();
         loop {
-            if (returns_iterations || iteration.finished)
-                && iteration.next < iteration.rows.chunk_count()
-            {
+            if (returns_iterations || iteration.finished) && iteration.next < iteration.rows.chunk_count() {
                 iteration.rows.read(&mut iteration.scan, iteration.next, chunk)?;
                 iteration.next += 1;
                 iteration.progress.emitted += chunk.len();

@@ -128,7 +128,10 @@ impl PhysicalTopN {
             types: self.types.clone(),
             modifiers: self.modifiers()?,
             executor: ExpressionExecutor::new(
-                self.orders.iter().map(|order| order.expression.clone()).collect(),
+                self.orders
+                    .iter()
+                    .map(|order| order.expression.clone())
+                    .collect::<Vec<_>>(),
             ),
             heap_size,
             heap: BinaryHeap::new(),

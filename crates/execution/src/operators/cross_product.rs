@@ -34,6 +34,9 @@ impl PhysicalOperator for PhysicalCrossProduct {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
     }

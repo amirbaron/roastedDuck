@@ -181,6 +181,18 @@ pub struct ListLambdaBindData {
     pub has_index: bool,
     /// Whether `list_reduce` has an initial value.
     pub has_initial: bool,
+    /// The connection whose interruption stops the evaluation (DuckDB's
+    /// `ExpressionState::GetContext`), if the call was bound for one.
+    pub client: Option<Arc<FunctionClient>>,
+}
+
+impl ListLambdaBindData {
+    /// Fails once the query was interrupted or ran past its deadline.
+    pub fn interrupt_check(&self) -> Result<()> {
+        self.client
+            .as_ref()
+            .map_or(Ok(()), |client| client.interrupt_check())
+    }
 }
 
 impl FunctionData for ListLambdaBindData {

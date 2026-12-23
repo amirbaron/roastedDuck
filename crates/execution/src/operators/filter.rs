@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::operator::set_estimated_cardinality;
 use roastedduck_common::Result;
 use roastedduck_common::tree_renderer::RenderParams;
@@ -11,16 +13,16 @@ use crate::{ExecutionContext, ExpressionExecutor, Operator, OperatorResult};
 #[derive(Debug)]
 pub struct PhysicalFilter {
     types: Vec<LogicalType>,
-    predicate: Expression,
+    /// One expression: the conjunction of all filter expressions.
+    predicate: Arc<[Expression]>,
     children: [PhysicalRef; 1],
 }
 
 impl PhysicalFilter {
-    /// `predicate` is the conjunction of all filter expressions.
     pub fn new(types: Vec<LogicalType>, predicate: Expression, child: PhysicalRef) -> Self {
         Self {
             types,
-            predicate,
+            predicate: Arc::new([predicate]),
             children: [child],
         }
     }
@@ -39,6 +41,12 @@ impl PhysicalOperator for PhysicalFilter {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn passes_dictionary(&self, column: usize) -> bool {
+        self.children[0].passes_dictionary(column)
+    }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_operator(&self) -> Option<&dyn ErasedOperator> {
         Some(self)
     }
@@ -48,7 +56,7 @@ impl PhysicalOperator for PhysicalFilter {
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
         let mut result = RenderParams::new();
-        result.insert("__expression__".to_owned(), self.predicate.name());
+        result.insert("__expression__".to_owned(), self.predicate[0].name());
         set_estimated_cardinality(&mut result, estimated_cardinality);
         result
     }
@@ -62,9 +70,9 @@ pub struct FilterState {
 }
 
 impl FilterState {
-    pub(crate) fn new(predicate: &Expression) -> Result<Self> {
+    pub(crate) fn new(predicate: &Arc<[Expression]>) -> Result<Self> {
         Ok(Self {
-            executor: ExpressionExecutor::try_new(vec![predicate.clone()])?,
+            executor: ExpressionExecutor::try_new(Arc::clone(predicate))?,
             selection: Vec::new(),
         })
     }

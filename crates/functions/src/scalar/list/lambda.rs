@@ -24,12 +24,18 @@ use crate::scalar::nested::{ListInput, all_constant};
 type BindResult = Result<Option<Arc<dyn FunctionData>>>;
 
 /// `ListLambdaBindData` of a call that keeps its lambda.
-fn lambda_data(return_type: &LogicalType, has_index: bool, has_initial: bool) -> Arc<dyn FunctionData> {
+fn lambda_data(
+    input: &BindInput<'_>,
+    return_type: &LogicalType,
+    has_index: bool,
+    has_initial: bool,
+) -> Arc<dyn FunctionData> {
     Arc::new(ListLambdaBindData {
         return_type: return_type.clone(),
         has_lambda: true,
         has_index,
         has_initial,
+        client: Some(Arc::clone(input.client)),
     })
 }
 
@@ -88,6 +94,7 @@ fn prepare_bind(
                 has_lambda: false,
                 has_index: false,
                 has_initial: false,
+                client: None,
             })))
         }
         LogicalTypeId::Unknown => Err(crate::parameter_not_resolved()),
@@ -114,6 +121,7 @@ fn bind_transform(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindR
     }
     function.return_type = LogicalType::list(lambda.return_type.clone());
     Ok(Some(lambda_data(
+        input,
         &function.return_type,
         lambda.parameter_count == 2,
         false,
@@ -132,6 +140,7 @@ fn bind_filter(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResu
     };
     function.return_type = list;
     Ok(Some(lambda_data(
+        input,
         &function.return_type,
         lambda.parameter_count == 2,
         false,
@@ -170,6 +179,7 @@ fn bind_reduce(function: &mut ScalarFunction, input: &BindInput<'_>) -> BindResu
     }
     function.return_type = accumulator;
     Ok(Some(lambda_data(
+        input,
         &function.return_type,
         lambda.parameter_count == 3,
         has_initial,
@@ -308,6 +318,7 @@ fn execute_lambda(
         }
         for index in 0..entry.length {
             if element_rows.len() == STANDARD_VECTOR_SIZE {
+                data.interrupt_check()?;
                 run_batch(
                     &mut element_rows,
                     &mut source_rows,
@@ -461,6 +472,7 @@ fn reduce(args: &DataChunk, state: &mut FunctionState, result: &mut Vector) -> R
     let initial_offset = usize::from(!data.has_initial);
     let mut loops = 0usize;
     loop {
+        data.interrupt_check()?;
         let loops_offset = loops + initial_offset;
         let mut right_rows = Vec::new();
         let mut left_rows = Vec::new();

@@ -65,6 +65,9 @@ impl PhysicalOperator for PhysicalColumnDataScan {
     fn children(&self) -> &[PhysicalRef] {
         &[]
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }

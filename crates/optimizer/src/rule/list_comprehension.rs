@@ -123,6 +123,11 @@ fn list_call(
     return_type: LogicalType,
     has_index: bool,
 ) -> Expression {
+    let client = call
+        .bind_info
+        .as_ref()
+        .and_then(|data| data.as_any().downcast_ref::<ListLambdaBindData>())
+        .and_then(|data| data.client.clone());
     let mut function = call.function.clone();
     function.arguments[0] = children[0].return_type.clone();
     function.return_type = return_type.clone();
@@ -131,6 +136,7 @@ fn list_call(
         has_lambda: true,
         has_index,
         has_initial: false,
+        client,
     };
     let mut result = Expression::function(function, children, Some(Arc::new(bind)), call.is_operator);
     if let ExpressionKind::Function(f) = &mut result.kind {

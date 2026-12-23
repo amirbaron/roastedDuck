@@ -67,6 +67,7 @@ impl PlanReader<'_> {
                     has_lambda: body.is_some(),
                     has_index: d.read_property(102, "has_index")?,
                     has_initial: d.read_property_with_default(103, "has_initial")?,
+                    client: None,
                 };
                 Ok((data, body))
             })?;

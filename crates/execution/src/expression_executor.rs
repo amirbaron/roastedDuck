@@ -10,6 +10,8 @@
 
 mod dictionary;
 
+use std::sync::Arc;
+
 use roastedduck_common::{Error, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters, cast_vector};
 use roastedduck_function::{FunctionState, NullHandling};
@@ -36,8 +38,8 @@ struct ExpressionState {
     arguments: DataChunk,
     /// The vector of a constant, built on first use and shared by every result.
     constant: Option<Vector>,
-    /// The results for a dictionary's entries, if the expression may be evaluated on them.
-    dictionary: Option<DictionaryResults>,
+    /// The results for a dictionary's entries.
+    dictionary: DictionaryResults,
 }
 
 impl ExpressionState {
@@ -60,7 +62,7 @@ impl ExpressionState {
                 .collect(),
             arguments: DataChunk::default(),
             constant: None,
-            dictionary: DictionaryResults::for_expression(expression),
+            dictionary: DictionaryResults::default(),
         }
     }
 }
@@ -94,15 +96,17 @@ impl roastedduck_function::LambdaExecutor for LambdaRunner {
     }
 }
 
-/// Evaluates bound expressions over data chunks.
+/// Evaluates bound expressions over data chunks. An operator shares its expressions with the
+/// executors of its threads.
 #[derive(Debug)]
 pub struct ExpressionExecutor {
-    expressions: Vec<Expression>,
+    expressions: Arc<[Expression]>,
     states: Vec<ExpressionState>,
 }
 
 impl ExpressionExecutor {
-    pub fn new(expressions: Vec<Expression>) -> Self {
+    pub fn new(expressions: impl Into<Arc<[Expression]>>) -> Self {
+        let expressions = expressions.into();
         let states = expressions.iter().map(ExpressionState::for_expression).collect();
         Self { expressions, states }
     }
@@ -110,7 +114,8 @@ impl ExpressionExecutor {
     /// An executor for `expressions`, or the error of preparing one of their function calls
     /// ([`roastedduck_function::FunctionData::init_error`]): DuckDB raises it when the
     /// executor is made, also if there are no rows. [`Self::new`] leaves it to the evaluation.
-    pub fn try_new(expressions: Vec<Expression>) -> Result<Self> {
+    pub fn try_new(expressions: impl Into<Arc<[Expression]>>) -> Result<Self> {
+        let expressions = expressions.into();
         match expressions.iter().find_map(initialization_error) {
             Some(error) => Err(error.clone()),
             None => Ok(Self::new(expressions)),
@@ -309,7 +314,7 @@ fn execute_expression(
             Ok(compact(input.column(index).clone(), sel))
         }
         ExpressionKind::Function(function) => {
-            execute_function(function, state, input, sel, count).map_err(|error| {
+            execute_function(expression, function, state, input, sel, count).map_err(|error| {
                 // `ThrowDivisionByZero` names the expression that divided by zero.
                 if error.raw_message_bytes() == roastedduck_function::DIVISION_BY_ZERO_MARKER.as_bytes() {
                     Error::invalid_input(roastedduck_function::division_by_zero_message(
@@ -327,7 +332,7 @@ fn execute_expression(
             let left = execute(&comparison.left, left_state, input, sel, count)?;
             let right = execute(&comparison.right, right_state, input, sel, count)?;
             let arguments = [left, right];
-            if let Some(result) = compare_dictionary(expression.expression_type, state, &arguments, count)? {
+            if let Some(result) = compare_dictionary(expression, state, &arguments, count)? {
                 return Ok(result);
             }
             let [left, right] = &arguments;
@@ -375,6 +380,7 @@ fn execute_expression(
 }
 
 fn execute_function(
+    expression: &Expression,
     function: &BoundFunctionExpression,
     state: &mut ExpressionState,
     input: &DataChunk,
@@ -393,14 +399,12 @@ fn execute_function(
         arguments.push(argument);
     }
     state.function.bind_data.clone_from(&function.bind_info);
-    if let Some(dictionary) = &mut state.dictionary {
-        let kernel_state = &mut state.function;
-        let result = dictionary.evaluate(&arguments, count, |arguments, count| {
-            call_kernel(function, &DataChunk::new(arguments.to_vec(), count), kernel_state)
-        })?;
-        if let Some(result) = result {
-            return Ok(result);
-        }
+    let kernel_state = &mut state.function;
+    let result = (state.dictionary).evaluate(expression, &arguments, count, |arguments, count| {
+        call_kernel(function, &DataChunk::new(arguments.to_vec(), count), kernel_state)
+    })?;
+    if let Some(result) = result {
+        return Ok(result);
     }
     state.arguments.set_columns(arguments, count);
     call_kernel(function, &state.arguments, &mut state.function)
@@ -455,16 +459,15 @@ fn execute_cast(
     if constant && child.is_null(0) && expression.return_type.id() != LogicalTypeId::Union {
         return Ok(Vector::constant_null(expression.return_type.clone()));
     }
-    if let Some(dictionary) = &mut state.dictionary {
-        let result = dictionary.evaluate(std::slice::from_ref(&child), count, |arguments, count| {
-            let mut result = Vector::flat(expression.return_type.clone(), count);
-            cast.bound_cast
-                .execute(&arguments[0], &mut result, count, &mut parameters)?;
-            Ok(result)
-        })?;
-        if let Some(result) = result {
-            return Ok(result);
-        }
+    let arguments = std::slice::from_ref(&child);
+    let result = (state.dictionary).evaluate(expression, arguments, count, |arguments, count| {
+        let mut result = Vector::flat(expression.return_type.clone(), count);
+        cast.bound_cast
+            .execute(&arguments[0], &mut result, count, &mut parameters)?;
+        Ok(result)
+    })?;
+    if let Some(result) = result {
+        return Ok(result);
     }
     let count = if constant { 1 } else { count };
     let mut result = Vector::flat(expression.return_type.clone(), count);
@@ -761,7 +764,7 @@ fn select(
             let left = execute(&comparison.left, left_state, input, sel, count)?;
             let right = execute(&comparison.right, right_state, input, sel, count)?;
             let arguments = [left, right];
-            if let Some(result) = compare_dictionary(expression_type, state, &arguments, count)? {
+            if let Some(result) = compare_dictionary(expression, state, &arguments, count)? {
                 return Ok(partition(
                     &result.unified::<bool>(),
                     sel,
@@ -815,16 +818,13 @@ fn simple_compare_op(expression_type: ExpressionType) -> Option<CompareOp> {
 /// The comparison evaluated once per entry of the dictionary one side comes from, if it can
 /// be.
 fn compare_dictionary(
-    expression_type: ExpressionType,
+    expression: &Expression,
     state: &mut ExpressionState,
     arguments: &[Vector; 2],
     count: usize,
 ) -> Result<Option<Vector>> {
-    let Some(dictionary) = &mut state.dictionary else {
-        return Ok(None);
-    };
-    dictionary.evaluate(arguments, count, |arguments, count| match arguments {
-        [left, right] => compare_vectors(expression_type, left, right, count),
+    (state.dictionary).evaluate(expression, arguments, count, |arguments, count| match arguments {
+        [left, right] => compare_vectors(expression.expression_type, left, right, count),
         _ => Err(Error::internal("comparison must have two arguments")),
     })
 }
@@ -850,33 +850,30 @@ fn select_and(
     true_sel: Option<&mut Vec<u32>>,
     false_sel: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
-    let mut current: Option<Vec<u32>> = sel.map(<[u32]>::to_vec);
+    let mut passing: Option<Vec<u32>> = None;
     let mut current_count = count;
-    let mut failed_rows = Vec::new();
     for (child, child_state) in children.iter().zip(&mut state.children) {
-        let mut passing = Vec::with_capacity(current_count);
-        let mut failing = Vec::new();
-        let passed = select(
+        let mut child_passing = Vec::with_capacity(current_count);
+        current_count = select(
             child,
             child_state,
             input,
-            current.as_deref(),
+            passing.as_deref().or(sel),
             current_count,
-            Some(&mut passing),
-            false_sel.is_some().then_some(&mut failing),
+            Some(&mut child_passing),
+            None,
         )?;
-        failed_rows = merge_sorted(failed_rows, failing);
-        current_count = passed;
-        current = Some(passing);
+        passing = Some(child_passing);
         if current_count == 0 {
             break;
         }
     }
-    if let Some(true_sel) = true_sel {
-        true_sel.extend_from_slice(current.as_deref().unwrap_or_default());
-    }
+    let passing = passing.unwrap_or_default();
     if let Some(false_sel) = false_sel {
-        false_sel.extend_from_slice(&failed_rows);
+        add_other_rows(sel, count, &passing, false_sel);
+    }
+    if let Some(true_sel) = true_sel {
+        true_sel.extend_from_slice(&passing);
     }
     Ok(current_count)
 }
@@ -890,64 +887,67 @@ fn select_or(
     true_sel: Option<&mut Vec<u32>>,
     false_sel: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
-    let mut current: Option<Vec<u32>> = sel.map(<[u32]>::to_vec);
+    // The rows that failed every child so far, once a row passed one.
+    let mut failing: Option<Vec<u32>> = None;
     let mut current_count = count;
-    let mut passed_rows = Vec::new();
-    let mut result_count = 0;
     for (index, (child, child_state)) in children.iter().zip(&mut state.children).enumerate() {
-        let mut passing = Vec::new();
-        let mut failing = Vec::with_capacity(current_count);
-        // No one reads the rows that fail the last child, unless the caller does.
-        let needs_failing = false_sel.is_some() || index + 1 < children.len();
+        // No one reads the rows that fail the last child, unless the caller wants rows.
+        let needs_failing = true_sel.is_some() || false_sel.is_some() || index + 1 < children.len();
+        let mut child_failing = Vec::with_capacity(if needs_failing { current_count } else { 0 });
         let passed = select(
             child,
             child_state,
             input,
-            current.as_deref(),
+            failing.as_deref().or(sel),
             current_count,
-            true_sel.is_some().then_some(&mut passing),
-            needs_failing.then_some(&mut failing),
+            None,
+            needs_failing.then_some(&mut child_failing),
         )?;
         if passed > 0 {
-            result_count += passed;
-            passed_rows = merge_sorted(passed_rows, passing);
             current_count -= passed;
-            current = Some(failing);
+            failing = Some(child_failing);
         }
         if current_count == 0 {
             break;
         }
     }
-    if let Some(true_sel) = true_sel {
-        true_sel.extend_from_slice(&passed_rows);
+    match failing {
+        Some(failing) => {
+            if let Some(true_sel) = true_sel {
+                add_other_rows(sel, count, &failing, true_sel);
+            }
+            if let Some(false_sel) = false_sel {
+                false_sel.extend_from_slice(&failing);
+            }
+        }
+        None => {
+            if let Some(false_sel) = false_sel {
+                add_other_rows(sel, count, &[], false_sel);
+            }
+        }
     }
-    if let Some(false_sel) = false_sel {
-        let remaining = current.unwrap_or_else(|| (0..count).map(|i| row(None, i)).collect());
-        false_sel.extend_from_slice(&remaining[..current_count]);
-    }
-    Ok(result_count)
+    Ok(count - current_count)
 }
 
-/// The rows of two sorted selections without common rows, sorted (`MergeSortedSelection`).
-fn merge_sorted(left: Vec<u32>, right: Vec<u32>) -> Vec<u32> {
-    if left.is_empty() {
-        return right;
+/// Adds the first `count` rows of `sel` to `others` except for `rows`, which are some of them in
+/// the same order. DuckDB collects the rows of every term instead, and merges those that passed a
+/// term of an OR into the ones before (`MergeSortedSelection`).
+fn add_other_rows(sel: Option<&[u32]>, count: usize, rows: &[u32], others: &mut Vec<u32>) {
+    others.reserve(count - rows.len());
+    let mut next = 0;
+    match sel {
+        None => {
+            for &row in rows {
+                others.extend(next..row);
+                next = row + 1;
+            }
+            others.extend(next..count as u32);
+        }
+        Some(sel) => {
+            let mut rows = rows.iter().peekable();
+            others.extend((sel[..count].iter()).filter(|row| rows.next_if_eq(row).is_none()));
+        }
     }
-    if right.is_empty() {
-        return left;
-    }
-    let mut merged = Vec::with_capacity(left.len() + right.len());
-    let (mut l, mut r) = (0, 0);
-    while l < left.len() && r < right.len() {
-        let (left, right) = (left[l], right[r]);
-        let take_left = left < right;
-        merged.push(if take_left { left } else { right });
-        l += usize::from(take_left);
-        r += usize::from(!take_left);
-    }
-    merged.extend_from_slice(&left[l..]);
-    merged.extend_from_slice(&right[r..]);
-    merged
 }
 
 /// Compares two vectors row by row (DuckDB's `VectorOperations::Equals` and friends,

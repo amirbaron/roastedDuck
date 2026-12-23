@@ -173,6 +173,9 @@ impl PhysicalOperator for PhysicalStreamingLimit {
     fn children(&self) -> &[PhysicalRef] {
         &self.children
     }
+    fn preallocate_output(&self) -> bool {
+        false
+    }
     fn as_operator(&self) -> Option<&dyn ErasedOperator> {
         Some(self)
     }
@@ -278,6 +281,9 @@ impl PhysicalOperator for PhysicalLimit {
     }
     fn children(&self) -> &[PhysicalRef] {
         &self.children
+    }
+    fn preallocate_output(&self) -> bool {
+        false
     }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)
@@ -483,6 +489,9 @@ impl PhysicalOperator for PhysicalLimitPercent {
     }
     fn children(&self) -> &[PhysicalRef] {
         &self.children
+    }
+    fn preallocate_output(&self) -> bool {
+        false
     }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)

@@ -327,12 +327,14 @@ impl PhysicalStreamingWindow {
                     remaining: NthValueState::index(wexpr)
                         .ok_or_else(|| Error::internal("non-streamable NTH_VALUE in streaming window"))?,
                     value: Vector::constant_null(wexpr.return_type.clone()),
-                    executor: ExpressionExecutor::new(window.children.iter().take(1).cloned().collect()),
+                    executor: ExpressionExecutor::new(
+                        window.children.iter().take(1).cloned().collect::<Vec<_>>(),
+                    ),
                 })),
                 ExpressionType::WindowFirstValue | ExpressionType::WindowLastValue => {
                     // The first row's value.
                     let mut executor =
-                        ExpressionExecutor::new(window.children.iter().take(1).cloned().collect());
+                        ExpressionExecutor::new(window.children.iter().take(1).cloned().collect::<Vec<_>>());
                     let mut values = DataChunk::default();
                     executor.execute(input, &mut values)?;
                     FunctionState::Constant(Vector::constant(&values.column(0).get_value(0))?)
@@ -354,7 +356,9 @@ impl PhysicalStreamingWindow {
                     FunctionState::LeadLag(LeadLagState {
                         offset: parameters.offset,
                         buffered,
-                        executor: ExpressionExecutor::new(window.children.iter().take(1).cloned().collect()),
+                        executor: ExpressionExecutor::new(
+                            window.children.iter().take(1).cloned().collect::<Vec<_>>(),
+                        ),
                         prev,
                     })
                 }
@@ -424,7 +428,8 @@ impl PhysicalStreamingWindow {
         }
         // Ignoring NULLs after a NULL start: look for the first non-NULL value.
         let count = input.len();
-        let mut executor = ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect());
+        let mut executor =
+            ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect::<Vec<_>>());
         let mut values = DataChunk::default();
         executor.execute(input, &mut values)?;
         let argument = values.column(0);
@@ -444,7 +449,8 @@ impl PhysicalStreamingWindow {
 
     fn last_value(wexpr: &WindowExpression, prev: &mut Vector, input: &DataChunk) -> Result<Vector> {
         let count = input.len();
-        let mut executor = ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect());
+        let mut executor =
+            ExpressionExecutor::new(wexpr.window.children.iter().take(1).cloned().collect::<Vec<_>>());
         let mut values = DataChunk::default();
         executor.execute(input, &mut values)?;
         let argument = values.column(0).flattened(count);

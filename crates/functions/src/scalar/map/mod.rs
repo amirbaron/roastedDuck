@@ -304,18 +304,7 @@ fn key_positions(maps: &Vector, target: &Vector, count: usize) -> Result<Vector>
         .map(|(child, size)| (child.clone(), size))
         .ok_or_else(|| Error::internal("map function on a non-map vector"))?;
     let keys = struct_field(&child, 0, child_size)?;
-    let mut positions = Vector::flat(LogicalType::INTEGER, count.max(1));
-    list_search(
-        maps,
-        &keys,
-        child_size,
-        target,
-        count,
-        true,
-        false,
-        &mut positions,
-    )?;
-    Ok(positions)
+    list_search(maps, (&keys, child_size), target, count, true, false)
 }
 
 /// `map_extract(map, key)`: a list with the value of the key, or an empty list.
