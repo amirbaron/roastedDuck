@@ -26,10 +26,11 @@ SELECT count(*), sum(a), max(b) FROM read_csv('__TEST_DIR__/sniff_each_*.csv');
 30006	449985007.5	x2
 
 # only the first file is looked at
+# Which of the two other files the error names depends on the threads.
 statement error
 SELECT count(*), sum(a), max(b) FROM read_csv('__TEST_DIR__/sniff_each_*.csv', files_to_sniff = 1);
 ----
-Column with name: "b" is expected to have type: BIGINT But has type: VARCHAR
+Schema mismatch between globbed files
 
 query II
 SELECT column_name, column_type FROM (DESCRIBE FROM read_csv('__TEST_DIR__/sniff_each_*.csv', files_to_sniff = 2));
