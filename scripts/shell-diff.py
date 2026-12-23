@@ -290,6 +290,9 @@ def normalize(result, case):
     rules = [(re.compile(rb"(?:DuckDB|roastedDuck) (?=v\d)"), b"PRODUCT "),
              (re.compile(rb"\(DuckDB-compatible, "), b"("),
              (re.compile(rb"v0\.0\.1 \(Unknown Version\)|v1\.5\.6 \(Variegata\)|v2\.0\.1 \(Cyanoptera\)"), b"VERSION")]
+    if case.get("pty"):
+        # The terminal of macOS repeats the return of a newline now and then, for either shell.
+        rules.append((re.compile(rb"\r\r\n"), b"\r\n"))
     rules += [(re.compile(p.encode()), r.encode()) for p, r in case.get("normalize", [])]
     out = dict(result)
     for key in ("stdout", "stderr"):
