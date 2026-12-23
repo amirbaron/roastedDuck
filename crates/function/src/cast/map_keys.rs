@@ -8,12 +8,12 @@ use roastedduck_types::{ListEntry, ValidityMask, Value, Vector};
 
 use super::CastParameters;
 
-pub(super) const NULL_KEY: &str = "Map keys can not be NULL.";
-pub(super) const DUPLICATE_KEY: &str = "Map keys must be unique.";
+const NULL_KEY: &str = "Map keys can not be NULL.";
+const DUPLICATE_KEY: &str = "Map keys must be unique.";
 
 /// Why the keys of one map are invalid, or `None` if they are valid. `scratch` is reused
 /// between maps.
-fn invalid_reason(keys: &Vector, entry: ListEntry, scratch: &mut Vec<Value>) -> Option<&'static str> {
+pub(super) fn invalid_reason(keys: &Vector, entry: ListEntry, scratch: &mut Vec<Value>) -> Option<&'static str> {
     // The first violation in entry order wins, so a NULL key only counts if the keys before
     // it are distinct.
     scratch.clear();

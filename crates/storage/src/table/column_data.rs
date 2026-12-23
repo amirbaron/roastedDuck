@@ -1991,7 +1991,7 @@ impl ColumnData {
             }
             let mut values = Vector::flat(field_type, count.max(1));
             let scanned = shredded.scan_into(None, shredded_state, &mut values, count, 0)?;
-            let variants = super::variant_column_data::primitive_to_variant(&values, scanned, &self.ty)?;
+            let variants = roastedduck_types::variant::encode_vector(&values, scanned)?;
             if result_offset == 0 {
                 *result = variants;
             } else {

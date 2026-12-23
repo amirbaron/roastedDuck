@@ -1,18 +1,48 @@
-//! Convert Parquet's `value/typed_value` groups into the same column tree
-//! and row-local VARIANT pools used by native storage.
+//! Reading Parquet's VARIANT columns: `metadata` dictionaries with `value`/`typed_value` groups,
+//! which nest in shredded columns.
+
+use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
-use roastedduck_storage::table::variant_column_data::from_shredded_columns;
-use roastedduck_types::variant::{VariantData, unshredded_type};
-use roastedduck_types::variant_value::append_value;
-use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, PhysicalType, Vector};
+use roastedduck_types::parquet_variant::{ValueDecoder, VariantMetadata, for_each_field, is_null, is_object};
+use roastedduck_types::variant_shredding::{Leftover, Leftovers, Level, typed_struct, unshred};
+use roastedduck_types::variant_vector::VariantVectorBuilder;
+use roastedduck_types::{
+    LogicalType, LogicalTypeId, MergedVariants, Sel, StringT, TypedVariants, Unified, Vector, VectorKind,
+};
 
-use roastedduck_types::parquet_variant::{VariantMetadata, decode};
-use roastedduck_types::variant_value::VariantValue;
+/// The strings of a VARCHAR or BLOB vector.
+#[derive(Clone, Copy)]
+struct Strings<'a> {
+    vector: &'a Vector,
+    values: Unified<'a, StringT>,
+}
+
+impl<'a> Strings<'a> {
+    fn new(vector: &'a Vector) -> Self {
+        Self {
+            vector,
+            values: vector.unified(),
+        }
+    }
+
+    /// The string of row `row`; `None` for NULL.
+    #[inline]
+    fn get(&self, row: usize) -> Option<&'a [u8]> {
+        let slot = self.values.slot(row);
+        let is_valid = self.values.validity.is_valid(slot);
+        is_valid.then(|| self.vector.string_value(&self.values.values[slot]))
+    }
+
+    /// Whether the first `count` rows are NULL.
+    fn are_null(&self, count: usize) -> bool {
+        matches!(self.values.sel, Sel::Identity) && self.values.validity.count_valid(0..count) == 0
+    }
+}
 
 /// The `value` and `typed_value` vectors of a variant group.
 struct Group<'a> {
-    value: &'a Vector,
+    value: Strings<'a>,
     typed_value: Option<&'a Vector>,
 }
 
@@ -37,214 +67,221 @@ fn group_of(vector: &Vector) -> Result<Group<'_>> {
     }
     let value =
         value.ok_or_else(|| Error::invalid_input("Required column 'value' not found in Variant group"))?;
-    Ok(Group { value, typed_value })
+    Ok(Group {
+        value: Strings::new(value),
+        typed_value,
+    })
 }
 
-fn check_leaf(typed_value: &Vector, count: usize) -> Result<()> {
+/// Whether typed values of type `ty` stand for VARIANTs (`ShreddedLeafTypeId`).
+fn is_supported_leaf(ty: &LogicalType) -> bool {
     use LogicalTypeId as L;
-    let ty = typed_value.logical_type();
-    let supported = match ty.id() {
+    matches!(
+        ty.id(),
         L::Boolean
-        | L::TinyInt
-        | L::SmallInt
-        | L::Integer
-        | L::BigInt
-        | L::Float
-        | L::Double
-        | L::Date
-        | L::Time
-        | L::TimestampTz
-        | L::TimestampTzNs
-        | L::Timestamp
-        | L::TimestampNs
-        | L::Blob
-        | L::Varchar
-        | L::Uuid => true,
-        L::Decimal => {
-            if !matches!(
-                ty.physical_type(),
-                PhysicalType::Int16 | PhysicalType::Int32 | PhysicalType::Int64 | PhysicalType::Int128
-            ) {
-                return Err(Error::not_implemented(format!(
-                    "Decimal with PhysicalType ({:?}) not implemented for shredded Variant",
-                    ty.physical_type()
-                )));
-            }
-            true
-        }
-        _ => false,
-    };
-    if !supported {
-        return Err(Error::not_implemented(format!(
-            "Variant shredding on type: '{ty}' is not implemented"
-        )));
-    }
-    if ty.id() == L::Varchar {
-        for row in 0..count {
-            if !typed_value.is_null(row) && std::str::from_utf8(typed_value.string_bytes(row)).is_err() {
-                return Err(Error::internal(
-                    "Can't decode Variant string, it isn't valid UTF8",
-                ));
-            }
-        }
-    }
-    Ok(())
+            | L::TinyInt
+            | L::SmallInt
+            | L::Integer
+            | L::BigInt
+            | L::Float
+            | L::Double
+            | L::Decimal
+            | L::Date
+            | L::Time
+            | L::TimestampTz
+            | L::TimestampTzNs
+            | L::Timestamp
+            | L::TimestampNs
+            | L::Blob
+            | L::Varchar
+            | L::Uuid
+    )
 }
 
-/// Assemble a struct by reference. The field vectors already own their buffers.
-fn structure(fields: Vec<(roastedduck_common::ByteString, Vector)>, count: usize) -> Result<Vector> {
-    let ty = LogicalType::struct_type(
-        fields
-            .iter()
-            .map(|(name, v)| (name.clone(), v.logical_type().clone()))
-            .collect(),
-    );
-    let mut out = Vector::flat(ty, 0);
-    out.resize(count);
-    let children = out
-        .struct_children_mut()
-        .ok_or_else(|| Error::internal("missing VARIANT fields"))?;
-    for (child, (_, source)) in children.iter_mut().zip(fields) {
-        *child = source;
+/// Checks the strings of a typed column of `count` rows.
+fn check_strings(typed_value: &Vector, count: usize) -> Result<()> {
+    if typed_value.logical_type().id() != LogicalTypeId::Varchar {
+        return Ok(());
     }
-    Ok(out)
+    let strings = Strings::new(typed_value);
+    let is_valid = |bytes: &[u8]| bytes.is_ascii() || std::str::from_utf8(bytes).is_ok();
+    if (0..count).filter_map(|row| strings.get(row)).all(is_valid) {
+        Ok(())
+    } else {
+        Err(Error::internal(
+            "Can't decode Variant string, it isn't valid UTF8",
+        ))
+    }
 }
 
-struct Shredder {
-    metadata: Vec<Option<VariantMetadata>>,
-    pools: Vec<VariantData>,
+/// What a level of the shredded tree says about its `value` column.
+struct BinaryColumn<'a> {
+    values: Strings<'a>,
+    /// Whether the level holds a field of an OBJECT, which can be missing.
+    is_field: bool,
+    /// Whether the typed values of the level are OBJECTs, of which a binary value may have more
+    /// fields.
+    is_object: bool,
 }
 
-impl Shredder {
-    /// An object can have both a typed part and a binary part. For all
-    /// other nodes a present typed value is the complete value.
-    fn leftover(&mut self, root: usize, bytes: &[u8], object: Option<bool>) -> Result<Option<u32>> {
-        let metadata = self.metadata[root].as_ref().ok_or_else(|| {
+/// The binary values of a VARIANT column, with the key dictionary of each row.
+struct BinaryValues<'a> {
+    metadata: Vec<Option<VariantMetadata<'a>>>,
+    decoder: ValueDecoder<'a>,
+}
+
+impl<'a> BinaryValues<'a> {
+    fn metadata(&self, row: usize) -> Result<&VariantMetadata<'a>> {
+        self.metadata[row].as_ref().ok_or_else(|| {
             Error::new(
                 roastedduck_common::ErrorKind::DataCorruption,
                 "VARIANT metadata cannot be NULL",
             )
-        })?;
-        let value = decode(metadata, bytes, 0)?;
-        match (object, &value) {
-            (Some(false), VariantValue::Object(_)) => {
-                return Err(Error::invalid_input(
-                    "When 'typed_value' for a shredded Object is NULL, 'value' can not contain an Object value",
-                ));
-            }
-            (Some(true), VariantValue::Object(_)) => {}
-            (Some(true), _) => {
-                return Err(Error::invalid_input(
-                    "Partially shredded objects have to encode Object Variants in the 'value'",
-                ));
-            }
-            _ => {}
-        }
-        if value.is_null() {
-            return Ok(None);
-        }
-        let pool = &mut self.pools[root];
-        let index = u32::try_from(pool.values.len() + 1)
-            .map_err(|_| Error::invalid_input("VARIANT exceeds 4 GiB"))?;
-        // The decoded object already has unique, ordered keys. Append
-        // directly so deep binary subtrees never re-enter a recursive visitor.
-        append_value(&value, pool)?;
-        Ok(Some(index))
-    }
-
-    /// Each element of a nested list uses its top-level row's dictionary
-    /// and pool. A None root masks descendants of an absent parent.
-    fn node(&mut self, group: &Group<'_>, roots: &[Option<usize>], object_field: bool) -> Result<Vector> {
-        let count = roots.len();
-        let typed = group.typed_value;
-        if let Some(leaf) = typed.filter(|v| !v.logical_type().is_nested()) {
-            check_leaf(leaf, count)?;
-            if (0..count).all(|i| group.value.is_null(i) && (!object_field || !leaf.is_null(i))) {
-                return Ok(leaf.clone());
-            }
-        }
-
-        // NULL index means a VARIANT NULL, zero means a missing field.
-        // Positive indices address a binary leftover in this row's pool.
-        let object = typed.is_some_and(|v| v.logical_type().id() == LogicalTypeId::Struct);
-        let mut indices = Vector::flat(LogicalType::UINTEGER, count);
-        for (i, root) in roots.iter().enumerate() {
-            let present = typed.is_some_and(|v| !v.is_null(i));
-            let index = if let Some(root) = *root
-                && (!present || object)
-                && !group.value.is_null(i)
-            {
-                self.leftover(root, group.value.string_bytes(i), object.then_some(present))?
-            } else {
-                object_field.then_some(0)
-            };
-            if let Some(index) = index {
-                indices.values_mut::<u32>()[i] = index;
-            } else {
-                indices.set_null(i);
-            }
-        }
-
-        let typed = match typed {
-            None => Vector::constant_null(LogicalType::INTEGER),
-            Some(v) if object => {
-                let children = v
-                    .struct_children()
-                    .ok_or_else(|| Error::internal("missing VARIANT object"))?;
-                let names = v.logical_type().struct_children().unwrap_or_default();
-                let active: Vec<_> = roots
-                    .iter()
-                    .enumerate()
-                    .map(|(i, root)| root.filter(|_| !v.is_null(i)))
-                    .collect();
-                let mut fields = Vec::with_capacity(names.len());
-                for ((name, _), field) in names.iter().zip(children) {
-                    fields.push((name.clone(), self.node(&group_of(field)?, &active, true)?));
-                }
-                let mut result = structure(fields, count)?;
-                for (i, root) in active.iter().enumerate() {
-                    if root.is_none() {
-                        result.set_null(i);
-                    }
-                }
-                result
-            }
-            Some(v) if v.logical_type().id() == LogicalTypeId::List => {
-                let (child, size) = v
-                    .list_child()
-                    .ok_or_else(|| Error::internal("missing VARIANT list child"))?;
-                let mut active = vec![None; size];
-                let entries = v.values::<ListEntry>();
-                for (i, root) in roots.iter().enumerate() {
-                    if !v.is_null(i) {
-                        let range = entries[i].range();
-                        active
-                            .get_mut(range)
-                            .ok_or_else(|| Error::invalid_input("Invalid VARIANT list offsets"))?
-                            .fill(*root);
-                    }
-                }
-                let elements = self.node(&group_of(child)?, &active, false)?;
-                let mut result = Vector::flat(LogicalType::list(elements.logical_type().clone()), count);
-                result.values_mut::<ListEntry>()[..count].copy_from_slice(&entries[..count]);
-                result.set_validity(v.validity().clone());
-                result.set_list_child(elements, size);
-                result
-            }
-            Some(v) => v.clone(),
-        };
-        structure(
-            vec![
-                ("typed_value".into(), typed),
-                ("untyped_value_index".into(), indices),
-            ],
-            count,
-        )
+        })
     }
 }
 
-/// `VariantColumnReader::Convert` builds the typed tree directly from the
-/// Parquet child vectors. Only leftover binary values enter a row's pool.
+impl<'a> Leftovers<'a> for BinaryValues<'a> {
+    type Column = BinaryColumn<'a>;
+    /// A buffer and the offset of the value in it.
+    type Value = (&'a [u8], usize);
+
+    fn find(&self, column: &BinaryColumn<'a>, row: usize, slot: usize) -> Result<Leftover<Self::Value>> {
+        let Some(value) = column.values.get(slot) else {
+            return Ok(if column.is_field {
+                Leftover::Missing
+            } else {
+                Leftover::Null
+            });
+        };
+        self.metadata(row)?;
+        if column.is_object && is_object(value)? {
+            return Err(Error::invalid_input(
+                "When 'typed_value' for a shredded Object is NULL, 'value' can not contain an Object value",
+            ));
+        }
+        Ok(if is_null(value) {
+            Leftover::Null
+        } else {
+            Leftover::Value((value, 0))
+        })
+    }
+
+    fn for_each_field(
+        &self,
+        column: &BinaryColumn<'a>,
+        row: usize,
+        slot: usize,
+        mut field: impl FnMut(&'a [u8], Self::Value),
+    ) -> Result<()> {
+        let Some(value) = column.values.get(slot) else {
+            return Ok(());
+        };
+        let metadata = self.metadata(row)?;
+        if !is_object(value)? {
+            return Err(Error::invalid_input(
+                "Partially shredded objects have to encode Object Variants in the 'value'",
+            ));
+        }
+        for_each_field(metadata, value, |key, offset| field(key, (value, offset)))
+    }
+
+    fn write(
+        &mut self,
+        row: usize,
+        (value, offset): Self::Value,
+        out: &mut VariantVectorBuilder,
+    ) -> Result<()> {
+        let metadata = *self.metadata(row)?;
+        self.decoder.decode(&metadata, value, offset, out)
+    }
+}
+
+/// The level of the shredded tree that `group`, of `count` rows in the slots `rows`, holds.
+fn level_of<'a>(
+    group: &Group<'a>,
+    rows: Sel<'a>,
+    count: usize,
+    is_field: bool,
+) -> Result<Level<'a, BinaryColumn<'a>>> {
+    let mut typed = group.typed_value;
+    if let Some(leaf) = typed.filter(|typed| !typed.logical_type().is_nested()) {
+        let ty = leaf.logical_type();
+        if is_supported_leaf(ty) {
+            check_strings(leaf, count)?;
+        } else if (0..count).all(|row| leaf.is_null(row)) {
+            // Writers make such columns of values that do not have the type, too.
+            typed = None;
+        } else {
+            return Err(Error::not_implemented(format!(
+                "Variant shredding on type: '{ty}' is not implemented"
+            )));
+        }
+    }
+    let is_object = typed.is_some_and(|typed| typed.logical_type().id() == LogicalTypeId::Struct);
+    let column = BinaryColumn {
+        values: group.value,
+        is_field,
+        is_object,
+    };
+    Level::new(rows, typed, Some(column), |child| {
+        let count = typed.and_then(Vector::list_child).map_or(count, |(_, size)| size);
+        level_of(&group_of(child)?, child.sel(), count, is_object)
+    })
+}
+
+/// The typed vector, of scalars or STRUCTs, that `group` stands for if the values of its rows
+/// `rows`, of `count`, all are typed or VARIANT nulls and no field is missing.
+fn typed_values(group: &Group<'_>, rows: &[u32], count: usize, is_field: bool) -> Result<Option<Vector>> {
+    let Some(typed) = group.typed_value else {
+        return Ok(None);
+    };
+    let is_flat = |vector: &Vector| vector.kind() == VectorKind::Flat;
+    let is_typed = |&row: &u32| {
+        let row = row as usize;
+        match group.value.get(row) {
+            Some(value) => typed.is_null(row) && is_null(value),
+            None => !is_field || !typed.is_null(row),
+        }
+    };
+    // Mostly there are no binary values at all.
+    let is_all_typed =
+        group.value.are_null(count) && (!is_field || is_flat(typed) && typed.validity().is_all_valid());
+    if !is_all_typed && !rows.iter().all(is_typed) {
+        return Ok(None);
+    }
+    if !typed.logical_type().is_nested() {
+        if !is_supported_leaf(typed.logical_type()) {
+            return Ok(None);
+        }
+        check_strings(typed, count)?;
+        return Ok(Some(typed.clone()));
+    }
+    let (Some(names), Some(fields)) = (typed.logical_type().struct_children(), typed.struct_children())
+    else {
+        return Ok(None);
+    };
+    if !is_flat(typed) || !fields.iter().all(is_flat) {
+        return Ok(None);
+    }
+    let present: Vec<u32> = rows
+        .iter()
+        .copied()
+        .filter(|&row| !typed.is_null(row as usize))
+        .collect();
+    let mut columns = Vec::with_capacity(fields.len());
+    for field in fields {
+        let Some(column) = typed_values(&group_of(field)?, &present, count, true)? else {
+            return Ok(None);
+        };
+        columns.push(column);
+    }
+    let names = names.iter().map(|(name, _)| name);
+    Ok(typed_struct(names, columns, typed.validity(), count))
+}
+
+/// `VariantColumnReader::Convert`: the VARIANTs of `count` rows. Typed values are kept as they
+/// are if there are no others.
 pub fn convert_column(
     metadata: &Vector,
     value: &Vector,
@@ -252,31 +289,39 @@ pub fn convert_column(
     count: usize,
     result: &mut Vector,
 ) -> Result<()> {
-    let entries = (0..count)
-        .map(|row| {
-            if metadata.is_null(row) {
-                Ok(None)
-            } else {
-                VariantMetadata::new(metadata.string_bytes(row)).map(Some)
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut shredder = Shredder {
-        metadata: entries,
-        pools: (0..count).map(|_| VariantData::default()).collect(),
+    let mut dictionaries: Vec<Option<VariantMetadata<'_>>> = Vec::with_capacity(count);
+    let mut last: Option<(&[u8], VariantMetadata<'_>)> = None;
+    let metadata = Strings::new(metadata);
+    for row in 0..count {
+        let Some(bytes) = metadata.get(row) else {
+            dictionaries.push(None);
+            continue;
+        };
+        // Rows often have the same keys.
+        let dictionary = match last {
+            Some((last_bytes, dictionary)) if last_bytes == bytes => dictionary,
+            _ => VariantMetadata::new(bytes)?,
+        };
+        last = Some((bytes, dictionary));
+        dictionaries.push(Some(dictionary));
+    }
+    let group = Group {
+        value: Strings::new(value),
+        typed_value,
     };
-    let roots: Vec<_> = (0..count).map(Some).collect();
-    let tree = shredder.node(&Group { value, typed_value }, &roots, false)?;
-    let rows: Vec<_> = shredder
-        .pools
-        .into_iter()
-        .map(|pool| (!pool.values.is_empty()).then_some(pool))
-        .collect();
-    let pool = if rows.iter().all(Option::is_none) {
-        Vector::constant_null(unshredded_type())
-    } else {
-        VariantData::write_vector(&rows, &unshredded_type())?
+    if dictionaries.iter().all(Option::is_some) {
+        let rows: Vec<u32> = (0..count as u32).collect();
+        if let Some(values) = typed_values(&group, &rows, count, false)? {
+            *result = Vector::shredded(Arc::new(TypedVariants::new(values, count)?));
+            return Ok(());
+        }
+    }
+    let root = level_of(&group, Sel::Identity, count, false)?;
+    let values = BinaryValues {
+        metadata: dictionaries,
+        decoder: ValueDecoder::default(),
     };
-    *result = from_shredded_columns(pool, tree, count)?;
+    let merged = unshred(&root, values, count, |_| false, &LogicalType::variant())?;
+    *result = Vector::shredded(Arc::new(MergedVariants::new(merged)));
     Ok(())
 }

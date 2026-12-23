@@ -4,14 +4,15 @@
 
 use roastedduck_common::Result;
 use roastedduck_function::cast::{BoundCastInfo, CastParameters};
-use roastedduck_types::variant::{VariantData, VariantLogicalType as V};
+use roastedduck_types::variant::{VariantAccess, VariantLogicalType as V};
+use roastedduck_types::variant_vector::VariantVectorView;
 use roastedduck_types::{Value, Vector};
 
 use crate::json_executors::{ColumnBuilder, StrBuilder};
 use crate::yyjson::{write_f64, write_i64, write_raw, write_string, write_u64};
 
 /// Appends value `index` of `data` as JSON (`VariantVisitor<JSONConverter>::Visit`).
-pub(crate) fn write_variant(data: &VariantData, index: u32, out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn write_variant(data: &impl VariantAccess, index: u32, out: &mut Vec<u8>) -> Result<()> {
     enum Step<'a> {
         Value(u32),
         Key(&'a [u8]),
@@ -49,7 +50,7 @@ pub(crate) fn write_variant(data: &VariantData, index: u32, out: &mut Vec<u8>) -
                         pending.push(Step::Byte(b'}'));
                         for (i, child) in data.sorted_object_children(nested)?.into_iter().enumerate().rev() {
                             pending.push(Step::Value(child.values_index));
-                            pending.push(Step::Key(data.child_key(child)?.as_bytes()));
+                            pending.push(Step::Key(data.child_key(child)?));
                             if i > 0 {
                                 pending.push(Step::Byte(b','));
                             }
@@ -152,10 +153,11 @@ pub fn variant_extract_string_functions() -> roastedduck_function::ScalarFunctio
 
 /// The JSON text of every row of a VARIANT vector (NULL rows stay NULL).
 pub(crate) fn variant_column_to_json(source: &Vector, rows: usize) -> Result<StrBuilder> {
+    let view = VariantVectorView::new(source)?;
     let mut builder = StrBuilder::default();
     let mut buf = Vec::new();
     for row in 0..rows {
-        match VariantData::from_vector(source, row)? {
+        match view.row(row) {
             Some(data) => {
                 buf.clear();
                 write_variant(&data, 0, &mut buf)?;

@@ -1429,10 +1429,7 @@ impl PhysicalCopyToFile {
 
 /// `Value::DefaultCastAs(VARIANT)` of an `extra_info` value.
 fn value_to_variant(value: &Value) -> Result<Value> {
-    let primitive = roastedduck_types::variant_value::VariantValue::Primitive(value.clone());
-    Ok(roastedduck_types::variant_value::to_variant(&[primitive])?
-        .pop()
-        .flatten()
+    Ok(roastedduck_types::variant::encode_value(value)?
         .unwrap_or_else(|| Value::null(LogicalType::variant())))
 }
 

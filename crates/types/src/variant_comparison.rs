@@ -5,7 +5,7 @@
 
 use roastedduck_common::{Error, Result};
 
-use crate::variant::{VariantData, VariantLogicalType};
+use crate::variant::{VariantAccess, VariantLogicalType};
 
 /// The sort-key rank of a variant value (`VariantComparisonType`). Ranks start at 1 so every rank
 /// is greater than the LIST/STRING delimiter (0).
@@ -111,7 +111,7 @@ fn integer_number_key(value: i128) -> VariantNumberKey {
 }
 
 /// `VariantGetNumberKey`.
-pub fn number_key(data: &VariantData, index: u32) -> Result<VariantNumberKey> {
+pub fn number_key(data: &impl VariantAccess, index: u32) -> Result<VariantNumberKey> {
     use VariantLogicalType as V;
     let type_id = data.type_id(index)?;
     Ok(match type_id {
@@ -129,18 +129,18 @@ pub fn number_key(data: &VariantData, index: u32) -> Result<VariantNumberKey> {
             let negative = text.first() == Some(&b'-');
             build_number_key(negative, &text[usize::from(negative)..], 0)
         }
-        V::Int8 => integer_number_key(i128::from(i8::from_le_bytes(data.fixed_payload(index)?))),
-        V::Int16 => integer_number_key(i128::from(i16::from_le_bytes(data.fixed_payload(index)?))),
-        V::Int32 => integer_number_key(i128::from(i32::from_le_bytes(data.fixed_payload(index)?))),
-        V::Int64 => integer_number_key(i128::from(i64::from_le_bytes(data.fixed_payload(index)?))),
-        V::Uint8 => integer_number_key(i128::from(u8::from_le_bytes(data.fixed_payload(index)?))),
-        V::Uint16 => integer_number_key(i128::from(u16::from_le_bytes(data.fixed_payload(index)?))),
-        V::Uint32 => integer_number_key(i128::from(u32::from_le_bytes(data.fixed_payload(index)?))),
-        V::Uint64 => integer_number_key(i128::from(u64::from_le_bytes(data.fixed_payload(index)?))),
-        V::Int128 => integer_number_key(i128::from_le_bytes(data.fixed_payload(index)?)),
+        V::Int8 => integer_number_key(i128::from(i8::from_le_bytes(data.fixed(index)?))),
+        V::Int16 => integer_number_key(i128::from(i16::from_le_bytes(data.fixed(index)?))),
+        V::Int32 => integer_number_key(i128::from(i32::from_le_bytes(data.fixed(index)?))),
+        V::Int64 => integer_number_key(i128::from(i64::from_le_bytes(data.fixed(index)?))),
+        V::Uint8 => integer_number_key(i128::from(u8::from_le_bytes(data.fixed(index)?))),
+        V::Uint16 => integer_number_key(i128::from(u16::from_le_bytes(data.fixed(index)?))),
+        V::Uint32 => integer_number_key(i128::from(u32::from_le_bytes(data.fixed(index)?))),
+        V::Uint64 => integer_number_key(i128::from(u64::from_le_bytes(data.fixed(index)?))),
+        V::Int128 => integer_number_key(i128::from_le_bytes(data.fixed(index)?)),
         V::Uint128 => build_number_key(
             false,
-            u128::from_le_bytes(data.fixed_payload(index)?).to_string().as_bytes(),
+            u128::from_le_bytes(data.fixed(index)?).to_string().as_bytes(),
             0,
         ),
         other => {
@@ -153,10 +153,10 @@ pub fn number_key(data: &VariantData, index: u32) -> Result<VariantNumberKey> {
 }
 
 /// `VariantGetRealValue`: FLOAT widens to DOUBLE.
-pub fn real_value(data: &VariantData, index: u32) -> Result<f64> {
+pub fn real_value(data: &impl VariantAccess, index: u32) -> Result<f64> {
     match data.type_id(index)? {
-        VariantLogicalType::Float => Ok(f64::from(f32::from_le_bytes(data.fixed_payload(index)?))),
-        VariantLogicalType::Double => Ok(f64::from_le_bytes(data.fixed_payload(index)?)),
+        VariantLogicalType::Float => Ok(f64::from(f32::from_le_bytes(data.fixed(index)?))),
+        VariantLogicalType::Double => Ok(f64::from_le_bytes(data.fixed(index)?)),
         _ => Err(Error::internal("VariantGetRealValue called on non-REAL type")),
     }
 }
@@ -167,11 +167,11 @@ const NANOS_PER_SEC: i128 = 1_000_000_000;
 const NANOS_PER_DAY: i128 = 86_400 * NANOS_PER_SEC;
 
 /// `VariantGetTimestampValue`: nanoseconds since the epoch of a TIMESTAMP-rank value.
-pub fn timestamp_value(data: &VariantData, index: u32) -> Result<i128> {
+pub fn timestamp_value(data: &impl VariantAccess, index: u32) -> Result<i128> {
     use VariantLogicalType as V;
-    let i64_at = || data.fixed_payload::<8>(index).map(i64::from_le_bytes).map(i128::from);
+    let i64_at = || data.fixed::<8>(index).map(i64::from_le_bytes).map(i128::from);
     Ok(match data.type_id(index)? {
-        V::Date => i128::from(i32::from_le_bytes(data.fixed_payload(index)?)) * NANOS_PER_DAY,
+        V::Date => i128::from(i32::from_le_bytes(data.fixed(index)?)) * NANOS_PER_DAY,
         V::TimestampSec => i64_at()? * NANOS_PER_SEC,
         V::TimestampMilis => i64_at()? * NANOS_PER_MILLI,
         V::TimestampMicros => i64_at()? * NANOS_PER_MICRO,
@@ -181,8 +181,8 @@ pub fn timestamp_value(data: &VariantData, index: u32) -> Result<i128> {
 }
 
 /// `VariantGetTimestampTZValue`: nanoseconds since the epoch (UTC) of a TIMESTAMP_TZ-rank value.
-pub fn timestamp_tz_value(data: &VariantData, index: u32) -> Result<i128> {
-    let value = i128::from(i64::from_le_bytes(data.fixed_payload(index)?));
+pub fn timestamp_tz_value(data: &impl VariantAccess, index: u32) -> Result<i128> {
+    let value = i128::from(i64::from_le_bytes(data.fixed(index)?));
     match data.type_id(index)? {
         VariantLogicalType::TimestampMicrosTz => Ok(value * NANOS_PER_MICRO),
         VariantLogicalType::TimestampNanosTz => Ok(value),
@@ -191,8 +191,8 @@ pub fn timestamp_tz_value(data: &VariantData, index: u32) -> Result<i128> {
 }
 
 /// `VariantGetTimeValue`: nanoseconds since midnight of a TIME-rank value.
-pub fn time_value(data: &VariantData, index: u32) -> Result<i64> {
-    let value = i64::from_le_bytes(data.fixed_payload(index)?);
+pub fn time_value(data: &impl VariantAccess, index: u32) -> Result<i64> {
+    let value = i64::from_le_bytes(data.fixed(index)?);
     match data.type_id(index)? {
         VariantLogicalType::TimeMicros => Ok(value * NANOS_PER_MICRO as i64),
         VariantLogicalType::TimeNanos => Ok(value),

@@ -923,7 +923,7 @@ fn child_expressions(values: &[Value]) -> Result<Vec<ParsedExpression>> {
 /// Inspect the original VARIANT tree before converting any objects to
 /// STRUCTs, whose identifiers are case insensitive and cannot be empty.
 fn variant_expression(value: &Value) -> Result<ParsedExpression> {
-    use roastedduck_types::variant::{VariantData, VariantLogicalType as V};
+    use roastedduck_types::variant::{VariantAccess, VariantData, VariantLogicalType as V};
     let data = VariantData::from_value(value)?.ok_or_else(|| Error::internal("missing VARIANT payload"))?;
     let mut pending = vec![0];
     while let Some(index) = pending.pop() {

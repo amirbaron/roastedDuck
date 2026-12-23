@@ -7,7 +7,8 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
 use roastedduck_common::{Error, byte_format};
-use roastedduck_types::variant::VariantData;
+use roastedduck_types::variant::VariantAccess;
+use roastedduck_types::variant_vector::VariantVectorView;
 use roastedduck_types::{
     Date, Interval, ListEntry, LogicalType, LogicalTypeId as Id, NativeType, PhysicalType, StringT, Time,
     TimeTz, Timestamp, Uuid, Value, Vector,
@@ -143,10 +144,13 @@ impl<'a, 'py> Reader<'a, 'py> {
             Id::Struct | Id::Tuple => self.structs(vector, rows),
             Id::Map => self.maps(vector, rows),
             Id::Union => self.unions(vector, rows),
-            Id::Variant => self.each_row(vector, rows, |row| match VariantData::from_vector(vector, row)? {
-                Some(data) => self.value(&data.to_sql_value(0)?),
-                None => Ok(self.none()),
-            }),
+            Id::Variant => {
+                let view = VariantVectorView::new(vector)?;
+                self.each_row(vector, rows, |row| match view.row(row) {
+                    Some(variant) => self.value(&variant.to_sql_value(0)?),
+                    None => Ok(self.none()),
+                })
+            }
             _ => self.each_row(vector, rows, |_| Err(unsupported(vector.logical_type()))),
         }
     }

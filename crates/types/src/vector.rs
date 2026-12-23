@@ -27,7 +27,7 @@ pub enum VectorKind {
 /// Generic vector operations use the checked, resolved VARIANT view. Path
 /// extraction can instead project typed columns and their overflow pool.
 pub trait ShreddedVariant: std::fmt::Debug + Send + Sync {
-    /// Flat VARIANT view with the same rows as the two components.
+    /// The rows as a flat VARIANT vector, which may be made on the first call.
     fn resolved(&self) -> &Vector;
     fn retained_buffer_bytes(&self) -> usize;
     fn slice(&self, sel: &SelectionVector) -> Vector;
@@ -157,6 +157,7 @@ impl StringHeap {
 
     /// The string of `len` bytes at `offset` of the heap's last chunk (built with
     /// [`StringHeap::from_bytes`]).
+    #[inline]
     pub fn string_at(&self, offset: usize, len: usize) -> StringT {
         let Some(chunk) = self.chunks.last() else {
             return StringT::inline(&[]);
@@ -362,9 +363,8 @@ impl Vector {
 
     /// Keep a shredded VARIANT immutable until a consumer requests a write.
     pub fn shredded(data: Arc<dyn ShreddedVariant>) -> Self {
-        debug_assert_eq!(data.resolved().kind(), VectorKind::Flat);
         Self {
-            ty: data.resolved().logical_type().clone(),
+            ty: LogicalType::variant(),
             repr: Repr::Shredded(data),
         }
     }

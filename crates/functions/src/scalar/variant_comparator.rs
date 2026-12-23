@@ -8,13 +8,14 @@
 //! order compare equal. It is the collation of VARIANT (`collation_binding.cpp`): comparisons,
 //! ordering, grouping, joins and `hash` see the logical values.
 
-use roastedduck_common::Result;
+use roastedduck_common::{Error, Result};
 use roastedduck_function::{ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::variant::{VariantData, VariantLogicalType};
+use roastedduck_types::variant::{VariantAccess, VariantLogicalType};
 use roastedduck_types::variant_comparison::{
     self as cmp, VariantComparisonType, VariantNumberKey, comparison_type,
 };
-use roastedduck_types::{Interval, LogicalType, TimeTz, Value, Vector};
+use roastedduck_types::variant_vector::VariantVectorView;
+use roastedduck_types::{Interval, LogicalType, StringVectorBuilder, TimeTz, Vector};
 
 /// The delimiter after a string, list or object (`STRING_DELIMITER`, `LIST_DELIMITER`).
 const DELIMITER: u8 = 0;
@@ -102,8 +103,43 @@ fn encode_string(out: &mut Vec<u8>, bytes: &[u8], is_varchar: bool) {
     out.push(DELIMITER);
 }
 
-/// `EncodeVariantValue`: the sort key of value `index`.
-fn encode_value(data: &VariantData, index: u32, out: &mut Vec<u8>) -> Result<()> {
+/// A part of a sort key still to write.
+enum Step<'a> {
+    Value(u32),
+    Key(&'a [u8]),
+    /// The end of an ARRAY or OBJECT.
+    End,
+}
+
+/// `EncodeVariantValue`: the sort key of `data`. There is no call per level: a value can be tens
+/// of thousands of levels deep.
+fn encode_variant(data: &impl VariantAccess, out: &mut Vec<u8>) -> Result<()> {
+    // The next step is the last one.
+    let mut pending = Vec::new();
+    encode_value(data, 0, &mut pending, out)?;
+    let mut remaining = data.value_count();
+    while let Some(step) = pending.pop() {
+        match step {
+            Step::Value(index) => {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::invalid_input("Cyclic VARIANT data"))?;
+                encode_value(data, index, &mut pending, out)?;
+            }
+            Step::Key(key) => encode_string(out, key, true),
+            Step::End => out.push(DELIMITER),
+        }
+    }
+    Ok(())
+}
+
+/// The sort key of value `index`, whose children become `pending`.
+fn encode_value<'a>(
+    data: &'a impl VariantAccess,
+    index: u32,
+    pending: &mut Vec<Step<'a>>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     use VariantComparisonType as C;
     let type_id = data.type_id(index)?;
     let rank = comparison_type(type_id);
@@ -113,16 +149,16 @@ fn encode_value(data: &VariantData, index: u32, out: &mut Vec<u8>) -> Result<()>
         C::Boolean => out.push(u8::from(type_id == VariantLogicalType::BoolTrue)),
         C::Number => encode_number(out, &cmp::number_key(data, index)?),
         C::Real => encode_f64(out, cmp::real_value(data, index)?),
-        C::Uuid => encode_i128(out, i128::from_le_bytes(data.fixed_payload(index)?)),
+        C::Uuid => encode_i128(out, i128::from_le_bytes(data.fixed(index)?)),
         C::Timestamp => encode_i128(out, cmp::timestamp_value(data, index)?),
         C::TimestampTz => encode_i128(out, cmp::timestamp_tz_value(data, index)?),
         C::Time => encode_i64(out, cmp::time_value(data, index)?),
         C::TimeTz => {
-            let value = TimeTz(u64::from_le_bytes(data.fixed_payload(index)?));
+            let value = TimeTz(u64::from_le_bytes(data.fixed(index)?));
             out.extend_from_slice(&value.sort_key().to_be_bytes());
         }
         C::Interval => {
-            let bytes: [u8; 16] = data.fixed_payload(index)?;
+            let bytes: [u8; 16] = data.fixed(index)?;
             let interval = Interval {
                 months: i32::from_le_bytes(bytes[0..4].try_into().unwrap_or_default()),
                 days: i32::from_le_bytes(bytes[4..8].try_into().unwrap_or_default()),
@@ -149,42 +185,40 @@ fn encode_value(data: &VariantData, index: u32, out: &mut Vec<u8>) -> Result<()>
         }
         C::Array => {
             let nested = data.nested(index)?;
-            for child in 0..nested.child_count {
-                encode_value(data, data.child(nested, child)?.values_index, out)?;
+            pending.push(Step::End);
+            for child in (0..nested.child_count).rev() {
+                pending.push(Step::Value(data.child(nested, child)?.values_index));
             }
-            out.push(DELIMITER);
         }
         C::Object => {
             // children in string-sorted key order (`VariantIterationOrder::LEXICOGRAPHIC`)
             let nested = data.nested(index)?;
-            for child in data.sorted_object_children(nested)? {
-                encode_string(out, data.child_key(child)?.as_bytes(), true);
-                encode_value(data, child.values_index, out)?;
+            pending.push(Step::End);
+            for child in data.sorted_object_children(nested)?.into_iter().rev() {
+                pending.push(Step::Value(child.values_index));
+                pending.push(Step::Key(data.child_key(child)?));
             }
-            out.push(DELIMITER);
         }
     }
     Ok(())
-}
-
-/// The sort key of a VARIANT (`CreateVariantComparator` for one row).
-pub fn variant_sort_key(data: &VariantData) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    encode_value(data, 0, &mut out)?;
-    Ok(out)
 }
 
 /// `VariantComparatorFunction`: NULL propagates, so `NULL = NULL` stays NULL and ORDER BY
 /// places NULLs itself.
 fn comparator_rows(input: &Vector, count: usize) -> Result<Vector> {
     let rows = if input.is_constant() { count.min(1) } else { count };
-    let mut out = Vector::flat(LogicalType::BLOB, rows.max(1));
+    let view = VariantVectorView::new(input)?;
+    let mut keys = StringVectorBuilder::default();
     for row in 0..rows {
-        match VariantData::from_vector(input, row)? {
-            Some(data) => out.set_value(row, &Value::blob(&variant_sort_key(&data)?))?,
-            None => out.set_null(row),
+        match view.row(row) {
+            Some(data) => {
+                encode_variant(&data, keys.buffer())?;
+                keys.finish_row();
+            }
+            None => keys.push_null(),
         }
     }
+    let mut out = keys.finish(LogicalType::BLOB);
     if input.is_constant() {
         out.make_constant();
     }
@@ -211,7 +245,12 @@ pub fn variant_comparator_functions() -> ScalarFunctionSet {
 
 /// `IsObjectEqual`: every needle field is matched by an equal haystack field of the same key
 /// (haystack fields are not consumed).
-fn is_object_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) -> Result<bool> {
+fn is_object_equal(
+    haystack: &impl VariantAccess,
+    h: u32,
+    needle: &impl VariantAccess,
+    n: u32,
+) -> Result<bool> {
     let (h_nested, n_nested) = (haystack.nested(h)?, needle.nested(n)?);
     for n_child in 0..n_nested.child_count {
         let n_child = needle.child(n_nested, n_child)?;
@@ -235,13 +274,23 @@ fn is_object_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32)
 }
 
 /// `IsArrayEqual`: every needle element is matched by an equal haystack element.
-fn is_array_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) -> Result<bool> {
+fn is_array_equal(
+    haystack: &impl VariantAccess,
+    h: u32,
+    needle: &impl VariantAccess,
+    n: u32,
+) -> Result<bool> {
     let (h_nested, n_nested) = (haystack.nested(h)?, needle.nested(n)?);
     for n_child in 0..n_nested.child_count {
         let n_index = needle.child(n_nested, n_child)?.values_index;
         let mut found = false;
         for h_child in 0..h_nested.child_count {
-            if is_equal(haystack, haystack.child(h_nested, h_child)?.values_index, needle, n_index)? {
+            if is_equal(
+                haystack,
+                haystack.child(h_nested, h_child)?.values_index,
+                needle,
+                n_index,
+            )? {
                 found = true;
                 break;
             }
@@ -258,7 +307,7 @@ fn is_array_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) 
     clippy::match_same_arms,
     reason = "one arm per comparison category, as in the C++ switch"
 )]
-fn is_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) -> Result<bool> {
+fn is_equal(haystack: &impl VariantAccess, h: u32, needle: &impl VariantAccess, n: u32) -> Result<bool> {
     use VariantComparisonType as C;
     let (h_type, n_type) = (haystack.type_id(h)?, needle.type_id(n)?);
     let category = comparison_type(h_type);
@@ -270,21 +319,21 @@ fn is_equal(haystack: &VariantData, h: u32, needle: &VariantData, n: u32) -> Res
         C::Object => is_object_equal(haystack, h, needle, n)?,
         C::NullValue => true,
         C::Boolean => h_type == n_type,
-        C::Uuid => haystack.fixed_payload::<16>(h)? == needle.fixed_payload::<16>(n)?,
+        C::Uuid => haystack.fixed::<16>(h)? == needle.fixed::<16>(n)?,
         // encoded so NaN = NaN, -0.0 = 0.0 and infinity = infinity
         C::Real => radix_f64(cmp::real_value(haystack, h)?) == radix_f64(cmp::real_value(needle, n)?),
         C::Number => cmp::number_key(haystack, h)? == cmp::number_key(needle, n)?,
         C::Time => cmp::time_value(haystack, h)? == cmp::time_value(needle, n)?,
-        C::TimeTz => haystack.fixed_payload::<8>(h)? == needle.fixed_payload::<8>(n)?,
+        C::TimeTz => haystack.fixed::<8>(h)? == needle.fixed::<8>(n)?,
         C::Timestamp => cmp::timestamp_value(haystack, h)? == cmp::timestamp_value(needle, n)?,
         C::TimestampTz => cmp::timestamp_tz_value(haystack, h)? == cmp::timestamp_tz_value(needle, n)?,
-        C::Interval => haystack.fixed_payload::<16>(h)? == needle.fixed_payload::<16>(n)?,
+        C::Interval => haystack.fixed::<16>(h)? == needle.fixed::<16>(n)?,
         C::Blob | C::Bitstring | C::Geometry | C::Varchar => haystack.string(h)? == needle.string(n)?,
     })
 }
 
 /// `RecursiveHaystackWalk`: whether the needle equals the haystack or any value nested in it.
-fn haystack_walk(haystack: &VariantData, h: u32, needle: &VariantData) -> Result<bool> {
+fn haystack_walk(haystack: &impl VariantAccess, h: u32, needle: &impl VariantAccess) -> Result<bool> {
     if is_equal(haystack, h, needle, 0)? {
         return Ok(true);
     }
@@ -313,13 +362,15 @@ pub fn variant_contains_functions() -> ScalarFunctionSet {
             let (haystacks, needles) = (args.column(0), args.column(1));
             let constant = haystacks.is_constant() && needles.is_constant();
             let rows = if constant { count.min(1) } else { count };
+            let (haystacks, needles) = (
+                VariantVectorView::new(haystacks)?,
+                VariantVectorView::new(needles)?,
+            );
             let mut out = Vector::flat(LogicalType::BOOLEAN, rows.max(1));
             for row in 0..rows {
-                let haystack = VariantData::from_vector(haystacks, row)?;
-                let needle = VariantData::from_vector(needles, row)?;
-                match (haystack, needle) {
+                match (haystacks.row(row), needles.row(row)) {
                     (Some(haystack), Some(needle)) => {
-                        out.set_value(row, &Value::boolean(haystack_walk(&haystack, 0, &needle)?))?;
+                        out.values_mut::<bool>()[row] = haystack_walk(&haystack, 0, &needle)?;
                     }
                     _ => out.set_null(row),
                 }
