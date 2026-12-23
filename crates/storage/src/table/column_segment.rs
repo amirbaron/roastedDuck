@@ -6,7 +6,8 @@
 //! of the column's append state); concurrent readers only access rows below the
 //! published `count`, whose bytes the writer never touches again (DuckDB's append-only
 //! invariant). Writers write rows at and above `count` and publish them with a release
-//! store; readers load `count` with acquire. The only exceptions — reverting appends and
+//! store; readers load `count` with acquire. Vectors may read those rows in place for as
+//! long as they share the pin. The only exceptions — reverting appends and
 //! compacting a segment at checkpoint — happen while no reader can observe the affected
 //! rows.
 
@@ -154,8 +155,12 @@ impl SegmentBuffer {
 
     /// Keeps the pinned block alive in `vector` (for strings pointing into it).
     pub(crate) fn keep_alive_in(&self, vector: &mut Vector) {
-        let owner: Arc<dyn Any + Send + Sync> = self.handle.clone();
-        vector.add_keep_alive(owner);
+        vector.add_keep_alive(self.pin());
+    }
+
+    /// The pin of the block, shared with what reads the block in place.
+    pub(crate) fn pin(&self) -> Arc<dyn Any + Send + Sync> {
+        self.handle.clone()
     }
 }
 
@@ -339,7 +344,10 @@ impl ColumnSegment {
             // (`supports_null_block`) have no block.
             _ if block_id == INVALID_BLOCK => Err(Error::new(
                 roastedduck_common::ErrorKind::DataCorruption,
-                format!("Persistent {} segment is missing its data block", compression.name()),
+                format!(
+                    "Persistent {} segment is missing its data block",
+                    compression.name()
+                ),
             )),
             _ => {
                 let layout = Layout::of(&ty)?;

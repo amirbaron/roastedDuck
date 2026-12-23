@@ -1,0 +1,78 @@
+# name: conformance/regressions/divide_by_constant.test
+# description: Integer division and remainder by a constant, with the divisors that can fail
+# group: [regressions]
+
+statement ok
+CREATE TABLE t AS SELECT a::TINYINT a, i, (i % 2 = 0) keep FROM (SELECT unnest([-128, -127, -7, -1, 0, 1, 7, 127, NULL]) a), range(300) r(i)
+
+query IIII
+SELECT a, a // 3::TINYINT, a % 3::TINYINT, count(*) FROM t GROUP BY ALL ORDER BY ALL NULLS LAST
+----
+-128	-42	-2	300
+-127	-42	-1	300
+-7	-2	-1	300
+-1	0	-1	300
+0	0	0	300
+1	0	1	300
+7	2	1	300
+127	42	1	300
+NULL	NULL	NULL	300
+
+query IIII
+SELECT a, a // (-3)::TINYINT, a % (-3)::TINYINT, count(*) FROM t WHERE keep GROUP BY ALL ORDER BY ALL NULLS LAST
+----
+-128	42	-2	150
+-127	42	-1	150
+-7	2	-1	150
+-1	0	-1	150
+0	0	0	150
+1	0	1	150
+7	-2	1	150
+127	-42	1	150
+NULL	NULL	NULL	150
+
+# the smallest value divided by -1 overflows, its remainder is 0
+statement error
+SELECT a // (-1)::TINYINT FROM t
+----
+Overflow in division
+
+query II
+SELECT a % (-1)::TINYINT, count(*) FROM t GROUP BY ALL ORDER BY ALL NULLS LAST
+----
+0	2400
+NULL	300
+
+query II
+SELECT a // (-1)::TINYINT, count(*) FROM t WHERE a > -128 GROUP BY ALL ORDER BY ALL
+----
+-127	300
+-7	300
+-1	300
+0	300
+1	300
+7	300
+127	300
+
+statement error
+SELECT a % 0::TINYINT FROM t
+----
+Division by zero
+
+query I
+SELECT count(a // NULL::TINYINT) + count(a % NULL::TINYINT) FROM t
+----
+0
+
+statement ok
+SET error_on_division_by_zero = false
+
+query II
+SELECT count(a // 0::TINYINT), count(a % 0::TINYINT) FROM t
+----
+0	0
+
+query II
+SELECT sum(a // 7::TINYINT), sum(a::BIGINT % 7) FROM t
+----
+-5400	-600

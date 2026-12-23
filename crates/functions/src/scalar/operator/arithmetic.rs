@@ -892,6 +892,19 @@ integer_divide!(unsigned: u8, u16, u32, u64, u128);
 /// by zero raises, or is NULL with `null_on_zero`; `MIN / -1` overflows and `MIN % -1` is 0.
 fn integer_division<T: IntegerDivide>(remainder: bool, null_on_zero: bool) -> Kernel {
     Arc::new(move |args: &DataChunk, result: &mut Vector| {
+        if let Some(divisor) = constant_divisor::<T>(args.column(1)) {
+            return if remainder {
+                binary::<T, T, T>(args, result, |left, _, out| {
+                    *out = left.rem(divisor);
+                    Ok(true)
+                })
+            } else {
+                binary::<T, T, T>(args, result, |left, _, out| {
+                    *out = left.div(divisor);
+                    Ok(true)
+                })
+            };
+        }
         binary::<T, T, T>(args, result, |left, right, out| {
             if Some(left) == T::SIGNED_MIN && Some(right) == T::minus_one() {
                 if remainder {
@@ -917,6 +930,15 @@ fn integer_division<T: IntegerDivide>(remainder: bool, null_on_zero: bool) -> Ke
             Ok(true)
         })
     })
+}
+
+/// The one divisor of a vector if dividing by it cannot fail: it is neither 0 nor -1.
+fn constant_divisor<T: IntegerDivide>(divisors: &Vector) -> Option<T> {
+    if !divisors.is_constant() || divisors.is_null(0) {
+        return None;
+    }
+    let divisor = *divisors.values::<T>().first()?;
+    (divisor != T::ZERO && Some(divisor) != T::minus_one()).then_some(divisor)
 }
 
 /// `/` or `%` of floating point values; with `ieee` division by zero follows IEEE 754,
