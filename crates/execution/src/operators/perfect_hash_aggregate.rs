@@ -25,7 +25,8 @@ use roastedduck_types::{
 use crate::aggregate_hashtable::AggregateObject;
 use crate::operator::{
     ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState,
-    aggregate_names, set_estimated_cardinality};
+    aggregate_names, set_estimated_cardinality,
+};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// The aggregate states of every possible group (DuckDB's `PerfectAggregateHashTable`).
@@ -61,11 +62,7 @@ impl std::fmt::Debug for PerfectAggregateTable {
 
 impl PerfectAggregateTable {
     /// A table with `2^total_bits` slots of initialised states of `aggregates`.
-    fn new(
-        aggregates: &[AggregateObject],
-        total_bits: usize,
-        manager: &BufferManager,
-    ) -> Result<Self> {
+    fn new(aggregates: &[AggregateObject], total_bits: usize, manager: &BufferManager) -> Result<Self> {
         let row_aggregates: Vec<RowAggregate> = aggregates
             .iter()
             .map(|aggregate| {
@@ -144,30 +141,46 @@ impl PerfectAggregateTable {
             shift -= bits;
             compute_group_location(group, min, &mut slots, shift, count)?;
         }
-        for &slot in &slots {
-            let slot = usize::try_from(slot).unwrap_or(usize::MAX);
-            if slot >= self.total_groups {
-                // `CheckGroupInRange` (2.0.1): statistics that do not cover the data.
-                return Err(Error::new(
-                    roastedduck_common::ErrorKind::DataCorruption,
-                    format!(
-                        "Perfect hash aggregate: aggregate group {slot} exceeded total groups {}.",
-                        self.total_groups
-                    ),
-                ));
-            }
-            self.group_is_set[slot] = true;
+        if slots.iter().copied().max() >= Some(self.total_groups as u64) {
+            // `CheckGroupInRange` (2.0.1): statistics that do not cover the data.
+            let slot = slots
+                .iter()
+                .find(|&&slot| slot >= self.total_groups as u64)
+                .copied()
+                .unwrap_or_default();
+            return Err(Error::new(
+                roastedduck_common::ErrorKind::DataCorruption,
+                format!(
+                    "Perfect hash aggregate: aggregate group {slot} exceeded total groups {}.",
+                    self.total_groups
+                ),
+            ));
         }
-        let rows: Vec<RowPtr> = slots.iter().map(|&slot| self.row(slot as usize)).collect();
         if self.selection_update && selections.iter().all(Option::is_none) {
+            let (memory, tuple_size, group_is_set) = (self.memory, self.tuple_size, &mut self.group_is_set);
+            let state_row = |slot: u64| {
+                let slot = slot as usize;
+                group_is_set[slot] = true;
+                // SAFETY: every slot was checked above to lie in the table's allocation.
+                RowPtr::from_ptr(unsafe { memory.as_ptr().add(slot * tuple_size) })
+            };
             // SAFETY: the rows are initialised state rows of this table.
             if unsafe {
-                self.grouped_update
-                    .update(&self.layout, &rows, inputs, self.row_state.memory.as_deref())?
+                self.grouped_update.update(
+                    &self.layout,
+                    &slots,
+                    state_row,
+                    inputs,
+                    self.row_state.memory.as_deref(),
+                )?
             } {
                 return Ok(());
             }
         }
+        for &slot in &slots {
+            self.group_is_set[slot as usize] = true;
+        }
+        let rows: Vec<RowPtr> = slots.iter().map(|&slot| self.row(slot as usize)).collect();
         for (index, columns) in inputs.iter().enumerate() {
             match selections.get(index).and_then(Option::as_ref) {
                 None => {

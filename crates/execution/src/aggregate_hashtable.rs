@@ -701,6 +701,7 @@ impl GroupedAggregateHashTable {
                 self.grouped_update.update(
                     &self.layout,
                     &self.addresses[..groups.len()],
+                    |address| address,
                     inputs,
                     self.row_state.memory.as_deref(),
                 )?

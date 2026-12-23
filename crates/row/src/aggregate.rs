@@ -109,10 +109,12 @@ pub unsafe fn update_states(
     // SAFETY: forwarded from the caller.
     unsafe {
         state_pointers(layout, index, rows[..count].iter().copied(), &mut state.states);
-        aggregate
-            .function
-            .ops
-            .update(inputs, input(aggregate, state.memory.as_deref()), &state.states, count)
+        aggregate.function.ops.update(
+            inputs,
+            input(aggregate, state.memory.as_deref()),
+            &state.states,
+            count,
+        )
     }
 }
 
@@ -158,80 +160,115 @@ pub unsafe fn update_state_selection(
 /// updating the same few states row after row.
 #[derive(Debug, Default)]
 pub struct GroupedUpdate {
-    /// The distinct state rows of the chunk.
-    present: Vec<RowPtr>,
-    /// The input rows of one group.
+    /// The input rows of the first group, then those of the second, and so on, each in
+    /// order.
     rows: Vec<u32>,
+    /// The first input row of every group and where its rows end in `rows`.
+    groups: Vec<(u32, usize)>,
+    /// The rows of no group yet, and those of them that are not in the next one either.
+    remaining: [Vec<u32>; 2],
 }
 
 impl GroupedUpdate {
-    /// The most groups a chunk may have (each group is one pass over the chunk).
+    /// The most groups a chunk may have (each group is one pass over the rows not in the
+    /// groups before it).
     const MAX_GROUPS: usize = 8;
     /// The fewest rows per group, on average.
     const MIN_ROWS_PER_GROUP: usize = 16;
+    /// How many rows are looked at before the chunk is split.
+    const SAMPLE_ROWS: usize = 64;
 
-    /// Collects the distinct rows of `addresses` into `present` and returns whether there
-    /// are few of them, with many rows each.
-    fn few_groups(&mut self, addresses: &[RowPtr]) -> bool {
-        self.present.clear();
-        let Some(&first) = addresses.first() else {
+    /// Whether `keys` has more than [`Self::MAX_GROUPS`] different ones.
+    fn many_groups<K: Copy + PartialEq>(keys: &[K]) -> bool {
+        let Some(&first) = keys.first() else {
             return false;
         };
-        // Unused entries repeat the first row, so each row compares against all of them
-        // without branches; only a new group branches.
         let mut known = [first; Self::MAX_GROUPS];
         let mut len = 1;
-        for &address in addresses {
-            #[allow(
-                clippy::needless_bitwise_bool,
-                reason = "compares all entries without branches"
-            )]
-            let found = known.iter().fold(false, |found, &row| found | (row == address));
-            if !found {
+        for key in keys {
+            if !known.contains(key) {
                 if len == Self::MAX_GROUPS {
-                    return false;
+                    return true;
                 }
-                known[len] = address;
+                known[len] = *key;
                 len += 1;
             }
         }
-        self.present.extend_from_slice(&known[..len]);
-        addresses.len() >= len * Self::MIN_ROWS_PER_GROUP
+        false
     }
 
-    /// Adds input row `i` of `inputs[a]` to the state of aggregate `a` in `addresses[i]`
-    /// for every aggregate, like [`update_states`], if the chunk has few groups; returns
-    /// whether it did (nothing is updated otherwise). Every aggregate of `layout` must
-    /// support selection updates ([`supports_update_selection`]).
+    /// Splits the rows of `keys` into groups of the same key if there are few of them, with
+    /// many rows each; returns whether there are.
+    fn split<K: Copy + PartialEq>(&mut self, keys: &[K]) -> bool {
+        self.groups.clear();
+        let count = keys.len();
+        if count < Self::MIN_ROWS_PER_GROUP || Self::many_groups(&keys[..count.min(Self::SAMPLE_ROWS)]) {
+            return false;
+        }
+        self.rows.resize(count, 0);
+        let [remaining, others] = &mut self.remaining;
+        others.resize(count, 0);
+        // Branch-free: every row is written to both lists and kept in one of them.
+        let mut end = 0;
+        let mut left = 0;
+        let target = keys[0];
+        for (row, &key) in keys.iter().enumerate() {
+            self.rows[end] = row as u32;
+            others[left] = row as u32;
+            let found = key == target;
+            end += usize::from(found);
+            left += usize::from(!found);
+        }
+        self.groups.push((0, end));
+        while left > 0 {
+            if self.groups.len() == Self::MAX_GROUPS {
+                return false;
+            }
+            std::mem::swap(remaining, others);
+            others.resize(count, 0);
+            let rows = &remaining[..left];
+            let target = keys[rows[0] as usize];
+            left = 0;
+            for &row in rows {
+                self.rows[end] = row;
+                others[left] = row;
+                let found = keys[row as usize] == target;
+                end += usize::from(found);
+                left += usize::from(!found);
+            }
+            self.groups.push((remaining[0], end));
+        }
+        count >= self.groups.len() * Self::MIN_ROWS_PER_GROUP
+    }
+
+    /// Adds input row `i` of `inputs[a]` to the state of aggregate `a` in the row
+    /// `address(keys[i])` for every aggregate, like [`update_states`], if the chunk has few
+    /// groups; returns whether it did (nothing is updated otherwise). Every aggregate of
+    /// `layout` must support selection updates ([`supports_update_selection`]).
     ///
     /// # Safety
-    /// As [`update_states`]; `addresses` holds a row for each input row.
-    pub unsafe fn update(
+    /// As [`update_states`] for the rows that `address` returns, one per key; `keys` holds a
+    /// key for each input row.
+    pub unsafe fn update<K: Copy + PartialEq>(
         &mut self,
         layout: &TupleDataLayout,
-        addresses: &[RowPtr],
+        keys: &[K],
+        mut address: impl FnMut(K) -> RowPtr,
         inputs: &[Vec<Vector>],
         memory: Option<&StateMemory>,
     ) -> Result<bool> {
-        if !self.few_groups(addresses) {
+        if !self.split(keys) {
             return Ok(false);
         }
-        for group in 0..self.present.len() {
-            let target = self.present[group];
-            // The rows of this group, in order (branch-free: every row is written, and
-            // kept if it matches).
-            self.rows.clear();
-            self.rows.resize(addresses.len(), 0);
-            let mut kept = 0;
-            for (row, &address) in addresses.iter().enumerate() {
-                self.rows[kept] = row as u32;
-                kept += usize::from(address == target);
-            }
-            self.rows.truncate(kept);
+        let mut start = 0;
+        for &(first, end) in &self.groups {
+            let target = address(keys[first as usize]);
+            let rows = &self.rows[start..end];
             for (index, columns) in inputs.iter().enumerate() {
                 // SAFETY: forwarded from the caller; the rows are rows of the inputs.
-                unsafe { update_state_selection(layout, index, target, columns, &self.rows, memory)? };
+                unsafe { update_state_selection(layout, index, target, columns, rows, memory)? };
             }
+            start = end;
         }
         Ok(true)
     }
@@ -260,10 +297,11 @@ pub unsafe fn combine_states(
                 targets[..count].iter().copied(),
                 &mut state.targets,
             );
-            aggregate
-                .function
-                .ops
-                .combine(&state.states, &state.targets, input(aggregate, state.memory.as_deref()))?;
+            aggregate.function.ops.combine(
+                &state.states,
+                &state.targets,
+                input(aggregate, state.memory.as_deref()),
+            )?;
         }
     }
     Ok(())
@@ -286,10 +324,12 @@ pub unsafe fn finalize_states(
         // SAFETY: forwarded from the caller.
         unsafe {
             state_pointers(layout, index, rows[..count].iter().copied(), &mut state.states);
-            aggregate
-                .function
-                .ops
-                .finalize(&state.states, input(aggregate, state.memory.as_deref()), result, offset)?;
+            aggregate.function.ops.finalize(
+                &state.states,
+                input(aggregate, state.memory.as_deref()),
+                result,
+                offset,
+            )?;
         }
     }
     Ok(())
