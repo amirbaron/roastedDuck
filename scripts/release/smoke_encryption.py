@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 import tempfile
 
+import _duckdb
 import duckdb
-from duckdb import _duckdb
 
 assert _duckdb.__rust_engine__ is True
 expected = [(7, "שלום雪", b"\x00\xff", decimal.Decimal("123.450"), [1, None, 3])]

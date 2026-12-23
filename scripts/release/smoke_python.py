@@ -16,7 +16,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--release", type=Path, default=Path(__file__).resolve().parents[2] / "release.json")
 release = json.loads(parser.parse_args().release.read_text())
 assert importlib.metadata.version("roastedduck") == release["version"]
-assert duckdb.__version__ == duckdb.__duckdb_version__ == release["compatibility_version"]
+assert duckdb.__version__ == release["version"]
+assert duckdb.__duckdb_version__ == release["compatibility_version"]
 assert duckdb.version() == f'{release["version"]} (with duckdb {release["compatibility_version"]})'
 try:
     importlib.metadata.version("duckdb")
@@ -25,7 +26,7 @@ except importlib.metadata.PackageNotFoundError:
 else:
     raise AssertionError("Official duckdb distribution must not be co-installed")
 
-assert duckdb.sql("SELECT sum(i) FROM range(10) t(i)").fetchone() == (45,)
+assert duckdb.sql("SELECT sum(i) FROM range(10) t(i)").fetchall() == [(45,)]
 with tempfile.TemporaryDirectory() as temp:
     database = str(Path(temp) / "smoke.duckdb")
     parquet = str(Path(temp) / "smoke.parquet")

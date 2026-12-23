@@ -42,11 +42,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: |
-            3.10
             3.11
             3.12
             3.13
             3.14
+            3.15
       - name: Download the exact published wheels and manifest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,8 +66,8 @@ jobs:
           PY
       - name: Fetch the unchanged upstream corpus
         run: python scripts/release/fetch_validation_source.py --out upstream
-      - name: Compare all five ABIs with updated validation dependencies
-        run: python scripts/release/validate_python_matrix.py --wheels wheels --manifest wheels/python-distributions.json --source upstream/duckdb-python-802a345bb627435d2a05d63cb74454fa98b60b5e --out qualification
+      - name: Compare every supported Python with updated validation dependencies
+        run: python scripts/release/validate_python_matrix.py --wheels wheels --manifest wheels/python-distributions.json --source upstream/duckdb-python-de8eed775826e6c515af3656a6a88e00559a903b --out qualification
       - name: Preserve complete resolved environments and raw outcomes
         if: always()
         uses: actions/upload-artifact@v4

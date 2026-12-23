@@ -125,16 +125,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: |
-            3.10
             3.11
             3.12
             3.13
             3.14
+            3.15
       - name: Record exact build inputs
         run: |
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
           python scripts/release/record_build_inputs.py --out receipts/build-inputs.json
-      - name: Build five normal Python ABI wheels
+      - name: Build the wheels for CPython 3.11 and for 3.12 and later
         uses: PyO3/maturin-action@86b9d133d34bc1b40018696f782949dac11bd380 # v1.49.4
         with:
           maturin-version: v1.16.0
@@ -142,7 +142,7 @@ jobs:
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           working-directory: .
-          args: --release --locked -j 1 --compatibility pypi --out raw-wheels --interpreter python3.10 python3.11 python3.12 python3.13 python3.14
+          args: --release --locked -j 1 --compatibility pypi --out raw-wheels --interpreter python3.11 python3.12
           before-script-linux: |
             yum install -y perl-IPC-Cmd perl-Time-Piece
             (
@@ -289,11 +289,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: |
-            3.10
             3.11
             3.12
             3.13
             3.14
+            3.15
       - uses: actions/download-artifact@v4
         with:
           name: candidate-${{ matrix.platform }}
@@ -317,8 +317,8 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then library="$PWD/native/sdk/lib/libduckdb.dylib"; fi
           digest=$(python -c 'import json,pathlib,sys; p=pathlib.Path(sys.argv[1]); j=json.load(open("native/build-provenance.json")); print(j["files_sha256"]["sdk/lib/"+p.name])' "$library")
           python scripts/release/qualify_public_adbc.py --library "$library" --expected-sha256 "$digest" --headers native/sdk/include --out native-qualification/public-adbc
-      - name: Qualify all five Python ABI cells
-        run: python scripts/release/validate_python_matrix.py --wheels candidate/wheelhouse --source upstream/duckdb-python-802a345bb627435d2a05d63cb74454fa98b60b5e --out qualification
+      - name: Qualify every supported Python
+        run: python scripts/release/validate_python_matrix.py --wheels candidate/wheelhouse --source upstream/duckdb-python-de8eed775826e6c515af3656a6a88e00559a903b --out qualification
       - name: Fetch the pinned native-client fixtures
         run: python scripts/release/fetch_native_source.py --out upstream-native
       - name: Qualify all public C API cases

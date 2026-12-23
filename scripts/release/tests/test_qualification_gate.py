@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from verify_qualification import ABIS, PLATFORMS, verify
+from verify_qualification import verify
+from wheel_matrix import CELLS, PLATFORMS, WHEEL_BY_CELL, WHEELS
 
 
 class QualificationGateTests(unittest.TestCase):
@@ -35,14 +36,18 @@ class QualificationGateTests(unittest.TestCase):
             n = q / "native-qualification"
             self.write(n / "summary.json", [{"name": name, "exit_code": 0, "failed": 0, "ignored": 0,
                        "passed": 2, "binary_sha256": hashes["harnesses/" + name]} for name in groups])
-            self.write(q / "qualification/summary.json", {"cells": [{"abi": abi} for abi in ABIS]})
-            for abi in ABIS:
+            self.write(q / "qualification/summary.json", {"cells": [{"abi": cell} for cell in CELLS]})
+            for abi in WHEELS:
                 name = abi + "-" + wheel_platform + ".whl"
                 image = hashlib.sha256((name + "native").encode()).hexdigest()
                 wheel = hashlib.sha256(name.encode()).hexdigest()
                 self.manifest["distributions"].append({"abi": abi, "platform": wheel_platform,
                      "filename": name, "sha256": wheel, "native_sha256": image})
-                cell = q / "qualification" / abi
+            for cell_name, abi in WHEEL_BY_CELL.items():
+                name = abi + "-" + wheel_platform + ".whl"
+                image = hashlib.sha256((name + "native").encode()).hexdigest()
+                wheel = hashlib.sha256(name.encode()).hexdigest()
+                cell = q / "qualification" / cell_name
                 self.write(cell / "comparison.json", {"passed": True, "differences": {}, "explicit_outcome_difference": False,
                            "wheel": name, "engines": {engine: {"exit_code": 0, "counts": {"pass": 3455}} for engine in ["rust", "cpp"]}})
                 self.write(cell / "rust/identity.json", {"sha256": image})
@@ -91,7 +96,7 @@ class QualificationGateTests(unittest.TestCase):
 
     def test_legacy_pip_reports_preserve_full_matrix_checks(self):
         for platform in PLATFORMS:
-            path = self.root / ("qualification-" + platform) / "qualification/cp310/rust/install.json"
+            path = self.root / ("qualification-" + platform) / "qualification/cp311/rust/install.json"
             report = json.loads(path.read_text())
             archive = report["install"][0]["download_info"]["archive_info"]
             digest = archive.pop("hashes")["sha256"]
@@ -134,7 +139,7 @@ class QualificationGateTests(unittest.TestCase):
                            lambda v: v["physical_encrypted_headers"][0].update(cipher_byte=2))
 
     def test_python_regression(self):
-        self.reject_change("qualification-macos-arm64/qualification/cp310/comparison.json", lambda v: v.update(explicit_outcome_difference=True))
+        self.reject_change("qualification-macos-arm64/qualification/cp311/comparison.json", lambda v: v.update(explicit_outcome_difference=True))
 
 
 if __name__ == "__main__":

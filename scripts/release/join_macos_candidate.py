@@ -12,6 +12,7 @@ import tempfile
 
 from archive_native_sdk import verify_archive
 from observer_protocol import api, download_artifact, sha
+from wheel_matrix import WHEELS
 
 ROOT = Path(__file__).resolve().parents[2]
 REPOSITORY = 'amirbaron/roastedDuck'
@@ -32,8 +33,8 @@ def verify_sources(native, wheels, commit, run_id):
 
 
 def verify_wheel_names(directory, version):
-    expected = {f'roastedduck-{version}-cp31{i}-cp31{i}-macosx_11_0_arm64.whl' for i in range(5)}
-    assert {p.name for p in directory.iterdir()} == expected, 'Expected all five normal Mac ABI wheels'
+    expected = {f'roastedduck-{version}-{wheel}-macosx_11_0_arm64.whl' for wheel in WHEELS}
+    assert {p.name for p in directory.iterdir()} == expected, 'Expected every Mac wheel'
 
 
 def main():
@@ -91,7 +92,7 @@ def main():
                    'native_verification': json.loads((temp / 'native-verification.json').read_text()),
                    'wheel_inspection_sha256': sha(temp / 'wheel-inspection.json')}
         (a.out / 'receipts/mac-component-verification.json').write_text(json.dumps(receipt, indent=2) + '\n')
-    print('Verified and joined same-run native SDK and all five Mac ABI wheels')
+    print('Verified and joined same-run native SDK and every Mac wheel')
 
 
 if __name__ == '__main__':

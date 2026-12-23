@@ -44,7 +44,7 @@ jobs:
           WHEEL: ${{ matrix.wheel }}
         run: |
           mkdir downloads sdk
-          gh release download "$RELEASE_TAG" --dir downloads --pattern "roastedduck-${RELEASE_TAG#v}-$PLATFORM.tar.gz" --pattern "roastedduck-*-cp312-cp312-$WHEEL.whl" --pattern SHA256SUMS
+          gh release download "$RELEASE_TAG" --dir downloads --pattern "roastedduck-${RELEASE_TAG#v}-$PLATFORM.tar.gz" --pattern "roastedduck-*-cp312-abi3-$WHEEL.whl" --pattern SHA256SUMS
           python scripts/release/verify_downloads.py downloads
           tar -xzf "downloads/roastedduck-${RELEASE_TAG#v}-$PLATFORM.tar.gz" -C sdk
       - name: Native CLI smoke

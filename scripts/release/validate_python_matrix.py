@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install and compare the actual five ABI wheels against pinned upstream controls.
+"""Install the wheels in every supported Python and compare them with pinned upstream controls.
 
 Produces per-process identities, raw JUnit, skip/failure verdicts and installation
 receipts. A failed reference test is retained and does not count as a pass.
@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+
+from wheel_matrix import WHEEL_BY_PYTHON, cell_name
 
 ROOT = Path(__file__).resolve().parents[2]
 VERSION = json.loads((ROOT / "release.json").read_text())["version"]
@@ -45,7 +47,7 @@ def main():
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--manifest", type=Path, help="Bind published wheels and native images to the accepted release manifest")
-    parser.add_argument("--versions", nargs="+", default=["3.10", "3.11", "3.12", "3.13", "3.14"])
+    parser.add_argument("--versions", nargs="+", choices=WHEEL_BY_PYTHON, default=list(WHEEL_BY_PYTHON))
     args = parser.parse_args()
     args.out = args.out.resolve()
     args.wheels = args.wheels.resolve()
@@ -74,8 +76,8 @@ def main():
     for python_version in args.versions:
         executable = shutil.which("python" + python_version)
         assert executable, f"Required native interpreter Python {python_version} is unavailable"
-        abi = "cp" + python_version.replace(".", "")
-        wheels = list(args.wheels.glob(f"roastedduck-{version}-{abi}-{abi}-*.whl"))
+        abi = cell_name(python_version)
+        wheels = list(args.wheels.glob(f"roastedduck-{version}-{WHEEL_BY_PYTHON[python_version]}-*.whl"))
         assert len(wheels) == 1, wheels
         if manifest:
             assert hashlib.sha256(wheels[0].read_bytes()).hexdigest() == accepted[wheels[0].name]["sha256"]

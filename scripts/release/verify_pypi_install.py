@@ -34,13 +34,13 @@ except importlib.metadata.PackageNotFoundError:
     pass
 else:
     raise AssertionError("Official duckdb must not be co-installed")
+import _duckdb
 import duckdb
-from duckdb import _duckdb
 
 assert _duckdb.__rust_engine__ is True
 native = Path(_duckdb.__file__).resolve()
 assert hashlib.sha256(native.read_bytes()).hexdigest() == expected["native_sha256"]
-assert duckdb.sql("SELECT sum(i) FROM range(10) t(i)").fetchone() == (45,)
+assert duckdb.sql("SELECT sum(i) FROM range(10) t(i)").fetchall() == [(45,)]
 args.out.parent.mkdir(parents=True, exist_ok=True)
 args.out.write_text(json.dumps({
     "passed": True, "version": manifest["version"], "filename": filename,
