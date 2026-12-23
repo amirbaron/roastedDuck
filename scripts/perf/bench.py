@@ -155,17 +155,18 @@ def child(engine, spec):
         if check:
             result = query(check, fetch=True)
             query("DROP TABLE ans")
-        times = []
+        times, samples = [], []
         for _ in range(spec["reps"]):
             w0, c0 = time.perf_counter(), cpu()
             query(spec["sql"])
             times.append((time.perf_counter() - w0, cpu() - c0))
+            samples.append({"wall": times[-1][0], "cpu": times[-1][1], "process_peak_rss_after_sample": rss()})
             if check:
                 query("DROP TABLE ans")
     except RuntimeError as e:
         return {"error": str(e)[:300], "rss": rss()}
     best = min(times)
-    return {"wall": best[0], "cpu": best[1], "rss": rss(), "result": result, "error": None}
+    return {"wall": best[0], "cpu": best[1], "rss": rss(), "samples": samples, "result": result, "error": None}
 
 
 def run(engine, db, sql, check, threads, reps, memory_limit):
