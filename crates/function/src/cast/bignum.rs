@@ -94,7 +94,7 @@ fn from_float<T: NativeType>(to_f64: fn(T) -> f64, name: &'static str) -> BoundC
                     "-inf"
                 };
                 RowError::Invalid(format!(
-                    "Type {name} with value {text} can't be cast to the destination type VARCHAR"
+                    "Type {name} with value {text} can't be cast to the destination type BIGNUM"
                 ))
             })?;
             out.extend_from_slice(&bytes);
@@ -121,8 +121,7 @@ pub(super) fn to_bignum(source: &LogicalType) -> Option<BoundCastInfo> {
         L::Double => from_float::<f64>(|v| v, "DOUBLE"),
         L::Varchar => BoundCastInfo::new(|source, result, count, params| {
             try_map_strings_to_string(source, result, count, params, |text, out| {
-                let bytes =
-                    bignum::from_text(text).ok_or_else(|| could_not_convert_to(text, b"BIGNUM"))?;
+                let bytes = bignum::from_text(text).ok_or_else(|| could_not_convert_to(text, b"BIGNUM"))?;
                 out.extend_from_slice(&bytes);
                 Ok(())
             })
