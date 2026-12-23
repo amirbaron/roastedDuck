@@ -24,7 +24,7 @@ use roastedduck_storage::checkpoint::pointers::{
 use roastedduck_storage::checkpoint::stream::StreamDeserializer;
 use roastedduck_storage::checkpoint::table_reader::{load_row_groups, read_table_data};
 use roastedduck_storage::checkpoint::table_writer::{
-    BlockWriter, checkpoint_in_memory_table, finish_table_checkpoint, write_table_data,
+    BlockReferences, BlockWriter, checkpoint_in_memory_table, finish_table_checkpoint, write_table_data,
 };
 use roastedduck_storage::checkpoint_lock::ExclusiveCheckpointGuard;
 use roastedduck_storage::index::art::ArtStorageInfo;
@@ -773,7 +773,7 @@ fn write_checkpoint_data(
     let mut writer = MetadataWriter::new(metadata);
     let mut table_writer = MetadataWriter::new(metadata);
     let meta_block = writer.meta_block_pointer()?;
-    let mut blocks = BlockWriter::new(Arc::clone(storage.block_manager()));
+    let blocks = Arc::new(BlockWriter::new(Arc::clone(storage.block_manager())));
     let table_settings = storage.table_write_settings(replace_in_memory && vacuum, lowest_active_start);
     let catalog_name = catalog.name();
 
@@ -964,7 +964,7 @@ fn write_checkpoint_data(
                             storage_table,
                             metadata,
                             &mut table_writer,
-                            &mut blocks,
+                            &blocks,
                             &options,
                             checkpoint_id,
                             table_settings,
@@ -981,7 +981,7 @@ fn write_checkpoint_data(
                             data.rebuilt_indexes.as_deref_mut(),
                             storage,
                             &options,
-                            &mut blocks,
+                            &blocks,
                         )?;
                         // `debug_verify_blocks` counts the blocks of the index buffers.
                         for info in &index_infos {
@@ -1063,11 +1063,12 @@ fn write_checkpoint_data(
         vector_size: STANDARD_VECTOR_SIZE,
         storage_compatibility: block_manager.storage_version(),
     };
+    let references = blocks.take_references();
     block_manager.write_header(
         metadata,
         header,
-        &blocks.used_blocks,
-        &blocks.reference_order,
+        &references.used_blocks,
+        &references.reference_order,
         abort,
     )?;
     Ok(())
@@ -1117,7 +1118,7 @@ fn serialize_indexes(
     mut rebuilt: Option<&mut [roastedduck_storage::index::BoundIndex]>,
     storage: &StorageManager,
     options: &roastedduck_serde::SerializationOptions,
-    blocks: &mut BlockWriter,
+    blocks: &BlockWriter,
 ) -> Result<Vec<roastedduck_storage::index::art::ArtStorageInfo>> {
     let mut index_options = CaseInsensitiveMap::default();
     if options.compatibility.storage_version >= roastedduck_serde::StorageVersion::V1_2_0 {
@@ -1130,7 +1131,8 @@ fn serialize_indexes(
         let mut index_blocks = BlockWriter::new(Arc::clone(storage.block_manager()));
         // Unchanged buffers of a bound index and an unbound index (written as it was
         // stored) keep their blocks, which stay in use.
-        let mut kept = Vec::new();
+        let mut kept = BlockReferences::default();
+        let mut keep = |block| *kept.used_blocks.entry(block).or_insert(0) += 1;
         let info = match &slot {
             // Indexes rebuilt by a vacuum are written instead of the table's current ones,
             // which the table replaces by them once the checkpoint is complete.
@@ -1138,14 +1140,14 @@ fn serialize_indexes(
                 if let Some(index) = rebuilt.as_deref_mut().and_then(|rebuilt| rebuilt.get_mut(bound)) =>
             {
                 bound += 1;
-                index.serialize_to_disk(&index_options, &mut index_blocks, &mut |block| kept.push(block))?
+                index.serialize_to_disk(&index_options, &mut index_blocks, &mut keep)?
             }
             IndexSlot::Bound(entry) => {
                 bound += 1;
                 entry
                     .lock()
                     .index
-                    .serialize_to_disk(&index_options, &mut index_blocks, &mut |block| kept.push(block))?
+                    .serialize_to_disk(&index_options, &mut index_blocks, &mut keep)?
             }
             IndexSlot::Unbound(index) => {
                 if index.has_buffered_replays() {
@@ -1153,16 +1155,11 @@ fn serialize_indexes(
                         "checkpoint requires binding pending index replays",
                     ));
                 }
-                index.serialize_to_disk(&mut index_blocks, &mut |block| kept.push(block))?
+                index.serialize_to_disk(&mut index_blocks, &mut keep)?
             }
         };
-        for block in kept {
-            *blocks.used_blocks.entry(block).or_insert(0) += 1;
-        }
-        for (block, count) in index_blocks.used_blocks {
-            *blocks.used_blocks.entry(block).or_insert(0) += count;
-        }
-        blocks.reference_order.extend(index_blocks.reference_order);
+        blocks.add_references(kept);
+        blocks.add_references(index_blocks.take_references());
         infos.push(info);
     }
     Ok(infos)

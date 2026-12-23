@@ -10,7 +10,7 @@
 
 use roastedduck_common::{Error, Result};
 use roastedduck_serde::StorageVersion;
-use roastedduck_types::{LogicalType, PhysicalType, Vector};
+use roastedduck_types::{LogicalType, PhysicalType, Sel, Vector};
 
 use super::bitpacking_primitives::{pack_buffer_u64, required_size, round_up_to_group, unpack_buffer_u64};
 use super::primitive::{align8, bit, set_invalid_bits, update_numeric_stats, write_values};
@@ -592,6 +592,75 @@ impl MetadataCollection {
     }
 }
 
+/// A sequence of bits (set = valid / true), 64 to a word; the bits past its end are not set.
+#[derive(Debug, Default)]
+struct Bits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bits {
+    fn clear(&mut self) {
+        self.words.clear();
+        self.len = 0;
+    }
+
+    /// Appends the low `count` (1 to 64) bits of `bits`.
+    fn push(&mut self, bits: u64, count: usize) {
+        let bits = bits & (u64::MAX >> (64 - count));
+        let shift = self.len % 64;
+        if shift == 0 {
+            self.words.push(bits);
+        } else {
+            if let Some(last) = self.words.last_mut() {
+                *last |= bits << shift;
+            }
+            if shift + count > 64 {
+                self.words.push(bits >> (64 - shift));
+            }
+        }
+        self.len += count;
+    }
+
+    /// The 64 bits from `position` on.
+    fn word(&self, position: usize) -> u64 {
+        let word = |index: usize| self.words.get(index).copied().unwrap_or(0);
+        let (index, shift) = (position / 64, position % 64);
+        match shift {
+            0 => word(index),
+            _ => word(index) >> shift | word(index + 1) << (64 - shift),
+        }
+    }
+
+    /// `count` bits from `start` on, as words with the number of bits each holds.
+    fn chunks(&self, start: usize, count: usize) -> impl Iterator<Item = (u64, usize)> {
+        (0..count).step_by(64).map(move |offset| {
+            let size = (count - offset).min(64);
+            (self.word(start + offset) & (u64::MAX >> (64 - size)), size)
+        })
+    }
+
+    /// The positions of the bits that are `set`.
+    fn positions(&self, set: bool) -> impl Iterator<Item = usize> {
+        self.chunks(0, self.len)
+            .enumerate()
+            .flat_map(move |(index, (word, size))| {
+                let mut left = if set {
+                    word
+                } else {
+                    !word & (u64::MAX >> (64 - size))
+                };
+                std::iter::from_fn(move || {
+                    (left != 0).then(|| {
+                        let bit = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        index * 64 + bit
+                    })
+                })
+            })
+    }
+}
+
 /// The bits a vector contributes: its validity for validity columns, the values for
 /// boolean columns (`BitPackBooleans`: NULL rows repeat the previous bit). `stats` receives
 /// the boolean statistics.
@@ -600,33 +669,63 @@ fn vector_bits(
     count: usize,
     is_bool: bool,
     stats: Option<(&mut BaseStatistics, PhysicalType)>,
-    bits: &mut Vec<bool>,
+    bits: &mut Bits,
 ) {
     bits.clear();
     let validity = input.validity();
     let sel = input.sel();
+    // The rows, 64 at a time.
+    let mut collect = |bit: &mut dyn FnMut(usize) -> bool| {
+        for start in (0..count).step_by(64) {
+            let size = (count - start).min(64);
+            let word = (0..size).fold(0, |word, row| word | u64::from(bit(start + row)) << row);
+            bits.push(word, size);
+        }
+    };
     if !is_bool {
-        bits.extend((0..count).map(|row| validity.is_valid(sel.slot(row))));
+        match (validity.words(), sel) {
+            (None, _) => {
+                bits.words.resize(count.div_ceil(64), u64::MAX);
+                if !count.is_multiple_of(64) {
+                    bits.words[count / 64] = u64::MAX >> (64 - count % 64);
+                }
+                bits.len = count;
+            }
+            // Rows past the materialised words were never invalidated.
+            (Some(words), Sel::Identity) => {
+                for start in (0..count).step_by(64) {
+                    let word = words.get(start / 64).copied().unwrap_or(u64::MAX);
+                    bits.push(word, (count - start).min(64));
+                }
+            }
+            (Some(_), sel) => collect(&mut |row| validity.is_valid(sel.slot(row))),
+        }
         return;
     }
     let data = input.data_bytes();
-    let mut stats = stats;
-    let mut last = false;
-    for row in 0..count {
+    let (mut last, mut has_true, mut has_false, mut has_null) = (false, false, false, false);
+    collect(&mut |row| {
         let slot = sel.slot(row);
-        let valid = validity.is_valid(slot);
-        if valid {
+        if validity.is_valid(slot) {
             last = data.get(slot).is_some_and(|&byte| byte != 0);
+            has_true |= last;
+            has_false |= !last;
+        } else {
+            has_null = true;
         }
-        if let Some((stats, physical)) = &mut stats {
-            if valid {
-                update_numeric_stats(stats, *physical, i8::from(last));
-                stats.set_has_no_null_fast();
-            } else {
-                stats.set_has_null_fast();
-            }
+        last
+    });
+    let Some((stats, physical)) = stats else {
+        return;
+    };
+    for (seen, value) in [(has_false, 0i8), (has_true, 1)] {
+        if seen {
+            update_numeric_stats(stats, physical, value);
+            stats.set_has_no_null_fast();
         }
-        bits.push(last);
+    }
+    if has_null {
+        stats.set_has_null_fast();
     }
 }
 
@@ -650,19 +749,21 @@ struct RoaringAnalyzer {
     total_size: usize,
     metadata_collection: MetadataCollection,
     container_metadata: Vec<ContainerMetadata>,
-    bits: Vec<bool>,
+    bits: Bits,
 }
 
 impl RoaringAnalyzer {
-    /// `HandleBit`.
-    fn handle_bit(&mut self, bit_set: bool) {
-        if !bit_set && (self.count == 0 || self.last_bit_set) {
-            self.run_count += 1;
-        }
-        self.one_count += u16::from(bit_set);
-        self.zero_count += u16::from(!bit_set);
-        self.last_bit_set = bit_set;
-        self.count += 1;
+    /// `HandleRaggedByte` / `HandleByte` for the `size` low bits of `word`.
+    fn handle_bits(&mut self, word: u64, size: usize) {
+        let ones = word.count_ones() as u16;
+        // A run of zeros starts where the bit before is set.
+        let before = word << 1 | u64::from(self.count == 0 || self.last_bit_set);
+        let zeros = !word & (u64::MAX >> (64 - size));
+        self.run_count += (zeros & before).count_ones() as u16;
+        self.one_count += ones;
+        self.zero_count += size as u16 - ones;
+        self.last_bit_set = word >> (size - 1) & 1 == 1;
+        self.count += size as u16;
     }
 
     /// `FlushContainer`.
@@ -711,8 +812,13 @@ impl Analyzer for RoaringAnalyzer {
     fn analyze(&mut self, input: &Vector, count: usize) -> Result<bool> {
         let mut bits = std::mem::take(&mut self.bits);
         vector_bits(input, count, self.is_bool, None, &mut bits);
-        for &bit_set in &bits {
-            self.handle_bit(bit_set);
+        let mut row = 0;
+        while row < count {
+            let rows = (ROARING_CONTAINER_SIZE - usize::from(self.count)).min(count - row);
+            for (word, size) in bits.chunks(row, rows) {
+                self.handle_bits(word, size);
+            }
+            row += rows;
             if usize::from(self.count) == ROARING_CONTAINER_SIZE {
                 self.flush_container();
             }
@@ -744,9 +850,9 @@ impl Analyzer for RoaringAnalyzer {
             segment_count: 0,
             metadata_collection: MetadataCollection::default(),
             container: None,
-            bits: Vec::with_capacity(ROARING_CONTAINER_SIZE),
+            bits: Bits::default(),
             written: 0,
-            input_bits: Vec::new(),
+            input_bits: Bits::default(),
             pending: None,
         };
         compressor.create_empty_segment();
@@ -776,10 +882,10 @@ struct RoaringCompressor {
     /// The metadata and data offset of the container being filled.
     container: Option<(ContainerMetadata, usize)>,
     /// The bits of the container being filled.
-    bits: Vec<bool>,
+    bits: Bits,
     /// Rows of finished containers (`total_count` of the C++ state).
     written: usize,
-    input_bits: Vec<bool>,
+    input_bits: Bits,
     /// A segment finished while reserving a container, to be handed to the sink.
     pending: Option<FinishedSegment>,
 }
@@ -854,19 +960,25 @@ impl RoaringCompressor {
 
     /// `FlushContainer`: encodes the container's bits at its reserved place.
     fn flush_container(&mut self) -> Result<()> {
-        if self.bits.is_empty() {
+        if self.bits.len == 0 {
             return Ok(());
         }
         let (metadata, start) = self
             .container
             .ok_or_else(|| Error::internal("roaring container was not initialized"))?;
-        let appended = self.bits.len();
-        let nulls = self.bits.iter().filter(|&&bit| !bit).count();
+        let appended = self.bits.len;
+        let valid = self
+            .bits
+            .words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum::<usize>();
         match metadata.container_type {
             ContainerType::Bitset => {
-                // `AppendBitset`: the reserved words are all ones; NULLs clear bits.
-                for (row, _) in self.bits.iter().enumerate().filter(|(_, bit)| !**bit) {
-                    self.buffer[start + row / 8] &= !(1 << (row % 8));
+                // `AppendBitset`: the bits past the last row stay set.
+                let target = self.buffer[start..].as_chunks_mut::<8>().0;
+                for (target, (word, size)) in target.iter_mut().zip(self.bits.chunks(0, appended)) {
+                    *target = (word | !(u64::MAX >> (64 - size))).to_le_bytes();
                 }
             }
             ContainerType::Run => self.write_runs(start, usize::from(metadata.count)),
@@ -875,8 +987,8 @@ impl RoaringCompressor {
         // The NULL/valid statistics of a validity segment (`stats_writer`); a boolean
         // segment keeps those `BitPackBooleans` gathered (`bool_stats_writer`).
         if !self.is_bool {
-            let has_nulls = nulls != 0;
-            let has_non_nulls = nulls != appended;
+            let has_nulls = valid != appended;
+            let has_non_nulls = valid != 0;
             let bitset = metadata.container_type == ContainerType::Bitset;
             if has_nulls || bitset {
                 self.stats.set_has_null_fast();
@@ -894,27 +1006,19 @@ impl RoaringCompressor {
 
     /// The runs of NULLs of the container, as (start, end) with an exclusive end.
     fn null_runs(&self) -> Vec<(usize, usize)> {
-        let mut runs = Vec::new();
-        let mut start = None;
-        for (row, &bit) in self.bits.iter().enumerate() {
-            match (bit, start) {
-                (false, None) => start = Some(row),
-                (true, Some(run_start)) => {
-                    runs.push((run_start, row));
-                    start = None;
-                }
-                _ => {}
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for row in self.bits.positions(false) {
+            match runs.last_mut() {
+                Some((_, end)) if *end == row => *end += 1,
+                _ => runs.push((row, row + 1)),
             }
-        }
-        if let Some(run_start) = start {
-            runs.push((run_start, self.bits.len()));
         }
         runs
     }
 
     /// `AppendRun` + `Finalize` of a run container.
     fn write_runs(&mut self, start: usize, run_count: usize) {
-        let appended = self.bits.len();
+        let appended = self.bits.len;
         let runs = self.null_runs();
         if run_count >= COMPRESSED_RUN_THRESHOLD {
             let (counts, data) = self.buffer[start..].split_at_mut(COMPRESSED_SEGMENT_COUNT);
@@ -945,21 +1049,15 @@ impl RoaringCompressor {
 
     /// `AppendToArray`: the positions of the NULLs (`nulls`) or of the valid rows.
     fn write_array(&mut self, start: usize, cardinality: usize, nulls: bool) {
-        let positions: Vec<usize> = self
-            .bits
-            .iter()
-            .enumerate()
-            .filter(|(_, bit)| **bit != nulls)
-            .map(|(row, _)| row)
-            .collect();
+        let positions = self.bits.positions(!nulls);
         if cardinality >= COMPRESSED_ARRAY_THRESHOLD {
             let (counts, data) = self.buffer[start..].split_at_mut(COMPRESSED_SEGMENT_COUNT);
-            for (index, &row) in positions.iter().enumerate().take(MAX_ARRAY_IDX) {
+            for (index, row) in positions.enumerate().take(MAX_ARRAY_IDX) {
                 data[index] = (row % COMPRESSED_SEGMENT_SIZE) as u8;
                 counts[row / COMPRESSED_SEGMENT_SIZE] += 1;
             }
         } else {
-            for (index, &row) in positions.iter().enumerate() {
+            for (index, row) in positions.enumerate() {
                 let offset = start + index * 2;
                 self.buffer[offset..offset + 2].copy_from_slice(&(row as u16).to_le_bytes());
             }
@@ -1011,9 +1109,14 @@ impl Compressor for RoaringCompressor {
         let physical = self.physical;
         let stats = self.is_bool.then_some((&mut self.stats, physical));
         vector_bits(input, count, self.is_bool, stats, &mut bits);
-        for &bit_set in &bits {
-            self.bits.push(bit_set);
-            if self.bits.len() == ROARING_CONTAINER_SIZE {
+        let mut row = 0;
+        while row < count {
+            let rows = (ROARING_CONTAINER_SIZE - self.bits.len).min(count - row);
+            for (word, size) in bits.chunks(row, rows) {
+                self.bits.push(word, size);
+            }
+            row += rows;
+            if self.bits.len == ROARING_CONTAINER_SIZE {
                 // `NextContainer`.
                 self.flush_container()?;
                 self.initialize_container_with(sink)?;
@@ -1075,6 +1178,6 @@ pub(crate) fn init_analyze(
         total_size: 0,
         metadata_collection: MetadataCollection::default(),
         container_metadata: Vec::new(),
-        bits: Vec::new(),
+        bits: Bits::default(),
     }))
 }

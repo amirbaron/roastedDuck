@@ -7,7 +7,6 @@
 //! sizes per index) and the dictionary, whose strings grow backwards from `dict_end`.
 
 use roastedduck_serde::StorageVersion;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use roastedduck_common::{Error, Result};
@@ -19,6 +18,7 @@ use super::bitpacking_primitives::{
 };
 use super::primitive::{take_string_stats, unified_strings};
 use super::segment_reader::SegmentReader;
+use super::string_map::StringMap;
 use super::uncompressed::string_block_limit;
 use super::{
     Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan, filter_dictionary, keep_passing_rows,
@@ -443,7 +443,7 @@ struct DictionaryAnalyzer {
     unique_count: usize,
     max_unique_count: usize,
     dict_size: usize,
-    set: HashSet<Vec<u8>>,
+    strings: StringMap,
     current_width: u8,
     next_width: u8,
 }
@@ -454,7 +454,7 @@ impl DictionaryState for DictionaryAnalyzer {
     }
 
     fn lookup(&mut self, string: &[u8]) -> bool {
-        self.set.contains(string)
+        self.strings.lookup(string).is_some()
     }
 
     fn calculate_space_requirements(&mut self, new_string: bool, size: usize) -> bool {
@@ -481,7 +481,7 @@ impl DictionaryState for DictionaryAnalyzer {
         self.max_unique_count = self.max_unique_count.max(self.unique_count);
         self.unique_count = 0;
         self.dict_size = 0;
-        self.set.clear();
+        self.strings.clear();
         Ok(())
     }
 
@@ -493,7 +493,7 @@ impl DictionaryState for DictionaryAnalyzer {
         self.tuple_count += 1;
         self.unique_count += 1;
         self.dict_size += string.len();
-        self.set.insert(string.to_vec());
+        self.strings.insert(string);
         self.current_width = self.next_width;
         Ok(())
     }
@@ -528,7 +528,7 @@ impl Analyzer for DictionaryAnalyzer {
             buffer: Vec::new(),
             count: 0,
             dict_size: 0,
-            map: HashMap::new(),
+            map: StringMap::new(usize::MAX),
             index_buffer: Vec::new(),
             selection_buffer: Vec::new(),
             current_width: 0,
@@ -552,7 +552,7 @@ struct DictionaryCompressor {
     stats: StringStatsWriter,
     dict_size: usize,
     /// String -> its index in the index buffer minus one.
-    map: HashMap<Vec<u8>, u32>,
+    map: StringMap,
     index_buffer: Vec<u32>,
     selection_buffer: Vec<u64>,
     current_width: u8,
@@ -626,8 +626,8 @@ impl DictionaryState for DictionaryCompressor {
     }
 
     fn lookup(&mut self, string: &[u8]) -> bool {
-        match self.map.get(string) {
-            Some(&index) => {
+        match self.map.lookup(string) {
+            Some(index) => {
                 self.latest_lookup = index + 1;
                 true
             }
@@ -676,7 +676,7 @@ impl DictionaryState for DictionaryCompressor {
         self.buffer[position..position + string.len()].copy_from_slice(string);
         self.index_buffer.push(self.dict_size as u32);
         self.selection_buffer.push((self.index_buffer.len() - 1) as u64);
-        self.map.insert(string.to_vec(), self.map.len() as u32);
+        self.map.insert(string);
         self.current_width = self.next_width;
         self.count += 1;
         Ok(())
@@ -721,7 +721,7 @@ pub(crate) fn init_analyze(ty: &LogicalType, info: &CompressionInfo) -> Option<B
         unique_count: 0,
         max_unique_count: 0,
         dict_size: 0,
-        set: HashSet::new(),
+        strings: StringMap::new(usize::MAX),
         current_width: 0,
         next_width: 0,
     }))

@@ -45,7 +45,7 @@ pub(crate) struct FinishedSegment {
 /// `PartialBlockManager`).
 #[derive(Debug)]
 pub(crate) struct SegmentSink<'a> {
-    pub(crate) writer: &'a mut BlockWriter,
+    pub(crate) writer: &'a BlockWriter,
     /// The type of the segments (`Validity` for validity columns).
     pub(crate) ty: &'a LogicalType,
     pub(crate) info: CompressionInfo,
@@ -93,7 +93,7 @@ impl SegmentSink<'_> {
 /// The state shared by the columns of a checkpoint.
 #[derive(Debug)]
 pub(crate) struct CheckpointContext<'a> {
-    pub writer: &'a mut BlockWriter,
+    pub writer: &'a BlockWriter,
     pub io: &'a Arc<TableIoManager>,
     pub info: CompressionInfo,
     /// The compression the column was declared with (`USING COMPRESSION`,
@@ -604,7 +604,7 @@ fn checkpoint_segments<const N: usize>(
     scan_segments(column, count, vector_type, |vector, rows| {
         for (index, compressor) in compressors.iter_mut().enumerate() {
             let mut sink = SegmentSink {
-                writer: &mut *ctx.writer,
+                writer: ctx.writer,
                 ty: &targets[index],
                 info,
                 pointers: &mut pointers[index],
@@ -617,7 +617,7 @@ fn checkpoint_segments<const N: usize>(
     })?;
     for (index, compressor) in compressors.iter_mut().enumerate() {
         let mut sink = SegmentSink {
-            writer: &mut *ctx.writer,
+            writer: ctx.writer,
             ty: &targets[index],
             info,
             pointers: &mut pointers[index],

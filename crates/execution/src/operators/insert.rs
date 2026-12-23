@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{Error, Result};
 use roastedduck_function::TaskGroup;
 use roastedduck_storage::{
-    DataTable, OptimisticCollection, OptimisticDataWriter, TableConstraints, Transaction,
+    DataTable, OptimisticCollection, OptimisticDataWriter, PartialBlocks, TableConstraints, Transaction,
 };
 use roastedduck_types::{DataChunk, LogicalType};
 
@@ -193,7 +193,8 @@ impl Sink for PhysicalInsert {
             table.verify_append(&self.transaction, &self.constraints, chunk)?;
             if local.collection.is_none() {
                 local.writer = Some(table.create_optimistic_writer(&self.transaction)?);
-                local.collection = Some(table.create_optimistic_collection(&self.transaction)?);
+                local.collection =
+                    Some(table.create_optimistic_collection(&self.transaction, PartialBlocks::PerColumn)?);
             }
             if let (Some(collection), Some(writer)) = (&mut local.collection, &mut local.writer) {
                 collection.append(chunk, writer)?;

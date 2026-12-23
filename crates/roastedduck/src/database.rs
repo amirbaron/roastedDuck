@@ -9,7 +9,7 @@ use roastedduck_execution::{
     PhysicalRef, PlanContext, QueryExecution, ScalarEvaluator, create_physical_plan_with,
 };
 use roastedduck_function::cast::{CastFunctionSet, ValueCast};
-use roastedduck_optimizer::Optimizer;
+use roastedduck_optimizer::{Optimizer, OptimizerConfig};
 use roastedduck_planner::{
     ClientContext, ColumnBindingResolver, LogicalKind, LogicalOperator, PlannedStatement, Planner,
     PreparedStatementData,
@@ -2797,6 +2797,7 @@ impl Database {
         attached
             .storage
             .set_compression_config(self.instance.compression_config());
+        attached.storage.set_scheduler(Arc::clone(&self.instance.env) as _);
         attached
             .storage
             .set_checkpoint_config(self.instance.checkpoint_config());
@@ -7209,12 +7210,10 @@ impl Connection {
             .and_then(StatementRun::into_materialized)
     }
 
-    /// Optimizes a logical plan, plans it physically and initializes its executor
-    /// (`PendingPreparedStatementInternal`); in [`RunMode::Materialize`] the plan also runs
-    /// to completion.
+    /// Optimizes a logical plan and starts it ([`Connection::start_optimized`]).
     fn start_execution(
         &mut self,
-        mut plan: LogicalOperator,
+        plan: LogicalOperator,
         names: Vec<roastedduck_common::ByteString>,
         types: Vec<LogicalType>,
         mode: RunMode,
@@ -7230,20 +7229,34 @@ impl Connection {
         if self.settings.flag("debug_disable_optimizer") && !matches!(plan.kind, LogicalKind::Explain { .. }) {
             optimizer_config.enabled = false;
         }
-        let optimizer_client = optimizer_config.enabled.then(|| Arc::clone(&client));
-        let preserve_insertion_order = optimizer_config.preserve_insertion_order;
-        let plan_client = Arc::clone(&client);
-        let execution_client = Arc::clone(&client);
-        let sql_export_client = Arc::clone(&client);
         let optimizer_timer = optimizer_config
             .enabled
             .then(|| profiling::start_timer(metric::OPTIMIZER_TOTAL_TIME));
-        let optimized = Optimizer::new(client, optimizer_config).optimize(plan);
+        let optimized = Optimizer::new(Arc::clone(&client), optimizer_config.clone()).optimize(plan);
         drop(optimizer_timer);
-        plan = optimized?;
+        // The optimized plan can be deeper than the bound one.
+        self.on_plan_stack(optimized?, mode, |connection, plan, mode| {
+            connection.start_optimized(plan, names, types, mode, client, &optimizer_config)
+        })
+    }
+
+    /// Plans an optimized plan physically and initializes its executor
+    /// (`PendingPreparedStatementInternal`); in [`RunMode::Materialize`] the plan also runs
+    /// to completion.
+    fn start_optimized(
+        &mut self,
+        mut plan: LogicalOperator,
+        names: Vec<roastedduck_common::ByteString>,
+        types: Vec<LogicalType>,
+        mode: RunMode,
+        client: Arc<ClientContext>,
+        optimizer_config: &OptimizerConfig,
+    ) -> Result<StatementRun> {
+        let optimizer_client = optimizer_config.enabled.then(|| Arc::clone(&client));
+        let preserve_insertion_order = optimizer_config.preserve_insertion_order;
         // `Planner::Optimize` ends with `RenderSQLExplain`: `EXPLAIN (SQL)` exports the
         // optimized plan.
-        roastedduck_planner::sql_export::render_sql_explain(&mut plan, &sql_export_client)?;
+        roastedduck_planner::sql_export::render_sql_explain(&mut plan, &client)?;
         // `PhysicalPlanGenerator::Plan`: the operators' types are already resolved.
         let physical_planner_timer = profiling::start_timer(metric::PHYSICAL_PLANNER_TOTAL_TIME);
         drop(profiling::start_timer(metric::PHYSICAL_PLANNER_RESOLVE_TYPES));
@@ -7262,7 +7275,7 @@ impl Connection {
             threads: self.database.instance().env.threads(),
             preserve_insertion_order,
             index_scan: self.settings.index_scan_thresholds(),
-            client: plan_client,
+            client: Arc::clone(&client),
             debug_verify_vector: self.settings.debug_verify_vector(),
         };
         let create_timer = profiling::start_timer(metric::PHYSICAL_PLANNER_CREATE_PLAN);
@@ -7341,7 +7354,7 @@ impl Connection {
         };
         let execution = QueryExecution::new(root, env, &options)?;
         let run = PlanExecution::new(execution, names, types, profiler, streaming, stack)
-            .with_context(execution_client);
+            .with_context(client);
         match mode {
             RunMode::Collect if collector.is_some() => Self::finish_collected(run).map(StatementRun::Done),
             RunMode::Materialize(_) | RunMode::Collect => self.finish_execution(run).map(StatementRun::Done),

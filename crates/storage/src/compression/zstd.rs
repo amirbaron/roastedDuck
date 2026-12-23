@@ -196,12 +196,11 @@ impl ZstdScanState {
     /// `LoadVector`: reads the vector's metadata and string lengths and points the
     /// decompressor at its data; skips to `internal_offset`.
     fn load_vector(&mut self, segment: &ColumnSegment, index: usize, internal_offset: usize) -> Result<()> {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|current| current.index == index && current.scanned_count == internal_offset)
+        if let Some(current) = &self.current
+            && current.index == index
+            && current.scanned_count <= internal_offset
         {
-            return Ok(());
+            return self.skip_in_vector(segment, internal_offset - current.scanned_count);
         }
         let bytes = self.data.bytes();
         let [page_ids, page_offsets, _, compressed_sizes] = self.layout.offsets;
@@ -461,6 +460,37 @@ impl SegmentScan for ZstdScanState {
             scanned += to_scan;
         }
         Ok(())
+    }
+
+    fn select_part(
+        &mut self,
+        segment: &ColumnSegment,
+        start: usize,
+        _count: usize,
+        result: &mut Vector,
+        result_offset: usize,
+        sel: &[u32],
+    ) -> Result<bool> {
+        // The strings between the selected ones are decompressed, too, but not kept.
+        for rows in sel.chunk_by(|&row, &next| row + 1 == next) {
+            let first = rows[0] as usize;
+            self.scan(segment, start + first, rows.len(), result, result_offset + first)?;
+        }
+        Ok(true)
+    }
+
+    fn select(
+        &mut self,
+        segment: &ColumnSegment,
+        start: usize,
+        count: usize,
+        result: &mut Vector,
+        sel: &[u32],
+    ) -> Result<bool> {
+        // What is not selected must not refer to strings of an earlier scan.
+        result.values_mut::<roastedduck_types::StringT>()[..count]
+            .fill(roastedduck_types::StringT::default());
+        self.select_part(segment, start, count, result, 0, sel)
     }
 }
 

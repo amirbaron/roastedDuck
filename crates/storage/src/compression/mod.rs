@@ -25,6 +25,7 @@ pub(crate) mod primitive;
 pub(crate) mod rle;
 pub(crate) mod roaring;
 pub(crate) mod segment_reader;
+mod string_map;
 pub(crate) mod uncompressed;
 pub(crate) mod zstd;
 
@@ -521,7 +522,7 @@ impl RowFetch {
                 Self::Dictionary(dictionary::DictionaryScanState::read_layout(segment)?)
             }
             CompressionType::DictFsst if physical_type(segment) == PhysicalType::Varchar => {
-                Self::DictFsst(dict_fsst::DictFsstScanState::initialize(segment, false)?)
+                Self::DictFsst(dict_fsst::DictFsstScanState::initialize(segment)?)
             }
             _ => Self::Scan(init_scan(segment)?),
         })

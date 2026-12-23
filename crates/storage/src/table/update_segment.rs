@@ -345,33 +345,8 @@ fn merge_sorted<T: Copy>(
 }
 
 /// Applies `node` to the flat vector `result` at rows `tuples` (`MergeUpdateInfo`).
-fn merge_into<T: UpdateType>(node: &UpdateNode, result: &mut Vector) {
-    let Some(values) = T::values(&node.values) else {
-        return;
-    };
-    let data = result.values_mut::<T>();
-    for (&tuple, &value) in node.tuples.iter().zip(values) {
-        data[usize::from(tuple)] = value;
-    }
-}
-
-fn merge_validity(node: &UpdateNode, result: &mut Vector) {
-    let Values::Bool(values) = &node.values else {
-        return;
-    };
-    let capacity = result.capacity();
-    let mask = result.validity_mut();
-    for (&tuple, &valid) in node.tuples.iter().zip(values) {
-        mask.set(usize::from(tuple), valid, capacity);
-    }
-}
-
 fn merge_node(physical: PhysicalType, node: &UpdateNode, result: &mut Vector) {
-    if physical == PhysicalType::Bit {
-        merge_validity(node, result);
-        return;
-    }
-    dispatch!(physical, T => merge_into::<T>(node, result), ());
+    merge_node_range(physical, node, 0, STANDARD_VECTOR_SIZE, 0, result);
 }
 
 /// Like [`merge_node`] for tuples `start..end` of the vector, written at
@@ -384,29 +359,38 @@ fn merge_node_range(
     result_offset: usize,
     result: &mut Vector,
 ) {
-    let in_range = node
-        .tuples
-        .iter()
-        .enumerate()
-        .filter(|(_, tuple)| (start..end).contains(&usize::from(**tuple)));
+    // The tuples are in ascending order.
+    let position = |row: usize| node.tuples.partition_point(|&tuple| usize::from(tuple) < row);
+    let updated = position(start)..position(end);
+    let tuples = &node.tuples[updated.clone()];
+    let (Some(&first), Some(&last)) = (tuples.first(), tuples.last()) else {
+        return;
+    };
+    let target = |tuple: u16| result_offset + usize::from(tuple) - start;
     if physical == PhysicalType::Bit {
         let Values::Bool(values) = &node.values else {
             return;
         };
         let capacity = result.capacity();
-        for (index, &tuple) in in_range {
-            let row = result_offset + usize::from(tuple) - start;
-            result.validity_mut().set(row, values[index], capacity);
+        let mask = result.validity_mut();
+        for (&tuple, &valid) in tuples.iter().zip(&values[updated]) {
+            mask.set(target(tuple), valid, capacity);
         }
         return;
     }
+    let contiguous = usize::from(last - first) + 1 == tuples.len();
     dispatch!(
         physical,
         T => {
             let Some(values) = T::values(&node.values) else { return };
+            let values = &values[updated];
             let data = result.values_mut::<T>();
-            for (index, &tuple) in in_range {
-                data[result_offset + usize::from(tuple) - start] = values[index];
+            if contiguous {
+                data[target(first)..][..values.len()].copy_from_slice(values);
+            } else {
+                for (&tuple, &value) in tuples.iter().zip(values) {
+                    data[target(tuple)] = value;
+                }
             }
         },
         ()

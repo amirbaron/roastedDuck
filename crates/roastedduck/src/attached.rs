@@ -89,6 +89,15 @@ impl DatabaseStorage {
         }
     }
 
+    /// Makes checkpoints of the database work on the threads of `scheduler`.
+    pub fn set_scheduler(&self, scheduler: Arc<dyn roastedduck_function::FunctionScheduler>) {
+        match self {
+            Self::File(storage) => storage.io().set_scheduler(scheduler),
+            Self::InMemory(storage) => storage.io().set_scheduler(scheduler),
+            Self::Postgres(_) | Self::Quack(_) => {}
+        }
+    }
+
     /// Sets the settings checkpoints follow.
     pub fn set_checkpoint_config(&self, config: roastedduck_storage::storage_manager::CheckpointConfig) {
         match self {

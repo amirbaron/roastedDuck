@@ -3,11 +3,11 @@
 //!
 //! Every thread scans row groups and sorts the keys of each. The sorted runs are merged, and
 //! the tree is built from the result. Keys are only collected up to a share of the memory
-//! limit: the rest of the table follows in further batches, whose sorted keys are inserted
-//! one by one.
+//! limit, which may end in the middle of a row group: the rest of the table follows in further
+//! batches, whose sorted keys are inserted one by one.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, STANDARD_VECTOR_SIZE, byte_format};
@@ -27,12 +27,25 @@ use crate::transaction::{Transaction, TransactionData};
 const MERGE_ROWS: usize = 1 << 17;
 /// The rows of a run for every range of the merge that are compared to choose the ranges.
 const SAMPLES_PER_RANGE: usize = 8;
+/// The size of a run's keys from which on the rest of its row group makes another run.
+const MAX_RUN_BYTES: usize = 1 << 24;
+
+/// The scan of a row group.
+type RowGroupScan = (CollectionScanState, ScanFilterInfo);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The scan of the rows an index is built from.
 #[derive(Debug)]
 struct IndexScan {
     row_groups: Arc<RowGroupCollection>,
     position: ParallelCollectionScanState,
+    /// The row groups that a full batch ended in.
+    unfinished: Mutex<Vec<RowGroupScan>>,
+    /// The key bytes of the batches before, for their memory.
+    spare_bytes: Mutex<Vec<Vec<u8>>>,
     snapshot: TransactionData,
     /// The scanned columns, sorted, and the row id.
     column_ids: Vec<StorageIndex>,
@@ -74,42 +87,54 @@ impl IndexScan {
         Art::keys_of(&keys, self.legacy_geometry)
     }
 
-    /// Charges `size` bytes for keys; the second value is false if that exceeds the limit.
-    fn reserve(&self, size: u64) -> (MemoryReservation, bool) {
-        match self.buffer_manager.reserve_tagged(MemoryTag::OrderBy, size) {
-            Ok(reservation) => (reservation, true),
-            Err(_) => {
-                let mut reservation = self.buffer_manager.track_memory(MemoryTag::OrderBy);
-                reservation.resize(size);
-                (reservation, false)
-            }
+    /// Charges `size` bytes in total to `memory`, which holds keys; returns false if that
+    /// exceeds the limit.
+    fn resize(&self, memory: &mut MemoryReservation, size: u64) -> bool {
+        let growth = size.saturating_sub(memory.size());
+        let fits = growth == 0
+            || self
+                .buffer_manager
+                .reserve_tagged(MemoryTag::OrderBy, growth)
+                .is_ok();
+        memory.resize(size);
+        fits
+    }
+
+    fn new_run<R: KeyRow>(&self) -> Run<R> {
+        let spare = lock(&self.spare_bytes).pop();
+        Run {
+            position: 0,
+            rows: Vec::new(),
+            bytes: spare.unwrap_or_default(),
+            rows_memory: self.buffer_manager.track_memory(MemoryTag::OrderBy),
+            bytes_memory: self.buffer_manager.track_memory(MemoryTag::OrderBy),
         }
+    }
+
+    /// The scan of the next row group, if one is left.
+    fn next_row_group(&self) -> Result<Option<RowGroupScan>> {
+        let unfinished = lock(&self.unfinished).pop();
+        if unfinished.is_some() {
+            return Ok(unfinished);
+        }
+        let (mut state, mut filters) = RowGroupScan::default();
+        let found =
+            self.row_groups
+                .next_parallel_scan(&self.position, &mut state, &self.column_ids, &mut filters)?;
+        Ok(found.then_some((state, filters)))
     }
 
     /// Reads and sorts the keys of row groups until the table or the batch ends.
     fn collect<R: KeyRow>(&self, batch: &Batch, options: &BuildOptions) -> Result<Vec<Run<R>>> {
         let expressions = self.expressions.for_thread();
         let mut chunk = DataChunk::with_types(&self.types, STANDARD_VECTOR_SIZE);
-        let row_id_column = self.columns.len();
         let mut runs = Vec::new();
         while !batch.is_full.load(Ordering::Relaxed) {
-            let mut state = CollectionScanState::default();
-            let mut filters = ScanFilterInfo::default();
-            if !self.row_groups.next_parallel_scan(
-                &self.position,
-                &mut state,
-                &self.column_ids,
-                &mut filters,
-            )? {
+            let Some((mut state, mut filters)) = self.next_row_group()? else {
                 batch.is_last.store(true, Ordering::Relaxed);
                 break;
-            }
-            let count = state
-                .row_group
-                .as_ref()
-                .map_or(0, |(_, group)| group.node.count());
-            let mut rows: Vec<R> = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
-            let mut bytes = Vec::new();
+            };
+            let mut run = self.new_run();
             while self.row_groups.scan_all(
                 TableScanType::OmitPermanentlyDeleted,
                 self.snapshot,
@@ -119,61 +144,65 @@ impl IndexScan {
                 &mut chunk,
             )? {
                 options.check_interrupt()?;
-                if let Some(name) = &self.not_null
-                    && chunk.columns()[..row_id_column]
-                        .iter()
-                        .any(|column| has_null(column, chunk.len()))
-                {
-                    return Err(constraint_error(byte_format!(
-                        "NOT NULL constraint failed: {}",
-                        name
-                    )));
+                self.add_keys(&mut run, batch, &chunk, &expressions)?;
+                if batch.is_full.load(Ordering::Relaxed) {
+                    lock(&self.unfinished).push((state, filters));
+                    break;
                 }
-                let row_ids = chunk.column(row_id_column).flattened(chunk.len());
-                let keys = self.keys(&chunk, &expressions)?;
-                for (key, &row_id) in keys.iter().zip(row_ids.values::<i64>()) {
-                    if let Some(key) = key {
-                        rows.push(R::new(key, row_id, &mut bytes)?);
-                    }
+                if run.bytes.len() >= MAX_RUN_BYTES {
+                    runs.push(batch.finish_run(std::mem::replace(&mut run, self.new_run())));
                 }
             }
-            runs.push(self.finish_run(batch, rows, bytes));
+            runs.push(batch.finish_run(run));
         }
         Ok(runs)
     }
 
-    fn finish_run<R: KeyRow>(&self, batch: &Batch, mut rows: Vec<R>, bytes: Vec<u8>) -> Run<R> {
-        let position = batch.runs.fetch_add(1, Ordering::Relaxed);
-        let mut keys = KeyBytes {
-            short_size: batch.short_size,
-            runs: vec![bytes],
-        };
-        rows.sort_unstable_by(|a, b| a.compare(b, &keys));
-        for row in &mut rows {
-            row.set_run(position);
+    /// Adds the keys of `chunk` to `run`, and their memory to `batch`.
+    fn add_keys<R: KeyRow>(
+        &self,
+        run: &mut Run<R>,
+        batch: &Batch,
+        chunk: &DataChunk,
+        expressions: &IndexKeyExpressions,
+    ) -> Result<()> {
+        let row_id_column = self.columns.len();
+        if let Some(name) = &self.not_null
+            && chunk.columns()[..row_id_column]
+                .iter()
+                .any(|column| has_null(column, chunk.len()))
+        {
+            return Err(constraint_error(byte_format!(
+                "NOT NULL constraint failed: {}",
+                name
+            )));
         }
-        let bytes = keys.runs.pop().unwrap_or_default();
-        let bytes_memory = self.reserve(bytes.capacity() as u64);
-        let rows_memory = self.reserve((rows.capacity() * size_of::<R>()) as u64);
-        let size = bytes_memory.0.size() + rows_memory.0.size();
-        let used = batch.used.fetch_add(size, Ordering::Relaxed) + size;
-        if used > batch.budget || !bytes_memory.1 || !rows_memory.1 {
+        let row_ids = chunk.column(row_id_column).flattened(chunk.len());
+        let keys = self.keys(chunk, expressions)?;
+        for (key, &row_id) in keys.iter().zip(row_ids.values::<i64>()) {
+            if let Some(key) = key {
+                run.rows.push(R::new(key, row_id, &mut run.bytes)?);
+            }
+        }
+        let size_before = run.memory();
+        let rows_fit = self.resize(
+            &mut run.rows_memory,
+            (run.rows.capacity() * size_of::<R>()) as u64,
+        );
+        let bytes_fit = self.resize(&mut run.bytes_memory, run.bytes.capacity() as u64);
+        let growth = run.memory() - size_before;
+        let used = batch.used.fetch_add(growth, Ordering::Relaxed) + growth;
+        if used > batch.budget || !rows_fit || !bytes_fit {
             batch.is_full.store(true, Ordering::Relaxed);
         }
-        Run {
-            position,
-            rows,
-            bytes,
-            rows_memory: rows_memory.0,
-            bytes_memory: bytes_memory.0,
-        }
+        Ok(())
     }
 }
 
 /// The part of a table whose keys are sorted at once.
 #[derive(Debug)]
 struct Batch {
-    /// The memory from which on no more row groups are read.
+    /// The memory from which on no more rows are read.
     budget: u64,
     used: AtomicU64,
     is_full: AtomicBool,
@@ -183,7 +212,24 @@ struct Batch {
     short_size: usize,
 }
 
-/// The sorted keys of a row group.
+impl Batch {
+    /// Sorts the keys of `run`.
+    fn finish_run<R: KeyRow>(&self, mut run: Run<R>) -> Run<R> {
+        run.position = self.runs.fetch_add(1, Ordering::Relaxed);
+        let mut keys = KeyBytes {
+            short_size: self.short_size,
+            runs: vec![run.bytes],
+        };
+        run.rows.sort_unstable_by(|a, b| a.compare(b, &keys));
+        for row in &mut run.rows {
+            row.set_run(run.position);
+        }
+        run.bytes = keys.runs.pop().unwrap_or_default();
+        run
+    }
+}
+
+/// The keys of a row group or a part of it.
 #[derive(Debug)]
 struct Run<R> {
     position: u32,
@@ -191,6 +237,13 @@ struct Run<R> {
     bytes: Vec<u8>,
     rows_memory: MemoryReservation,
     bytes_memory: MemoryReservation,
+}
+
+impl<R> Run<R> {
+    /// The memory charged for the keys.
+    fn memory(&self) -> u64 {
+        self.rows_memory.size() + self.bytes_memory.size()
+    }
 }
 
 /// Merges sorted `runs` into parts that follow each other.
@@ -275,13 +328,19 @@ fn insert_runs<R: KeyRow>(
         });
     if !is_sorted {
         let count: usize = parts.iter().map(Vec::len).sum();
-        let (merged_memory, _) = scan.reserve((count * size_of::<R>()) as u64);
+        let mut merged_memory = scan.buffer_manager.track_memory(MemoryTag::OrderBy);
+        scan.resize(&mut merged_memory, (count * size_of::<R>()) as u64);
         parts = merge(parts, &bytes, workers)?;
         parts.retain(|part| !part.is_empty());
         rows_memory = vec![merged_memory];
     }
-    let conflict = art.insert_sorted(SortedRows::new(bytes, parts), workers)?;
+    let conflict = art.insert_sorted(SortedRows::new(Arc::clone(&bytes), parts), workers)?;
     drop((rows_memory, bytes_memory));
+    if let Some(bytes) = Arc::into_inner(bytes) {
+        let mut spare = lock(&scan.spare_bytes);
+        spare.extend(bytes.runs.into_iter().filter(|bytes| bytes.capacity() > 0));
+        spare.iter_mut().for_each(Vec::clear);
+    }
     if conflict == ConflictType::Constraint {
         return Err(Error::new(
             ErrorKind::Constraint,
@@ -317,7 +376,8 @@ fn build<R: KeyRow>(
             runs.into_iter().flatten().collect(),
             workers,
         )?;
-        if batch.is_last.load(Ordering::Relaxed) {
+        let unfinished = lock(&scan.unfinished);
+        if batch.is_last.load(Ordering::Relaxed) && unfinished.is_empty() {
             return Ok(());
         }
     }
@@ -339,6 +399,8 @@ impl DataTable {
         let scan = Arc::new(IndexScan {
             row_groups: Arc::clone(&self.row_groups),
             position: ParallelCollectionScanState::default(),
+            unfinished: Mutex::default(),
+            spare_bytes: Mutex::default(),
             snapshot: transaction.oldest_active_snapshot(),
             column_ids: columns
                 .iter()

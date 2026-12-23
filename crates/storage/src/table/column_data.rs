@@ -196,8 +196,8 @@ pub struct ColumnScanState {
     pub force_fetch_row: bool,
 }
 
-/// The rows of a vector from which on a fetch scans the vector rather than looking up every
-/// row on its own.
+/// The rows of a vector from which on a fetch goes through a scan of the vector rather than
+/// looking up every row on its own.
 const SCANNED_ROWS: usize = STANDARD_VECTOR_SIZE / 32;
 
 impl ColumnScanState {
@@ -2641,7 +2641,7 @@ impl ColumnData {
                 StoredBlocks::InMemory(blocks) if pointer.block_pointer.is_valid() => {
                     ColumnSegment::create_in_memory(
                         buffer_manager,
-                        Arc::clone(blocks.block(pointer.block_pointer.block_id)?),
+                        blocks.block(pointer.block_pointer.block_id)?,
                         pointer.block_pointer.offset as usize,
                         block_manager.block_size(),
                         self.ty.clone(),
@@ -2651,7 +2651,7 @@ impl ColumnData {
                         pointer
                             .overflow_blocks
                             .iter()
-                            .map(|&block| blocks.block(block).map(Arc::clone))
+                            .map(|&block| blocks.block(block))
                             .collect::<Result<_>>()?,
                     )?
                 }
@@ -3270,7 +3270,8 @@ impl ColumnData {
         }
         let mut position = result_index;
         for rows in rows.chunk_by(|row, next| row / VECTOR_SIZE == next / VECTOR_SIZE) {
-            let reads_vector = storage_index.pushdown_extract || rows.len() >= SCANNED_ROWS;
+            let reads_vector = storage_index.pushdown_extract
+                || (rows.len() >= SCANNED_ROWS && self.scans_only_selected_strings());
             match &self.kind {
                 ColumnKind::Validity | ColumnKind::Standard { .. } if !reads_vector => {
                     self.fetch_single_rows(transaction, rows, result, position)?;
@@ -3288,6 +3289,18 @@ impl ColumnData {
             position += rows.len();
         }
         Ok(())
+    }
+
+    /// Whether a selection reads no other strings, which can be large
+    /// (see [`ColumnData::codec_select`]). True for columns without strings.
+    fn scans_only_selected_strings(&self) -> bool {
+        match &self.kind {
+            ColumnKind::Standard { validity } => {
+                self.ty.physical_type() != PhysicalType::Varchar
+                    || !(self.has_updates() || validity.has_updates())
+            }
+            _ => true,
+        }
     }
 
     /// Reads rows of one vector through a scan of it.
@@ -3312,16 +3325,30 @@ impl ColumnData {
         state.keep_cached();
         let count = (self.count() - vector_start).min(VECTOR_SIZE) as usize;
         let mut vector = Vector::flat(result.logical_type().clone(), count);
-        self.scan(
-            transaction,
-            (vector_start / VECTOR_SIZE) as usize,
-            &mut state,
-            &mut vector,
-            count,
-        )?;
+        let vector_index = (vector_start / VECTOR_SIZE) as usize;
         let length = rows.len();
+        let is_ascending = rows.is_sorted_by(|row, next| row < next);
         let rows: Vec<u32> = rows.iter().map(|&row| (row - vector_start) as u32).collect();
-        let rows = vector.slice(&SelectionVector::new(rows)).flattened(length);
+        let rows = if storage_index.pushdown_extract {
+            self.scan(transaction, vector_index, &mut state, &mut vector, count)?;
+            SelectionVector::new(rows)
+        } else if is_ascending {
+            let selected = SelectionVector::new(rows);
+            self.select(transaction, vector_index, &mut state, &mut vector, &selected)?;
+            SelectionVector::incremental(length)
+        } else {
+            let mut ascending = rows.clone();
+            ascending.sort_unstable();
+            ascending.dedup();
+            let positions = rows
+                .iter()
+                .map(|&row| ascending.partition_point(|&other| other < row) as u32);
+            let positions = SelectionVector::new(positions.collect::<Vec<u32>>());
+            let selected = SelectionVector::new(ascending);
+            self.select(transaction, vector_index, &mut state, &mut vector, &selected)?;
+            positions
+        };
+        let rows = vector.slice(&rows).flattened(length);
         let end = result_index + length;
         if result.row_capacity() < end {
             result.resize(end);

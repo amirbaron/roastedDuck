@@ -5,7 +5,7 @@ mod indexes;
 mod optimistic;
 
 pub use indexes::{BoundForeignKey, ForeignKeyKind, IndexRemap, RemappedRows, VacuumIndexStrategy};
-pub use optimistic::OptimisticCollection;
+pub use optimistic::{OptimisticCollection, PartialBlocks};
 
 use std::collections::HashMap;
 use std::fmt;
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use roastedduck_buffer::{BlockManager, BufferManager};
 use roastedduck_common::{Error, ErrorKind, Result, STANDARD_VECTOR_SIZE};
+use roastedduck_function::FunctionScheduler;
 use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
@@ -61,6 +62,8 @@ pub struct TableIoManager {
     /// The database's vacuum lock (`DuckTransactionManager::vacuum_lock`), which index
     /// scans hold shared while a vacuum may rebuild indexes.
     vacuum_lock: std::sync::OnceLock<Arc<CheckpointLock>>,
+    /// The threads of the database, which checkpoints work on (`TaskScheduler::GetScheduler`).
+    scheduler: std::sync::OnceLock<Arc<dyn FunctionScheduler>>,
 }
 
 impl TableIoManager {
@@ -85,7 +88,18 @@ impl TableIoManager {
             active_checkpoint: AtomicU64::new(u64::MAX),
             vacuum_rebuild_index_threshold: AtomicU64::new(0),
             vacuum_lock: std::sync::OnceLock::new(),
+            scheduler: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The threads checkpoints work on, if set.
+    pub(crate) fn scheduler(&self) -> Option<&Arc<dyn FunctionScheduler>> {
+        self.scheduler.get()
+    }
+
+    /// Makes checkpoints work on the threads of `scheduler`, for good.
+    pub fn set_scheduler(&self, scheduler: Arc<dyn FunctionScheduler>) {
+        self.scheduler.get_or_init(|| scheduler);
     }
 
     /// `vacuum_rebuild_indexes` of the database.

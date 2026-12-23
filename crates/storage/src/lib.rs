@@ -42,10 +42,11 @@ pub mod wal;
 
 mod data_table;
 mod generated;
+mod parallel;
 
 pub use data_table::{
     BoundForeignKey, ColumnDefinition, ConstraintVerifier, DataTable, DataTableInfo, ForeignKeyKind,
-    LocalAppendState, OptimisticCollection, TableConstraints, TableIoManager,
+    LocalAppendState, OptimisticCollection, PartialBlocks, TableConstraints, TableIoManager,
 };
 pub use generated::enums::{OrderByColumnType, OrderByStatistics, StorageIndexType, TableFilterType};
 pub use optimistic_data_writer::{OptimisticDataWriter, OptimisticWriteConfig};

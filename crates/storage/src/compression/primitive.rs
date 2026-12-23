@@ -283,7 +283,11 @@ pub(crate) const fn align8_floor(value: usize) -> usize {
 pub(crate) fn unified_strings(input: &Vector, count: usize) -> impl Iterator<Item = Option<&[u8]>> + '_ {
     let validity = input.validity();
     let sel = input.sel();
-    (0..count).map(move |row| validity.is_valid(sel.slot(row)).then(|| input.string_bytes(row)))
+    let values = input.values::<StringT>();
+    (0..count).map(move |row| {
+        let slot = sel.slot(row);
+        validity.is_valid(slot).then(|| input.string_value(&values[slot]))
+    })
 }
 
 /// The statistics of a finished segment of type `ty`: what `writer` saw, merged into empty

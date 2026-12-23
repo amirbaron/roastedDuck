@@ -10,7 +10,7 @@
 //! (`experimental_metadata_reuse`), and so do tables whose row groups all do.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use roastedduck_buffer::{BlockHandle, BlockId, MAXIMUM_BLOCK, MemoryTag};
 use roastedduck_common::{Error, Result};
@@ -27,12 +27,14 @@ use crate::compression::uncompressed::{
 use crate::compression::{CompressionConfig, CompressionInfo, CompressionType};
 use crate::data_table::{DataTable, IndexRemap, TableIoManager, VacuumIndexStrategy};
 use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataReader, MetadataWriter};
+use crate::parallel::map_on_tasks;
 use crate::single_file_block_manager::SingleFileBlockManager;
 use crate::statistics::{BaseStatistics, StatsMergeType, serialize_table_statistics};
 use crate::table::column_data::ColumnData;
 use crate::table::column_segment::{ColumnSegment, Layout};
 use crate::table::{
-    PerColumnMetadataBlocks, RowGroup, RowGroupCollection, RowGroupMetadata, SegmentNode, TableMetadataPointer,
+    PerColumnMetadataBlocks, RowGroup, RowGroupCollection, RowGroupMetadata, SegmentNode,
+    TableMetadataPointer,
 };
 
 /// The number of segments that may share a block (`DEFAULT_MAX_USE_COUNT`).
@@ -43,20 +45,39 @@ const MAX_USE_COUNT: u32 = 1 << 20;
 /// filled block with the least free space that fits it, or to a new block; a block stays
 /// partially filled while at least 20% of it is free and is written as soon as it is
 /// fuller, or when the writer flushes.
+///
+/// The threads of a checkpoint share the writer; full blocks are written without its lock.
 #[derive(Debug)]
 pub struct BlockWriter {
     target: BlockTarget,
+    state: Mutex<BlockWriterState>,
+}
+
+#[derive(Debug, Default)]
+struct BlockWriterState {
     /// The partially filled blocks by free space, those with the same free space in the
     /// order they were added (`partially_filled_blocks`, a multimap).
     partial: BTreeMap<(usize, u64), PartialBlock>,
     /// The order of the next block added to `partial`.
     next_order: u64,
-    /// Every data block this checkpoint references, with the number of references.
+    references: BlockReferences,
+}
+
+/// The data blocks the segments a [`BlockWriter`] wrote, or a checkpoint kept, are in.
+#[derive(Debug, Default)]
+pub struct BlockReferences {
+    /// Every block, with the number of references.
     pub used_blocks: BTreeMap<BlockId, u32>,
     /// The blocks whose reference count a segment sharing them raised, in the order it
     /// happened (`IncreaseBlockReferenceCount` of a `FULL_CHECKPOINT` allocation), which
     /// decides the order of the file's multi-use block list.
     pub reference_order: Vec<BlockId>,
+}
+
+impl BlockReferences {
+    fn add(&mut self, block: BlockId, count: u32) {
+        *self.used_blocks.entry(block).or_insert(0) += count;
+    }
 }
 
 impl crate::index::IndexBufferWriter for BlockWriter {
@@ -116,14 +137,23 @@ enum BlockTarget {
 pub struct InMemoryBlocks {
     io: Arc<TableIoManager>,
     config: CompressionConfig,
-    blocks: HashMap<BlockId, Arc<BlockHandle>>,
+    blocks: Mutex<HashMap<BlockId, Arc<BlockHandle>>>,
 }
 
 impl InMemoryBlocks {
+    fn blocks(&self) -> MutexGuard<'_, HashMap<BlockId, Arc<BlockHandle>>> {
+        self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep(&self, block: &Arc<BlockHandle>) {
+        self.blocks().insert(block.block_id(), Arc::clone(block));
+    }
+
     /// The block with temporary id `block_id`.
-    pub(crate) fn block(&self, block_id: BlockId) -> Result<&Arc<BlockHandle>> {
-        self.blocks
+    pub(crate) fn block(&self, block_id: BlockId) -> Result<Arc<BlockHandle>> {
+        self.blocks()
             .get(&block_id)
+            .cloned()
             .ok_or_else(|| Error::internal(format!("in-memory checkpoint block {block_id} not found")))
     }
 }
@@ -420,11 +450,29 @@ impl BlockWriter {
     fn with_target(target: BlockTarget) -> Self {
         Self {
             target,
-            partial: BTreeMap::new(),
-            next_order: 0,
-            used_blocks: BTreeMap::new(),
-            reference_order: Vec::new(),
+            state: Mutex::default(),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, BlockWriterState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the references to blocks counted so far.
+    pub fn take_references(&self) -> BlockReferences {
+        std::mem::take(&mut self.state().references)
+    }
+
+    /// Counts the references of another writer, or to blocks that are kept.
+    pub fn add_references(&self, references: BlockReferences) {
+        let mut state = self.state();
+        for (block, count) in references.used_blocks {
+            state.references.add(block, count);
+        }
+        state
+            .references
+            .reference_order
+            .extend(references.reference_order);
     }
 
     /// A writer of the blocks of an in-memory checkpoint of the tables of `io`
@@ -433,7 +481,7 @@ impl BlockWriter {
         Self::with_target(BlockTarget::InMemory(InMemoryBlocks {
             io,
             config,
-            blocks: HashMap::new(),
+            blocks: Mutex::default(),
         }))
     }
 
@@ -506,8 +554,14 @@ impl BlockWriter {
 
     /// A new block id for checkpoint data; an in-memory checkpoint allocates the block's
     /// memory now.
-    pub(crate) fn new_block(&mut self) -> Result<BlockId> {
-        let id = match &mut self.target {
+    pub(crate) fn new_block(&self) -> Result<BlockId> {
+        let id = self.allocate_block()?;
+        self.state().references.used_blocks.insert(id, 1);
+        Ok(id)
+    }
+
+    fn allocate_block(&self) -> Result<BlockId> {
+        Ok(match &self.target {
             BlockTarget::File(manager) => manager.get_free_block_id_for_checkpoint()?,
             BlockTarget::AppendToTable(blocks) => blocks.new_block()?,
             BlockTarget::InMemory(blocks) => {
@@ -516,33 +570,27 @@ impl BlockWriter {
                     blocks.io.block_manager().as_ref(),
                     false,
                 )?;
-                let block = Arc::clone(pin.block());
-                let id = block.block_id();
-                blocks.blocks.insert(id, block);
-                id
+                blocks.keep(pin.block());
+                pin.block().block_id()
             }
-        };
-        self.used_blocks.insert(id, 1);
-        Ok(id)
+        })
     }
 
     /// Counts the blocks of segments this checkpoint keeps from the previous one.
-    pub(crate) fn add_reused_pointers(&mut self, pointers: &[DataPointer]) {
+    pub(crate) fn add_reused_pointers(&self, pointers: &[DataPointer]) {
+        let mut state = self.state();
         for pointer in pointers {
             if pointer.block_pointer.is_valid() {
-                *self
-                    .used_blocks
-                    .entry(pointer.block_pointer.block_id)
-                    .or_insert(0) += 1;
+                state.references.add(pointer.block_pointer.block_id, 1);
             }
             for &block in &pointer.overflow_blocks {
-                *self.used_blocks.entry(block).or_insert(0) += 1;
+                state.references.add(block, 1);
             }
         }
     }
 
     /// Counts every block of a column this checkpoint keeps from the previous one.
-    pub(crate) fn add_reused_column(&mut self, data: &PersistentColumnData) {
+    pub(crate) fn add_reused_column(&self, data: &PersistentColumnData) {
         self.add_reused_pointers(&data.pointers);
         for child in &data.child_columns {
             self.add_reused_column(child);
@@ -557,7 +605,7 @@ impl BlockWriter {
             BlockTarget::AppendToTable(blocks) => blocks.write_block(block_id, &data),
             BlockTarget::InMemory(blocks) => {
                 let block = blocks.block(block_id)?;
-                let pin = blocks.io.buffer_manager().pin(block)?;
+                let pin = blocks.io.buffer_manager().pin(&block)?;
                 // SAFETY: the block was allocated by this checkpoint and is not shared yet.
                 unsafe {
                     std::ptr::copy_nonoverlapping(data.as_ptr(), pin.as_ptr(), data.len().min(pin.len()));
@@ -569,52 +617,42 @@ impl BlockWriter {
 
     /// Keeps the in-memory overflow string blocks of an uncompressed string segment of an
     /// in-memory checkpoint, which the segment's strings keep pointing into.
-    pub(crate) fn keep_string_blocks(&mut self, string_blocks: &[Arc<BlockHandle>]) {
-        if let BlockTarget::InMemory(blocks) = &mut self.target {
+    pub(crate) fn keep_string_blocks(&self, string_blocks: &[Arc<BlockHandle>]) {
+        if let BlockTarget::InMemory(blocks) = &self.target {
             for block in string_blocks {
-                blocks.blocks.insert(block.block_id(), Arc::clone(block));
+                blocks.keep(block);
             }
         }
     }
 
     /// Keeps the blocks of the persistent segments of `column` an in-memory checkpoint
     /// keeps as they are (`WritePersistentSegments` moves them to the result column).
-    pub(crate) fn keep_segment_blocks(&mut self, column: &ColumnData) {
-        let BlockTarget::InMemory(blocks) = &mut self.target else {
+    pub(crate) fn keep_segment_blocks(&self, column: &ColumnData) {
+        let BlockTarget::InMemory(blocks) = &self.target else {
             return;
         };
         for node in column.segments().nodes() {
             let segment = &node.node;
             if let Some(block) = segment.block() {
-                blocks.blocks.insert(segment.block_id(), block);
+                blocks.blocks().insert(segment.block_id(), block);
             }
             for overflow in &segment.string_state().memory_blocks {
-                blocks
-                    .blocks
-                    .insert(overflow.block.block_id(), Arc::clone(&overflow.block));
+                blocks.keep(&overflow.block);
             }
-        }
-    }
-
-    /// Takes the blocks an in-memory checkpoint wrote, once its segments are built.
-    pub fn into_in_memory_blocks(self) -> Option<InMemoryBlocks> {
-        match self.target {
-            BlockTarget::File(_) | BlockTarget::AppendToTable(_) => None,
-            BlockTarget::InMemory(blocks) => Some(blocks),
         }
     }
 
     /// A block for a segment of `size` bytes (`GetBlockAllocation`): the partially filled
     /// block with the least free space that fits it, or a new one (`AllocateBlock`).
-    fn get_block_allocation(&mut self, size: usize) -> Result<PartialBlock> {
+    fn get_block_allocation(&self, state: &mut BlockWriterState, size: usize) -> Result<PartialBlock> {
         if size <= self.max_partial_block_size()
-            && let Some(key) = self.partial.range((size, 0)..).next().map(|(key, _)| *key)
-            && let Some(mut block) = self.partial.remove(&key)
+            && let Some(key) = state.partial.range((size, 0)..).next().map(|(key, _)| *key)
+            && let Some(mut block) = state.partial.remove(&key)
         {
             block.use_count += 1;
             if !matches!(self.target, BlockTarget::AppendToTable(_)) {
-                *self.used_blocks.entry(block.block_id).or_insert(0) += 1;
-                self.reference_order.push(block.block_id);
+                state.references.add(block.block_id, 1);
+                state.references.reference_order.push(block.block_id);
             }
             return Ok(block);
         }
@@ -624,7 +662,9 @@ impl BlockWriter {
                 (handle.block_id(), PartialBlockData::Pending(handle))
             }
             BlockTarget::File(_) | BlockTarget::InMemory(_) => {
-                (self.new_block()?, PartialBlockData::Bytes(Vec::new()))
+                let block_id = self.allocate_block()?;
+                state.references.used_blocks.insert(block_id, 1);
+                (block_id, PartialBlockData::Bytes(Vec::new()))
             }
         };
         Ok(PartialBlock {
@@ -653,19 +693,25 @@ impl BlockWriter {
     }
 
     /// Records that `size` more bytes of `block` are used (`RegisterPartialBlock`): it
-    /// stays partially filled while at least 20% of it is free, and is written otherwise.
-    fn register_partial_block(&mut self, mut block: PartialBlock, size: usize) -> Result<()> {
+    /// stays partially filled while at least 20% of it is free, and is returned otherwise,
+    /// for the caller to write it.
+    fn register_partial_block(
+        &self,
+        state: &mut BlockWriterState,
+        mut block: PartialBlock,
+        size: usize,
+    ) -> Option<PartialBlock> {
         let block_size = self.block_size();
         if block.use_count < MAX_USE_COUNT {
             block.offset = (block.offset + size).next_multiple_of(8);
             let space_left = block_size.saturating_sub(block.offset);
             if space_left >= block_size - self.max_partial_block_size() {
-                self.partial.insert((space_left, self.next_order), block);
-                self.next_order += 1;
-                return Ok(());
+                state.partial.insert((space_left, state.next_order), block);
+                state.next_order += 1;
+                return None;
             }
         }
-        self.flush_block(block)
+        Some(block)
     }
 
     /// Writes a block no more segments go to (`PartialBlock::Flush`).
@@ -684,38 +730,51 @@ impl BlockWriter {
     /// Stores the bytes of a segment and returns where (`GetBlockAllocation` and
     /// `RegisterPartialBlock`). For an optimistic write the pointer may carry the
     /// provisional id of a block that is written later.
-    pub fn write_segment(&mut self, data: &[u8]) -> Result<BlockPointer> {
+    pub fn write_segment(&self, data: &[u8]) -> Result<BlockPointer> {
         if data.len() > self.block_size() {
             return Err(Error::internal(
                 "segment size exceeds block size in ColumnCheckpointState::FlushSegmentInternal",
             ));
         }
-        let mut block = self.get_block_allocation(data.len())?;
+        // Segments that share blocks are placed one at a time; one that fills a block is copied
+        // without holding up the other threads.
+        let mut state = self.state();
+        let mut block = self.get_block_allocation(&mut state, data.len())?;
+        let shared = (data.len() <= self.max_partial_block_size()).then_some(state);
         let offset = block.offset;
         self.copy_to_block(&mut block, offset, data)?;
         let pointer = BlockPointer {
             block_id: block.block_id,
             offset: u32::try_from(offset).map_err(|_| Error::internal("block offset overflow"))?,
         };
-        self.register_partial_block(block, data.len())?;
+        let full = match shared {
+            Some(mut state) => self.register_partial_block(&mut state, block, data.len()),
+            None => Some(block),
+        };
+        if let Some(block) = full {
+            self.flush_block(block)?;
+        }
         Ok(pointer)
     }
 
     /// Moves the partially filled blocks of `other` into this writer
     /// (`PartialBlockManager::Merge`): each is copied into the partially filled block with
     /// the least free space that fits its used bytes, or stays a block of its own.
-    pub(crate) fn merge(&mut self, mut other: BlockWriter) -> Result<()> {
+    pub(crate) fn merge(&self, other: &BlockWriter) -> Result<()> {
         let block_size = self.block_size();
-        for ((free, _), merged) in std::mem::take(&mut other.partial) {
+        let merged_blocks = std::mem::take(&mut other.state().partial);
+        let mut state = self.state();
+        let state = &mut *state;
+        for ((free, _), merged) in merged_blocks {
             let used = block_size - free;
             let fits =
-                used <= self.max_partial_block_size() && self.partial.range((used, 0)..).next().is_some();
+                used <= self.max_partial_block_size() && state.partial.range((used, 0)..).next().is_some();
             if !fits {
-                self.partial.insert((free, self.next_order), merged);
-                self.next_order += 1;
+                state.partial.insert((free, state.next_order), merged);
+                state.next_order += 1;
                 continue;
             }
-            let mut block = self.get_block_allocation(used)?;
+            let mut block = self.get_block_allocation(state, used)?;
             let offset = block.offset;
             let blocks = match (&merged.data, &self.target) {
                 (PartialBlockData::Pending(handle), BlockTarget::AppendToTable(blocks)) => {
@@ -727,15 +786,18 @@ impl BlockWriter {
                 _ => return Err(Error::internal("merging partial blocks of a checkpoint")),
             };
             blocks.merge_pending(merged.block_id, block.block_id, offset)?;
-            self.register_partial_block(block, used)?;
+            if let Some(full) = self.register_partial_block(state, block, used) {
+                self.flush_block(full)?;
+            }
         }
         Ok(())
     }
 
     /// Writes the partially filled blocks, those with the least free space first
     /// (`FlushPartialBlocks`).
-    pub fn flush(&mut self) -> Result<()> {
-        for (_, block) in std::mem::take(&mut self.partial) {
+    pub fn flush(&self) -> Result<()> {
+        let partial = std::mem::take(&mut self.state().partial);
+        for (_, block) in partial {
             self.flush_block(block)?;
         }
         Ok(())
@@ -760,7 +822,7 @@ impl OverflowWriter {
         }
     }
 
-    fn allocate_new_block(&mut self, writer: &mut BlockWriter) -> Result<()> {
+    fn allocate_new_block(&mut self, writer: &BlockWriter) -> Result<()> {
         let new_block = writer.new_block()?;
         let string_space = writer.block_size() - 8;
         if let Some((_, buffer)) = &mut self.block {
@@ -774,7 +836,7 @@ impl OverflowWriter {
         Ok(())
     }
 
-    fn write_string(&mut self, writer: &mut BlockWriter, bytes: &[u8]) -> Result<(BlockId, i32)> {
+    fn write_string(&mut self, writer: &BlockWriter, bytes: &[u8]) -> Result<(BlockId, i32)> {
         let string_space = writer.block_size() - 8;
         if self.block.is_none() || self.offset + 8 >= string_space {
             self.allocate_new_block(writer)?;
@@ -828,7 +890,7 @@ impl OverflowWriter {
 /// overflow writer and keeps them in the segment's in-memory overflow blocks.
 pub(crate) fn segment_bytes(
     segment: &ColumnSegment,
-    writer: &mut BlockWriter,
+    writer: &BlockWriter,
 ) -> Result<(Vec<u8>, Vec<BlockId>)> {
     let count = segment.count() as usize;
     let buffer = segment.pin()?;
@@ -1069,8 +1131,8 @@ pub(crate) fn write_row_groups_to_disk(
     table: &DataTable,
     collection: &RowGroupCollection,
     row_groups: &[Arc<RowGroup>],
-    blocks: &mut BlockWriter,
-    column_blocks: &mut [BlockWriter],
+    blocks: &BlockWriter,
+    column_blocks: &[BlockWriter],
     geometry_minimum_shredding_size: i64,
 ) -> Result<Vec<Arc<RowGroup>>> {
     let io = collection.io();
@@ -1089,15 +1151,12 @@ pub(crate) fn write_row_groups_to_disk(
         .collect();
     for index in 0..types.len() {
         // `RowGroupWriteInfo::GetPartialBlockManager`: the column's own, if any.
-        let writer: &mut BlockWriter = match column_blocks.get_mut(index) {
-            Some(writer) => writer,
-            None => &mut *blocks,
-        };
+        let writer = column_blocks.get(index).unwrap_or(blocks);
         for (row_group, written) in row_groups.iter().zip(&mut columns) {
             let column = row_group.column(index)?;
             let mut context = CheckpointContext {
                 info: writer.compression_info(),
-                writer: &mut *writer,
+                writer,
                 io,
                 column_compression: compression_types
                     .get(index)
@@ -1119,17 +1178,28 @@ pub(crate) fn write_row_groups_to_disk(
         .map(|(row_group, data)| {
             let types = column_types(collection, &data);
             if let Some(append_blocks) = &append_blocks {
-                return Ok(Arc::new(row_group.with_optimistic_write(io, &types, &data, append_blocks)?));
+                return Ok(Arc::new(row_group.with_optimistic_write(
+                    io,
+                    &types,
+                    &data,
+                    append_blocks,
+                )?));
             }
-                let statistics = data
-                    .iter()
-                    .map(|column| {
-                        let mut stats = BaseStatistics::create_empty(column.logical_type.clone());
-                        merge_persistent_statistics(column, &mut stats);
-                        Some(stats)
-                    })
-                    .collect();
-                Ok(Arc::new(row_group.with_persistent(Arc::clone(io), types, data, RowGroupMetadata::default(), statistics)))
+            let statistics = data
+                .iter()
+                .map(|column| {
+                    let mut stats = BaseStatistics::create_empty(column.logical_type.clone());
+                    merge_persistent_statistics(column, &mut stats);
+                    Some(stats)
+                })
+                .collect();
+            Ok(Arc::new(row_group.with_persistent(
+                Arc::clone(io),
+                types,
+                data,
+                RowGroupMetadata::default(),
+                statistics,
+            )))
         })
         .collect()
 }
@@ -1285,33 +1355,74 @@ fn reused_column_data(row_group: &RowGroup, index: usize) -> Result<PersistentCo
 
 /// What every row group of a table checkpoint shares (DuckDB's `RowGroupWriter` and the
 /// `TableDataWriter`).
-#[derive(Clone, Copy)]
-struct TableWriteContext<'a> {
-    collection: &'a RowGroupCollection,
-    metadata: &'a MetadataManager,
+struct TableWriteContext {
+    collection: Arc<RowGroupCollection>,
+    metadata: Arc<MetadataManager>,
     settings: TableWriteSettings,
+    blocks: Arc<BlockWriter>,
+    columns: ColumnWriteOptions,
+}
+
+/// How the columns of a table are written.
+struct ColumnWriteOptions {
     /// `RowGroupWriter::compression_types`: the declared compression of each column.
-    compression_types: &'a [CompressionType],
+    compression_types: Vec<CompressionType>,
     /// `schema.table`, for the log.
-    table_name: &'a [u8],
+    table_name: roastedduck_common::ByteString,
+}
+
+impl ColumnWriteOptions {
+    fn of(table: &DataTable) -> Self {
+        Self {
+            compression_types: table.columns().iter().map(|column| column.compression).collect(),
+            table_name: roastedduck_common::byte_format!(
+                "{}.{}",
+                table.info().schema_name().leaf(),
+                table.info().table_name()
+            ),
+        }
+    }
+
+    /// The state of writing column `index` to `writer`.
+    fn context<'a>(
+        &'a self,
+        index: usize,
+        writer: &'a BlockWriter,
+        io: &'a Arc<TableIoManager>,
+        settings: TableWriteSettings,
+    ) -> CheckpointContext<'a> {
+        CheckpointContext {
+            info: writer.compression_info(),
+            writer,
+            io,
+            column_compression: self
+                .compression_types
+                .get(index)
+                .copied()
+                .unwrap_or(CompressionType::Auto),
+            table_name: &self.table_name,
+            storage_version: settings.storage_version,
+            geometry_minimum_shredding_size: settings.geometry_minimum_shredding_size,
+        }
+    }
 }
 
 /// `RowGroup::WriteToDisk`: decides how the row group is written and writes the data of
 /// the columns that are written again.
 fn write_row_group_data(
-    table: &TableWriteContext<'_>,
+    table: &TableWriteContext,
     row_group: &RowGroup,
     row_group_start: u64,
-    blocks: &mut BlockWriter,
     row_ids_changed: bool,
 ) -> Result<RowGroupWriteData> {
     let TableWriteContext {
         collection,
         metadata,
         settings,
-        compression_types,
-        table_name,
-    } = *table;
+        blocks,
+        columns: column_options,
+    } = table;
+    let settings = *settings;
     let count = row_group.count();
     let mut stored = row_group.metadata();
     // `CanReuseMetadata`: storage versions that store segment start rows cannot keep
@@ -1375,20 +1486,13 @@ fn write_row_group_data(
         }
         let column = row_group.column(index)?;
         let keeps_segments = !column.has_any_changes();
-        let mut context = CheckpointContext {
-            info: blocks.compression_info(),
-            writer: &mut *blocks,
-            io: collection.io(),
-            column_compression: compression_types
-                .get(index)
-                .copied()
-                .unwrap_or(CompressionType::Auto),
-            table_name,
-            storage_version: settings.storage_version,
-            geometry_minimum_shredding_size: settings.geometry_minimum_shredding_size,
-        };
+        let mut context = column_options.context(index, blocks, collection.io(), settings);
         let data = checkpoint_column(column, count, row_group_start, &mut context)?;
-        statistics.push(Some(checkpointed_column_statistics(column, &data, keeps_segments)?));
+        statistics.push(Some(checkpointed_column_statistics(
+            column,
+            &data,
+            keeps_segments,
+        )?));
         columns.push(Some(data));
     }
     let mut reused_extras = PerColumnMetadataBlocks::default();
@@ -1497,12 +1601,14 @@ struct CheckpointedRowGroups<W> {
 /// database is invalidated (`checkpoint_failed`, as `StorageManager::CreateCheckpoint`
 /// does), so no statement uses those indexes again; the file still holds the last
 /// checkpoint and the WAL, which reattaching reads.
-fn checkpoint_row_groups<W>(
-    table: &DataTable,
+///
+/// The merges, and then the row groups to write, are tasks on the database's threads.
+fn checkpoint_row_groups<W: Send + 'static>(
+    table: &Arc<DataTable>,
     settings: TableWriteSettings,
     write_kept: bool,
     row_group_limit: Option<usize>,
-    mut write: impl FnMut(&Arc<RowGroup>, u64, bool) -> Result<W>,
+    write: impl Fn(&Arc<RowGroup>, u64, bool) -> Result<W> + Send + Sync + 'static,
 ) -> Result<CheckpointedRowGroups<W>> {
     let collection = table.row_groups();
     // `BindIndexesForCheckpoint`: indexes holding replayed changes are bound first.
@@ -1523,6 +1629,7 @@ fn checkpoint_row_groups<W>(
     // Whether the row group at a position is a merged one, written in any case.
     let mut merged = vec![false; segment_count];
     let mut total_vacuum_tasks = 0u64;
+    let mut merges = Vec::new();
     for segment_idx in 0..segment_count {
         let schedule = total_vacuum_tasks < settings.max_vacuum_tasks;
         match schedule_vacuum(
@@ -1541,22 +1648,22 @@ fn checkpoint_row_groups<W>(
                 dropped_any = true;
                 // `VacuumTask`: the merged row groups become `target_count` new ones at
                 // the position of the first.
-                let (targets, remap) = vacuum_row_groups(
-                    collection,
-                    &vacuum,
-                    &mut segments,
+                let sources = segments[segment_idx..vacuum.next_vacuum_idx]
+                    .iter_mut()
+                    .zip(&vacuum.row_group_counts[segment_idx..])
+                    .filter(|(_, count)| **count != Some(0))
+                    .take(merge_count)
+                    .map(|(segment, _)| segment.take())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::internal("vacuum of a dropped row group"))?;
+                merges.push((
                     segment_idx,
-                    merge_count,
-                    target_count,
-                    merge_rows,
-                )?;
-                if let Some(remap) = remap {
-                    table.remap_index_row_ids(&remap)?;
-                }
-                for (offset, target) in targets.into_iter().enumerate() {
-                    segments[segment_idx + offset] = Some(target);
-                    merged[segment_idx + offset] = true;
-                }
+                    VacuumMerge {
+                        sources,
+                        target_count,
+                        rows: merge_rows,
+                    },
+                ));
             }
             VacuumDecision::Skip => total_vacuum_tasks += 1,
             VacuumDecision::Keep => {
@@ -1567,6 +1674,29 @@ fn checkpoint_row_groups<W>(
                     version_info.compress_version_ids(settings.lowest_active_start, segment.node.count());
                 }
             }
+        }
+    }
+    let stack = table.stack_size();
+    let remap_columns = match vacuum.index_strategy {
+        VacuumIndexStrategy::Remap => std::mem::take(&mut vacuum.remap_columns),
+        VacuumIndexStrategy::KeepRowIds | VacuumIndexStrategy::Rebuild | VacuumIndexStrategy::NoIndexes => {
+            Vec::new()
+        }
+    };
+    let vacuumed = map_on_tasks(collection.io(), stack, merges, {
+        let table = Arc::clone(table);
+        move |(position, merge)| {
+            let (targets, remap) = vacuum_row_groups(table.row_groups(), merge, &remap_columns)?;
+            if let Some(remap) = remap {
+                table.remap_index_row_ids(&remap)?;
+            }
+            Ok((position, targets))
+        }
+    })?;
+    for (position, targets) in vacuumed {
+        for (index, target) in (position..).zip(targets) {
+            segments[index] = Some(target);
+            merged[index] = true;
         }
     }
     let can_persist_row_id_gaps = settings.can_persist_row_id_gaps();
@@ -1585,7 +1715,7 @@ fn checkpoint_row_groups<W>(
             end = segment.row_end();
         }
     }
-    let mut written = Vec::with_capacity(segment_count);
+    let mut row_groups = Vec::with_capacity(segment_count);
     let mut new_total_rows = 0u64;
     let mut new_next_row_id = 0u64;
     for (segment, is_merged) in segments.into_iter().zip(merged) {
@@ -1598,18 +1728,24 @@ fn checkpoint_row_groups<W>(
         } else {
             new_total_rows
         };
-        let row_group = segment.node;
-        let data = if is_merged || write_kept {
-            Some(write(&row_group, row_start, vacuum.row_ids_changed)?)
-        } else {
-            None
-        };
-        let count = row_group.count();
+        let count = segment.node.count();
         new_total_rows += count;
         new_next_row_id = new_next_row_id.max(row_start + count);
-        written.push((row_group, row_start, data));
+        row_groups.push((segment.node, row_start, is_merged || write_kept));
     }
-    let rebuild_indexes = vacuum.index_strategy == VacuumIndexStrategy::Rebuild && vacuum.row_ids_changed;
+    let row_ids_changed = vacuum.row_ids_changed;
+    let written = map_on_tasks(
+        collection.io(),
+        stack,
+        row_groups,
+        move |(row_group, row_start, is_written): (Arc<RowGroup>, u64, bool)| {
+            let data = is_written
+                .then(|| write(&row_group, row_start, row_ids_changed))
+                .transpose()?;
+            Ok((row_group, row_start, data))
+        },
+    )?;
+    let rebuild_indexes = vacuum.index_strategy == VacuumIndexStrategy::Rebuild && row_ids_changed;
     Ok(CheckpointedRowGroups {
         row_groups: written,
         dropped_any,
@@ -1624,49 +1760,36 @@ fn checkpoint_row_groups<W>(
 /// then, unless the whole table is unchanged and keeps its metadata, the metadata of the
 /// row groups, the table statistics and the row group pointers.
 pub fn write_table_data(
-    table: &DataTable,
-    metadata: &MetadataManager,
+    table: &Arc<DataTable>,
+    metadata: &Arc<MetadataManager>,
     table_writer: &mut MetadataWriter<'_>,
-    blocks: &mut BlockWriter,
+    blocks: &Arc<BlockWriter>,
     options: &SerializationOptions,
     checkpoint_id: u64,
     settings: TableWriteSettings,
 ) -> Result<TableDataPointer> {
     let collection = table.row_groups();
-    // `RowGroupWriter::compression_types`: the declared compression of each column.
-    let compression_types: Vec<CompressionType> =
-        table.columns().iter().map(|column| column.compression).collect();
-    let table_name = roastedduck_common::byte_format!(
-        "{}.{}",
-        table.info().schema_name().leaf(),
-        table.info().table_name()
-    );
-    let context = TableWriteContext {
-        collection,
-        metadata,
+    let context = Arc::new(TableWriteContext {
+        collection: Arc::clone(collection),
+        metadata: Arc::clone(metadata),
         settings,
-        compression_types: &compression_types,
-        table_name: &table_name,
-    };
+        blocks: Arc::clone(blocks),
+        columns: ColumnWriteOptions::of(table),
+    });
     // A table appended to while the checkpoint runs is written as it was before
     // (`CheckpointRowGroupCount`).
     let row_group_limit = table.info().checkpoint_row_group_count(checkpoint_id);
     let row_group_count = row_group_limit.unwrap_or_else(|| collection.row_group_count());
-    let checkpointed = checkpoint_row_groups(
-        table,
-        settings,
-        true,
-        row_group_limit,
-        |row_group, row_start, row_ids_changed| {
-            write_row_group_data(&context, row_group, row_start, blocks, row_ids_changed)
-        },
-    )?;
+    let checkpointed = checkpoint_row_groups(table, settings, true, row_group_limit, {
+        let context = Arc::clone(&context);
+        move |row_group, row_start, row_ids_changed| {
+            write_row_group_data(&context, row_group, row_start, row_ids_changed)
+        }
+    })?;
     finalize_table(
         table,
         &context,
-        metadata,
         table_writer,
-        blocks,
         options,
         checkpoint_id,
         checkpointed.row_groups,
@@ -1688,10 +1811,8 @@ pub fn write_table_data(
 #[allow(clippy::too_many_arguments, reason = "the state of a table checkpoint")]
 fn finalize_table(
     table: &DataTable,
-    context: &TableWriteContext<'_>,
-    metadata: &MetadataManager,
+    context: &TableWriteContext,
     table_writer: &mut MetadataWriter<'_>,
-    blocks: &mut BlockWriter,
     options: &SerializationOptions,
     checkpoint_id: u64,
     written: Vec<CheckpointedRowGroup<RowGroupWriteData>>,
@@ -1699,8 +1820,14 @@ fn finalize_table(
     row_group_count: usize,
 ) -> Result<TableDataPointer> {
     let (dropped_any, new_total_rows, new_next_row_id, rebuild_indexes) = outcome;
-    let collection = context.collection;
-    let settings = context.settings;
+    let TableWriteContext {
+        collection,
+        metadata,
+        settings,
+        blocks,
+        ..
+    } = context;
+    let settings = *settings;
     let types = collection.types().to_vec();
     let written: Vec<(Arc<RowGroup>, u64, RowGroupWriteData)> = written
         .into_iter()
@@ -1852,7 +1979,8 @@ fn finalize_table(
             pointer.has_metadata_blocks = true;
             pointer.extra_metadata_blocks = written_column_blocks.blocks();
         }
-        pointer.deletes_pointers = row_group.checkpoint_deletes(metadata, checkpoint_id, pointer.tuple_count)?;
+        pointer.deletes_pointers =
+            row_group.checkpoint_deletes(metadata, checkpoint_id, pointer.tuple_count)?;
         metadata.clear_modified_blocks(&reused_column_blocks)?;
         persisted.push(PersistedRowGroup {
             row_group: Arc::clone(row_group),
@@ -1904,7 +2032,11 @@ fn finalize_table(
             blocks: written_pointers,
         }),
         statistics: Some(table_stats),
-        vacuumed: (settings.full_checkpoint && dropped_any).then_some((layout, new_total_rows, new_next_row_id)),
+        vacuumed: (settings.full_checkpoint && dropped_any).then_some((
+            layout,
+            new_total_rows,
+            new_next_row_id,
+        )),
         rebuilt_indexes,
         row_group_count,
     })
@@ -1917,50 +2049,35 @@ fn finalize_table(
 /// from its row groups. The caller guarantees that no transaction writes to the table,
 /// and for a full checkpoint (`settings`) that none needs an older version of its data.
 pub fn checkpoint_in_memory_table(
-    table: &DataTable,
+    table: &Arc<DataTable>,
     config: CompressionConfig,
     settings: TableWriteSettings,
     vacuum_only: bool,
 ) -> Result<()> {
     let collection = table.row_groups();
-    let io = collection.io();
-    let compression_types: Vec<CompressionType> =
-        table.columns().iter().map(|column| column.compression).collect();
-    let table_name = roastedduck_common::byte_format!(
-        "{}.{}",
-        table.info().schema_name().leaf(),
-        table.info().table_name()
-    );
-    let mut blocks = BlockWriter::in_memory(Arc::clone(io), config);
-    let checkpointed =
-        checkpoint_row_groups(table, settings, !vacuum_only, None, |row_group, row_start, _| {
+    let blocks = Arc::new(BlockWriter::in_memory(Arc::clone(collection.io()), config));
+    let checkpointed = checkpoint_row_groups(table, settings, !vacuum_only, None, {
+        let io = Arc::clone(collection.io());
+        let blocks = Arc::clone(&blocks);
+        let options = ColumnWriteOptions::of(table);
+        move |row_group, row_start, _| {
             let count = row_group.count();
             (0..row_group.column_count())
                 .map(|index| {
-                    let mut context = CheckpointContext {
-                        info: blocks.compression_info(),
-                        writer: &mut blocks,
-                        io,
-                        column_compression: compression_types
-                            .get(index)
-                            .copied()
-                            .unwrap_or(CompressionType::Auto),
-                        table_name: &table_name,
-                        storage_version: settings.storage_version,
-                        geometry_minimum_shredding_size: settings.geometry_minimum_shredding_size,
-                    };
+                    let mut context = options.context(index, &blocks, &io, settings);
                     checkpoint_column(row_group.column(index)?, count, row_start, &mut context)
                 })
                 .collect::<Result<Vec<_>>>()
-        })?;
-    install_in_memory_checkpoint(table, blocks, checkpointed)
+        }
+    })?;
+    install_in_memory_checkpoint(table, &blocks, checkpointed)
 }
 
 /// Makes `table` consist of the row groups an in-memory checkpoint vacuumed and
 /// compressed into `blocks` (the end of [`checkpoint_in_memory_table`]).
 fn install_in_memory_checkpoint(
     table: &DataTable,
-    mut blocks: BlockWriter,
+    blocks: &BlockWriter,
     checkpointed: CheckpointedRowGroups<Vec<PersistentColumnData>>,
 ) -> Result<()> {
     let collection = table.row_groups();
@@ -1968,7 +2085,7 @@ fn install_in_memory_checkpoint(
     // `InMemoryCheckpointer::WriteTable` flushes the partial blocks after each table.
     blocks.flush()?;
     let blocks = blocks
-        .into_in_memory_blocks()
+        .in_memory_blocks()
         .ok_or_else(|| Error::internal("in-memory checkpoint without in-memory blocks"))?;
     // `DataTable::Checkpoint`: appends start a new row group.
     collection.set_append_mode(crate::table::RowGroupAppendMode::SuggestNew);
@@ -1992,7 +2109,7 @@ fn install_in_memory_checkpoint(
     let mut nodes = Vec::with_capacity(checkpointed.row_groups.len());
     for (row_group, row_start, written) in checkpointed.row_groups {
         let node = match written {
-            Some(data) => Arc::new(row_group.with_in_memory_checkpoint(io, types, &data, &blocks)?),
+            Some(data) => Arc::new(row_group.with_in_memory_checkpoint(io, types, &data, blocks)?),
             None => row_group,
         };
         for (index, column) in columns.iter_mut().enumerate() {
@@ -2261,19 +2378,22 @@ fn schedule_vacuum(
     }
 }
 
-/// `VacuumTask::ExecuteTask`: the committed rows of the `merge_count` row groups from
-/// `segment_idx` on, appended to `target_count` new row groups that start at the first
-/// row id of the first merged one; the merged ones are dropped. With the `Remap` index
-/// strategy, the rows whose row id changed are returned for the indexes
-/// (`VacuumIndexRemapper`).
+/// Row groups to merge into fewer ones (`VacuumTask`).
+struct VacuumMerge {
+    sources: Vec<SegmentNode<RowGroup>>,
+    target_count: usize,
+    /// The committed rows of the sources.
+    rows: u64,
+}
+
+/// `VacuumTask::ExecuteTask`: the committed rows of the merged row groups, appended to
+/// new row groups that start at the first row id of the first merged one. With
+/// `remap_columns` (those of the `Remap` index strategy), the rows whose row id changed are returned
+/// for the indexes (`VacuumIndexRemapper`).
 fn vacuum_row_groups(
     collection: &RowGroupCollection,
-    state: &VacuumState,
-    segments: &mut [Option<SegmentNode<RowGroup>>],
-    segment_idx: usize,
-    merge_count: usize,
-    target_count: usize,
-    merge_rows: u64,
+    merge: VacuumMerge,
+    remap_columns: &[usize],
 ) -> Result<(Vec<SegmentNode<RowGroup>>, Option<IndexRemap>)> {
     use crate::table::{
         CollectionScanState, ColumnDataType, RowGroupAppendState, ScanFilterInfo, StorageIndex, TableScanType,
@@ -2282,14 +2402,18 @@ fn vacuum_row_groups(
     let _timer = roastedduck_common::profiling::start_timer(
         roastedduck_common::profiling::metric::STORAGE_TOTAL_VACUUM_TIME,
     );
+    let VacuumMerge {
+        sources,
+        target_count,
+        rows: merge_rows,
+    } = merge;
     let row_group_size = collection.row_group_size();
     let types = collection.types();
     let io = collection.io();
-    let mut remap = (state.index_strategy == VacuumIndexStrategy::Remap && !state.remap_columns.is_empty())
-        .then(|| IndexRemap {
-            columns: state.remap_columns.clone(),
-            rows: Vec::new(),
-        });
+    let mut remap = (!remap_columns.is_empty()).then(|| IndexRemap {
+        columns: remap_columns.to_vec(),
+        rows: Vec::new(),
+    });
     let mut targets: Vec<RowGroup> = Vec::with_capacity(target_count);
     let mut append_counts = vec![0u64; target_count];
     for _ in 0..target_count {
@@ -2308,20 +2432,10 @@ fn vacuum_row_groups(
     );
     let mut current = 0;
     let mut append: RowGroupAppendState = targets[current].initialize_append()?;
-    let mut merged = 0;
-    let mut index = segment_idx;
     // The first row id of the merged rows, and how many were merged so far.
     let mut row_start = None;
     let mut live_row_offset = 0u64;
-    while merged < merge_count && index < state.row_group_counts.len() {
-        if state.row_group_counts[index] == Some(0) {
-            index += 1;
-            continue;
-        }
-        merged += 1;
-        let source = segments[index]
-            .take()
-            .ok_or_else(|| Error::internal("vacuum of a dropped row group"))?;
+    for source in sources {
         let first_row = *row_start.get_or_insert(source.row_start);
         let mut filters = ScanFilterInfo::default();
         let mut scan = CollectionScanState {
@@ -2413,7 +2527,6 @@ fn vacuum_row_groups(
                 live_row_offset += chunk_count as u64;
             }
         }
-        index += 1;
     }
     let total: u64 = append_counts.iter().sum();
     if total != merge_rows {

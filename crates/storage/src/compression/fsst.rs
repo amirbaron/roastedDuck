@@ -535,8 +535,8 @@ impl Analyzer for FsstAnalyzer {
         let encoder = FsstEncoder::create(&strings);
         let compressed = encoder.compress(&strings);
         self.encoder = Some(encoder);
-        let compressed_size: usize = compressed.iter().map(Vec::len).sum();
-        let max_length = compressed.iter().map(Vec::len).max().unwrap_or(0);
+        let compressed_size = compressed.bytes().len();
+        let max_length = compressed.iter().map(<[u8]>::len).max().unwrap_or(0);
         let width = bit_width(max_length);
         let bitpacked = required_size(strings.len() + self.empty_strings, width);
         let estimated_base = (bitpacked + compressed_size) as f64 * (1.0 / ANALYSIS_SAMPLE_SIZE);

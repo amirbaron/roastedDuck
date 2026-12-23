@@ -19,6 +19,16 @@ pub(crate) enum Table {
 }
 
 impl Table {
+    /// Whether generating this table gives rows of the stored table `stored`
+    /// (`DBGenPhysicalTableMatches`).
+    pub(crate) fn fills(self, stored: Self) -> bool {
+        match self {
+            Self::OrderLine => matches!(stored, Self::Order | Self::Line),
+            Self::PartPsupp => matches!(stored, Self::Part | Self::Psupp),
+            _ => self == stored,
+        }
+    }
+
     /// Every table, by number (`PART` ... `REGION`).
     pub(crate) const ALL: [Self; 10] = [
         Self::Part,
@@ -301,6 +311,16 @@ impl Default for DbgenContext {
 }
 
 impl DbgenContext {
+    /// `GetDBGenTableRowCount`.
+    pub(crate) const fn row_count(&self, table: Table) -> i64 {
+        let base = self.tdefs[table.index()].base;
+        if table.index() < Table::Nation.index() {
+            base * self.scale_factor
+        } else {
+            base
+        }
+    }
+
     /// `PS_SKEY_MAX`-style bound: the number of suppliers.
     pub(crate) const fn supplier_count(&self) -> i64 {
         self.tdefs[Table::Supp.index()].base * self.scale_factor

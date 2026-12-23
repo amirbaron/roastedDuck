@@ -150,18 +150,18 @@ impl StoredNode {
                 // SAFETY: the pin and page lock outlive all reads of bytes.
                 let bytes = &unsafe { pin.as_slice() }[slot.range.clone()];
                 let (ids, values) = bytes.split_at(4 * count);
-                let mut tuples = Vec::with_capacity(*count);
-                for chunk in ids.as_chunks::<4>().0 {
-                    let id = u32::load(chunk);
-                    if id as usize >= STANDARD_VECTOR_SIZE
-                        || tuples.last().is_some_and(|&prev| u32::from(prev) >= id)
-                    {
-                        return Err(Error::new(
-                            roastedduck_common::ErrorKind::Io,
-                            "Invalid tuple index in temporary update page",
-                        ));
-                    }
-                    tuples.push(id as u16);
+                let ids = ids.as_chunks::<4>().0;
+                let tuples: Vec<u16> = ids.iter().map(|id| u32::load(id) as u16).collect();
+                // All of them, without an early exit, so that the loops vectorise.
+                let largest = ids.iter().fold(0, |largest, id| u32::load(id).max(largest));
+                let ascending = tuples
+                    .windows(2)
+                    .fold(true, |ascending, pair| ascending & (pair[0] < pair[1]));
+                if largest as usize >= STANDARD_VECTOR_SIZE || !ascending {
+                    return Err(Error::new(
+                        roastedduck_common::ErrorKind::Io,
+                        "Invalid tuple index in temporary update page",
+                    ));
                 }
                 Ok(UpdateNode {
                     tuples,

@@ -763,14 +763,14 @@ impl FsstEncoder {
     }
 
     /// `duckdb_fsst_compress`: compresses every string (`compressAuto` / `compressBulk`).
-    pub(crate) fn compress(&self, strings: &[&[u8]]) -> Vec<Vec<u8>> {
+    pub(crate) fn compress(&self, strings: &[&[u8]]) -> CompressedStrings {
         self.compress_with_limit(strings, usize::MAX)
     }
 
     /// `duckdb_fsst_compress` into an output buffer of `size` bytes: compression stops at the
     /// first string that may not fit (`2 * length + 7` bytes); only the strings compressed
     /// completely are returned.
-    pub(crate) fn compress_with_limit(&self, strings: &[&[u8]], size: usize) -> Vec<Vec<u8>> {
+    pub(crate) fn compress_with_limit(&self, strings: &[&[u8]], size: usize) -> CompressedStrings {
         let st = &self.table;
         let mut no_suffix_opt = false;
         let mut avoid_branch = false;
@@ -788,30 +788,65 @@ impl FsstEncoder {
         // its end, so that every 8-byte load stays inside it; the rest (at most 8 bytes) is
         // staged in `buf`, followed by the terminator, which no multibyte symbol contains.
         let mut buf = [0u8; 8 + 1 + 8];
-        let mut used = 0usize;
-        let mut result = Vec::with_capacity(strings.len());
+        // `compress`: the variant chosen by the symbol table's statistics, with its choices
+        // fixed at compile time.
+        let compress = match (no_suffix_opt, avoid_branch) {
+            (true, _) => compress_range::<true, false>,
+            (false, true) => compress_range::<false, true>,
+            (false, false) => compress_range::<false, false>,
+        };
+        let mut result = CompressedStrings {
+            bytes: Vec::new(),
+            ends: Vec::with_capacity(strings.len()),
+        };
         for string in strings {
             let length = string.len();
-            if 2 * length + 7 > size.saturating_sub(used) {
+            if 2 * length + 7 > size.saturating_sub(result.bytes.len()) {
                 break;
             }
-            let mut out = Vec::with_capacity(2 * length + 7);
-            // `compress`: the variant chosen by the symbol table's statistics, with its
-            // choices fixed at compile time.
-            let compress = match (no_suffix_opt, avoid_branch) {
-                (true, _) => compress_range::<true, false>,
-                (false, true) => compress_range::<false, true>,
-                (false, false) => compress_range::<false, false>,
-            };
-            let stopped = compress(st, string, length.saturating_sub(8), &mut out);
+            let out = &mut result.bytes;
+            let stopped = compress(st, string, length.saturating_sub(8), out);
             let tail = length - stopped;
             buf[..tail].copy_from_slice(&string[stopped..]);
             buf[tail] = st.terminator as u8;
-            compress(st, &buf, tail, &mut out);
-            used += out.len();
-            result.push(out);
+            compress(st, &buf, tail, out);
+            result.ends.push(out.len());
         }
         result
+    }
+}
+
+/// Compressed strings, one after another in one buffer.
+#[derive(Debug)]
+pub(crate) struct CompressedStrings {
+    bytes: Vec<u8>,
+    /// Where each string ends in `bytes`.
+    ends: Vec<usize>,
+}
+
+impl CompressedStrings {
+    /// The number of strings.
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// The bytes of all strings.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// String `index`.
+    pub(crate) fn get(&self, index: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(index)?;
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        Some(&self.bytes[start..end])
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let starts = std::iter::once(&0).chain(&self.ends);
+        starts
+            .zip(&self.ends)
+            .map(|(&start, &end)| &self.bytes[start..end])
     }
 }
 
@@ -1079,7 +1114,7 @@ impl FsstDecoder {
 mod tests {
     use super::*;
 
-    fn round_trip(strings: &[&[u8]]) -> Vec<Vec<u8>> {
+    fn round_trip(strings: &[&[u8]]) -> CompressedStrings {
         let encoder = FsstEncoder::create(strings);
         let table = encoder.export();
         assert!(table.len() <= FSST_DECODER_SIZE);
@@ -1088,7 +1123,7 @@ mod tests {
         };
         assert_eq!(read, table.len());
         let compressed = encoder.compress(strings);
-        for (original, packed) in strings.iter().zip(&compressed) {
+        for (original, packed) in strings.iter().zip(compressed.iter()) {
             assert_eq!(&decoder.decompress(packed), original);
         }
         compressed
@@ -1158,8 +1193,8 @@ mod tests {
         let FsstImport::Imported(decoder, _) = FsstDecoder::import_checked(&header) else {
             panic!("symbol table");
         };
-        for (original, packed) in strings.iter().zip(compressed) {
-            assert_eq!(decoder.decompress(&packed), *original);
+        for (original, packed) in strings.iter().zip(compressed.iter()) {
+            assert_eq!(decoder.decompress(packed), *original);
         }
     }
 
@@ -1171,7 +1206,7 @@ mod tests {
         let strings: Vec<&[u8]> = owned.iter().map(String::as_bytes).collect();
         let compressed = round_trip(&strings);
         let input: usize = strings.iter().map(|s| s.len()).sum();
-        let output: usize = compressed.iter().map(Vec::len).sum();
+        let output = compressed.bytes().len();
         assert!(output * 3 < input, "{output} vs {input}");
     }
 

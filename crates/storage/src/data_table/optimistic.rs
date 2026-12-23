@@ -96,18 +96,38 @@ impl OptimisticCollection {
     }
 }
 
+/// Which row groups of a collection share partially filled blocks
+/// (`OptimisticWritePartialManagers`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialBlocks {
+    /// Every column has blocks of its own.
+    PerColumn,
+    /// All columns use the writer's.
+    Shared,
+}
+
 impl DataTable {
     /// An empty thread-local collection for a parallel insert into this table
     /// (`OptimisticDataWriter::CreateCollection`).
     pub fn create_optimistic_collection(
         self: &Arc<Self>,
         transaction: &Transaction,
+        blocks: PartialBlocks,
     ) -> Result<OptimisticCollection> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        let collection = RowGroupCollection::new(Arc::clone(self.io()), self.types(), MAX_ROW_ID);
+        let collection = Arc::new(RowGroupCollection::new(
+            Arc::clone(self.io()),
+            self.types(),
+            MAX_ROW_ID,
+        ));
         Ok(OptimisticCollection {
-            row_groups: OptimisticWriteCollection::per_column(Arc::new(collection), storage.append_blocks()),
+            row_groups: match blocks {
+                PartialBlocks::PerColumn => {
+                    OptimisticWriteCollection::per_column(collection, storage.append_blocks())
+                }
+                PartialBlocks::Shared => OptimisticWriteCollection::new(collection),
+            },
             append: None,
             transaction: transaction.data(),
         })

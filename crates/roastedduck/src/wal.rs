@@ -1299,7 +1299,7 @@ fn read_index_storage(d: &mut dyn Deserializer, storage: Option<&StorageManager>
         // a checkpoint writes the index elsewhere (it was bound and changed), they are
         // freed, as DuckDB's allocator marks the blocks of rewritten buffers modified.
         if let Some(storage) = storage {
-            for &block in writer.used_blocks.keys() {
+            for &block in writer.take_references().used_blocks.keys() {
                 storage.block_manager().mark_block_as_checkpointed(block);
             }
         }
