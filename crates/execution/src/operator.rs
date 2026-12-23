@@ -256,6 +256,11 @@ pub trait PhysicalOperator: OperatorAny + Send + Sync + fmt::Debug + 'static {
     fn cte_body_has_side_effects(&self) -> bool {
         false
     }
+    /// Whether all chunks may have output column `column` as a dictionary vector over the same
+    /// dictionary: a build column of a join, or one that is passed on unchanged.
+    fn passes_dictionary(&self, _column: usize) -> bool {
+        false
+    }
     /// Whether every child (not only the first) feeds this sink, each in its own
     /// pipeline, the last child first (DuckDB's `PhysicalIEJoin::BuildPipelines`).
     fn sinks_all_children(&self) -> bool {

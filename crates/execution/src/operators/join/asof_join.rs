@@ -1386,7 +1386,7 @@ impl Source for PhysicalAsOfJoin {
         _: &ExecutionContext,
         global: &Arc<AsOfSourceState>,
     ) -> Result<AsOfLocalSourceState> {
-        let lhs_expressions = self
+        let lhs_expressions: Vec<_> = self
             .conditions
             .iter()
             .map(|condition| condition.left.clone())

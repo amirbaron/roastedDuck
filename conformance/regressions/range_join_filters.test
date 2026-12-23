@@ -1,0 +1,65 @@
+# name: conformance/regressions/range_join_filters.test
+# description: Range joins skip rows of the left side with the bounds of the right side's keys.
+# group: [regressions]
+
+statement ok
+CREATE TABLE l AS SELECT i, CASE WHEN i % 11 > 0 THEN i END b, i + 5 e, (i % 97)::DOUBLE d, 's' || lpad(i::VARCHAR, 6, '0') s, DATE '2000-01-01' + (i % 3000)::INTEGER dt FROM range(30000) t(i);
+
+statement ok
+CREATE TABLE r AS SELECT i, i * 7 + 20000 b, CASE WHEN i % 5 > 0 THEN i * 7 + 20010 END e, CASE WHEN i % 50 = 0 THEN 'nan'::DOUBLE ELSE i / 10 END d, 's' || lpad((i * 9)::VARCHAR, 6, '0') s, DATE '2004-01-01' + i::INTEGER dt FROM range(500) t(i);
+
+statement ok
+SET merge_join_threshold = 0;
+
+statement ok
+SET nested_loop_join_threshold = 0;
+
+query III
+SELECT count(*), sum(l.i), sum(r.i) FROM l JOIN r ON l.b < r.e AND l.e > r.b;
+----
+5092	110763730	1273000
+
+query III
+SELECT count(*), sum(l.i), sum(r.i) FROM l JOIN r ON l.b >= r.b AND l.b <= r.e;
+----
+4000	87019999	1000000
+
+query III
+SELECT count(*), sum(l.i), sum(r.i) FROM l JOIN r ON l.d > r.d AND l.s < r.s;
+----
+713480	1004942459	222126015
+
+query III
+SELECT count(*), sum(l.i), sum(r.i) FROM l JOIN r ON l.d < r.d AND l.dt > r.dt AND l.i <> r.i;
+----
+1686491	26955714689	525678053
+
+query III
+SELECT count(*), count(r.i), sum(l.i) FROM l LEFT JOIN r ON l.b < r.e AND l.e > r.b;
+----
+31910	5092	491532275
+
+query III
+SELECT count(*), count(l.i), sum(r.i) FROM l RIGHT JOIN r ON l.b < r.e AND l.e > r.b;
+----
+5192	5092	1297750
+
+query III
+SELECT count(*), count(l.i), count(r.i) FROM l FULL JOIN r ON l.b < r.e AND l.e > r.b;
+----
+32010	31910	5192
+
+query I
+SELECT count(*) FROM (SELECT i, b, e FROM l WHERE i % 2 = 0 UNION ALL SELECT i, b, e FROM l WHERE i % 3 = 0) l JOIN r ON l.b < r.e AND l.e > r.b;
+----
+4244
+
+query I
+SELECT count(*) FROM l JOIN (FROM r WHERE i < 0) r ON l.b < r.e AND l.e > r.b;
+----
+0
+
+query I
+SELECT count(*) FROM l JOIN (SELECT NULL::BIGINT e, 1::BIGINT b) r ON l.b < r.e AND l.e > r.b;
+----
+0

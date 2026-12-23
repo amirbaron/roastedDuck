@@ -6,11 +6,11 @@ use roastedduck_common::tree_renderer::RenderParams;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::join_filter::RangeFilters;
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
 use roastedduck_planner::operator::{JoinCondition, JoinFilter};
-use super::join_filter::RangeFilters;
 use roastedduck_row::sort::{ExternalBlockIteratorState, SortKey, SortedRun};
 use roastedduck_row::{ParallelScanState, PinProperties, ScanState};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, ValidityMask};
@@ -517,6 +517,9 @@ impl PhysicalOperator for PhysicalPiecewiseMergeJoin {
     }
     fn children(&self) -> &[PhysicalRef] {
         &self.children
+    }
+    fn preallocate_output(&self) -> bool {
+        false
     }
     fn as_sink(&self) -> Option<&dyn ErasedSink> {
         Some(self)

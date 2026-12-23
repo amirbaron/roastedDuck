@@ -8,6 +8,7 @@
 //! non-equality conditions with a [`RowMatcher`] and walks the chains in lockstep
 //! ([`ScanStructure`]), exactly like DuckDB, so results come out in DuckDB's order.
 
+pub(crate) mod build_dictionaries;
 mod dictionaries;
 
 use std::mem::MaybeUninit;
@@ -23,12 +24,14 @@ use roastedduck_row::{
     PinProperties, RadixPartitioning, RowMatcher, RowPtr, ScanState, TupleDataCollection, TupleDataLayout,
     ValidityType,
 };
+use roastedduck_types::kernels::scatter;
 use roastedduck_types::{
     DataChunk, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector, VectorKind,
 };
 
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use crate::operators::join::{self, propagates_build_side};
+use build_dictionaries::{BuildDictionaries, BuildDictionary};
 use dictionaries::{DistinctKeys, OutputDictionaries, load_row_number};
 
 /// The error of a scalar subquery (SINGLE join) that finds more than one row.
@@ -417,6 +420,8 @@ pub struct JoinHashTable {
     /// Layout columns emitted for the build side (`output_columns`).
     output_columns: Vec<usize>,
     layout: Arc<TupleDataLayout>,
+    /// The payload columns stored as dictionary indices (`dict_info`).
+    build_dictionaries: Option<Arc<BuildDictionaries>>,
     /// Compares equality keys of build rows while inserting (`row_matcher_build`).
     row_matcher_build: RowMatcher,
     /// Resolves the non-equality conditions while probing (`row_matcher_probe`).
@@ -487,13 +492,14 @@ impl JoinHashTable {
 
     /// A table for a join of `join_type` on `conditions` (equalities first) storing
     /// `build_types` payload columns and emitting layout columns `output_columns`.
-    pub fn new(
+    pub(crate) fn new(
         buffer_manager: BufferManager,
         conditions: &JoinHashTableConditions,
         build_types: &[LogicalType],
         join_type: JoinType,
         output_columns: Vec<usize>,
         single_join_error_on_multiple_rows: bool,
+        build_dictionaries: Option<Arc<BuildDictionaries>>,
     ) -> Result<Self> {
         let mut equality_predicates = Vec::new();
         let mut non_equality_predicates = Vec::new();
@@ -522,7 +528,16 @@ impl JoinHashTable {
         let condition_types = conditions.types.clone();
 
         let mut layout_types = condition_types.clone();
-        layout_types.extend(build_types.iter().cloned());
+        layout_types.extend(build_types.iter().enumerate().map(|(index, ty)| {
+            let is_index = build_dictionaries
+                .as_ref()
+                .is_some_and(|dictionaries| dictionaries.column(index).is_some());
+            if is_index {
+                build_dictionaries::INDEX_TYPE
+            } else {
+                ty.clone()
+            }
+        }));
         if propagates_build_side(join_type) {
             layout_types.push(LogicalType::BOOLEAN);
         }
@@ -564,6 +579,7 @@ impl JoinHashTable {
             condition_types,
             output_columns,
             layout,
+            build_dictionaries,
             row_matcher_build,
             row_matcher_probe,
             chains_longer_than_one: false,
@@ -785,7 +801,12 @@ impl JoinHashTable {
 
         // [keys, payload, (found flag), hash]
         let mut columns: Vec<Vector> = keys.columns().to_vec();
-        columns.extend(payload.columns().iter().cloned());
+        for (index, column) in payload.columns().iter().enumerate() {
+            columns.push(match self.build_dictionary(self.condition_types.len() + index) {
+                Some(dictionary) => dictionary.encode(column, count)?,
+                None => column.clone(),
+            });
+        }
         if propagates_build_side(self.join_type) {
             columns.push(Vector::constant(&Value::boolean(false))?);
         }
@@ -1492,6 +1513,11 @@ impl JoinHashTable {
         target_sel: &[u32],
     ) -> Result<()> {
         let column = self.output_columns[index];
+        if let Some(dictionary) = self.build_dictionary(column) {
+            // SAFETY: forwarded from the caller.
+            let values = unsafe { self.gather_entries(dictionary, rows, None, count, column)? };
+            return scatter(&values, target, &target_sel[..count]);
+        }
         if self.owns_strings_of(target) {
             // SAFETY: forwarded from the caller; the rows' heap blocks stay pinned by the
             // table for this call, and the strings are copied before it returns.
@@ -1547,7 +1573,39 @@ impl JoinHashTable {
         }
     }
 
-    /// Gathers layout column `column` of `rows[scan_sel[i]]` into `target[target_sel[i]]`.
+    /// The dictionary of layout column `column` if the rows store its entry numbers.
+    fn build_dictionary(&self, column: usize) -> Option<&BuildDictionary> {
+        let payload_column = column.checked_sub(self.condition_types.len())?;
+        self.build_dictionaries.as_ref()?.column(payload_column)
+    }
+
+    /// Layout column `column` of `rows[scan_sel[i]]`, which `dictionary` belongs to, as a
+    /// dictionary vector (the pinned columns of `GatherRHS`).
+    ///
+    /// # Safety
+    /// The selected rows must be pinned rows of this table.
+    unsafe fn gather_entries(
+        &self,
+        dictionary: &BuildDictionary,
+        rows: &[RowPtr],
+        scan_sel: Option<&[u32]>,
+        count: usize,
+        column: usize,
+    ) -> Result<Vector> {
+        let offset = self.layout.offsets()[column];
+        // SAFETY: the row is one of this table, whose slot at `offset` holds an entry number.
+        let number = |row: RowPtr| unsafe { row.as_ptr().add(offset).cast::<u32>().read_unaligned() };
+        dictionary.decode(match scan_sel {
+            Some(sel) => sel[..count]
+                .iter()
+                .map(|&row| number(rows[row as usize]))
+                .collect(),
+            None => rows[..count].iter().map(|&row| number(row)).collect(),
+        })
+    }
+
+    /// Gathers layout column `column` of `rows[scan_sel[i]]` into `target[target_sel[i]]`. Without
+    /// `target_sel`, `target` may become a dictionary vector.
     ///
     /// # Safety
     /// The selected rows must be pinned rows of this table.
@@ -1560,6 +1618,15 @@ impl JoinHashTable {
         target: &mut Vector,
         target_sel: Option<&[u32]>,
     ) -> Result<()> {
+        if let Some(dictionary) = self.build_dictionary(column) {
+            // SAFETY: forwarded from the caller.
+            let values = unsafe { self.gather_entries(dictionary, rows, scan_sel, count, column)? };
+            match target_sel {
+                Some(sel) => scatter(&values, target, &sel[..count])?,
+                None => *target = values,
+            }
+            return Ok(());
+        }
         if self.owns_strings_of(target) {
             // SAFETY: forwarded from the caller; the rows' heap blocks stay pinned by the
             // table for this call, and the strings are copied before it returns.

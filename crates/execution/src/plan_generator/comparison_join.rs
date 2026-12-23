@@ -236,8 +236,15 @@ pub(crate) fn create_comparison_join(
     }
     if can_iejoin {
         return Ok(Arc::new(
-            PhysicalIEJoin::new(types, join.join_type, join.conditions, left, right)?
-                .with_predicate(join.predicate),
+            PhysicalIEJoin::with_filters(
+                types,
+                join.join_type,
+                join.conditions,
+                left,
+                right,
+                join.join_filters,
+            )?
+            .with_predicate(join.predicate),
         ));
     }
     if can_merge {

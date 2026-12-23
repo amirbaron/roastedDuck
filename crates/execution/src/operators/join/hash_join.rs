@@ -25,13 +25,14 @@ use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Vector};
 
 use super::super::FilterState;
 use super::join_filter::{
-    DeferredJoinFilters, JoinFilterInput, KeyMinMax, clear_join_filters, fill_prefix_range_filter, push_bloom_filter,
-    push_prefix_range_filter, set_join_filters,
+    DeferredJoinFilters, JoinFilterInput, KeyMinMax, clear_join_filters, fill_prefix_range_filter,
+    push_bloom_filter, push_prefix_range_filter, set_join_filters,
 };
 use super::perfect_hash_join::{
     KeyRange, PerfectHashJoinExecutor, PerfectHashJoinState, is_perfect_hash_join_candidate,
 };
 use super::{construct_empty_join_result, empty_result_if_rhs_is_empty, reorder_conditions};
+use crate::join_hashtable::build_dictionaries::BuildDictionaries;
 use crate::join_hashtable::{
     JoinHashTable, JoinHashTableConditions, ProbeState, ScanStructure, flatten_sequences,
 };
@@ -48,8 +49,10 @@ pub struct PhysicalHashJoin {
     /// The conditions, equalities first.
     conditions: Vec<JoinCondition>,
     hash_conditions: JoinHashTableConditions,
-    /// ON predicate evaluated on key matches before recording matched rows.
-    residual: Option<Expression>,
+    /// The left and right sides of the conditions, for the executors of the threads.
+    condition_sides: [Arc<[Expression]>; 2],
+    /// ON predicate (one expression) evaluated on key matches before recording matched rows.
+    residual: Option<Arc<[Expression]>>,
     /// Left input columns in the output (`lhs_output_columns`).
     lhs_output_columns: Vec<usize>,
     /// Right input columns stored besides the keys (`payload_columns`).
@@ -193,9 +196,19 @@ impl PhysicalHashJoin {
         Ok(Self {
             types,
             join_type,
+            condition_sides: [
+                conditions
+                    .iter()
+                    .map(|condition| condition.left.clone())
+                    .collect(),
+                conditions
+                    .iter()
+                    .map(|condition| condition.right.clone())
+                    .collect(),
+            ],
             conditions,
             hash_conditions,
-            residual,
+            residual: residual.map(|residual| Arc::from([residual])),
             lhs_output_columns,
             payload_columns,
             payload_types,
@@ -256,7 +269,7 @@ impl PhysicalHashJoin {
                 };
                 types.push(ty.clone());
             }
-            (ExpressionExecutor::new(vec![expr.clone()]), types)
+            (ExpressionExecutor::new(Arc::clone(expr)), types)
         });
         ScanStructure::with_residual(residual)
     }
@@ -305,13 +318,41 @@ impl PhysicalHashJoin {
         Some(super::BloomFilter::new(estimate.max(1)))
     }
 
+    /// The payload columns to keep as dictionary indices, chosen by the first chunk of any thread
+    /// (`PublishLayoutIfFirst`).
+    fn build_dictionaries(
+        &self,
+        ctx: &ExecutionContext,
+        global: &HashJoinGlobalSinkState,
+        payload: &DataChunk,
+    ) -> Result<Option<Arc<BuildDictionaries>>> {
+        let mut chosen = global
+            .build_dictionaries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(dictionaries) = &*chosen {
+            return Ok(dictionaries.clone());
+        }
+        let build_side = &self.children[1];
+        let rows = ctx.client.estimates.get(build_side);
+        let dictionaries = BuildDictionaries::new(payload.columns(), rows, |column| {
+            build_side.passes_dictionary(self.payload_columns[column])
+        })?;
+        *chosen = Some(dictionaries.clone());
+        Ok(dictionaries)
+    }
+
     /// The key identifying this join's filters in the scans' run-time filter sets.
     fn filter_key(&self) -> usize {
         std::ptr::from_ref(self).addr()
     }
 
     /// A hash table for this join (`InitializeHashTable`).
-    fn initialize_hash_table(&self, ctx: &ExecutionContext) -> Result<JoinHashTable> {
+    fn initialize_hash_table(
+        &self,
+        ctx: &ExecutionContext,
+        dictionaries: Option<Arc<BuildDictionaries>>,
+    ) -> Result<JoinHashTable> {
         let mut table = JoinHashTable::new(
             ctx.env.buffer_manager.clone(),
             &self.hash_conditions,
@@ -319,6 +360,7 @@ impl PhysicalHashJoin {
             self.join_type,
             self.rhs_output_columns.clone(),
             self.single_join_error_on_multiple_rows,
+            dictionaries,
         )?;
         if self.residual.is_some() && self.join_type != JoinType::Inner {
             // Equal keys can give different ON results, even for SEMI/ANTI.
@@ -349,18 +391,12 @@ impl PhysicalHashJoin {
         Ok(table)
     }
 
-    fn left_expressions(&self) -> Vec<Expression> {
-        self.conditions
-            .iter()
-            .map(|condition| condition.left.clone())
-            .collect()
+    fn left_expressions(&self) -> Arc<[Expression]> {
+        Arc::clone(&self.condition_sides[0])
     }
 
-    fn right_expressions(&self) -> Vec<Expression> {
-        self.conditions
-            .iter()
-            .map(|condition| condition.right.clone())
-            .collect()
+    fn right_expressions(&self) -> Arc<[Expression]> {
+        Arc::clone(&self.condition_sides[1])
     }
 
     /// The left input columns that appear in the output.
@@ -381,6 +417,10 @@ impl PhysicalOperator for PhysicalHashJoin {
 
     fn supports_external_input(&self) -> bool {
         true
+    }
+    fn passes_dictionary(&self, column: usize) -> bool {
+        // Other joins add rows without a match, whose columns are not dictionaries.
+        self.join_type == JoinType::Inner && column >= self.lhs_output_columns.len()
     }
     fn name(&self) -> &'static str {
         "HASH_JOIN"
@@ -427,7 +467,7 @@ impl PhysicalOperator for PhysicalHashJoin {
         super::comparison_join_params_with_predicate(
             self.join_type,
             &self.conditions,
-            self.residual.as_ref(),
+            self.residual.as_deref().and_then(<[Expression]>::first),
             estimated_cardinality,
         )
     }
@@ -443,6 +483,8 @@ pub struct HashJoinGlobalSinkState {
     sink_bloom: Option<super::BloomFilter>,
     /// The global table, finalized for probing.
     hash_table: RwLock<JoinHashTable>,
+    /// The first chunk's choice of [`BuildDictionaries`] (`LayoutGate`).
+    build_dictionaries: Mutex<Option<Option<Arc<BuildDictionaries>>>>,
     /// Tables built by each thread, merged when finalizing.
     local_hash_tables: Mutex<Vec<JoinHashTable>>,
     /// The range of the build keys, for the perfect hash join decision.
@@ -542,6 +584,8 @@ const SKEW_SINGLE_THREADED_THRESHOLD: f64 = 0.33;
 pub struct HashJoinLocalSinkState {
     join_key_executor: ExpressionExecutor,
     hash_table: JoinHashTable,
+    /// Whether no chunk arrived yet, on which the table's layout depends.
+    is_empty: bool,
     append_state: PartitionedAppendState,
     key_range: KeyRange,
     filter_ranges: Vec<KeyMinMax>,
@@ -564,13 +608,14 @@ impl Sink for PhysicalHashJoin {
             self.name(),
             Vec::new,
         );
-        let mut hash_table = self.initialize_hash_table(ctx)?;
+        let mut hash_table = self.initialize_hash_table(ctx, None)?;
         hash_table.set_logger(logger.clone());
         Ok(HashJoinGlobalSinkState {
             sink_bloom: self.external_bloom(ctx),
             logger,
             drop_logger,
             hash_table: RwLock::new(hash_table),
+            build_dictionaries: Mutex::default(),
             local_hash_tables: Mutex::default(),
             key_range: Mutex::default(),
             perfect_join_executor: RwLock::new(None),
@@ -595,11 +640,12 @@ impl Sink for PhysicalHashJoin {
         ctx: &ExecutionContext,
         _: &HashJoinGlobalSinkState,
     ) -> Result<HashJoinLocalSinkState> {
-        let mut hash_table = self.initialize_hash_table(ctx)?;
+        let mut hash_table = self.initialize_hash_table(ctx, None)?;
         let append_state = hash_table.initialize_append_state();
         Ok(HashJoinLocalSinkState {
             join_key_executor: ExpressionExecutor::new(self.right_expressions()),
             hash_table,
+            is_empty: true,
             append_state,
             key_range: KeyRange::default(),
             filter_ranges: vec![KeyMinMax::default(); self.join_filters.len()],
@@ -608,11 +654,14 @@ impl Sink for PhysicalHashJoin {
 
     fn sink(
         &self,
-        _: &ExecutionContext,
+        ctx: &ExecutionContext,
         chunk: &DataChunk,
         global: &HashJoinGlobalSinkState,
         local: &mut HashJoinLocalSinkState,
     ) -> Result<SinkResult> {
+        if chunk.is_empty() {
+            return Ok(SinkResult::NeedMoreInput);
+        }
         let mut keys = DataChunk::default();
         local.join_key_executor.execute(chunk, &mut keys)?;
         flatten_sequences(&mut keys);
@@ -632,6 +681,13 @@ impl Sink for PhysicalHashJoin {
             chunk.len(),
         );
         flatten_sequences(&mut payload);
+        if local.is_empty {
+            local.is_empty = false;
+            if let Some(dictionaries) = self.build_dictionaries(ctx, global, &payload)? {
+                local.hash_table = self.initialize_hash_table(ctx, Some(dictionaries))?;
+                local.append_state = local.hash_table.initialize_append_state();
+            }
+        }
         local.hash_table.build_with_filter(
             &mut local.append_state,
             &keys,
@@ -665,11 +721,13 @@ impl Sink for PhysicalHashJoin {
                 range.merge(local);
             }
         }
-        global
-            .local_hash_tables
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(local.hash_table);
+        if !local.is_empty {
+            global
+                .local_hash_tables
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(local.hash_table);
+        }
         Ok(())
     }
 
@@ -680,6 +738,18 @@ impl Sink for PhysicalHashJoin {
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        let dictionaries = global
+            .build_dictionaries
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(Some(dictionaries)) = dictionaries.take() {
+            let mut hash_table = self.initialize_hash_table(ctx, Some(dictionaries))?;
+            hash_table.set_logger(global.logger.clone());
+            *global
+                .hash_table
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner) = hash_table;
+        }
         let external = self.prepare_external(ctx, global, &locals)?;
         if let Some(logger) = &global.logger {
             logger.log(
@@ -705,7 +775,8 @@ impl Sink for PhysicalHashJoin {
             *global
                 .perfect_join_executor
                 .get_mut()
-                .unwrap_or_else(PoisonError::into_inner) = PerfectHashJoinExecutor::try_build(table, range, rhs_types)?;
+                .unwrap_or_else(PoisonError::into_inner) =
+                PerfectHashJoinExecutor::try_build(table, range, rhs_types)?;
         }
         let mut deferred = DeferredJoinFilters::default();
         if !self.join_filters.is_empty() && table.count() > 0 {
@@ -736,9 +807,12 @@ impl Sink for PhysicalHashJoin {
             // The pointer table is cleared and filled by finalize tasks
             // (`ScheduleFinalize`), which also fill the prefix-range filter.
             table.allocate_pointer_table()?;
-            table.set_prefix_range_build(deferred.prefix_range.as_ref().map(|build| {
-                (Arc::clone(&build.filter), build.condition, build.key_type.clone())
-            }));
+            table.set_prefix_range_build(
+                deferred
+                    .prefix_range
+                    .as_ref()
+                    .map(|build| (Arc::clone(&build.filter), build.condition, build.key_type.clone())),
+            );
             *global
                 .table_finalize
                 .bloom_targets
@@ -805,7 +879,10 @@ impl Sink for PhysicalHashJoin {
                 table.finish_parallel_finalize(finalize.chains_longer_than_one.load(Ordering::Acquire));
                 table.mark_finalized();
                 let probe_rows = ctx.client.estimates.get(&self.children[0]);
-                let build_types = self.types.get(self.lhs_output_columns.len()..).unwrap_or_default();
+                let build_types = self
+                    .types
+                    .get(self.lhs_output_columns.len()..)
+                    .unwrap_or_default();
                 table.prepare_output_dictionaries(build_types, probe_rows)?;
                 table.set_prefix_range_build(None);
                 let deferred = std::mem::take(

@@ -18,11 +18,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, JoinFilter};
 use roastedduck_row::PinProperties;
 use roastedduck_row::sort::{ExternalBlockIteratorState, SortKey, SortKeyType, SortedRun};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
+use super::join_filter::RangeFilters;
 use super::range_join::{
     LocalSortedTable, SortedTable, is_strict_comparison, key_before, order_modifiers,
     reorder_range_conditions, select_join_tail, slice_sorted_payload,
@@ -48,6 +49,8 @@ pub struct PhysicalIEJoin {
     /// The conditions, range conditions first.
     conditions: Vec<JoinCondition>,
     predicate: Option<Expression>,
+    /// The filters on the left input's scans, from the keys of the right one.
+    filters: Vec<JoinFilter>,
     /// Sort direction of the first two conditions (`lhs_orders`/`rhs_orders`).
     descending: [bool; 2],
     left_types: Vec<LogicalType>,
@@ -65,7 +68,18 @@ impl PhysicalIEJoin {
         left: PhysicalRef,
         right: PhysicalRef,
     ) -> Result<Self> {
-        let conditions = reorder_range_conditions(conditions, &mut []);
+        Self::with_filters(types, join_type, conditions, left, right, Vec::new())
+    }
+
+    pub(crate) fn with_filters(
+        types: Vec<LogicalType>,
+        join_type: JoinType,
+        conditions: Vec<JoinCondition>,
+        left: PhysicalRef,
+        right: PhysicalRef,
+        mut filters: Vec<JoinFilter>,
+    ) -> Result<Self> {
+        let conditions = reorder_range_conditions(conditions, &mut filters);
         if conditions.len() < 2 {
             return Err(Error::internal("IEJoin needs two range conditions"));
         }
@@ -86,6 +100,7 @@ impl PhysicalIEJoin {
             join_type,
             conditions,
             predicate: None,
+            filters,
             descending,
             left_types: left.types().to_vec(),
             right_types: right.types().to_vec(),
@@ -113,6 +128,9 @@ impl PhysicalIEJoin {
 }
 
 impl PhysicalOperator for PhysicalIEJoin {
+    fn join_filters(&self) -> &[JoinFilter] {
+        &self.filters
+    }
     fn name(&self) -> &'static str {
         "IE_JOIN"
     }
@@ -157,6 +175,8 @@ pub struct IEJoinGlobalState {
     child: AtomicUsize,
     /// The input whose sorted run the finalize tasks materialize.
     materializing: AtomicUsize,
+    /// The range of the right input's keys.
+    filters: Mutex<RangeFilters>,
 }
 
 /// One thread's sink of one input (DuckDB's `IEJoinLocalState`).
@@ -164,6 +184,7 @@ pub struct IEJoinGlobalState {
 pub struct IEJoinLocalState {
     child: usize,
     table: LocalSortedTable,
+    filters: RangeFilters,
 }
 
 impl Sink for PhysicalIEJoin {
@@ -180,6 +201,7 @@ impl Sink for PhysicalIEJoin {
             ],
             child: AtomicUsize::new(1),
             materializing: AtomicUsize::new(1),
+            filters: Mutex::new(RangeFilters::new(&self.filters)),
         })
     }
 
@@ -191,6 +213,7 @@ impl Sink for PhysicalIEJoin {
         Ok(IEJoinLocalState {
             child,
             table: LocalSortedTable::new(&global.tables[child], self.side_expressions(child)),
+            filters: RangeFilters::new(&self.filters),
         })
     }
 
@@ -207,6 +230,9 @@ impl Sink for PhysicalIEJoin {
         local
             .table
             .sink(&global.tables[local.child], chunk, &self.conditions)?;
+        if local.child == 1 {
+            local.filters.update(&self.filters, &local.table.keys);
+        }
         Ok(SinkResult::NeedMoreInput)
     }
 
@@ -216,6 +242,9 @@ impl Sink for PhysicalIEJoin {
         global: &IEJoinGlobalState,
         local: IEJoinLocalState,
     ) -> Result<()> {
+        if local.child == 1 {
+            local.filters.combine(&global.filters);
+        }
         global.tables[local.child].combine(local.table)
     }
 
@@ -224,6 +253,10 @@ impl Sink for PhysicalIEJoin {
     /// (`IEJoinGlobalState::Finalize` and `Materialize`).
     fn finalize(&self, _: &ExecutionContext, global: &mut IEJoinGlobalState) -> Result<SinkFinalize> {
         let child = global.child.load(Ordering::Acquire);
+        if child == 1 {
+            let key = std::ptr::from_ref(self).addr();
+            lock(&global.filters).publish(&self.filters, &self.conditions, key)?;
+        }
         let table = &mut global.tables[child];
         if (child == 1 && propagates_build_side(self.join_type))
             || (child == 0
