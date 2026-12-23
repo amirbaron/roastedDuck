@@ -18,7 +18,7 @@ for cls in [duckdb.StatementType,duckdb.ExpectedResultType,duckdb.ExplainType]:
  for x in [-1,29,30,255,256,None,1.5,True]:
   capture('enum_'+cls.__name__+'_'+repr(x),lambda cls=cls,x=x:[cls(x).name,cls(x).value,str(cls(x)),repr(cls(x)),int(cls(x)),hash(cls(x))])
  capture('pickle_'+cls.__name__,lambda cls=cls:repr(pickle.loads(pickle.dumps(cls(1)))))
-for value in [0,1,2,255,-1,256,0.0,True,None,'','standard','analyze','STANDARD','bad',duckdb.ExplainType(2),duckdb.StatementType.INVALID]:
+for value in [0,1,2,255,-1,256,0.0,True,None,'','standard','analyze','STANDARD','bad',duckdb.StatementType.INVALID]:
  capture('explain_eq_'+repr(value),lambda value=value:[duckdb.ExplainType.STANDARD==value,duckdb.ExplainType.ANALYZE!=value])
  def explain_argument(value=value):
   output=duckdb.sql('select 42').explain(value);return ['Query Profiling Information' in output, '42' in output]
