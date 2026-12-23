@@ -81,11 +81,8 @@ pub fn valid_count(defines: Option<&[u8]>, max_define: u8, count: usize) -> usiz
 /// Marks `rows` of `result` NULL where the definition level is below the maximum.
 fn set_nulls(result: &mut Vector, defines: &[u8], max_define: u8, offset: usize, num_values: usize) {
     let capacity = result.capacity().max(offset + num_values);
-    for (row, &level) in defines.iter().enumerate().skip(offset).take(num_values) {
-        if level != max_define {
-            result.validity_mut().set_invalid(row, capacity);
-        }
-    }
+    let nulls = (offset..offset + num_values).filter(|&row| defines[row] != max_define);
+    result.validity_mut().set_all_invalid(nulls, capacity);
 }
 
 /// A fixed-width Parquet value converted into a DuckDB value.

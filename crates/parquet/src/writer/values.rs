@@ -257,16 +257,19 @@ where
         levels_len: usize,
         count: usize,
     ) -> Result<()> {
-        let check_parent_empty = parent.is_some_and(|parent| !parent.is_empty.is_empty());
-        let vcount = match parent {
-            Some(parent) if check_parent_empty => parent.definition.len() - levels_len,
-            _ => count,
-        };
+        // Which entries hold no value of this column.
+        let is_empty = parent
+            .and_then(|parent| parent.is_empty.get(levels_len..))
+            .filter(|is_empty| !is_empty.is_empty());
+        let vcount = is_empty.map_or(count, <[u8]>::len);
         let validity = vector.validity();
+        if validity.count_valid(0..count) == 0 {
+            return Ok(());
+        }
         let batch = T::batch(vector);
         let mut vector_index = 0;
         for i in 0..vcount {
-            if check_parent_empty && parent.is_some_and(|parent| parent.is_empty[levels_len + i] != 0) {
+            if is_empty.is_some_and(|is_empty| is_empty[i] != 0) {
                 continue;
             }
             if validity.is_valid(vector_index) {
@@ -356,6 +359,9 @@ where
 
     fn write_vector(&mut self, out: &mut Vec<u8>, vector: &Vector, start: usize, end: usize) -> Result<()> {
         let validity = vector.validity().clone();
+        if validity.count_valid(start..end) == 0 {
+            return Ok(());
+        }
         let batch = T::batch(vector);
         let mut page = std::mem::replace(&mut self.page, PageEncoder::Plain);
         let result = (|| -> Result<()> {

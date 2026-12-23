@@ -176,24 +176,37 @@ fn handle_define_levels(
 ) -> Result<()> {
     let validity = vector.validity();
     if let Some(parent) = parent {
+        let start = levels.definition.len();
+        let parents = parent.definition.get(start..).unwrap_or_default();
+        levels.definition.reserve(parents.len());
+        if validity.is_all_valid() {
+            levels.definition.extend(parents.iter().map(|&level| {
+                if level == DEFINE_VALID {
+                    define_value
+                } else {
+                    level
+                }
+            }));
+            levels.parent_null_count +=
+                parents.iter().filter(|&&level| level != DEFINE_VALID).count() as u64;
+            return Ok(());
+        }
+        let is_empty = parent.is_empty.get(start..).unwrap_or_default();
         let mut vector_index = 0;
-        while levels.definition.len() < parent.definition.len() {
-            let current = levels.definition.len();
-            if parent.definition[current] != DEFINE_VALID {
-                levels.definition.push(parent.definition[current]);
+        for (index, &level) in parents.iter().enumerate() {
+            levels.definition.push(if level != DEFINE_VALID {
                 levels.parent_null_count += 1;
+                level
             } else if validity.is_valid(vector_index) {
-                levels.definition.push(define_value);
+                define_value
             } else {
                 if !can_have_nulls {
                     return Err(map_key_null_error());
                 }
                 levels.null_count += 1;
-                levels.definition.push(null_value);
-            }
-            if parent.is_empty.is_empty() || parent.is_empty[current] == 0 {
-                vector_index += 1;
-            }
+                null_value
+            });
+            vector_index += usize::from(is_empty.get(index).is_none_or(|&is_empty| is_empty == 0));
         }
         return Ok(());
     }
@@ -962,21 +975,26 @@ impl PrimitiveWriter {
         )?;
         self.num_values += vcount as i64;
         let page_size_limit = self.page_size_limit;
-        let check_parent_empty = parent.is_some_and(|parent| !parent.is_empty.is_empty());
+        // Which entries hold no value of this column.
+        let is_empty = parent
+            .and_then(|parent| parent.is_empty.get(parent_index..))
+            .unwrap_or_default();
         let validity = vector.validity();
         let mut page = self.page_info.len() - 1;
-        if !check_parent_empty
-            && validity.is_all_valid()
-            && self.values.is_constant_size()
-            && self.page_info[page].estimated_page_size + self.values.row_size(vector, 0) * vcount
-                < page_size_limit
-        {
-            // Fast path: fixed-size values, all valid, and they fit on the current page.
-            let row_size = self.values.row_size(vector, 0);
+        let empty_count: usize = is_empty.iter().map(|&is_empty| usize::from(is_empty != 0)).sum();
+        let values = vcount - empty_count;
+        let valid = validity.count_valid(0..values);
+        if valid == 0 || self.values.is_constant_size() {
+            let size = if valid == 0 { 0 } else { self.values.row_size(vector, 0) * valid };
             let info = &mut self.page_info[page];
-            info.row_count += vcount;
-            info.estimated_page_size += row_size * vcount;
-            return Ok(());
+            if info.estimated_page_size + size < page_size_limit {
+                // No value has to be looked at: they fit on the current page.
+                info.row_count += vcount;
+                info.empty_count += empty_count;
+                info.null_count += values - valid;
+                info.estimated_page_size += size;
+                return Ok(());
+            }
         }
         let mut vector_index = 0;
         for i in 0..vcount {
@@ -989,7 +1007,7 @@ impl PrimitiveWriter {
                 }
             }
             self.page_info[page].row_count += 1;
-            if check_parent_empty && parent.is_some_and(|parent| parent.is_empty[parent_index + i] != 0) {
+            if is_empty.get(i).is_some_and(|&is_empty| is_empty != 0) {
                 self.page_info[page].empty_count += 1;
                 continue;
             }
@@ -1097,9 +1115,7 @@ impl PrimitiveWriter {
         if no_nulls {
             encoder.write_many(&mut intermediate, u32::from(levels[0]), count as u64);
         } else {
-            for &level in &levels[offset..offset + count] {
-                encoder.write_value(&mut intermediate, u32::from(level));
-            }
+            encoder.write_levels(&mut intermediate, &levels[offset..offset + count]);
         }
         encoder.finish_write(&mut intermediate);
         out.extend_from_slice(&(intermediate.len() as u32).to_le_bytes());
