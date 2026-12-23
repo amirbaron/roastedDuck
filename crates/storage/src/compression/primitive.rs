@@ -137,6 +137,38 @@ pub(crate) fn set_invalid_where(
     }
 }
 
+/// Marks rows `offset..offset + count` of a result vector as NULL where the bits of `valid`
+/// from `start` on are not set.
+pub(crate) fn set_invalid_bits(
+    result: &mut Vector,
+    offset: usize,
+    valid: &[u64],
+    start: usize,
+    count: usize,
+) {
+    // The bits of `valid` from `position` on; those past its end count as valid.
+    let load = |position: usize| {
+        let word = |index: usize| valid.get(index).copied().unwrap_or(u64::MAX);
+        let (index, shift) = (position / 64, position % 64);
+        match shift {
+            0 => word(index),
+            _ => word(index) >> shift | word(index + 1) << (64 - shift),
+        }
+    };
+    let mut row = 0;
+    while row < count {
+        let target = offset + row;
+        let rows = (64 - target % 64).min(count - row);
+        let invalid = !load(start + row) & (u64::MAX >> (64 - rows));
+        if invalid != 0 {
+            let capacity = result.capacity().max(offset + count);
+            let words = result.validity_mut().ensure_writable(capacity);
+            words[target / 64] &= !(invalid << (target % 64));
+        }
+        row += rows;
+    }
+}
+
 /// Reads bit `index` of a little-endian bitmap of 64-bit words (bit set = 1).
 #[inline]
 pub(crate) fn bit(words: &[u64], index: usize) -> bool {
@@ -261,4 +293,41 @@ pub(crate) fn take_string_stats(writer: &mut StringStatsWriter, ty: &LogicalType
     writer.merge_into(&mut stats);
     writer.clear();
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use roastedduck_types::{LogicalType, Vector};
+
+    use super::{bit, set_invalid_bits};
+
+    #[test]
+    fn invalid_bits_are_copied_from_any_position_to_any_row() {
+        let valid = [0xF0F0_1234_5678_9ABD, u64::MAX, 0, 0x8000_0000_0000_0001];
+        for start in [0, 1, 63, 64, 100, 128, 190] {
+            for offset in [0, 5, 63, 64, 130] {
+                for count in [0, 1, 2, 63, 64, 65] {
+                    let mut result = Vector::flat(LogicalType::INTEGER, 256);
+                    result.validity_mut().set_invalid(offset + 1, 256);
+                    set_invalid_bits(&mut result, offset, &valid, start, count);
+                    for row in 0..256 {
+                        let copied = row >= offset && row < offset + count;
+                        let expected = row != offset + 1 && (!copied || bit(&valid, start + row - offset));
+                        assert_eq!(
+                            result.validity().is_valid(row),
+                            expected,
+                            "{start} {offset} {count} {row}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn valid_bits_leave_the_mask_unallocated() {
+        let mut result = Vector::flat(LogicalType::INTEGER, 256);
+        set_invalid_bits(&mut result, 3, &[u64::MAX; 4], 7, 200);
+        assert!(result.validity().is_all_valid());
+    }
 }

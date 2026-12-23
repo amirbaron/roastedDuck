@@ -13,7 +13,7 @@ use roastedduck_serde::StorageVersion;
 use roastedduck_types::{LogicalType, PhysicalType, Vector};
 
 use super::bitpacking_primitives::{pack_buffer_u64, required_size, round_up_to_group, unpack_buffer_u64};
-use super::primitive::{align8, bit, set_invalid_where, update_numeric_stats, write_values};
+use super::primitive::{align8, bit, set_invalid_bits, update_numeric_stats, write_values};
 use super::segment_reader::SegmentReader;
 use super::{Analyzer, CompressionInfo, CompressionType, Compressor, SegmentScan};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
@@ -123,7 +123,11 @@ fn read_metadata(mut reader: SegmentReader<'_>, container_count: usize) -> Resul
         unpack_buffer_u64(runs_bytes, runs, RUN_CONTAINER_SIZE_BITWIDTH, &mut run_counts);
     }
     let arrays = container_count - runs;
-    let cardinalities = if arrays > 0 { reader.read_bytes(arrays)? } else { &[][..] };
+    let cardinalities = if arrays > 0 {
+        reader.read_bytes(arrays)?
+    } else {
+        &[][..]
+    };
     let (mut run_index, mut array_index) = (0, 0);
     let mut result = Vec::with_capacity(container_count);
     for &container_type in &types[..container_count] {
@@ -255,7 +259,11 @@ impl RoaringScanState {
         let metadata = self.containers[index];
         let container_size = (self.count - index * ROARING_CONTAINER_SIZE).min(ROARING_CONTAINER_SIZE);
         let stored_size = container_size.next_multiple_of(64);
-        let mut reader = region.sub_reader(self.data_start[index], metadata.data_size(stored_size), "Roaring container")?;
+        let mut reader = region.sub_reader(
+            self.data_start[index],
+            metadata.data_size(stored_size),
+            "Roaring container",
+        )?;
         let mut bits = [u64::MAX; ROARING_CONTAINER_SIZE / 64];
         let mut error = None;
         let set = |bits: &mut [u64; 32], row: usize, valid: bool| {
@@ -294,9 +302,7 @@ impl RoaringScanState {
                             break;
                         }
                         previous_end = end;
-                        for row in start..end {
-                            set(&mut bits, row, false);
-                        }
+                        clear_range(&mut bits, start..end);
                     }
                 } else {
                     let data = reader.get_array::<u16>(0, count * 2)?;
@@ -312,9 +318,7 @@ impl RoaringScanState {
                             break;
                         }
                         previous_end = end;
-                        for row in start..end.min(container_size) {
-                            set(&mut bits, row, false);
-                        }
+                        clear_range(&mut bits, start..end.min(container_size));
                     }
                 }
             }
@@ -363,6 +367,23 @@ impl RoaringScanState {
     }
 }
 
+/// Clears the bits of a run of NULLs.
+fn clear_range(bits: &mut [u64; ROARING_CONTAINER_SIZE / 64], rows: std::ops::Range<usize>) {
+    if rows.is_empty() {
+        return;
+    }
+    let (first, last) = (rows.start / 64, (rows.end - 1) / 64);
+    let from = u64::MAX << (rows.start % 64);
+    let to = u64::MAX >> (63 - (rows.end - 1) % 64);
+    if first == last {
+        bits[first] &= !(from & to);
+    } else {
+        bits[first] &= !from;
+        bits[first + 1..last].fill(0);
+        bits[last] &= !to;
+    }
+}
+
 impl SegmentScan for RoaringScanState {
     /// `RoaringScanPartial` / `RoaringScanPartialBoolean`.
     fn scan(
@@ -378,7 +399,11 @@ impl SegmentScan for RoaringScanState {
             let row = start + scanned;
             let container = row / ROARING_CONTAINER_SIZE;
             let offset = row % ROARING_CONTAINER_SIZE;
-            if self.current.as_ref().is_none_or(|current| current.index != container) {
+            if self
+                .current
+                .as_ref()
+                .is_none_or(|current| current.index != container)
+            {
                 if container >= self.containers.len() {
                     return Err(Error::internal("Roaring scan past the segment"));
                 }
@@ -398,9 +423,7 @@ impl SegmentScan for RoaringScanState {
                 let values: Vec<u8> = (0..to_scan).map(|i| u8::from(bit(bits, offset + i))).collect();
                 write_values(result, result_offset + scanned, &values)?;
             } else {
-                set_invalid_where(result, result_offset + scanned, to_scan, |i| {
-                    bit(bits, offset + i)
-                });
+                set_invalid_bits(result, result_offset + scanned, bits, offset, to_scan);
             }
             scanned += to_scan;
         }

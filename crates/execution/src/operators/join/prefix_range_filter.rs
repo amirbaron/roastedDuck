@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use roastedduck_common::{ByteString, Result};
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatsData};
 use roastedduck_storage::table_filter::ExpressionFilter;
-use roastedduck_types::{LogicalType, PhysicalType, StringT, Vector, VectorKind};
+use roastedduck_types::{LogicalType, PhysicalType, Sel, StringT, Vector, VectorKind};
 
 const WORD_SHIFT: u32 = 6;
 const WORD_MASK: u64 = 63;
@@ -20,7 +20,11 @@ const WORD_MASK: u64 = 63;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyKind {
     /// An integer of the physical type, `signed` or not, `bits` wide.
-    Integer { physical: PhysicalType, signed: bool, bits: u32 },
+    Integer {
+        physical: PhysicalType,
+        signed: bool,
+        bits: u32,
+    },
     /// A string by its four-byte prefix.
     StringPrefix,
 }
@@ -177,7 +181,11 @@ impl PrefixRangeFilter {
             shift += 1;
         }
         let buckets = (span >> shift) + 1;
-        let word_count = if buckets == 0 { 1 } else { (buckets + 63) >> WORD_SHIFT };
+        let word_count = if buckets == 0 {
+            1
+        } else {
+            (buckets + 63) >> WORD_SHIFT
+        };
         Some(Self {
             kind,
             min,
@@ -185,7 +193,9 @@ impl PrefixRangeFilter {
             min_value,
             max_value,
             shift,
-            bitmap: (0..usize::try_from(word_count).ok()?).map(|_| AtomicU64::new(0)).collect(),
+            bitmap: (0..usize::try_from(word_count).ok()?)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             dense: AtomicBool::new(false),
         })
     }
@@ -269,7 +279,10 @@ impl PrefixRangeFilter {
         }
         let bits = self.span + 1;
         match words {
-            None => self.bitmap.iter().for_each(|word| word.store(u64::MAX, Ordering::Relaxed)),
+            None => self
+                .bitmap
+                .iter()
+                .for_each(|word| word.store(u64::MAX, Ordering::Relaxed)),
             Some(words) => {
                 for (target, &word) in self.bitmap.iter().zip(words) {
                     target.store(word, Ordering::Relaxed);
@@ -292,11 +305,12 @@ impl PrefixRangeFilter {
         let last_word_mask = u64::MAX >> (WORD_MASK - ((self.span >> self.shift) & WORD_MASK));
         let words = self.bitmap.len();
         let dense = self.bitmap.iter().enumerate().all(|(index, word)| {
-            word.load(Ordering::Relaxed) == if index + 1 == words {
-                last_word_mask
-            } else {
-                u64::MAX
-            }
+            word.load(Ordering::Relaxed)
+                == if index + 1 == words {
+                    last_word_mask
+                } else {
+                    u64::MAX
+                }
         });
         self.dense.store(dense, Ordering::Relaxed);
     }
@@ -306,15 +320,21 @@ impl PrefixRangeFilter {
     fn lookup_range(&self, lower: u64, upper: u64) -> FilterPropagateResult {
         let lower_bit = (lower.wrapping_sub(self.min) & self.kind.mask()) >> self.shift;
         let upper_bit = (upper.wrapping_sub(self.min) & self.kind.mask()) >> self.shift;
-        let (lower_word, upper_word) = ((lower_bit >> WORD_SHIFT) as usize, (upper_bit >> WORD_SHIFT) as usize);
+        let (lower_word, upper_word) = (
+            (lower_bit >> WORD_SHIFT) as usize,
+            (upper_bit >> WORD_SHIFT) as usize,
+        );
         let (lower_offset, upper_offset) = (lower_bit & WORD_MASK, upper_bit & WORD_MASK);
         let any = if lower_word == upper_word {
             let range_mask = (u64::MAX << lower_offset) & (u64::MAX >> (WORD_MASK - upper_offset));
             self.bitmap[lower_word].load(Ordering::Relaxed) & range_mask != 0
         } else {
             self.bitmap[lower_word].load(Ordering::Relaxed) & (u64::MAX << lower_offset) != 0
-                || self.bitmap[lower_word + 1..upper_word].iter().any(|word| word.load(Ordering::Relaxed) != 0)
-                || self.bitmap[upper_word].load(Ordering::Relaxed) & (u64::MAX >> (WORD_MASK - upper_offset)) != 0
+                || self.bitmap[lower_word + 1..upper_word]
+                    .iter()
+                    .any(|word| word.load(Ordering::Relaxed) != 0)
+                || self.bitmap[upper_word].load(Ordering::Relaxed) & (u64::MAX >> (WORD_MASK - upper_offset))
+                    != 0
         };
         if any {
             FilterPropagateResult::NoPruningPossible
@@ -434,48 +454,76 @@ impl ExpressionFilter for PrefixRangeTableFilter {
 }
 
 impl PrefixRangeFilter {
-    /// Keeps the selected rows whose key may be in the build side, with a branchless
-    /// compaction (`LookupKeys` with a selection); NULL keys are dropped.
+    /// Keeps the selected rows whose key may be in the build side (`LookupKeys` with a
+    /// selection); NULL keys are dropped.
     fn retain(&self, keys: &Vector, sel: &mut Vec<u32>) {
+        let (min, span, shift, mask) = (self.min, self.span, self.shift, self.kind.mask());
+        // Every bucket of a dense filter is set: it is its bounds.
+        if self.dense.load(Ordering::Relaxed) {
+            self.retain_where(keys, sel, |comparable| {
+                comparable.wrapping_sub(min) & mask <= span
+            });
+        } else {
+            let bitmap = &self.bitmap[..];
+            self.retain_where(keys, sel, |comparable| {
+                let distance = comparable.wrapping_sub(min) & mask;
+                let in_range = distance <= span;
+                let bit = distance >> shift;
+                let word = if in_range { (bit >> WORD_SHIFT) as usize } else { 0 };
+                in_range & ((bitmap[word].load(Ordering::Relaxed) >> (bit & WORD_MASK)) & 1 == 1)
+            });
+        }
+    }
+
+    /// Keeps the selected rows whose key is valid and whose comparable `matches`, without a
+    /// branch per row. The bits of a comparable above the width of the key are undefined.
+    #[inline]
+    fn retain_where(&self, keys: &Vector, sel: &mut Vec<u32>, matches: impl Fn(u64) -> bool) {
         macro_rules! retain {
-            ($values:expr, $comparable:expr) => {{
-                let values = $values;
-                let mut kept = 0;
-                for index in 0..sel.len() {
-                    let row = sel[index];
-                    let found = values
-                        .get(row as usize)
-                        .is_some_and(|value| self.contains($comparable(value)));
-                    sel[kept] = row;
-                    kept += usize::from(found);
+            ($native:ty, $comparable:expr) => {{
+                let values = keys.unified::<$native>();
+                if values.validity.is_all_valid() && matches!(values.sel, Sel::Identity) {
+                    let values = values.values;
+                    compact(sel, |row| matches($comparable(values[row])));
+                } else {
+                    compact(sel, |row| {
+                        values
+                            .get(row)
+                            .is_some_and(|value| matches($comparable(value)))
+                    });
                 }
-                sel.truncate(kept);
             }};
         }
-        macro_rules! integers {
-            ($native:ty) => {
-                retain!(keys.unified::<$native>(), |value: $native| self
-                    .kind
-                    .integer_comparable(i128::from(value)))
-            };
-        }
+        #[allow(clippy::cast_sign_loss, reason = "the two's complement representation")]
         match self.kind {
             KeyKind::Integer { physical, .. } => match physical {
-                PhysicalType::UInt8 => integers!(u8),
-                PhysicalType::UInt16 => integers!(u16),
-                PhysicalType::UInt32 => integers!(u32),
-                PhysicalType::UInt64 => integers!(u64),
-                PhysicalType::Int8 => integers!(i8),
-                PhysicalType::Int16 => integers!(i16),
-                PhysicalType::Int32 => integers!(i32),
-                PhysicalType::Int64 => integers!(i64),
+                PhysicalType::UInt8 => retain!(u8, u64::from),
+                PhysicalType::UInt16 => retain!(u16, u64::from),
+                PhysicalType::UInt32 => retain!(u32, u64::from),
+                PhysicalType::UInt64 => retain!(u64, |value| value),
+                PhysicalType::Int8 => retain!(i8, |value| value as u64),
+                PhysicalType::Int16 => retain!(i16, |value| value as u64),
+                PhysicalType::Int32 => retain!(i32, |value| value as u64),
+                PhysicalType::Int64 => retain!(i64, |value| value as u64),
                 _ => {}
             },
             KeyKind::StringPrefix => {
-                retain!(keys.unified::<StringT>(), |value: StringT| string_comparable(
+                retain!(StringT, |value: StringT| string_comparable(
                     keys.string_value(&value)
                 ));
             }
         }
     }
+}
+
+/// Keeps the rows of `sel` for which `keep` holds.
+#[inline]
+fn compact(sel: &mut Vec<u32>, keep: impl Fn(usize) -> bool) {
+    let mut kept = 0;
+    for index in 0..sel.len() {
+        let row = sel[index];
+        sel[kept] = row;
+        kept += usize::from(keep(row as usize));
+    }
+    sel.truncate(kept);
 }

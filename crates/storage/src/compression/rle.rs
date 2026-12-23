@@ -89,8 +89,18 @@ impl<T: Primitive> RleScanState<T> {
 
     /// `ValidateAllRuns`: the number of runs covering the segment.
     fn validate_all_runs(&mut self) -> Result<usize> {
+        let counts = &self.data.bytes()[self.rle_count_offset..];
+        let counts = &counts.as_chunks::<{ size_of::<RleCount>() }>().0[..self.entry_capacity];
         while self.unvalidated_row_count > 0 {
-            self.validate_through(self.validated_entry_count)?;
+            let run_count = counts
+                .get(self.validated_entry_count)
+                .map(|&raw| RleCount::from_le_bytes(raw))
+                .ok_or_else(run_count_array_exhausted)?;
+            if usize::from(run_count) > self.unvalidated_row_count {
+                return Err(run_count_exceeds_remaining(run_count, self.unvalidated_row_count));
+            }
+            self.unvalidated_row_count -= usize::from(run_count);
+            self.validated_entry_count += 1;
         }
         Ok(self.validated_entry_count)
     }
