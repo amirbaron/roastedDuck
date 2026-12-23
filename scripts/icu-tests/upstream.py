@@ -27,7 +27,7 @@ def main():
     repository=out/'repository';repository.mkdir()
     for extension in args.extensions.glob('*.duckdb_extension'):
         with extension.open('rb') as blob:blob.seek(-320,2);platform=blob.read(32).split(b'\0',1)[0].decode()
-        destination=repository/'v1.5.6'/platform;destination.mkdir(parents=True,exist_ok=True)
+        destination=repository/'v2.0.1'/platform;destination.mkdir(parents=True,exist_ok=True)
         (destination/extension.name).symlink_to(extension.resolve())
         compressed=extension.with_name(extension.name+'.gz')
         if compressed.exists():(destination/compressed.name).symlink_to(compressed.resolve())

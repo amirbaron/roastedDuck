@@ -4,7 +4,7 @@
 
 **An analytical SQL engine, ported to Rust.**
 
-roastedDuck is an independent Rust implementation targeting the DuckDB 1.5.6
+roastedDuck is an independent Rust implementation targeting the DuckDB 2.0.1
 SQL, storage, and selected client contracts. It is an in-process engine, with
 a command-line shell, Python, Go, Swift, C API, and ADBC support. The engine is
 Rust; some third-party cryptography dependencies contain native code.
@@ -112,8 +112,7 @@ for prerequisites, tests, and the existing branch workflow.
 
 ## Bundled extensions
 
-Release 1.5.6.post6 adds bundled Avro and Excel alongside httpfs, aws, azure,
-icu, postgres_scanner, FTS and VSS. Enable an extension with `LOAD`.
+All extensions are part of the engine and need no download. Enable one with `LOAD`.
 
 ```sql
 LOAD httpfs;   -- HTTP(S), S3, R2, GCS and HuggingFace files
@@ -123,30 +122,21 @@ LOAD icu;      -- collations, time zones and calendars
 LOAD postgres; -- ATTACH PostgreSQL databases
 LOAD avro;     -- read_avro and COPY to Avro
 LOAD excel;    -- XLSX import, export and formatting
+LOAD fts;      -- full-text search
+LOAD vss;      -- HNSW indexes for vector search
+LOAD quack;    -- DuckDB's client/server protocol
 ```
 
-The post4 extensions' original SQL tests were run unchanged on DuckDB 1.5.6 and on
-roastedDuck against local MinIO, Azure, PostgreSQL and AWS identity fixtures.
-The [extension guide](website/docs/extensions.md#what-was-tested) lists the
-results and the [compatibility guide](website/docs/compatibility.md#bundled-extensions)
-the remaining differences. No libpq, AWS SDK for C++ or Azure SDK for C++ is linked,
-and official C++ extension binaries are not loaded.
+They follow the versions that DuckDB 2.0.1 uses. Their own SQL tests ran on both engines. The [extension guide](website/docs/extensions.md#what-was-tested) has the numbers and the
+[compatibility guide](website/docs/compatibility.md#bundled-extensions) the differences. No libpq, AWS
+SDK for C++ or Azure SDK for C++ is linked, and official C++ extension binaries are not loaded.
 
 ### FTS and VSS
-
-roastedDuck has its own implementations of DuckDB 2.0.1's FTS and VSS extensions, enabled in
-normal builds:
-
-```sql
-LOAD fts;
-LOAD vss;
-```
 
 FTS provides BM25 ranking, incremental indexes, and phrase, typo-tolerant, pattern and Boolean
 searches. VSS provides HNSW indexes for nearest-neighbor searches and joins. DuckDB 2.0.1 can use
 the indexes of both in the same database file, and roastedDuck those of DuckDB.
 
-They are bundled: no separate repository, package, or binary download is needed.
 See the [loading and application guide](website/docs/extensions.md),
 [runnable examples](examples/extensions), and
 [extension contributor workflow](extensions/README.md).

@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
-from rds_control import Endpoint, I, H, recv, packet, message
+from rds_control import Endpoint, I, recv, packet, message
 from codec_control import literal
 
 ISSUER='https://issuer.fixture'
@@ -55,9 +55,7 @@ class OAuthEndpoint(Endpoint):
         return super().shape(sql)
     def copy_query(self,conn,sql):
         if sql.strip().upper().startswith('COPY (') and 'CURRENT_USER' in sql.upper():
-            message(conn,b'H',b'\x01'+H(1)+H(1))
-            body=b'PGCOPY\n\xff\r\n\0'+I(0)+I(0)+H(1)+I(5)+b'admin'+struct.pack('!h',-1)
-            message(conn,b'd',body);message(conn,b'c');message(conn,b'C',b'COPY 1\0');return True
+            self.copy_out(conn,b'admin');return True
         return False
 
 def main():

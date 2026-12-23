@@ -746,6 +746,8 @@ struct OuterTask {
 pub struct IEJoinLocalSourceState {
     /// The task this thread is working on, until it is counted as completed.
     task: Option<IEJoinSourceTask>,
+    /// Whether this thread has handed rows to its sink.
+    produced: bool,
     /// The global state, to count the task as completed when the thread stops early.
     global: Arc<IEJoinSourceState>,
     joiner: Option<Box<IEJoinUnion>>,
@@ -1206,6 +1208,7 @@ impl Source for PhysicalIEJoin {
         };
         Ok(IEJoinLocalSourceState {
             task: None,
+            produced: false,
             global: Arc::clone(global),
             joiner: None,
             outer: None,
@@ -1264,6 +1267,13 @@ impl Source for PhysicalIEJoin {
                 gsource.changed.notify_all();
                 continue;
             }
+            if local.produced {
+                // The remaining tasks start once the running ones of this stage finish. This
+                // thread's sink may be waiting for it to combine (a partitioned `COPY` flushes
+                // when every producer has), so waiting here could deadlock: leave the rest
+                // to the threads that still run.
+                return Ok(SourceResult::Finished);
+            }
             // Other threads still work on this stage: wait for them.
             drop(
                 gsource
@@ -1272,11 +1282,11 @@ impl Source for PhysicalIEJoin {
                     .unwrap_or_else(PoisonError::into_inner),
             );
         }
-        Ok(if chunk.is_empty() {
-            SourceResult::Finished
-        } else {
-            SourceResult::HaveMoreOutput
-        })
+        if chunk.is_empty() {
+            return Ok(SourceResult::Finished);
+        }
+        local.produced = true;
+        Ok(SourceResult::HaveMoreOutput)
     }
 
     /// We can't leverage any more threads than tasks (`MaxThreads`).

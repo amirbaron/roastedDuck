@@ -28,6 +28,26 @@ impl Socket {
     pub(crate) fn new_unix(stream: UnixStream) -> Socket {
         Socket(Inner::Unix(stream))
     }
+
+    /// Takes the socket off the runtime. It stays in non-blocking mode.
+    #[doc(hidden)]
+    pub fn into_std(self) -> io::Result<StdSocket> {
+        match self.0 {
+            Inner::Tcp(stream) => stream.into_std().map(StdSocket::Tcp),
+            #[cfg(unix)]
+            Inner::Unix(stream) => stream.into_std().map(StdSocket::Unix),
+        }
+    }
+}
+
+/// A connected socket that no longer belongs to a runtime.
+#[doc(hidden)]
+#[derive(Debug)]
+#[allow(missing_docs)]
+pub enum StdSocket {
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
 }
 
 impl AsyncRead for Socket {

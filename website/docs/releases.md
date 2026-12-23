@@ -4,6 +4,36 @@ Install Python from [PyPI](https://pypi.org/project/roastedduck/) with
 `python -m pip install roastedduck`. Native SDKs, Swift packages, exact Python
 files and verification receipts are on [GitHub Releases](https://github.com/amirbaron/roastedDuck/releases).
 
+## 2.0.1
+
+roastedDuck 2.0.1 follows DuckDB 2.0.1 "Cyanoptera", from the 1.5 line before. It has the
+new SQL, the new storage format, the new shell and the new versions of the extensions.
+[DuckDB's announcement](https://duckdb.org/2026/10/21/announcing-duckdb-200.html) describes what
+2.0 brings.
+
+- **Databases.** Files of 1.5 and older versions open as before. New files use the storage
+  format of DuckDB 2.0, which 1.5 cannot read. `ATTACH 'x.duckdb' (STORAGE_VERSION 'v1.5.6')`
+  creates one that it can. roastedDuck and DuckDB 2.0.1 open and change each other's files.
+- **SQL.** Triggers, the new parser with better error messages, and the changed functions and
+  defaults of DuckDB 2.0. `SET enable_legacy_parser = true` brings the parser of 1.5 back.
+- **Quack.** `quack_serve` lets other processes and machines work with a database, and
+  `ATTACH 'quack:...'` and `CONNECT` use one. DuckDB can be on either side.
+- **Extensions.** `COPY ... TO` adds sheets to Excel workbooks. Full-text indexes keep themselves
+  up to date and find similar words and phrases. HNSW indexes serve joins and filtered searches.
+  Queries on PostgreSQL tables run at the server as a whole where possible. The AWS extension
+  attaches RDS and Redshift. See the [extension guide](extensions.md).
+- **Collations, time zones and calendars** no longer use the ICU library. Like DuckDB 2.0,
+  roastedDuck has its own code and data for them.
+
+These were removed in DuckDB 2.0 and are gone here, too: `postgres_scan`, `postgres_attach` and
+`pg_clear_cache`; use `ATTACH` and `postgres_clear_cache`.
+
+Fixed on the way, and present in roastedDuck 1.5.6.post6: a query could miss rows
+that were committed just before a checkpoint it ran beside, and wrong rows could come from
+`STRUCT` columns after an `UPDATE`, or from `ORDER BY ... LIMIT` beside inserts or after deletes.
+
+The [compatibility guide](compatibility.md) lists what differs from DuckDB.
+
 ## 1.5.6.post6
 
 This release adds offline installation and loading for the bundled Avro and Excel

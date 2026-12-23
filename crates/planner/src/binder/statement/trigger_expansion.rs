@@ -26,7 +26,7 @@ use roastedduck_types::LogicalType;
 use super::create_trigger::quoted;
 use crate::binder::expression::expand_star_expression;
 use crate::binder::query_node::bind_node;
-use crate::binder::query_node::build;
+use roastedduck_ast::build;
 use crate::binder::{BindScope, Binder, Binding, BindingAlias, BindingKind, BoundStatement};
 use crate::expression_binder::{ExpressionBinder, ReturningBinder};
 use crate::operator::{ColumnIndex, LogicalKind, LogicalOperator, LogicalTrigger, SharedColumnIds};

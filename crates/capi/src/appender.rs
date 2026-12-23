@@ -26,6 +26,8 @@ pub struct AppenderWrapper {
     error: Option<Error>,
     /// The raw message of `error`, kept alive for `duckdb_appender_error`.
     message: CString,
+    /// A flush or close failed and lost rows, which destroying the appender reports again.
+    flush_failed: bool,
 }
 
 /// `duckdb_appender`
@@ -38,6 +40,7 @@ impl AppenderWrapper {
             appender: None,
             error: None,
             message: CString::default(),
+            flush_failed: false,
         };
         match appender {
             Ok(appender) => wrapper.appender = Some(appender),
@@ -84,6 +87,8 @@ fn with_connection(
         } else {
             "Appender: Attempting to flush data to a closed connection"
         };
+        // As after any failed flush, the rows are gone.
+        appender.clear();
         return Err(Error::invalid_input(message));
     };
     function(appender, &mut context.lock())
@@ -218,8 +223,11 @@ pub unsafe extern "C" fn duckdb_appender_destroy(appender: *mut DuckdbAppender) 
     // SAFETY: `*slot` is a live handle.
     let state = unsafe { duckdb_appender_close(*slot) };
     // SAFETY: `*slot` came from `Box::into_raw` and is not used afterwards.
-    drop(unsafe { Box::from_raw(*slot) });
+    let wrapper = unsafe { Box::from_raw(*slot) };
     *slot = std::ptr::null_mut();
+    if wrapper.flush_failed {
+        return DuckdbState::DuckDBError;
+    }
     state
 }
 
@@ -485,7 +493,15 @@ pub unsafe extern "C" fn duckdb_appender_flush(appender: DuckdbAppender) -> Duck
     let Some(wrapper) = (unsafe { appender_ref(appender) }) else {
         return DuckdbState::DuckDBError;
     };
-    wrapper.run(|appender, context| with_connection(appender, context, Appender::flush))
+    let state = wrapper.run(|appender, context| {
+        // A flush without rows does not need the connection.
+        if !appender.has_pending_rows() {
+            return Ok(());
+        }
+        with_connection(appender, context, Appender::flush)
+    });
+    wrapper.flush_failed |= state == DuckdbState::DuckDBError;
+    state
 }
 
 /// `duckdb_state duckdb_appender_clear(duckdb_appender appender)` (capi/appender-c.cpp)
@@ -508,13 +524,15 @@ pub unsafe extern "C" fn duckdb_appender_close(appender: DuckdbAppender) -> Duck
     let Some(wrapper) = (unsafe { appender_ref(appender) }) else {
         return DuckdbState::DuckDBError;
     };
-    wrapper.run(|appender, context| {
+    let state = wrapper.run(|appender, context| {
         // Closing an appender without rows does not need the connection.
         if !appender.has_pending_rows() {
             return Ok(());
         }
         with_connection(appender, context, Appender::close)
-    })
+    });
+    wrapper.flush_failed |= state == DuckdbState::DuckDBError;
+    state
 }
 
 /// `idx_t duckdb_appender_column_count(duckdb_appender appender)` (capi/appender-c.cpp): the

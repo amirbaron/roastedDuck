@@ -41,7 +41,7 @@ def main():
                     ('columns', vp), ('error', vp), ('internal', vp)]
 
     lib.duckdb_library_version.restype = ctypes.c_char_p
-    assert lib.duckdb_library_version() == b'v1.5.6'
+    assert lib.duckdb_library_version() == b'v2.0.1'
     for name, params, result in [
         ('duckdb_create_config', [pp], ctypes.c_int), ('duckdb_set_config', [vp, ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int),
         ('duckdb_open_ext', [ctypes.c_char_p, pp, vp, pp], ctypes.c_int), ('duckdb_connect', [vp, pp], ctypes.c_int),

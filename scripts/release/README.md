@@ -1,7 +1,6 @@
 # Release pipeline
 
-The current release is `1.5.6.post6`, with bundled Avro and Excel.
-The compatibility target remains DuckDB 1.5.6. `render_homebrew.py` renders a base
+`release.json` names the version, the branch and the DuckDB release it follows. `render_homebrew.py` renders a base
 formula from accepted SDK checksums; the tap workflow packages, tests and pours
 real Homebrew bottles, then public-download checks verify them. Never substitute
 an SDK tarball for a Homebrew bottle or invent artifact checksums.
@@ -13,9 +12,9 @@ locked dependency graph. It scans dependencies, builds native SDKs and the 15
 normal CPython/platform wheels, executes security/persistence harnesses on native
 targets, compares the pinned Python fast suite with the official C++ control,
 and rebuilds an extracted source archive outside the checkout. Each native target
-also runs the full public C API (155 cases), isolated ADBC (64 cases), Go (652
+also runs the full public C API (199 cases), isolated ADBC (105 cases), Go (1,007
 cases), and Swift (132 upstream cases plus one image-identity case) suites.
-The ADBC test bridge is isolated from the 547-export shipping library. A separate
+The ADBC test bridge is isolated from the 549-export shipping library. A separate
 public ADBC 1.0/1.1 consumer uses the shipped header and feature-free library and
 checks Arrow schema/batch ownership after releasing the result stream.
 

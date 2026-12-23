@@ -4,8 +4,8 @@ import attach_control
 
 attach_control.CASES = [
     ('pid-reuse', "CREATE TEMP TABLE seen AS SELECT pid FROM postgres_query('p','SELECT pg_backend_pid() AS pid'); SELECT pid=(SELECT pid FROM seen) FROM postgres_query('p','SELECT pg_backend_pid() AS pid')", None),
-    ('reset-state', "CALL postgres_execute('p','SET application_name=''owned-pool-marker''; CREATE TEMP TABLE pool_marker(i INTEGER)'); SELECT * FROM postgres_query('p','SELECT current_setting(''application_name'')<>''owned-pool-marker'' AS setting_reset,to_regclass(''pg_temp.pool_marker'') IS NULL AS temp_removed')", None),
-    ('transaction-retains-state', "BEGIN; CALL postgres_execute('p','CREATE TEMP TABLE pool_marker(i INTEGER); INSERT INTO pool_marker VALUES(42)'); SELECT * FROM postgres_query('p','SELECT * FROM pool_marker'); COMMIT; SELECT * FROM postgres_query('p','SELECT to_regclass(''pg_temp.pool_marker'') IS NULL')", None),
+    ('reset-state', "CALL postgres_execute('p','CREATE TEMP TABLE pool_marker(i INTEGER)',preliminary_queries=['SET application_name=''owned-pool-marker''']); SELECT * FROM postgres_query('p','SELECT current_setting(''application_name'')<>''owned-pool-marker'' AS setting_reset,to_regclass(''pg_temp.pool_marker'') IS NULL AS temp_removed')", None),
+    ('transaction-retains-state', "BEGIN; CALL postgres_execute('p','CREATE TEMP TABLE pool_marker(i INTEGER)'); CALL postgres_execute('p','INSERT INTO pool_marker VALUES(42)'); SELECT * FROM postgres_query('p','SELECT * FROM pool_marker'); COMMIT; SELECT * FROM postgres_query('p','SELECT to_regclass(''pg_temp.pool_marker'') IS NULL')", None),
     ('disabled-reconnects', "SELECT catalog_name FROM postgres_configure_pool(catalog_name='p',max_connections=0); CREATE TEMP TABLE seen AS SELECT pid FROM postgres_query('p','SELECT pg_backend_pid() AS pid'); SELECT pid<>(SELECT pid FROM seen) FROM postgres_query('p','SELECT pg_backend_pid() AS pid'); SELECT available_connections FROM postgres_configure_pool(catalog_name='p')", None),
     ('new-setting-future-only', "SELECT max_connections FROM postgres_configure_pool(catalog_name='p',max_connections=2); SET pg_pool_max_connections=7; ATTACH 'dbname=postgresscanner' AS q(TYPE postgres); SELECT catalog_name,max_connections FROM postgres_configure_pool() ORDER BY catalog_name", None),
     ('legacy-limit-updates-pools', "ATTACH 'dbname=postgresscanner' AS q(TYPE postgres); SET pg_connection_limit=3; SELECT catalog_name,max_connections FROM postgres_configure_pool() ORDER BY catalog_name; SELECT current_setting('pg_pool_max_connections'),current_setting('pg_connection_limit')", None),
@@ -17,7 +17,7 @@ attach_control.CASES = [
     ('mode-case', "SELECT acquire_mode FROM postgres_configure_pool(catalog_name='p',acquire_mode='WaIt')", None),
     ('mode-invalid', "SELECT * FROM postgres_configure_pool(catalog_name='p',acquire_mode='invalid')", "Invalid unsupported acquire mode: 'invalid'"),
     ('catalog-required', "SELECT * FROM postgres_configure_pool(max_connections=2)", "'catalog_name' argument must be specified"),
-    ('catalog-exact-case', "SELECT * FROM postgres_configure_pool(catalog_name='P')", "Catalog not found, name: 'P'"),
+    ('catalog-other-case', "SELECT * FROM postgres_configure_pool(catalog_name='P')", None),
     ('zero-wait-validation', "SET pg_pool_max_connections=0; SET pg_pool_acquire_mode='wait'", 'requires pg_pool_max_connections > 0'),
 ]
 

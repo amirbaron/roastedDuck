@@ -26,7 +26,7 @@ class QualificationGateTests(unittest.TestCase):
             hashes["sdk/include/adbc.h"] = "c" * 64
             hashes.update({"harnesses/" + name: hashlib.sha256(name.encode()).hexdigest() for name in groups})
             producer = self.root / ("candidate-native-manifest-" + platform) / "build-provenance.json"
-            self.write(producer, {"source_commit": self.commit, "platform": platform, "export_count": 547,
+            self.write(producer, {"source_commit": self.commit, "platform": platform, "export_count": 549,
                                   "adbc_test_api": False, "files_sha256": hashes})
             q = self.root / ("qualification-" + platform)
             self.write(q / "native-input-verification.json", {"passed": True, "source_commit": self.commit,
@@ -51,15 +51,15 @@ class QualificationGateTests(unittest.TestCase):
                 self.write(cell / "rust/encryption.json", {"passed": True, "parquet_key_bits": [128, 192, 256],
                            "database_profiles": [{"cipher": c, "version": v, "checkpoint_reopen": True, "wrong_key_rejected": True}
                                                  for c in ["GCM", "CTR"] for v in ["v0", "v1"]]})
-            for client, cases in [("capi", 155), ("go", 652), ("swift", 133)]:
+            for client, cases in [("capi", 199), ("go", 1007), ("swift", 133)]:
                 self.write(n / client / "verification.json", {"passed": True, "cases": cases, "native_sha256": native})
             if platform.startswith("linux-"):
                 swift = {"source_commit": self.commit, "native_sha256": native, "passed": True,
                          "extracted_consumer_verified": True, "standalone_consumer_verified": True}
                 self.write(self.root / ("candidate-swift-manifest-" + platform) / "swift-distribution.json", swift)
                 self.write(n / "swift-package/verification.json", swift)
-            self.write(n / "adbc/verification.json", {"passed": True, "test_only_bridge": True, "cases": 64,
-                       "assertions": 3040, "test_bridge_sha256": bridge})
+            self.write(n / "adbc/verification.json", {"passed": True, "test_only_bridge": True, "cases": 105,
+                       "assertions": 8251, "test_bridge_sha256": bridge})
             self.write(n / "public-adbc/verification.json", {"passed": True, "test_only_bridge": False, "adbc_versions": ["1.0", "1.1"],
                 "native_sha256": native, "public_header_sha256": "c" * 64,
                 "checks": ["initialize", "connect", "query", "arrow-schema", "arrow-batch", "stream-end", "independent-arrow-ownership", "release"]})

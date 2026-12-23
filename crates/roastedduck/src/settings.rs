@@ -1920,7 +1920,7 @@ impl roastedduck_function::SettingsSource for SettingsSnapshot {
     fn current_setting_scope(&self, name: &str) -> Option<(Value, roastedduck_function::SettingScope)> {
         use roastedduck_function::SettingScope;
         if let Some(definition) = find_option(name) {
-            let scope = if definition.global {
+            let scope = if definition.global && !self.session_options.contains(&definition.name) {
                 SettingScope::Global
             } else {
                 SettingScope::Local

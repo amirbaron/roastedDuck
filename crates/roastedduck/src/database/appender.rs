@@ -525,13 +525,10 @@ impl Appender {
         if self.collected_rows() == 0 {
             return Ok(());
         }
-        // The rows stay gathered until they are written, as a failed flush keeps them.
-        let collection = ColumnDataCollection::new(self.active_types().to_vec(), self.collection.clone());
-        let statement = self.flush_statement(collection)?;
-        connection.append_statement(statement)?;
-        self.collection.clear();
-        self.column = 0;
-        Ok(())
+        // A flush that fails drops the rows, so that the appender can go on with others.
+        let rows = std::mem::take(&mut self.collection);
+        let collection = ColumnDataCollection::new(self.active_types().to_vec(), rows);
+        connection.append_statement(self.flush_statement(collection)?)
     }
 
     /// Moves the chunk's rows to the rows waiting for a flush, and starts an empty chunk.

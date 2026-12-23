@@ -60,7 +60,7 @@ else:
 binary_hash = sha(binary)
 listed = subprocess.run([str(binary), "-test.list", "."], cwd=source, env=env, text=True, capture_output=True, check=True)
 top_level = [line for line in listed.stdout.splitlines() if line.startswith("Test")]
-assert len(top_level) == 255, len(top_level)
+assert len(top_level) == 313, len(top_level)
 with (args.out / "tests.log").open("w") as stdout, (args.out / "loader.log").open("w") as stderr:
     result = subprocess.run([str(binary), "-test.v=test2json", "-test.parallel=1", "-test.timeout=20m"], cwd=source, env=env,
                             stdout=stdout, stderr=stderr, timeout=1250)
@@ -75,7 +75,7 @@ for line in text.splitlines():
     if ending:
         assert ending[2] not in finished
         finished[ending[2]] = ending[1].lower()
-assert result.returncode == 0 and len(finished) == 652
+assert result.returncode == 0 and len(finished) == 1007
 assert set(started) == set(finished) and set(top_level) <= set(finished)
 assert all(value == "pass" for value in finished.values())
 assert str(args.library) in (args.out / "loader.log").read_text()

@@ -20,7 +20,7 @@ def quote_identifier(value):
 
 
 class Cluster:
-    def __init__(self, out, fixed_port=None, password=PASSWORD, checkpoint_role=False):
+    def __init__(self, out, fixed_port=None, password=PASSWORD, checkpoint_role=False, locale='C'):
         self.out = Path(out).resolve()
         self.started = False
         self.commands = []
@@ -28,6 +28,7 @@ class Cluster:
         self.fixed_port = fixed_port
         self.password = password
         self.checkpoint_role = checkpoint_role
+        self.locale = locale
         for name in ['initdb', 'pg_ctl', 'psql']:
             path = shutil.which(name)
             if path is None:
@@ -58,7 +59,7 @@ class Cluster:
         password.chmod(0o600)
         with (self.out/'initdb.log').open('w') as log:
             subprocess.run([self.tools['initdb'], '-D', str(self.data), '-U', ADMIN,
-                            '--no-locale', '-E', 'UTF8', '--auth-local=trust',
+                            '--locale', self.locale, '-E', 'UTF8', '--auth-local=trust',
                             '--auth-host=scram-sha-256', '--pwfile', str(password)],
                            env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=60)
         password.unlink()

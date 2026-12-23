@@ -73,6 +73,43 @@ const CAPI_V2_VERSION: (u64, u64, u64) = (2, 0, 0);
 /// (`ExtensionHelper::GetVersionDirectoryName`).
 const ENGINE_VERSION: &str = roastedduck_common::LIBRARY_VERSION;
 
+/// The extensions the engine implements itself, with the version in the metadata of the
+/// file DuckDB publishes for them: the commit each one is ported from, or the engine's
+/// version for those of DuckDB's own source tree. `LOAD` of such a file loads the port.
+const PORTED_EXTENSIONS: [(&str, &str); 15] = [
+    ("autocomplete", ENGINE_VERSION),
+    ("avro", "4176191c96"),
+    ("aws", "9ba41b09a0"),
+    ("azure", "bf93a0af8f"),
+    ("excel", "81bb84b115"),
+    ("fts", "623ee80e0b"),
+    ("httpfs", "f71cfdb4bf"),
+    ("icu", ENGINE_VERSION),
+    ("json", ENGINE_VERSION),
+    ("parquet", ENGINE_VERSION),
+    ("postgres_scanner", "8b9d0bbe8d"),
+    ("quack", "3bc63c01f8"),
+    ("tpcds", ENGINE_VERSION),
+    ("tpch", ENGINE_VERSION),
+    ("vss", "3685131eac"),
+];
+
+/// The name of the port that stands in for the extension file `name` with `meta`: the
+/// file's machine code is neither opened nor run.
+fn ported_extension(name: &[u8], meta: &Metadata) -> Option<&'static str> {
+    if meta.magic != b"4"
+        || !matches!(meta.abi.as_slice(), b"CPP" | b"C_STRUCT_UNSTABLE")
+        || meta.api_version != ENGINE_VERSION.as_bytes()
+        || meta.platform != roastedduck::external_extensions::platform().as_bytes()
+    {
+        return None;
+    }
+    PORTED_EXTENSIONS
+        .iter()
+        .find(|(ported, version)| name == ported.as_bytes() && meta.version == *version)
+        .map(|(ported, _)| *ported)
+}
+
 /// `VersioningUtils::IsSupportedCAPIVersion`.
 fn supported_capi_version(major: u64, minor: u64, patch: u64) -> bool {
     let (max_minor, max_patch) = if major == CAPI_V1_VERSION.0 {
@@ -353,14 +390,7 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
     }
     let mut file = File::open(&path).map_err(|error| io_error(&error))?;
     let meta = metadata(&mut file, filename)?;
-    // The pinned httpfs package identifies the contract implemented in Rust.
-    // Its C++ machine code is never opened or executed by this adapter.
-    let ported_httpfs = name == b"httpfs"
-        && meta.magic == b"4"
-        && meta.abi == b"CPP"
-        && meta.version == "4bc690d"
-        && meta.api_version == ENGINE_VERSION.as_bytes()
-        && meta.platform == roastedduck::external_extensions::platform().as_bytes();
+    let ported = ported_extension(name, &meta);
     let error = mismatch(&meta)?;
     let unsigned = setting(database, "allow_unsigned_extensions");
     if (!unsigned || !setting(database, "allow_extensions_metadata_mismatch")) && !error.is_empty() {
@@ -371,11 +401,11 @@ pub(crate) fn load(database: &Database, request: &LoadRequest<'_>) -> Result<()>
     if !unsigned && signing_key(&mut file, trusted_keys.iter().map(AsRef::as_ref))?.is_none() {
         return Err(Error::new_bytes(ErrorKind::Io, unsigned_error.to_vec()));
     }
-    if ported_httpfs {
+    if let Some(ported) = ported {
         if !direct {
             roastedduck::external_extensions::validate_installed_metadata(filename, name, &meta.version)?;
         }
-        database.load_extension("httpfs")?;
+        database.load_extension(ported)?;
         state.finish_load(roastedduck::external_extensions::ExternalExtensionRecord {
             name: name.into(),
             alias: alias.map(Into::into),
@@ -522,6 +552,53 @@ mod tests {
     use super::*;
     use std::io::Write;
     const TEST_PUBLIC_KEY: &str = include_str!("../tests/data/extension-test-public.pem");
+
+    #[test]
+    fn ported_versions_are_the_pinned_commits() {
+        let extensions = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+        for (name, version) in PORTED_EXTENSIONS {
+            if version == ENGINE_VERSION {
+                continue;
+            }
+            let pinned = ["extension.toml", "upstream.json"].iter().any(|file| {
+                std::fs::read_to_string(extensions.join(name).join(file))
+                    .is_ok_and(|pin| pin.contains(&format!("\"{version}")))
+            });
+            assert!(pinned, "{name} is not ported from {version}");
+        }
+    }
+
+    #[test]
+    fn only_the_ported_version_of_a_file_is_replaced() {
+        let meta = |version: &str, api_version: &str| Metadata {
+            magic: b"4".to_vec(),
+            platform: roastedduck::external_extensions::platform().as_bytes().to_vec(),
+            api_version: api_version.as_bytes().to_vec(),
+            version: version.into(),
+            abi: b"CPP".to_vec(),
+        };
+        assert_eq!(
+            ported_extension(b"httpfs", &meta("f71cfdb4bf", ENGINE_VERSION)),
+            Some("httpfs")
+        );
+        assert_eq!(
+            ported_extension(b"icu", &meta(ENGINE_VERSION, ENGINE_VERSION)),
+            Some("icu")
+        );
+        assert_eq!(
+            ported_extension(b"httpfs", &meta("4bc690d", ENGINE_VERSION)),
+            None
+        );
+        assert_eq!(ported_extension(b"httpfs", &meta("f71cfdb4bf", "v1.5.6")), None);
+        assert_eq!(
+            ported_extension(b"aws", &meta("f71cfdb4bf", ENGINE_VERSION)),
+            None
+        );
+        assert_eq!(
+            ported_extension(b"spatial", &meta("f71cfdb4bf", ENGINE_VERSION)),
+            None
+        );
+    }
 
     #[test]
     fn reference_version_negotiation_limits() {

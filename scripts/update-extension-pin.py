@@ -32,11 +32,15 @@ def main():
     if git("status", "--porcelain", "--untracked-files=no"):
         raise SystemExit(f"{args.source} has local changes")
     path = Path(__file__).resolve().parents[1] / "extensions" / args.name / "upstream.json"
-    repository = json.loads(path.read_text())["repository"]
+    previous = json.loads(path.read_text())
+    # The source of a submodule is not in the checkout, so its commit is all that is recorded.
+    submodules = {name: {"repository": submodule["repository"], "commit": git("rev-parse", f"HEAD:{name}")}
+                  for name, submodule in previous.get("submodules", {}).items()}
     path.write_text(json.dumps({
-        "repository": repository,
+        "repository": previous["repository"],
         "commit": git("rev-parse", "HEAD"),
         "duckdb_version": args.duckdb,
+        **({"submodules": submodules} if submodules else {}),
         "sql_tests": hashes(args.source, "test", (".test", ".test_slow")),
         "source_files": hashes(args.source, "src", (".cpp", ".hpp", ".c", ".h")),
     }, indent=2) + "\n")

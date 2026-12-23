@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 
+from adapt import add_static_extension_loader
 from prepare import digest
 
 
@@ -122,7 +123,7 @@ def main():
         assert info['architecture'] == architecture and info['platform'] == platform, (name, info)
         symbols = subprocess.check_output(['nm', '-gjU', str(library)], text=True).splitlines()
         duckdb_symbols = sorted(symbol for symbol in symbols if symbol.startswith('_duckdb_'))
-        assert len(duckdb_symbols) == 547, (name, len(duckdb_symbols))
+        assert len(duckdb_symbols) == 549, (name, len(duckdb_symbols))
         assert not any('adbc' in symbol.lower() and 'test' in symbol.lower()
                        for symbol in symbols), 'test bridge in shipping slice'
         if exports is None:
@@ -149,6 +150,7 @@ def main():
         target = package / item['path']
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(client / item['path'], target)
+    add_static_extension_loader(package)
     frameworks = []
     minimums = {}
     env = dict(os.environ, TMPDIR=str(temporary))

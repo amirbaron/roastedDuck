@@ -52,7 +52,7 @@ use crate::operators::{
 use crate::operators::{
     BATCH_LIMIT_THRESHOLD, PhysicalColumnDataScan, PhysicalDummyScan, PhysicalFilter, PhysicalHashAggregate,
     PhysicalLimit, PhysicalLimitPercent, PhysicalOrder, PhysicalProjection, PhysicalStreamingLimit,
-    PhysicalTableScan, PhysicalTopN, PhysicalUngroupedAggregate,
+    PhysicalTableScan, PhysicalTopN, PhysicalUngroupedAggregate, RemoteModifyTarget,
 };
 use crate::operators::{CreateEntryAction, PhysicalCreateType, PhysicalCrossProduct, bind_table_indexes};
 use crate::operators::{CteData, PhysicalCte, PhysicalCteScan, PhysicalRecursiveCte};
@@ -168,6 +168,13 @@ impl DelimJoins {
 /// `PhysicalOperator::estimated_cardinality`).
 #[derive(Clone, Debug, Default)]
 pub struct CardinalityEstimates(Arc<HashMap<usize, u64>>);
+
+#[cfg(test)]
+impl FromIterator<(usize, u64)> for CardinalityEstimates {
+    fn from_iter<I: IntoIterator<Item = (usize, u64)>>(estimates: I) -> Self {
+        Self(Arc::new(estimates.into_iter().collect()))
+    }
+}
 
 impl CardinalityEstimates {
     /// The estimate for `op`, 0 if it has none.
@@ -592,7 +599,7 @@ impl PlanGenerator {
 
     /// `INSERT` (DuckDB's `CreatePlan(LogicalInsert&)`); the defaults of columns missing
     /// from the input are computed by a projection (`PhysicalInsert::ResolveDefaults`).
-    fn plan_insert(&self, insert: &LogicalInsert, child: PhysicalRef) -> Result<PhysicalRef> {
+    fn plan_insert(&self, insert: &LogicalInsert, child: PhysicalRef, buffered: bool) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &insert.table.kind
             && let Some(backend) = &table.backend
@@ -601,23 +608,9 @@ impl PlanGenerator {
             if let Some(plan) = backend.insert_plan() {
                 return remote_insert(context, plan, resolve_defaults(insert, child)?);
             }
-            let mut columns = vec![0; child.types().len()];
-            if insert.column_index_map.is_empty() {
-                columns = (0..child.types().len()).collect();
-            } else {
-                for (column, input) in insert.column_index_map.iter().enumerate() {
-                    if let Some(input) = input {
-                        columns[*input] = column;
-                    }
-                }
-            }
-            return Ok(Arc::new(crate::operators::PhysicalRemoteModify::new(
-                child,
-                crate::operators::RemoteModifyTarget::Insert(backend.clone()),
-                columns,
-                context.transaction.clone(),
-                context.client.function_client.clone(),
-            )));
+            let rows = resolve_defaults(insert, child)?;
+            let rows = cast_to_stored_types(context, &*context.catalog(&insert.catalog)?, rows)?;
+            return remote_modify(context, rows, &insert.table, RemoteModifyTarget::Insert, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &insert.table)?;
@@ -649,6 +642,7 @@ impl PlanGenerator {
         delete: &LogicalDelete,
         expressions: &[Expression],
         child: PhysicalRef,
+        buffered: bool,
     ) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &delete.table.kind
@@ -659,13 +653,8 @@ impl PlanGenerator {
                 Some(ExpressionKind::Reference(r)) => r.index as usize,
                 _ => return Err(Error::internal("DELETE without row identity")),
             };
-            return Ok(Arc::new(crate::operators::PhysicalRemoteModify::new(
-                child,
-                crate::operators::RemoteModifyTarget::Delete(backend.clone(), row_id),
-                vec![],
-                context.transaction.clone(),
-                context.client.function_client.clone(),
-            )));
+            let target = RemoteModifyTarget::Delete(row_id);
+            return remote_modify(context, child, &delete.table, target, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &delete.table)?;
@@ -712,6 +701,7 @@ impl PlanGenerator {
         update: LogicalUpdate,
         expressions: Vec<Expression>,
         child: PhysicalRef,
+        buffered: bool,
     ) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &update.table.kind
@@ -739,13 +729,9 @@ impl PlanGenerator {
             projections.push(Expression::reference("", LogicalType::BIGINT, row_id as u64));
             let types = projections.iter().map(|e| e.return_type.clone()).collect();
             let child: PhysicalRef = Arc::new(PhysicalProjection::new(types, projections, child));
-            return Ok(Arc::new(crate::operators::PhysicalRemoteModify::new(
-                child,
-                crate::operators::RemoteModifyTarget::Update(backend.clone(), defaults),
-                update.columns,
-                context.transaction.clone(),
-                context.client.function_client.clone(),
-            )));
+            let child = cast_to_stored_types(context, &*context.catalog(&update.catalog)?, child)?;
+            let target = RemoteModifyTarget::Update(update.columns, defaults);
+            return remote_modify(context, child, &update.table, target, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &update.table)?;
@@ -797,13 +783,18 @@ impl PlanGenerator {
     /// `MERGE INTO` (DuckDB's `DuckCatalog::PlanMergeInto` and `PlanMergeIntoAction`):
     /// each action gets its own INSERT, UPDATE or DELETE operator, fed by the merge; the
     /// operators that append share one append.
-    fn plan_merge_into(&mut self, merge: LogicalMergeInto, child: PhysicalRef) -> Result<PhysicalRef> {
+    fn plan_merge_into(
+        &mut self,
+        merge: LogicalMergeInto,
+        child: PhysicalRef,
+        buffered: bool,
+    ) -> Result<PhysicalRef> {
         let context = self.context()?;
         if let EntryKind::Table(table) = &merge.table.kind
             && let Some(backend) = &table.backend
         {
             let backend = backend.clone();
-            return self.plan_remote_merge(merge, child, &backend);
+            return self.plan_remote_merge(merge, child, &backend, buffered);
         }
         // `BindIndexes` of the operator's initialization.
         bind_table_indexes(&context.client, &merge.table)?;
@@ -960,9 +951,14 @@ impl PlanGenerator {
         merge: LogicalMergeInto,
         child: PhysicalRef,
         backend: &Arc<dyn roastedduck_catalog::backend::TableBackend>,
+        buffered: bool,
     ) -> Result<PhysicalRef> {
         let context = self.context()?;
         backend.validate_merge(merge.return_chunk)?;
+        let catalog = context.catalog(&merge.catalog)?;
+        let catalog = catalog
+            .backend()
+            .ok_or_else(|| Error::internal("a table of a server in a catalog without one"))?;
         let EntryKind::Table(table) = &merge.table.kind else {
             return Err(Error::internal("MERGE target is not a table"));
         };
@@ -1006,17 +1002,11 @@ impl PlanGenerator {
                             })
                             .collect();
                         operator.expressions.push(row_id.clone());
-                        Some((
-                            crate::operators::RemoteModifyTarget::Update(backend.clone(), defaults),
-                            action.columns,
-                        ))
+                        Some(RemoteModifyTarget::Update(action.columns, defaults))
                     }
                     MergeActionType::MergeDelete => {
                         backend.validate_delete(false)?;
-                        Some((
-                            crate::operators::RemoteModifyTarget::Delete(backend.clone(), merge.row_id_start),
-                            vec![],
-                        ))
+                        Some(RemoteModifyTarget::Delete(merge.row_id_start))
                     }
                     MergeActionType::MergeInsert => {
                         backend.validate_insert(false)?;
@@ -1041,10 +1031,7 @@ impl PlanGenerator {
                                 })
                                 .collect::<Result<Vec<_>>>()?
                         };
-                        Some((
-                            crate::operators::RemoteModifyTarget::Insert(backend.clone()),
-                            (0..table_types.len()).collect(),
-                        ))
+                        Some(RemoteModifyTarget::Insert)
                     }
                     MergeActionType::MergeError => {
                         operator.expressions = action.expressions;
@@ -1052,7 +1039,20 @@ impl PlanGenerator {
                     }
                     MergeActionType::MergeDoNothing => None,
                 };
-                if let Some((target, columns)) = mutation {
+                if let Some(target) = mutation {
+                    for expression in &mut operator.expressions {
+                        let stored = catalog.stored_type(&expression.return_type);
+                        let value = std::mem::replace(
+                            expression,
+                            Expression::constant(Value::null(LogicalType::SQLNULL)),
+                        );
+                        *expression = roastedduck_planner::function_binder::add_cast_to_type(
+                            &context.client,
+                            value,
+                            &stored,
+                            false,
+                        )?;
+                    }
                     let types = if operator.expressions.is_empty() {
                         input_types.clone()
                     } else {
@@ -1063,16 +1063,7 @@ impl PlanGenerator {
                             .collect()
                     };
                     let placeholder: PhysicalRef = Arc::new(PhysicalDummyScan::new(types));
-                    operator.op = Some(Arc::new(
-                        crate::operators::PhysicalRemoteModify::new(
-                            placeholder,
-                            target,
-                            columns,
-                            context.transaction.clone(),
-                            context.client.function_client.clone(),
-                        )
-                        .with_streaming(),
-                    ));
+                    operator.op = Some(remote_modify(context, placeholder, &merge.table, target, false)?);
                 }
                 planned.push(operator);
             }
@@ -1086,6 +1077,9 @@ impl PlanGenerator {
             merge.source_marker,
             false,
         ));
+        if !buffered {
+            return Ok(inner);
+        }
         Ok(Arc::new(crate::operators::PhysicalBufferedModify::new(
             child, inner,
         )))
@@ -1344,23 +1338,14 @@ impl PlanGenerator {
                 LogicalKind::CreateTable(info) => self.context()?.catalog(&info.catalog)?.backend().is_some(),
                 _ => false,
             };
+        let mut remote_scans = 0;
         if provider_modify {
-            fn prepare(plan: &mut LogicalOperator) -> Result<()> {
-                if let LogicalKind::Get(get) = &mut plan.kind
-                    && let Some(callback) = &get.function.prepare_modify
-                    && let Some(data) = &get.bind_data
-                {
-                    get.bind_data = Some(callback(data.as_ref())?);
-                }
-                for child in &mut plan.children {
-                    prepare(child)?;
-                }
-                Ok(())
-            }
             for child in &mut op.children {
-                prepare(child)?;
+                remote_scans += prepare_remote_modify(child)?;
             }
         }
+        // A scan that starts after another one would see what the statement has changed by then.
+        let buffered = remote_scans > 1;
         // Row sampling over a filtered scan or subquery stays above its input.
         // Calculate the rate before planning consumes the logical child.
         let system_rows = if let LogicalKind::Sample { sample_options } = &mut op.kind
@@ -1641,10 +1626,14 @@ impl PlanGenerator {
                     .ok_or_else(|| Error::internal("base table scan without a table"))?;
                 self.plan_table_scan(&get, &entry, types)?
             }
-            LogicalKind::Insert(insert) => self.plan_insert(&insert, next_child("insert")?)?,
-            LogicalKind::Delete(delete) => self.plan_delete(&delete, &expressions, next_child("delete")?)?,
-            LogicalKind::Update(update) => self.plan_update(*update, expressions, next_child("update")?)?,
-            LogicalKind::MergeInto(merge) => self.plan_merge_into(*merge, next_child("merge")?)?,
+            LogicalKind::Insert(insert) => self.plan_insert(&insert, next_child("insert")?, buffered)?,
+            LogicalKind::Delete(delete) => {
+                self.plan_delete(&delete, &expressions, next_child("delete")?, buffered)?
+            }
+            LogicalKind::Update(update) => {
+                self.plan_update(*update, expressions, next_child("update")?, buffered)?
+            }
+            LogicalKind::MergeInto(merge) => self.plan_merge_into(*merge, next_child("merge")?, buffered)?,
             LogicalKind::CopyToFile(copy) => {
                 plan_copy_to_file(*copy, next_child("copy")?, self.context.as_ref())?
             }
@@ -1701,17 +1690,21 @@ impl PlanGenerator {
                     match (query, plan) {
                         (Some(query), Some(plan)) => remote_insert(context, plan, query)?,
                         (Some(query), None) => {
-                            let columns = (0..query.types().len()).collect();
-                            Arc::new(crate::operators::PhysicalRemoteModify::new(
-                                query,
-                                crate::operators::RemoteModifyTarget::Create {
+                            // The table that is replaced may be one that the query reads.
+                            let replaces =
+                                info.info.on_conflict == roastedduck_ast::OnCreateConflict::ReplaceOnConflict;
+                            let buffered = buffered || replaces && remote_scans > 0;
+                            let rows = cast_to_stored_types(context, &catalog, query)?;
+                            Arc::new(
+                                crate::operators::PhysicalRemoteModify::create_table_as(
+                                    rows,
                                     catalog,
-                                    info: Box::new(info.info),
-                                },
-                                columns,
-                                context.transaction.clone(),
-                                context.client.function_client.clone(),
-                            ))
+                                    info.info,
+                                    context.transaction.clone(),
+                                    context.client.function_client.clone(),
+                                )
+                                .with_buffered_input(buffered),
+                            )
                         }
                         (None, _) => self.ddl(
                             "CREATE_TABLE",
@@ -2209,6 +2202,7 @@ impl PlanGenerator {
             LogicalKind::SetOperation {
                 operator_type,
                 setop_all,
+                allow_out_of_order,
                 ..
             } => {
                 if operator_type != LogicalOperatorType::LogicalUnion {
@@ -2220,14 +2214,8 @@ impl PlanGenerator {
                     let client = self.context.as_ref().map(|context| &*context.client);
                     return except_or_intersect(client, operator_type, setop_all, types, left, right);
                 }
-                let inputs: Vec<PhysicalRef> = children.by_ref().collect();
-                let mut inputs = inputs.into_iter().rev();
-                let mut plan = inputs
-                    .next()
-                    .ok_or_else(|| Error::internal("UNION without inputs"))?;
-                for left in inputs {
-                    plan = Arc::new(PhysicalUnion::new(types.clone(), left, plan));
-                }
+                let inputs = children.by_ref().collect();
+                let plan: PhysicalRef = Arc::new(PhysicalUnion::new(types.clone(), inputs, allow_out_of_order));
                 if setop_all {
                     plan
                 } else {
@@ -2909,6 +2897,62 @@ fn resolve_defaults(insert: &LogicalInsert, child: PhysicalRef) -> Result<Physic
         .collect::<Result<Vec<_>>>()?;
     let types = expressions.iter().map(|e| e.return_type.clone()).collect();
     Ok(Arc::new(PhysicalProjection::new(types, expressions, child)))
+}
+
+/// Prepares the scans of a server for a statement that writes to one, and counts them.
+fn prepare_remote_modify(plan: &mut LogicalOperator) -> Result<usize> {
+    let mut scans = 0;
+    if let LogicalKind::Get(get) = &mut plan.kind
+        && let Some(callback) = &get.function.prepare_modify
+        && let Some(data) = &get.bind_data
+    {
+        get.bind_data = Some(callback(data.as_ref())?);
+        scans += 1;
+    }
+    for child in &mut plan.children {
+        scans += prepare_remote_modify(child)?;
+    }
+    Ok(scans)
+}
+
+/// The change of a table that a server owns.
+fn remote_modify(
+    context: &PlanContext,
+    rows: PhysicalRef,
+    table: &CatalogEntry,
+    target: RemoteModifyTarget,
+    buffered: bool,
+) -> Result<PhysicalRef> {
+    let operator = crate::operators::PhysicalRemoteModify::new(
+        rows,
+        table,
+        target,
+        context.transaction.clone(),
+        context.client.function_client.clone(),
+    )?;
+    Ok(Arc::new(operator.with_buffered_input(buffered)))
+}
+
+/// Casts rows to the types in which the server of `catalog` stores them.
+fn cast_to_stored_types(context: &PlanContext, catalog: &Catalog, rows: PhysicalRef) -> Result<PhysicalRef> {
+    let backend = catalog
+        .backend()
+        .ok_or_else(|| Error::internal("a table of a server in a catalog without one"))?;
+    let stored: Vec<_> = rows.types().iter().map(|ty| backend.stored_type(ty)).collect();
+    if stored == rows.types() {
+        return Ok(rows);
+    }
+    let expressions = rows
+        .types()
+        .iter()
+        .zip(&stored)
+        .enumerate()
+        .map(|(column, (ty, stored))| {
+            let value = Expression::reference("", ty.clone(), column as u64);
+            roastedduck_planner::function_binder::add_cast_to_type(&context.client, value, stored, false)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(PhysicalProjection::new(stored, expressions, rows)))
 }
 
 /// The table a `CREATE TABLE` creates.

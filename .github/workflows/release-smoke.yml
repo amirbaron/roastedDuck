@@ -5,7 +5,7 @@ on:
       tag:
         description: Release tag to verify
         required: true
-        default: v1.5.6.post6
+        default: v2.0.1
   release:
     types: [published]
 permissions:

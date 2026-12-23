@@ -209,7 +209,6 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
         export_nodes.push(bound.plan);
     }
     // Binder::UnionOperators keeps all COPY children in one logical UNION.
-    // Physical planning lowers that logical shape to the executor's binary unions.
     let child_operator = match export_nodes.len() {
         0 => None,
         1 => export_nodes.pop(),

@@ -1,7 +1,7 @@
 {
-  "version": "1.5.6",
-  "source": "DuckDB1.5.6/tools/swift/duckdb-swift",
-  "header_sha256": "e85f70155b5948c8575e59f66e60d43575cec8b252293534c9e8598eb313a293",
+  "version": "2.0.1",
+  "source": "DuckDB2.0.1/tools/swift/duckdb-swift",
+  "header_sha256": "1c79e6def4d34d0053d0976b292dd7ca558355dd62cd9d6242ff0cf3dfdd1f99",
   "files": [
     {
       "path": "Sources/DuckDB/Appender.swift",
@@ -25,7 +25,7 @@
     },
     {
       "path": "Sources/DuckDB/Database.swift",
-      "sha256": "99ea46006bcec861945c248072ac874ba3ea65d8a727936fc0c7652ccdd1c474"
+      "sha256": "d84d3d5ed8ac4b2be7e4fc92b26102cd95a3ffc3c5f6822343386337627fee66"
     },
     {
       "path": "Sources/DuckDB/DatabaseError.swift",

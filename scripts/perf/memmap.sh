@@ -6,7 +6,7 @@
 # usage: scripts/perf/memmap.sh rust|duck DB.duckdb "SQL"|@FILE.sql [THREADS] [SECONDS]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-REF="${DUCKDB_SRC:-$ROOT/.context/duckdb-download/duckdb-1.5.6}"
+REF="${DUCKDB_SRC:-$ROOT/.context/artifacts/duckdb-src/duckdb-2.0.1}"
 ENGINE=$1
 DB=$2
 SQL=$3

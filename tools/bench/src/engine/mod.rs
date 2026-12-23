@@ -18,7 +18,7 @@ use crate::verify::ResultTable;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineKind {
-    /// C++ DuckDB 1.5.6, loaded from the reference `libduckdb` by the bench driver.
+    /// C++ DuckDB 2.0.1, loaded from the reference `libduckdb` by the bench driver.
     Cpp,
     /// roastedduck, linked into the bench driver.
     Rust,

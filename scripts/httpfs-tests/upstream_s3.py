@@ -74,7 +74,7 @@ def main():
             with extension.open('rb') as blob:
                 blob.seek(-320, 2)
                 platform = blob.read(32).split(b'\0', 1)[0].decode()
-            destination = repository / 'v1.5.6' / platform
+            destination = repository / 'v2.0.1' / platform
             destination.mkdir(parents=True, exist_ok=True)
             for staged in [extension, extension.with_name(extension.name + '.gz')]:
                 if staged.exists():

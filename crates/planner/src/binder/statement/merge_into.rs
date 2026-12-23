@@ -651,12 +651,12 @@ fn do_update_set_qualify(
 }
 
 /// The physical columns of each unique index of `table`, in index order.
-fn unique_index_columns(table: &TableEntry) -> Vec<HashSet<usize>> {
+fn unique_index_columns(context: &crate::ClientContext, table: &TableEntry) -> Result<Vec<HashSet<usize>>> {
     if let Some(backend) = &table.backend {
-        if !backend.has_storage_info() {
-            return Vec::new();
+        if !backend.has_storage_info(&context.function_client, &context.transaction)? {
+            return Ok(Vec::new());
         }
-        return table
+        let columns = table
             .constraints
             .iter()
             .filter_map(|constraint| {
@@ -675,15 +675,16 @@ fn unique_index_columns(table: &TableEntry) -> Vec<HashSet<usize>> {
                     .collect::<Option<HashSet<_>>>()
             })
             .collect();
+        return Ok(columns);
     }
-    table.storage.as_ref().map_or_else(Vec::new, |storage| {
+    Ok(table.storage.as_ref().map_or_else(Vec::new, |storage| {
         storage
             .indexes()
             .unique_column_sets()
             .into_iter()
             .map(|columns| columns.into_iter().collect())
             .collect()
-    })
+    }))
 }
 
 /// `CreateSetInfoForReplace`: `INSERT OR REPLACE` updates every inserted column that is
@@ -874,7 +875,11 @@ fn distinct_null_key(table: &TableEntry, key: &[ByteString]) -> Option<ParsedExp
 /// `Binder::GenerateMergeInto`: the MERGE INTO statement equivalent to an
 /// `INSERT ... ON CONFLICT`.
 #[allow(clippy::too_many_lines, reason = "mirrors Binder::GenerateMergeInto")]
-pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> Result<MergeIntoStatement> {
+pub fn generate_merge_into(
+    context: &crate::ClientContext,
+    stmt: &mut InsertStatement,
+    entry: &CatalogEntry,
+) -> Result<MergeIntoStatement> {
     let table = table_of(entry)?;
     let mut on_conflict_info = stmt
         .on_conflict_info
@@ -900,7 +905,7 @@ pub fn generate_merge_into(stmt: &mut InsertStatement, entry: &CatalogEntry) -> 
     } else {
         target.alias.clone()
     };
-    let unique = unique_index_columns(table);
+    let unique = unique_index_columns(context, table)?;
 
     // The join between the target and `excluded`.
     let mut all_distinct_on_columns: Vec<Vec<ByteString>> = Vec::new();

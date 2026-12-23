@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_function::logging::{LogLevel, LogScope};
 use roastedduck_function::{
-    FunctionData, ParallelScanGlobal, ParallelTableScan, TableFunction, TableFunctionBindInput,
+    BindReuse, FunctionData, ParallelScanGlobal, ParallelTableScan, TableFunction, TableFunctionBindInput,
     TableFunctionBindOutput,
 };
 use roastedduck_planner::operator::{COLUMN_IDENTIFIER_EMPTY, COLUMN_IDENTIFIER_ROW_ID};
@@ -466,7 +466,7 @@ fn scan_function(name: &'static str, arguments: Vec<LogicalType>) -> TableFuncti
             .collect()
     }));
     function.verify_serialization = false;
-    function.bind_runs_query = true;
+    function.bind_reuse = BindReuse::Once;
     function.serialize = Some(Arc::new(|_, _, _| {
         Err(Error::not_implemented("Quack scans cannot be serialized (yet?)"))
     }));

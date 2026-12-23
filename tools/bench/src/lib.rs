@@ -1,6 +1,6 @@
 //! roastedduck's benchmark harness (milestone M0).
 //!
-//! Runs DuckDB's own benchmark suites (`benchmark/**/*.benchmark`) on C++ DuckDB 1.5.6
+//! Runs DuckDB's own benchmark suites (`benchmark/**/*.benchmark`) on C++ DuckDB 2.0.1
 //! and on roastedduck, on the same machine and with the same settings, and compares them:
 //!
 //! - [`format`]: parser for DuckDB's interpreted `.benchmark` format (a port of

@@ -8,7 +8,7 @@ use roastedduck_ast::{
 };
 use roastedduck_catalog::{CatalogType, EntryKind};
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
-use roastedduck_function::{TableFunction, TableFunctionBindInput};
+use roastedduck_function::{FunctionData, TableFunction, TableFunctionBindInput};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use crate::binder::expression::bind_macro;
@@ -353,6 +353,9 @@ fn bind_table_function_internal(
         .is_some_and(|data| !data.supports_statement_cache())
     {
         scope.binder.set_always_require_rebind();
+    }
+    if output.bind_data.as_deref().is_some_and(FunctionData::reads_database) {
+        scope.binder.register_database_read();
     }
     // DuckDB's `get_virtual_columns`: `filename` and similar columns of the call.
     let virtual_columns = function

@@ -36,7 +36,7 @@ def main():
     env['TMPDIR'] = str(out / 'tmp')
     version = subprocess.check_output([str(args.oracle.resolve()), '-noheader', '-list', '-c',
                                        'SELECT version()'], env=env, text=True).strip()
-    assert version == 'v1.5.6', version
+    assert version == 'v2.0.1', version
     records = []
 
     def run(name, database, statements):
@@ -56,7 +56,7 @@ def main():
     run('tpch-sf1', 'lineitem_sf1.db', prefix +
         f"LOAD '{quote(args.tpch.resolve())}'; CALL dbgen(sf=1);\n"
         f"COPY lineitem TO '{quote(out / 'presigned-url-lineitem.parquet')}' (FORMAT PARQUET); CHECKPOINT;\n")
-    report = dict(generator='Pinned C++ DuckDB 1.5.6; upstream storage SQL and DBGEN(sf=1)',
+    report = dict(generator='Pinned C++ DuckDB 2.0.1; upstream storage SQL and DBGEN(sf=1)',
                   oracle_sha256=digest(args.oracle), tpch_sha256=digest(args.tpch),
                   storage_sql_sha256=hashlib.sha256(sql).hexdigest(), commands=records,
                   files={name: dict(sha256=digest(out / name), size=(out / name).stat().st_size)

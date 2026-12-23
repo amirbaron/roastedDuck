@@ -1,6 +1,6 @@
 # Swift
 
-Download `roastedduck-1.5.6.post2-swift-apple.tar.gz` from
+Download `roastedduck-2.0.1-swift-apple.tar.gz` from
 [Releases](https://github.com/amirbaron/roastedDuck/releases). After verification
 and extraction, it contains a local Swift package named `DuckDBRust`, exporting
 the familiar `DuckDB` product and module.
@@ -30,10 +30,9 @@ The Apple XCFramework contains macOS arm64, iOS arm64 device, and iOS arm64
 simulator slices. Minimum deployment settings in package metadata are build
 targets, not proof of execution on every OS version.
 
-The 1.5.6.post2 package retains verified Mac and simulator 133-case receipts,
-encrypted-storage checks, and Mac typed checkpoint/WAL handoffs. Its final Apple
-archive is also checked after extraction and a fresh consumer build. **Execution
-and provisioning on a physical iPhone or iPad remain unverified.** Treat iOS
+All 133 cases of the Swift client's own test suite pass with this library, as they do
+with DuckDB's. Each release repeats them on macOS and in the iOS simulator, with the
+archive you download. **Execution and provisioning on a physical iPhone or iPad remain unverified.** Treat iOS
 device integration as experimental until tested on your own hardware. Intel
 Mac and Intel simulator slices are outside this preview.
 

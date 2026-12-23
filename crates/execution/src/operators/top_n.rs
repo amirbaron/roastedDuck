@@ -17,8 +17,9 @@ use roastedduck_row::sort::{
 };
 use roastedduck_storage::table_filter::DynamicFilterData;
 use roastedduck_types::compare::CompareOp;
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{
-    DataChunk, LogicalType, PhysicalType, SelectionVector, StringT, Vector, VectorKind, append_where,
+    DataChunk, LogicalType, PhysicalType, SelectionVector, Vector, VectorKind, append_where,
 };
 
 use crate::operator::{
@@ -236,49 +237,10 @@ impl Payload {
 fn concat_vectors(ty: &LogicalType, parts: &[&Vector], counts: &[usize]) -> Result<Vector> {
     let total: usize = counts.iter().sum();
     let mut result = Vector::flat(ty.clone(), total.max(1));
-    macro_rules! copy_values {
-        ($native:ty) => {{
-            let mut offset = 0;
-            for (part, &count) in parts.iter().zip(counts) {
-                let source = part.flattened(count);
-                result.values_mut::<$native>()[offset..offset + count]
-                    .copy_from_slice(&source.values::<$native>()[..count]);
-                for row in 0..count {
-                    if !source.validity().is_valid(row) {
-                        result.validity_mut().set_invalid(offset + row, total.max(1));
-                    }
-                }
-                if std::any::TypeId::of::<$native>() == std::any::TypeId::of::<StringT>() {
-                    result.add_heap_references(&source);
-                }
-                offset += count;
-            }
-        }};
-    }
-    match ty.physical_type() {
-        PhysicalType::Bool => copy_values!(bool),
-        PhysicalType::Int8 => copy_values!(i8),
-        PhysicalType::Int16 => copy_values!(i16),
-        PhysicalType::Int32 => copy_values!(i32),
-        PhysicalType::Int64 => copy_values!(i64),
-        PhysicalType::Int128 => copy_values!(i128),
-        PhysicalType::UInt8 => copy_values!(u8),
-        PhysicalType::UInt16 => copy_values!(u16),
-        PhysicalType::UInt32 => copy_values!(u32),
-        PhysicalType::UInt64 => copy_values!(u64),
-        PhysicalType::UInt128 => copy_values!(u128),
-        PhysicalType::Float => copy_values!(f32),
-        PhysicalType::Double => copy_values!(f64),
-        PhysicalType::Varchar => copy_values!(StringT),
-        _ => {
-            let mut offset = 0;
-            for (part, &count) in parts.iter().zip(counts) {
-                for row in 0..count {
-                    result.set_value(offset + row, &part.get_value(row))?;
-                }
-                offset += count;
-            }
-        }
+    let mut offset = 0;
+    for (part, &count) in parts.iter().zip(counts) {
+        copy_rows(part, 0, count, &mut result, offset)?;
+        offset += count;
     }
     Ok(result)
 }

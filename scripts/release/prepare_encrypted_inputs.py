@@ -7,8 +7,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.request
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -20,7 +20,8 @@ parser.add_argument("--out", type=Path, required=True)
 args = parser.parse_args()
 args.out = args.out.resolve()
 args.out.mkdir(parents=True, exist_ok=False)
-pin = json.loads((ROOT / "scripts/release/reference-pins.json").read_text())[args.platform]
+pins = json.loads((ROOT / "scripts/release/reference-pins.json").read_text())
+pin = pins[args.platform]
 
 
 def sha(path):
@@ -29,7 +30,7 @@ def sha(path):
 
 
 assert sha(args.rust_library) == args.rust_sha256
-url = "https://github.com/duckdb/duckdb/releases/download/v1.5.6/" + pin["archive"]
+url = f"https://github.com/duckdb/duckdb/releases/download/v{pins['version']}/{pin['archive']}"
 archive = args.out / pin["archive"]
 with urllib.request.urlopen(url, timeout=90) as response, archive.open("wb") as output:
     shutil.copyfileobj(response, output)
@@ -40,10 +41,8 @@ for role in ["rust", "cpp"]:
     directory.mkdir(parents=True)
     paths[role] = directory / pin["library"]
 shutil.copy2(args.rust_library, paths["rust"])
-with zipfile.ZipFile(archive) as source:
-    names = [name for name in source.namelist() if Path(name).name == pin["library"]]
-    assert len(names) == 1
-    paths["cpp"].write_bytes(source.read(names[0]))
+with tarfile.open(archive) as source:
+    paths["cpp"].write_bytes(source.extractfile(pin["library"]).read())
 assert sha(paths["cpp"]) == pin["library_sha256"]
 transformations = []
 if sys.platform == "darwin":

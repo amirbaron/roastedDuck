@@ -1,3 +1,5 @@
+#[cfg(feature = "runtime")]
+use crate::Socket;
 use crate::codec::{BackendMessages, FrontendMessage};
 use crate::config::{SslMode, SslNegotiation};
 use crate::connection::{Request, RequestMessages};
@@ -10,11 +12,9 @@ use crate::simple_query::SimpleQueryStream;
 use crate::tls::MakeTlsConnect;
 use crate::tls::TlsConnect;
 use crate::types::{Oid, ToSql, Type};
-#[cfg(feature = "runtime")]
-use crate::Socket;
 use crate::{
-    copy_in, copy_out, prepare, query, simple_query, slice_iter, CancelToken, CopyInSink, Error, Row,
-    SimpleQueryMessage, Statement, ToStatement, Transaction, TransactionBuilder,
+    CancelToken, CopyInSink, Error, Row, SimpleQueryMessage, Statement, ToStatement, Transaction,
+    TransactionBuilder, copy_in, copy_out, prepare, query, simple_query, slice_iter,
 };
 use bytes::{Buf, BytesMut};
 use fallible_iterator::FallibleIterator;
@@ -32,9 +32,8 @@ use std::net::IpAddr;
 #[cfg(feature = "runtime")]
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::task::{Context, Poll, ready};
 #[cfg(feature = "runtime")]
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -42,7 +41,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub struct Responses {
     receiver: mpsc::Receiver<BackendMessages>,
     cur: BackendMessages,
-    transaction_status: Arc<AtomicU8>,
 }
 
 impl Responses {
@@ -50,12 +48,7 @@ impl Responses {
         loop {
             match self.cur.next().map_err(Error::parse)? {
                 Some(Message::ErrorResponse(body)) => return Poll::Ready(Err(Error::db(body))),
-                Some(message) => {
-                    if let Message::ReadyForQuery(body) = &message {
-                        self.transaction_status.store(body.status(), Ordering::Release);
-                    }
-                    return Poll::Ready(Ok(message));
-                }
+                Some(message) => return Poll::Ready(Ok(message)),
                 None => {}
             }
 
@@ -94,30 +87,22 @@ struct CachedTypeInfo {
 pub struct InnerClient {
     sender: mpsc::UnboundedSender<Request>,
     cached_typeinfo: Mutex<CachedTypeInfo>,
-    transaction_status: Arc<AtomicU8>,
-    query_observer: Mutex<Option<fn(&str)>>,
 
     /// A buffer to use when writing out postgres commands.
     buffer: Mutex<BytesMut>,
 }
 
 impl InnerClient {
-    pub(crate) fn observe_query(&self, sql: &str) {
-        let observer = *self.query_observer.lock();
-        if let Some(observer) = observer {
-            observer(sql);
-        }
-    }
     pub fn send(&self, messages: RequestMessages) -> Result<Responses, Error> {
         let (sender, receiver) = mpsc::channel(1);
         let request = Request { messages, sender };
-        self.transaction_status.store(b'A', Ordering::Release);
-        self.sender.unbounded_send(request).map_err(|_| Error::closed())?;
+        self.sender
+            .unbounded_send(request)
+            .map_err(|_| Error::closed())?;
 
         Ok(Responses {
             receiver,
             cur: BackendMessages::empty(),
-            transaction_status: self.transaction_status.clone(),
         })
     }
 
@@ -155,10 +140,6 @@ impl InnerClient {
 
     pub fn clear_type_cache(&self) {
         self.cached_typeinfo.lock().types.clear();
-    }
-
-    pub fn clear_session_cache(&self) {
-        *self.cached_typeinfo.lock() = CachedTypeInfo::default();
     }
 
     /// Call the given function with a buffer to be used when writing out
@@ -219,8 +200,6 @@ impl Client {
             inner: Arc::new(InnerClient {
                 sender,
                 cached_typeinfo: Default::default(),
-                transaction_status: Arc::new(AtomicU8::new(b'I')),
-                query_observer: Mutex::new(None),
                 buffer: Default::default(),
             }),
             #[cfg(feature = "runtime")]
@@ -253,7 +232,11 @@ impl Client {
     ///
     /// The list of types may be smaller than the number of parameters - the types of the remaining parameters will be
     /// inferred. For example, `client.prepare_typed(query, &[])` is equivalent to `client.prepare(query)`.
-    pub async fn prepare_typed(&self, query: &str, parameter_types: &[Type]) -> Result<Statement, Error> {
+    pub async fn prepare_typed(
+        &self,
+        query: &str,
+        parameter_types: &[Type],
+    ) -> Result<Statement, Error> {
         prepare::prepare(&self.inner, query, parameter_types).await
     }
 
@@ -265,7 +248,11 @@ impl Client {
     /// The `statement` argument can either be a `Statement`, or a raw query string. If the same statement will be
     /// repeatedly executed (perhaps with different query parameters), consider preparing the statement up front
     /// with the `prepare` method.
-    pub async fn query<T>(&self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error>
+    pub async fn query<T>(
+        &self,
+        statement: &T,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, Error>
     where
         T: ?Sized + ToStatement,
     {
@@ -309,7 +296,11 @@ impl Client {
     /// The `statement` argument can either be a `Statement`, or a raw query string. If the same statement will be
     /// repeatedly executed (perhaps with different query parameters), consider preparing the statement up front
     /// with the `prepare` method.
-    pub async fn query_one<T>(&self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error>
+    pub async fn query_one<T>(
+        &self,
+        statement: &T,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Row, Error>
     where
         T: ?Sized + ToStatement,
     {
@@ -437,21 +428,6 @@ impl Client {
     {
         let statement = statement.__convert().into_statement(&self.inner).await?;
         query::query(&self.inner, statement, params).await
-    }
-
-    /// Returns text-format wire fields. Only raw `FromSql` readers may consume
-    /// these rows; ordinary typed `FromSql` implementations expect binary fields.
-    /// This is an internal roastedDuck addition, not an upstream driver API.
-    #[doc(hidden)]
-    pub async fn query_raw_text<T, P, I>(&self, statement: &T, params: I) -> Result<RowStream, Error>
-    where
-        T: ?Sized + ToStatement,
-        P: BorrowToSql,
-        I: IntoIterator<Item = P>,
-        I::IntoIter: ExactSizeIterator,
-    {
-        let statement = statement.__convert().into_statement(&self.inner).await?;
-        query::query_text(&self.inner, statement, params).await
     }
 
     /// Like `query`, but requires the types of query parameters to be explicitly specified.
@@ -592,7 +568,11 @@ impl Client {
     /// with the `prepare` method.
     ///
     /// If the statement does not modify any rows (e.g. `SELECT`), 0 is returned.
-    pub async fn execute<T>(&self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<u64, Error>
+    pub async fn execute<T>(
+        &self,
+        statement: &T,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<u64, Error>
     where
         T: ?Sized + ToStatement,
     {
@@ -775,17 +755,6 @@ impl Client {
         self.cancel_token().cancel_query_raw(stream, tls).await
     }
 
-    /// Internal execution observer; bind values and authentication payloads are excluded.
-    #[doc(hidden)]
-    pub fn set_query_observer(&self, observer: Option<fn(&str)>) -> Option<fn(&str)> {
-        std::mem::replace(&mut *self.inner.query_observer.lock(), observer)
-    }
-
-    /// Resolves a catalog type OID without preparing a query over a user relation.
-    pub async fn resolve_type(&self, oid: u32) -> Result<Type, Error> {
-        prepare::get_type(&self.inner, oid).await
-    }
-
     /// Clears the client's type information cache.
     ///
     /// When user-defined types are used in a query, the client loads their definitions from the database and caches
@@ -793,16 +762,6 @@ impl Client {
     /// to flush the local cache and allow the new, updated definitions to be loaded.
     pub fn clear_type_cache(&self) {
         self.inner().clear_type_cache();
-    }
-
-    /// Clears type definitions and their prepared statements before DISCARD ALL.
-    pub fn clear_session_cache(&self) {
-        self.inner().clear_session_cache();
-    }
-
-    /// Last consumed ReadyForQuery status, or A while a request is outstanding.
-    pub fn transaction_status(&self) -> u8 {
-        self.inner.transaction_status.load(Ordering::Acquire)
     }
 
     /// Determines if the connection to the server has already closed.

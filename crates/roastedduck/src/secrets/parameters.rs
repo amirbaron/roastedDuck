@@ -48,6 +48,7 @@ impl Parameters {
             ("postgres", "config") => {
                 params.strings(postgres::CONNECTION_OPTIONS);
                 params.strings(&["uri", "aws_rds_secret", "database", "hostname", "username"]);
+                params.add(&["aws_rds_token_max_age_seconds"], &LogicalType::UBIGINT);
             }
             ("quack", "config") => {
                 params.strings(&["token", "ssl_fingerprint"]);

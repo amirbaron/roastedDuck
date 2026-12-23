@@ -3,6 +3,7 @@
 import difflib
 import hashlib
 from pathlib import Path
+import shutil
 import subprocess
 
 
@@ -28,4 +29,19 @@ def apply_source_adaptations(package):
         for line in difflib.unified_diff(original.splitlines(True),
                                         (package / name).read_text().splitlines(True),
                                         fromfile="upstream/" + name, tofile="adapted/" + name)))
+    adaptations.append(add_static_extension_loader(package))
     return adaptations
+
+
+def add_static_extension_loader(package):
+    """Add the function that DuckDB's package generator writes in C next to the engine sources it bundles."""
+    source = Path(__file__).resolve().parents[2] / "swift/sources/StaticExtensions.swift"
+    added = package / "Sources/DuckDB" / source.name
+    assert not added.exists(), "the client has its own " + source.name
+    shutil.copy2(source, added)
+    return {
+        "path": str(added.relative_to(package)),
+        "original_sha256": None,
+        "patched_sha256": hashlib.sha256(added.read_bytes()).hexdigest(),
+        "reason": "Added file: the loader of static extensions, which the library doesn't need",
+    }

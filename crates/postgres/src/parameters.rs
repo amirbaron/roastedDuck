@@ -1,11 +1,14 @@
-//! SQL parameter behavior from the pinned `postgres_parameters.cpp`.
-use crate::QueryParameter;
+//! The parameters of `postgres_query`, encoded by their DuckDB type
+//! (`postgres_parameters.cpp`).
+use crate::Parameter;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{LogicalTypeId as L, Value};
 
-pub fn encode(value: &Value) -> Result<QueryParameter> {
+/// Encodes a value for a parameter that the server described as type `oid`.
+pub fn encode(oid: u32, value: &Value) -> Result<Parameter> {
     if value.is_null() {
-        return Ok(QueryParameter {
+        return Ok(Parameter {
+            oid,
             bytes: None,
             text: false,
         });
@@ -17,7 +20,8 @@ pub fn encode(value: &Value) -> Result<QueryParameter> {
                 .ok_or_else(|| Error::internal("Invalid string parameter"))?;
             // libpq's text parameters are C strings; lengths are ignored.
             let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
-            return Ok(QueryParameter {
+            return Ok(Parameter {
+                oid,
                 bytes: Some(bytes[..end].to_vec()),
                 text: true,
             });
@@ -57,7 +61,8 @@ pub fn encode(value: &Value) -> Result<QueryParameter> {
             )));
         }
     };
-    Ok(QueryParameter {
+    Ok(Parameter {
+        oid,
         bytes: Some(bytes),
         text: false,
     })

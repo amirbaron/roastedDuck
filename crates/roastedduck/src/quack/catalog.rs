@@ -8,10 +8,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use roastedduck_ast::keyword::sql_string_bytes;
 use roastedduck_ast::{
     AlterInfo, Constraint, CreateInfo, CreateInfoKind, DropInfo, FunctionArgument, ParsedExpression,
-    QualifiedName, QualifiedNameToStringMode, SchemaKey, SelectStatement, SqlStatementKind,
+    ParsedExpressionKind, QualifiedName, QualifiedNameToStringMode, QueryNode, SchemaKey, SelectStatement,
+    SqlStatementKind, TableRef, TableRefKind,
 };
 use roastedduck_catalog::backend::{
-    BackendScan, CatalogBackend, RemoteServer, RemoteStatement, TableBackend,
+    BackendScan, CatalogBackend, RemotePart, RemotePushdown, RemoteServer, TableBackend,
 };
 use roastedduck_catalog::{
     Catalog, CatalogEntry, CatalogName, CatalogType, DEFAULT_SCHEMA, EntryKind, MacroEntry, SchemaEntry,
@@ -21,6 +22,7 @@ use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, ErrorKind, Resul
 use roastedduck_execution::operators::RemoteInsertPlan;
 use roastedduck_function::FunctionClient;
 use roastedduck_planner::ClientContext;
+use roastedduck_planner::remote_pushdown::function_table;
 use roastedduck_types::{DataChunk, LogicalType, Value};
 
 use super::client::{Caller, ClientConnection};
@@ -481,6 +483,11 @@ impl CatalogBackend for QuackCatalog {
         DEFAULT_SCHEMA.as_bytes()
     }
 
+    /// What the server stores is not known here.
+    fn database_size(&self, _: &Arc<FunctionClient>) -> Result<Option<u64>> {
+        Ok(Some(0))
+    }
+
     fn server(&self) -> Option<&dyn RemoteServer> {
         Some(self)
     }
@@ -619,32 +626,68 @@ impl RemoteServer for QuackCatalog {
         self.uri().into()
     }
 
-    /// `query` is a function of this catalog, which sends its argument itself.
-    fn runs_table_function(&self, name: &[u8]) -> bool {
-        !name.eq_ignore_ascii_case(b"query")
+    /// A `BEGIN` of the user must not end up in a transaction that was begun for it.
+    fn execute_text(&self, sql: ByteString) -> Result<ParsedExpression> {
+        self.query_call(sql, &[("use_transaction", false)])
     }
 
-    fn execute(&self, sql: ByteString, statement: RemoteStatement) -> Result<ParsedExpression> {
-        let flag = |name: &str, value| {
-            FunctionArgument::from_child(ParsedExpression::boolean_constant(value).with_alias(name))
+    fn pushdown(&self) -> Option<&dyn RemotePushdown> {
+        Some(self)
+    }
+}
+
+impl RemotePushdown for QuackCatalog {
+    /// `query` is a function of this catalog, which sends its argument itself.
+    fn refusal(&self, _: &dyn Any, part: RemotePart) -> Option<String> {
+        let RemotePart::Table(table) = part else {
+            return None;
         };
+        let TableRefKind::TableFunction(function) = &table.kind else {
+            return None;
+        };
+        let ParsedExpressionKind::Function(call) = &function.function.kind else {
+            return None;
+        };
+        call.qualified_name
+            .name()
+            .eq_ignore_ascii_case("query")
+            .then(|| "table reference not supported: query".into())
+    }
+
+    fn execute_query(&self, _: &dyn Any, node: QueryNode) -> Result<TableRef> {
+        let call = self.query_call(node.to_sql_bytes(), &[("use_transaction", true)])?;
+        Ok(function_table(call))
+    }
+
+    fn execute_definition(&self, _: &dyn Any, statement: SqlStatementKind) -> Result<TableRef> {
+        let sql = match &statement {
+            SqlStatementKind::Create(info) => info.to_sql(),
+            SqlStatementKind::Drop(info) => info.to_sql_bytes(),
+            SqlStatementKind::Alter(info) => info.to_sql_bytes(),
+            _ => None,
+        };
+        let sql = sql.ok_or_else(|| Error::internal("a definition without SQL"))?;
+        let flags = [("use_transaction", true), ("refresh_catalog", true)];
+        Ok(function_table(self.query_call(sql, &flags)?))
+    }
+}
+
+impl QuackCatalog {
+    /// The call that has the server run `sql`.
+    fn query_call(&self, sql: ByteString, flags: &[(&str, bool)]) -> Result<ParsedExpression> {
         let mut arguments = vec![
             FunctionArgument::new(ParsedExpression::string_constant(self.native()?.name().as_ref())),
             FunctionArgument::new(ParsedExpression::string_constant(sql)),
-            // A `BEGIN` of the user must not end up in a transaction that was begun for it.
-            flag("use_transaction", statement != RemoteStatement::Verbatim),
         ];
-        if statement == RemoteStatement::Definition {
-            arguments.push(flag("refresh_catalog", true));
-        }
+        arguments.extend(flags.iter().map(|(name, value)| {
+            FunctionArgument::from_child(ParsedExpression::boolean_constant(*value).with_alias(*name))
+        }));
         Ok(ParsedExpression::function_with_arguments(
             QualifiedName::new("quack_query_by_name"),
             arguments,
         ))
     }
-}
 
-impl QuackCatalog {
     fn own(&self) -> Result<Arc<Self>> {
         self.own
             .upgrade()
@@ -717,8 +760,8 @@ impl TableBackend for QuackTable {
     }
 
     /// The table is stored on the server.
-    fn has_storage_info(&self) -> bool {
-        false
+    fn has_storage_info(&self, _: &Arc<FunctionClient>, _: &Transaction) -> Result<bool> {
+        Ok(false)
     }
 
     fn insert_plan(&self) -> Option<Box<dyn Any + Send + Sync>> {

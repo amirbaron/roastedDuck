@@ -143,23 +143,38 @@ binaries used by these tests use that private ABI; Rust preserves their explicit
 unsupported-load verdict. This does not exclude portable C ABI extensions,
 signature/version validation, INSTALL behavior or C API callbacks from the goal.
 
-These eleven original files exercise the private C++ demo entrypoints:
+These 26 files of DuckDB 2.0.1 load the demo binaries, and each one stops at that `LOAD`:
 
 - `test/extension/concurrent_load_extension.test`
 - `test/extension/consistent_semicolon_extension_parse.test`
+- `test/extension/explicit_extension_schema_testing.test`
 - `test/extension/install_extension.test_slow`
 - `test/extension/load_extension.test`
+- `test/extension/load_extension_capi_v2.test`
 - `test/extension/load_test_alias.test`
 - `test/extension/loadable_parser_override.test`
+- `test/extension/local_extension_coverage.test`
 - `test/extension/reset_global_extension_option.test`
+- `test/extension/test_add_grammar_extension.test`
 - `test/extension/test_alias_point.test`
 - `test/extension/test_custom_type_modifier.test_slow`
 - `test/extension/test_custom_type_modifier_cast.test`
+- `test/extension/test_extensible_filter.test`
+- `test/extension/test_function_args_kwargs.test`
+- `test/extension/test_function_named_args.test`
+- `test/extension/test_loadable_dialect_extension.test`
+- `test/extension/test_loadable_grammar_extension.test`
+- `test/extension/test_loadable_optimizer.test`
 - `test/extension/test_tags.test`
+- `test/extension/volatile_aggregate.test`
+- `test/extension/window_extension.test`
+- `test/sql/extensions/aliasing.test`
+- `test/sql/extensions/load_use_extension_one_query.test`
+- `test/sql/extensions/quack_peeling.test`
 
-The current full Rust run reaches these explicit unsupported-load failures. Its
-remaining results are still being collected; no new failure is accepted by name
-similarity or by the extension suffix. Final review must inspect each raw failure.
+`load_extension_capi_v2.test` and one step of `local_extension_coverage.test` load `cpp_api_demo`,
+which is built against version 2 of the C API (`duckdb_v2.h`). DuckDB still changes that interface,
+so it is not ported yet. The other demos use the private C++ classes.
 
 ## Uninitialized reference VARIANT padding
 
@@ -500,6 +515,85 @@ there. The second waits until the first has its first rows, and then ends what i
 first was not done, it fails with `Result has been closed`, or with `No active data stream` if it was
 sending rows. DuckDB can also end it earlier, with `superseded by a new query`. Attach the server twice
 to run both.
+
+## PostgreSQL
+
+Where roastedDuck differs from the postgres_scanner extension of DuckDB 2.0.1.
+
+**A query that the server runs** returns what it would return on local tables. DuckDB sends the
+same queries, but in these cases gets other rows from the server than it would make itself:
+
+- `NaN` in a column that is read as `DECIMAL` is NULL. The server takes it for the greatest number.
+- `/`, `round`, `pow`, `sign`, `sin`, `cos`, `tan`, `epoch` and casts to `DECIMAL` or `TIME`
+  with infinite, NaN or -0 arguments; `FLOAT` with a number of another type, which is a `DOUBLE` for
+  the server; `round(2.675, 2)`, which is 2.67.
+- `avg` of exact numbers and `stddev` of large ones, of which the server only keeps about 16
+  or fewer digits; `corr` and `regr_slope` of equal values, which are NaN; `median` and
+  `quantile_cont` between infinite values.
+- Dates before the year 1, their text, and `decade`, `century` and `millennium` in `date_trunc`
+  and `date_diff`; parts of infinite dates, which are NULL; `epoch_ms`, which rounds.
+- `greatest` and `least` of intervals. DuckDB sends them; they run here, because the result here is
+  in another form than any of the arguments.
+- `trim` without characters, which removes the spaces of Unicode but no tabs. `lower` in a database with
+  an ICU locale runs here.
+- `VARCHAR` to integer casts with a fraction or an exponent.
+- Whether a row of NULLs `IS NULL`: for a composite value of the server it is, for a STRUCT
+  it is not.
+- `count_if` without any value, which is NULL. DuckDB gets 0 from the server.
+- `SMALLINT` arithmetic that overflows. It is an error here, and an `INTEGER` for the server.
+- Operands of set operations with different types, aliases for the columns of a table without one for the
+  table, and a CTE with the name of a table that is used next to it.
+
+In these cases both engines send the query, and the result can differ from that on local tables:
+
+- Numbers beyond the range of a type can be an error of the server (`value out of range:
+  overflow`, `bigint out of range`), where the result here is infinite or a larger type. The
+  other way round, a sum of `DECIMAL(38)` that is too large is an error here only.
+- Of intervals that are equal, as `1 day` and `24:00:00`, any can stand for a group.
+- The last digits of `stddev`, `covar_pop`, `corr` and the like differ, as the formulas do. `var_pop`
+  of a single `NaN` is `NaN` from the server, and 0 here.
+- In the totals of `GROUP BY ROLLUP` or `CUBE`, a constant with a type that is grouped by is NULL
+  from the server, and the constant here.
+
+**Scans and filters**
+
+- `rowid IS NULL` and other filters on the row id are applied here. DuckDB sends some as `WHERE FALSE`.
+- A filter on a column of a type that is read as text, such as `inet`, compares that text.
+- A filter that is only there to save time is left out if it cannot be written in Postgres SQL. DuckDB
+  leaves out the ones next to it as well.
+- In the text protocol, structs and arrays with quotes, NULLs or commas in them, and `-inf`, have
+  the values that the binary one has.
+- `LIMIT` on a `postgres_query` whose text has one, and results with two columns of the same name,
+  work.
+- Two statements over one connection take turns. In DuckDB the second one can end a `COPY` that is
+  still read, and the first one fails.
+- A statement that changes a table and reads several others reads all its rows first, so it cannot
+  see its own changes.
+
+**Writes**
+
+- An `INSERT` that is written as text has the time zone of a `TIMESTAMP WITH TIME ZONE`, and
+  quotes for `nan` and `inf`. Lists of strings in a text `COPY` have quotes where they need them.
+- An `UPDATE` or `DELETE` that does not run at the server as a whole changes the right rows of a partitioned
+  table, and of one that other tables inherit from. DuckDB identifies a row by its `ctid` only, and also
+  changes the rows of other partitions with the same one.
+- `CREATE OR REPLACE TABLE t AS` with a query that reads `t` works.
+- Names that are words of Postgres' own grammar only are quoted.
+
+**Catalog and pool**
+
+- Passwords, tokens and other secrets of the string that `ATTACH` gets are shown as `redacted`: in the path
+  of `duckdb_databases()` and `PRAGMA database_list`, and in the error of a failed connection. If it is
+  not clear what a password is in it, because of a mistake or a `/` that is not encoded, nothing of it is
+  shown. DuckDB shows passwords as they are. In its prompt, a part of a password that looks like `host=` can appear.
+- A failed `ATTACH` makes one attempt to connect. DuckDB makes two, which is for a problem of OpenSSL
+  that Rustls does not have.
+- After a rolled-back `CREATE` or `DROP`, the catalog is read again.
+- With `pg_staleness_query_enabled`, a table is also found to be changed if only its last column did.
+- The settings of the pool count for the database, not for the session that read them last.
+- `postgres_pin_connection` and `postgres_close_pinned_connection` do their work for each row of
+  their input. DuckDB does it for the first one.
+- `postgres_query` keeps characters at the end of its text that are not ASCII.
 
 ## AWS
 

@@ -45,7 +45,7 @@ if args.platform == "macos-arm64":
 else:
     symbols = subprocess.check_output(["nm", "-D", "--defined-only", str(sdk / "lib" / library)], text=True)
     exported = sorted(line.split()[-1] for line in symbols.splitlines() if line.split())
-assert len(exported) == 547, (len(exported), exported)
+assert len(exported) == 549, (len(exported), exported)
 assert not any("test" in name.lower() and any(prefix in name.lower() for prefix in ["duckdb", "roastedduck"]) for name in exported)
 (args.out / "exports.txt").write_text("\n".join(exported) + "\n")
 for name in ["LICENSE", "THIRD_PARTY_NOTICES.md"]:

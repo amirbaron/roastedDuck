@@ -1,15 +1,18 @@
-//! SQL/file-system adapters for roastedDuck's PostgreSQL binary COPY format.
+//! Files in the binary format of Postgres's COPY (`postgres_binary_copy.cpp`).
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_function::copy::CopyGlobalState;
 use roastedduck_function::registered_files::Output;
 use roastedduck_function::{
-    CopyFunction, FunctionClient, FunctionData, TableFunction, TableFunctionBindOutput, TableFunctionSet,
+    CopyFunction, FunctionClient, FunctionData, TableFunction, TableFunctionBindOutput,
 };
 use roastedduck_postgres::binary_file::{DEFAULT_BUFFER_SIZE, Reader};
-use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId};
+use roastedduck_types::{LogicalType, LogicalTypeId};
 use std::any::Any;
 use std::io::{BufWriter, Write};
 use std::sync::{Arc, Mutex, PoisonError};
+
+use super::copy::{CopyFormat, CopyRows};
+use super::settings;
 
 #[derive(Debug)]
 struct ReadData {
@@ -66,9 +69,9 @@ impl Drop for LoggedOutput {
     }
 }
 struct Writer {
-    file: Mutex<Option<BufWriter<LoggedOutput>>>,
+    /// The file and the encoder of its rows, until the file is closed.
+    output: Mutex<Option<(BufWriter<LoggedOutput>, CopyRows)>>,
     path: ByteString,
-    replacement: Option<Vec<u8>>,
 }
 fn write_error(path: &[u8], error: &std::io::Error) -> Error {
     roastedduck_function::registered_files::callback_error(error).unwrap_or_else(|| {
@@ -104,18 +107,7 @@ pub(crate) fn copy_function() -> CopyFunction {
             .downcast_ref::<WriteData>()
             .ok_or_else(|| Error::internal("Missing Postgres binary write data"))?;
         let _opener = roastedduck_function::file_system::activate_opener(data.client.clone());
-        let replacement = data
-            .client
-            .settings()
-            .and_then(|s| s.current_setting("pg_null_byte_replacement").ok())
-            .filter(|v| !v.is_null())
-            .map(|v| v.to_varchar_bytes().map(|v| v.to_vec()))
-            .transpose()?;
-        if replacement.as_ref().is_some_and(|bytes| bytes.contains(&0)) {
-            return Err(Error::internal(
-                "NULL byte replacement string cannot contain NULL values",
-            ));
-        }
+        let rows = CopyRows::new(CopyFormat::Binary, &data.client)?;
         roastedduck_function::file_system::verify_can_write(path)?;
         let file = if roastedduck_function::registered_files::lookup(path).is_some() {
             Output::create(path)?
@@ -133,37 +125,35 @@ pub(crate) fn copy_function() -> CopyFunction {
                 position: 0,
             },
         );
-        file.write_all(roastedduck_postgres::copy::BINARY_HEADER)
+        file.write_all(roastedduck_postgres::encode::COPY_HEADER)
             .map_err(|e| write_error(path, &e))?;
         Ok(Box::new(Writer {
-            file: Mutex::new(Some(file)),
+            output: Mutex::new(Some((file, rows))),
             path: path.into(),
-            replacement,
         }) as CopyGlobalState)
     }));
     function.copy_to_sink = Some(Arc::new(|_, state, chunk| {
         let writer = writer(state)?;
-        let mut guard = writer.file.lock().unwrap_or_else(PoisonError::into_inner);
-        let file = guard
+        let mut output = writer.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let (file, rows) = output
             .as_mut()
             .ok_or_else(|| Error::internal("Postgres binary writer is closed"))?;
-        for row in 0..chunk.len() {
-            let values = chunk
-                .columns()
-                .iter()
-                .map(|c| c.get_value(row))
-                .collect::<Vec<_>>();
-            let bytes =
-                roastedduck_postgres::binary_file::encode_row(&values, writer.replacement.as_deref())?;
-            file.write_all(&bytes)
-                .map_err(|e| write_error(&writer.path, &e))?;
-        }
+        let columns: Vec<_> = chunk.columns().iter().collect();
+        let prepared = rows.prepare(&columns, chunk.len())?;
+        let bytes = rows.encode(&prepared.iter().collect::<Vec<_>>(), 0..chunk.len())?;
+        file.write_all(bytes)
+            .map_err(|error| write_error(&writer.path, &error))?;
         Ok(())
     }));
     function.copy_to_finalize = Some(Arc::new(|_, state| {
         let writer = writer(state)?;
-        if let Some(mut file) = writer.file.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            file.write_all(roastedduck_postgres::copy::BINARY_FOOTER)
+        let output = writer
+            .output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((mut file, _)) = output {
+            file.write_all(roastedduck_postgres::encode::COPY_FOOTER)
                 .map_err(|e| write_error(&writer.path, &e))?;
             file.flush().map_err(|e| write_error(&writer.path, &e))?;
             file.get_mut()
@@ -182,11 +172,11 @@ pub(crate) fn copy_function() -> CopyFunction {
             client: client(input.binder)?,
         }))
     }));
-    function.copy_from_function = Some(reader_function());
+    function.copy_from_function = Some(table_function());
     function
 }
 
-fn reader_function() -> TableFunction {
+pub(super) fn table_function() -> TableFunction {
     let mut function = TableFunction::new("read_postgres_binary",vec![LogicalType::VARCHAR]).with_bind(|input| {
         let context = input.binder.and_then(|c| c.downcast_ref::<roastedduck_planner::ClientContext>())
             .ok_or_else(|| Error::internal("Postgres binary read requires a client context"))?;
@@ -214,17 +204,19 @@ fn reader_function() -> TableFunction {
             let path = roastedduck_function::file_system::expand_path_bytes(&data.path);
             let mut file = roastedduck_csv::buffer::CsvFileHandle::open(&path,&options)?;
             let size = file.file_size();
-            let config = super::catalog::type_options(&data.client);
-            let codecs = data.types.iter().map(|ty| roastedduck_postgres::codec::Codec::for_file(ty,config)).collect::<Result<_>>()?;
-            let reader = Reader::new(&data.path,size,data.buffer_size,codecs,Box::new(move |bytes| file.read(bytes)))?;
+            let nan_as_null = settings::type_options(&data.client).numeric_nan_as_null;
+            let read = Box::new(move |bytes: &mut [u8]| file.read(bytes));
+            let reader = Reader::new(&data.path, size, data.buffer_size, &data.types, nan_as_null, read)?;
             state.local = Some(Box::new(reader));
         }
         let reader = state.local.as_mut().and_then(|v| v.downcast_mut::<Reader>()).ok_or_else(|| Error::internal("Invalid Postgres binary reader"))?;
-        let rows = reader.next_batch()?;
-        *output = DataChunk::with_types(&data.types,rows.len().max(1));
-        for (row,values) in rows.iter().enumerate() { for (column,value) in values.iter().enumerate() { output.column_mut(column).set_value(row,value)?; } }
-        output.set_len(rows.len()); state.position += rows.len() as u64;
-        Ok(!rows.is_empty())
+        let Some(rows) = reader.next_batch()? else {
+            output.set_len(0);
+            return Ok(false);
+        };
+        state.position += rows.len() as u64;
+        *output = rows;
+        Ok(true)
     });
     function
         .named_parameters
@@ -242,9 +234,4 @@ fn reader_function() -> TableFunction {
         serializer.write_property(103, "buffer_size", &(data.buffer_size as u64))
     }));
     function
-}
-pub(crate) fn table_function() -> TableFunctionSet {
-    let mut set = TableFunctionSet::new("read_postgres_binary");
-    set.functions.push(reader_function());
-    set
 }

@@ -1,5 +1,8 @@
 //! libpq-style connection options, kept separate from the wire driver's subset.
-use roastedduck_common::{Error, Result};
+use crate::connect::invalid_value;
+use crate::conninfo::{explicit, invalid};
+use crate::error::connection_error;
+use roastedduck_common::Result;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default)]
@@ -38,29 +41,34 @@ const ENVIRONMENT: &[(&str, &str)] = &[
     ("channel_binding", "PGCHANNELBINDING"),
     ("require_auth", "PGREQUIREAUTH"),
     ("target_session_attrs", "PGTARGETSESSIONATTRS"),
+    ("load_balance_hosts", "PGLOADBALANCEHOSTS"),
     ("service", "PGSERVICE"),
 ];
 
-fn invalid(message: impl Into<String>) -> Error {
-    Error::invalid_input(message.into())
-}
-fn decode(value: &str) -> Result<String> {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8()
-        .map(std::borrow::Cow::into_owned)
-        .map_err(|_| invalid("invalid UTF-8 in PostgreSQL connection URI"))
-}
+/// Where a server is without a host in the connection string.
+pub(crate) const DEFAULT_HOST: &str = if cfg!(unix) { "/tmp" } else { "localhost" };
+
+/// The options that take one of some words. That is checked before a server is asked.
+const CHOICES: &[(&str, &[&str])] = &[
+    ("channel_binding", &["disable", "prefer", "require"]),
+    (
+        "sslmode",
+        &[
+            "disable",
+            "allow",
+            "prefer",
+            "require",
+            "verify-ca",
+            "verify-full",
+        ],
+    ),
+    ("sslnegotiation", &["postgres", "direct"]),
+    ("load_balance_hosts", &["disable", "random"]),
+];
 
 impl Parameters {
     pub fn parse(input: &str) -> Result<Self> {
-        let mut values = if let Some(uri) = input
-            .strip_prefix("postgresql://")
-            .or_else(|| input.strip_prefix("postgres://"))
-        {
-            uri_values(uri)?
-        } else {
-            keyword_values(input)?
-        };
+        let mut values = explicit(input)?;
         let service = values
             .get("service")
             .cloned()
@@ -108,69 +116,11 @@ impl Parameters {
         if !values.contains_key("dbname") {
             values.insert("dbname".into(), values.get("user").cloned().unwrap_or_default());
         }
-        values.entry("host".into()).or_insert_with(|| {
-            if cfg!(unix) {
-                "/tmp".into()
-            } else {
-                "localhost".into()
-            }
-        });
+        if !values.contains_key("hostaddr") {
+            values.entry("host".into()).or_insert_with(|| DEFAULT_HOST.into());
+        }
         values.entry("port".into()).or_insert_with(|| "5432".into());
         values.entry("sslmode".into()).or_insert_with(|| "prefer".into());
-        if !values.contains_key("password") {
-            let file = values
-                .get("passfile")
-                .cloned()
-                .unwrap_or_else(|| format!("{}/.pgpass", std::env::var("HOME").unwrap_or_default()));
-            if let Ok(content) = std::fs::read_to_string(&file) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    if std::fs::metadata(&file).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
-                        return Ok(Self { values });
-                    }
-                }
-                let host = values.get("host").map_or("localhost", String::as_str);
-                let host = if host.starts_with('/') {
-                    "localhost"
-                } else {
-                    host.split(',').next().unwrap_or(host)
-                };
-                let wanted = [
-                    host,
-                    values.get("port").map_or("5432", String::as_str),
-                    values.get("dbname").map_or("", String::as_str),
-                    values.get("user").map_or("", String::as_str),
-                ];
-                for line in content.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
-                    let mut fields = vec![String::new()];
-                    let mut escaped = false;
-                    for c in line.chars() {
-                        if escaped {
-                            if let Some(last) = fields.last_mut() {
-                                last.push(c);
-                            }
-                            escaped = false;
-                        } else if c == '\\' {
-                            escaped = true;
-                        } else if c == ':' && fields.len() < 5 {
-                            fields.push(String::new());
-                        } else if let Some(last) = fields.last_mut() {
-                            last.push(c);
-                        }
-                    }
-                    if fields.len() == 5
-                        && fields[..4]
-                            .iter()
-                            .zip(wanted)
-                            .all(|(field, w)| field == "*" || field == w)
-                    {
-                        values.insert("password".into(), fields[4].clone());
-                        break;
-                    }
-                }
-            }
-        }
         Ok(Self { values })
     }
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -179,33 +129,107 @@ impl Parameters {
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         self.values.insert(key.into(), value.into());
     }
-    pub fn wire_config(&self) -> Result<tokio_postgres::Config> {
+
+    /// The password for a host: the one that is given, or one of the password file.
+    pub(crate) fn password(&self, host: &str, port: u16) -> Option<String> {
+        if let Some(password) = self.get("password").filter(|password| !password.is_empty()) {
+            return Some(password.to_owned());
+        }
+        let file = self.get("passfile").map_or_else(
+            || format!("{}/.pgpass", std::env::var("HOME").unwrap_or_default()),
+            str::to_owned,
+        );
+        let content = std::fs::read_to_string(&file).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Others can read it, so libpq ignores it.
+            if std::fs::metadata(&file).is_ok_and(|file| file.permissions().mode() & 0o077 != 0) {
+                return None;
+            }
+        }
+        let is_default = host.is_empty() || host == DEFAULT_HOST;
+        let port = port.to_string();
+        let wanted = [
+            if is_default { "localhost" } else { host },
+            &port,
+            self.get("dbname").unwrap_or_default(),
+            self.get("user").unwrap_or_default(),
+        ];
+        content
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .find_map(|line| password_of_line(line, wanted))
+    }
+
+    /// The options that hold for every host. The host itself is chosen in `connect`.
+    pub(crate) fn wire_config(&self) -> Result<tokio_postgres::Config> {
+        for (option, allowed) in CHOICES {
+            if let Some(value) = self.get(option).filter(|value| !value.is_empty())
+                && !allowed.contains(&value)
+            {
+                return Err(invalid_value(option, value));
+            }
+        }
+        if self.get("sslnegotiation") == Some("direct")
+            && let Some(mode @ ("disable" | "allow" | "prefer")) = self.get("sslmode")
+        {
+            return Err(connection_error(format!(
+                "weak sslmode \"{mode}\" may not be used with sslnegotiation=direct (use \"require\", \
+                 \"verify-ca\", or \"verify-full\")\n"
+            )));
+        }
         let mut text = String::new();
         for (key, value) in &self.values {
-            if matches!(
-                key.as_str(),
-                "sslrootcert"
-                    | "sslcert"
-                    | "sslkey"
-                    | "sslpassword"
-                    | "sslcrl"
-                    | "passfile"
-                    | "service"
-                    | "oauth_token"
-                    | "oauth_issuer"
-                    | "oauth_client_id"
-                    | "oauth_client_secret"
-                    | "oauth_scope"
-                    | "require_auth"
-            ) {
-                continue;
-            }
-            let value = if key == "sslmode" && matches!(value.as_str(), "verify-ca" | "verify-full") {
-                "require"
-            } else if key == "sslmode" && value == "allow" {
-                "disable"
-            } else {
-                value
+            let key = match key.as_str() {
+                // These are used here, not by the wire driver.
+                "host"
+                | "hostaddr"
+                | "port"
+                | "password"
+                | "connect_timeout"
+                | "target_session_attrs"
+                | "load_balance_hosts"
+                | "sslmode"
+                | "sslrootcert"
+                | "sslcert"
+                | "sslkey"
+                | "sslpassword"
+                | "sslcrl"
+                | "passfile"
+                | "service"
+                | "servicefile"
+                | "oauth_issuer"
+                | "oauth_client_id"
+                | "oauth_client_secret"
+                | "oauth_scope"
+                | "require_auth" => continue,
+                // Rows are always read as UTF-8, and there is neither GSSAPI nor compression.
+                #[allow(clippy::match_same_arms, reason = "it is for another reason")]
+                "client_encoding" | "krbsrvname" | "gsslib" | "gssdelegation" | "sslcompression" => continue,
+                "gssencmode" if value != "require" => continue,
+                "fallback_application_name" if self.values.contains_key("application_name") => continue,
+                "fallback_application_name" => "application_name",
+                "keepalives_count" => "keepalives_retries",
+                "gssencmode"
+                | "replication"
+                | "requiressl"
+                | "sslkeylogfile"
+                | "sslcertmode"
+                | "sslcrldir"
+                | "sslsni"
+                | "requirepeer"
+                | "ssl_min_protocol_version"
+                | "ssl_max_protocol_version"
+                | "min_protocol_version"
+                | "max_protocol_version"
+                | "scram_client_key"
+                | "scram_server_key" => {
+                    return Err(connection_error(format!(
+                        "connection option \"{key}\" is not supported\n"
+                    )));
+                }
+                key => key,
             };
             text.push_str(key);
             text.push_str("='");
@@ -244,104 +268,20 @@ impl Parameters {
     }
 }
 
-fn keyword_values(input: &str) -> Result<BTreeMap<String, String>> {
-    let mut result = BTreeMap::new();
-    let mut chars = input.chars().peekable();
-    loop {
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        if chars.peek().is_none() {
-            return Ok(result);
-        }
-        let mut key = String::new();
-        while chars.peek().is_some_and(|c| !c.is_whitespace() && *c != '=') {
-            if let Some(c) = chars.next() {
-                key.push(c);
-            }
-        }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        if key.is_empty() || chars.next() != Some('=') {
-            return Err(invalid(format!(
-                "missing \"=\" after \"{key}\" in connection info string"
-            )));
-        }
-        while chars.peek().is_some_and(|c| c.is_whitespace()) {
-            chars.next();
-        }
-        let quoted = chars.peek() == Some(&'\'');
-        if quoted {
-            chars.next();
-        }
-        let mut value = String::new();
-        let mut closed = !quoted;
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                value.push(
-                    chars
-                        .next()
-                        .ok_or_else(|| invalid("unterminated quoted string in connection info string"))?,
-                );
-            } else if quoted && c == '\'' {
-                closed = true;
-                break;
-            } else if !quoted && c.is_whitespace() {
-                break;
-            } else {
-                value.push(c);
-            }
-        }
-        if !closed {
-            return Err(invalid("unterminated quoted string in connection info string"));
-        }
-        result.insert(key, value);
-    }
-}
-
-fn uri_values(uri: &str) -> Result<BTreeMap<String, String>> {
-    let (address, query) = uri.split_once('?').unwrap_or((uri, ""));
-    let (authority, database) = address.split_once('/').unwrap_or((address, ""));
-    let mut result = BTreeMap::new();
-    let hosts = if let Some((user, hosts)) = authority.rsplit_once('@') {
-        let (user, password) = user.split_once(':').map_or((user, None), |(u, p)| (u, Some(p)));
-        result.insert("user".into(), decode(user)?);
-        if let Some(password) = password {
-            result.insert("password".into(), decode(password)?);
-        }
-        hosts
-    } else {
-        authority
-    };
-    let mut names = Vec::new();
-    let mut ports = Vec::new();
-    for host in hosts.split(',').filter(|s| !s.is_empty()) {
-        let (name, port) = if let Some(ip) = host.strip_prefix('[') {
-            let (ip, tail) = ip
-                .split_once(']')
-                .ok_or_else(|| invalid("invalid IPv6 address in connection URI"))?;
-            (ip, tail.strip_prefix(':').unwrap_or(""))
-        } else {
-            host.split_once(':').unwrap_or((host, ""))
-        };
-        names.push(decode(name)?);
-        ports.push(decode(port)?);
-    }
-    if !names.is_empty() {
-        result.insert("host".into(), names.join(","));
-        if ports.iter().any(|p| !p.is_empty()) {
-            result.insert("port".into(), ports.join(","));
+/// The password of a line `host:port:database:user:password`, if it is for these.
+fn password_of_line(line: &str, wanted: [&str; 4]) -> Option<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ':' if fields.len() < 5 => fields.push(String::new()),
+            c => fields.last_mut()?.push(if c == '\\' { chars.next()? } else { c }),
         }
     }
-    if !database.is_empty() {
-        result.insert("dbname".into(), decode(database)?);
-    }
-    for field in query.split('&').filter(|s| !s.is_empty()) {
-        let (key, value) = field
-            .split_once('=')
-            .ok_or_else(|| invalid("missing key/value separator in connection URI"))?;
-        result.insert(decode(key)?, decode(value)?);
-    }
-    Ok(result)
+    let is_match = fields.len() == 5
+        && fields
+            .iter()
+            .zip(wanted)
+            .all(|(field, wanted)| field == "*" || field == wanted);
+    is_match.then(|| fields.remove(4))
 }

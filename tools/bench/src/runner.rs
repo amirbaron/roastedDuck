@@ -21,7 +21,7 @@ use crate::record::{BenchmarkRecord, ResultCheck, Status};
 /// File locations used by a run.
 #[derive(Clone, Debug)]
 pub struct Paths {
-    /// The DuckDB 1.5.6 source tree (benchmarks, data, answers).
+    /// The DuckDB 2.0.1 source tree (benchmarks, data, answers).
     pub duckdb_src: PathBuf,
     /// The C++ `libduckdb` shared library.
     pub libduckdb: PathBuf,

@@ -442,7 +442,8 @@ fn is_temporal(ty: &LogicalType) -> bool {
 /// `SUMMARIZE query`: bind the input exactly once. Its plan owns any buffers
 /// the sniffer already consumed from a pipe or another one-shot source.
 fn bind_summarize(scope: &mut BindScope<'_>, show: &ShowRef) -> Result<BoundStatement> {
-    use crate::binder::query_node::{bind_select_node, build};
+    use crate::binder::query_node::bind_select_node;
+    use roastedduck_ast::build;
     use roastedduck_ast::ParsedExpression;
 
     let query = show.query.clone().ok_or_else(|| Error::internal("SUMMARIZE without a query"))?;

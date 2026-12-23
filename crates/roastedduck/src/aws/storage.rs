@@ -306,6 +306,8 @@ impl PostgresAttach {
             message = message.replace(&escaped(&self.password), "...");
             message = message.replace(&self.password, "...");
         }
+        // The Postgres extension has hidden it already, in its own way.
+        message = message.replace("password=redacted", "password='...'");
         // What the server says starts with this. The connection string is in front of it.
         if let Some(start) = message.find("FATAL:") {
             message.drain(..start);
@@ -897,6 +899,11 @@ mod tests {
         };
         let redshift = attach(Server::Redshift { cluster: "c".into() });
         let error = redshift.error(Error::new(ErrorKind::Io, "no route for password='p\\'w'"));
+        assert_eq!(
+            error.to_string(),
+            "IO Error: Unable to connect to Redshift cluster 'c': no route for password='...'"
+        );
+        let error = redshift.error(Error::new(ErrorKind::Io, "no route for password=redacted"));
         assert_eq!(
             error.to_string(),
             "IO Error: Unable to connect to Redshift cluster 'c': no route for password='...'"

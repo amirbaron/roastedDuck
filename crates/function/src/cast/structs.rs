@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format as format};
 use roastedduck_types::format::{NestedQuoting, write_nested_string};
+use roastedduck_types::vector_ops::copy_rows;
 use roastedduck_types::{ListEntry, LogicalType, LogicalTypeId, ValidityMask, Vector};
 
 use super::executor::{StringColumn, cast_rows_to_string};
@@ -289,9 +290,7 @@ fn struct_to_map(
 fn concat_vectors(parts: &[Vector], rows: usize, ty: &LogicalType) -> Result<Vector> {
     let mut out = Vector::flat(ty.clone(), parts.len() * rows);
     for (index, part) in parts.iter().enumerate() {
-        for row in 0..rows {
-            out.set_value(index * rows + row, &part.get_value(row))?;
-        }
+        copy_rows(part, 0, rows, &mut out, index * rows)?;
     }
     Ok(out)
 }
