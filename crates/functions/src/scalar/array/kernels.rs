@@ -2,8 +2,9 @@
 //! (DuckDB's `array_kernels.hpp`).
 //!
 //! The sums go from left to right, but their last bits also depend on which products the
-//! reference build rounds before it adds them. Its loops multiply whole groups with SIMD. On
-//! ARM64, whose baseline has fused multiply-adds, it fuses the products that are left over.
+//! reference build rounds before it adds them. On ARM64 its loops multiply whole groups with
+//! SIMD and fuse the products that are left over with the additions; on x86-64 they fuse every
+//! product.
 
 /// A floating point element type.
 pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
@@ -11,7 +12,7 @@ pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
     const ONE: Self;
     const MIN_POSITIVE: Self;
     const NAN: Self;
-    /// The products per iteration of a loop with one sum.
+    /// The products per iteration of a loop with one sum (on ARM64).
     const GROUP: usize;
     fn abs(self) -> Self;
     fn is_finite(self) -> bool;
@@ -25,7 +26,7 @@ pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
 }
 
 macro_rules! float {
-    ($ty:ty, $group:literal) => {
+    ($ty:ty, $group:expr) => {
         impl Float for $ty {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -71,8 +72,9 @@ macro_rules! float {
         }
     };
 }
-float!(f32, 4);
-float!(f64, 8);
+// GCC's loops on Linux, Clang's elsewhere.
+float!(f32, if cfg!(target_os = "linux") { 8 } else { 4 });
+float!(f64, if cfg!(target_os = "linux") { 4 } else { 8 });
 
 /// A fold of two equally long vectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +107,7 @@ impl Fold {
 }
 
 /// The products of the loops with the three sums of a cosine.
-const COSINE_GROUP: usize = 4;
+const COSINE_GROUP: usize = if cfg!(target_os = "linux") { 2 } else { 4 };
 
 /// The sums of the products that `factors` gives for each pair of elements.
 #[inline]
@@ -120,7 +122,7 @@ fn sums<T: Float, const N: usize>(
     let grouped = if cfg!(target_arch = "aarch64") {
         count - count % group
     } else {
-        count
+        0
     };
     for (&x, &y) in left[..grouped].iter().zip(&right[..grouped]) {
         for (sum, (a, b)) in sums.iter_mut().zip(factors(x, y)) {

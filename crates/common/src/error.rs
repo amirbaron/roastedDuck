@@ -953,27 +953,15 @@ mod tests {
         };
         assert_eq!(
             json_keys(column(true)),
-            if cfg!(target_os = "linux") {
-                vec!["candidates", "name", "error_subtype", "position"]
-            } else {
-                vec!["name", "candidates", "position", "error_subtype"]
-            }
+            vec!["name", "candidates", "position", "error_subtype"]
         );
         assert_eq!(
             json_keys(column(false)),
-            if cfg!(target_os = "linux") {
-                vec!["position", "name", "error_subtype"]
-            } else {
-                vec!["name", "position", "error_subtype"]
-            }
+            vec!["name", "position", "error_subtype"]
         );
         assert_eq!(
             json_keys(column(false).with_extra_info("location", "[7,3]")),
-            if cfg!(target_os = "linux") {
-                vec!["location", "position", "error_subtype", "name"]
-            } else {
-                vec!["name", "location", "position", "error_subtype"]
-            }
+            vec!["name", "location", "position", "error_subtype"]
         );
         let missing = |position: Option<u64>| {
             Error::catalog("m")
@@ -988,7 +976,7 @@ mod tests {
         assert_eq!(
             json_keys(missing(Some(14))),
             if cfg!(target_os = "linux") {
-                vec!["candidates", "type", "position", "name", "error_subtype"]
+                vec!["type", "name", "candidates", "position", "error_subtype"]
             } else {
                 vec!["name", "candidates", "position", "type", "error_subtype"]
             }
@@ -996,7 +984,7 @@ mod tests {
         assert_eq!(
             json_keys(missing(None)),
             if cfg!(target_os = "linux") {
-                vec!["error_subtype", "name", "candidates", "type"]
+                vec!["type", "name", "candidates", "error_subtype"]
             } else {
                 vec!["name", "candidates", "type", "error_subtype"]
             }
@@ -1013,9 +1001,25 @@ mod tests {
         assert_eq!(
             json_keys(function),
             if cfg!(target_os = "linux") {
-                vec!["catalog", "call", "schema", "candidates", "position", "name", "error_subtype"]
+                vec![
+                    "name",
+                    "position",
+                    "candidates",
+                    "call",
+                    "schema",
+                    "catalog",
+                    "error_subtype",
+                ]
             } else {
-                vec!["schema", "name", "position", "candidates", "call", "catalog", "error_subtype"]
+                vec![
+                    "schema",
+                    "name",
+                    "position",
+                    "candidates",
+                    "call",
+                    "catalog",
+                    "error_subtype",
+                ]
             }
         );
         let syntax = Error::parser("m")
