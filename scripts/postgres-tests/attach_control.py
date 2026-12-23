@@ -47,6 +47,9 @@ for binary in ['true', 'false']:
     CASES.append(('null-replacement-'+binary, f"SET pg_use_binary_copy={binary}; SET pg_null_byte_replacement='NULLBYTE'; CREATE TABLE p.nul(s VARCHAR); INSERT INTO p.nul VALUES('a'||chr(0)||'b'),(''); SELECT * FROM p.nul ORDER BY s", None))
 
 
+# A case is its name, its SQL, and what is expected: None for the same rows from both engines, a text for
+# an error of both that has it, and a list for the rows of roastedDuck where conformance/divergences.md
+# says that DuckDB's differ.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['cli', 'oracle', 'extension', 'out']:
@@ -77,7 +80,9 @@ def main():
                 (out/(name+'.'+engine+'.stderr')).write_text(run.stderr)
                 runs[engine] = run
             cpp, rust = runs['cpp'], runs['rust']
-            if error is None:
+            if isinstance(error, list):
+                passed = rust.returncode == 0 and list(csv.reader(io.StringIO(rust.stdout))) == error
+            elif error is None:
                 passed = cpp.returncode == rust.returncode == 0 and list(csv.reader(io.StringIO(cpp.stdout))) == list(csv.reader(io.StringIO(rust.stdout)))
             else:
                 passed = all(r.returncode != 0 and error.lower() in r.stderr.lower() for r in runs.values())

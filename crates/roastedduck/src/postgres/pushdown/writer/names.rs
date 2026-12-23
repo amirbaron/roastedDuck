@@ -59,6 +59,8 @@ pub(super) enum Native {
     Same,
     /// The server's name of it.
     Other(String),
+    /// An array of values that DuckDB reads as another type, with the server's name of it.
+    OtherElements(String),
     Unknown,
 }
 
@@ -73,7 +75,10 @@ impl Native {
                 ty.alias().is_some() || matches!(ty.id(), LogicalTypeId::Enum | LogicalTypeId::Struct)
             });
         if !is_other {
-            return Self::Same;
+            return match &column.type_name {
+                Some(name) if column.has_other_elements() => Self::OtherElements(name.clone()),
+                _ => Self::Same,
+            };
         }
         column.type_name.clone().map_or(Self::Unknown, Self::Other)
     }

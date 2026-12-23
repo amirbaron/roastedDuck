@@ -343,6 +343,11 @@ In these cases both engines send the query, and the result can differ from that 
 - An `UPDATE` or `DELETE` that does not run at the server as a whole changes the right rows of a partitioned
   table, and of one that other tables inherit from. DuckDB identifies a row by its `ctid` only, and also
   changes the rows of other partitions with the same one.
+- `SET column = DEFAULT`, in an `UPDATE` or `MERGE` that does not run at the server as a whole, writes the
+  default of the column. DuckDB writes NULL if the table was not created over the same connection.
+- Such an `UPDATE` can also set columns of the types `json`, `jsonb`, `inet` and others that are read as
+  text, enums, composite types, and arrays of these. In DuckDB it is an error (`column "j" is of type json
+  but expression is of type character varying`, `Enums in Postgres must be named`).
 - `CREATE OR REPLACE TABLE t AS` with a query that reads `t` works.
 - Names that are words of Postgres' own grammar only are quoted.
 

@@ -185,12 +185,14 @@ pub trait TableBackend: Any + std::fmt::Debug + Send + Sync {
             "INSERT is not implemented for this table",
         ))
     }
+    /// Starts an UPDATE. The rows have a value for each of the `columns`; those marked in
+    /// `defaults` are to get their default instead.
     fn begin_update(
         &self,
         _client: &Arc<FunctionClient>,
         _transaction: &Transaction,
         _columns: &[usize],
-        _defaults: bool,
+        _defaults: &[bool],
     ) -> Result<Box<dyn TableMutation>> {
         Err(roastedduck_common::Error::not_implemented(
             "UPDATE is not implemented for this table",

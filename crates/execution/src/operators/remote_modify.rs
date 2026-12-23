@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[derive(Debug)]
 pub enum RemoteModifyTarget {
     Insert,
-    /// The updated columns, and whether one of them gets its default.
-    Update(Vec<usize>, bool),
+    /// The updated columns, and which of them get their default.
+    Update(Vec<usize>, Vec<bool>),
     /// The column of the input with the row id.
     Delete(usize),
 }
@@ -109,7 +109,7 @@ impl PhysicalRemoteModify {
             Statement::Modify { table, target, .. } => match target {
                 RemoteModifyTarget::Insert => table.begin_insert(client, transaction),
                 RemoteModifyTarget::Update(columns, defaults) => {
-                    table.begin_update(client, transaction, columns, *defaults)
+                    table.begin_update(client, transaction, columns, defaults)
                 }
                 RemoteModifyTarget::Delete(row_id) => table.begin_delete(client, transaction, *row_id),
             },

@@ -707,10 +707,11 @@ impl PlanGenerator {
         if let EntryKind::Table(table) = &update.table.kind
             && let Some(backend) = &table.backend
         {
-            let defaults = expressions
+            let defaults: Vec<bool> = expressions
                 .iter()
-                .any(|e| matches!(e.kind, ExpressionKind::Default));
-            backend.validate_update(update.return_chunk, defaults)?;
+                .map(|e| matches!(e.kind, ExpressionKind::Default))
+                .collect();
+            backend.validate_update(update.return_chunk, defaults.contains(&true))?;
             let row_id = child
                 .types()
                 .len()
@@ -985,11 +986,12 @@ impl PlanGenerator {
                         None
                     }
                     MergeActionType::MergeUpdate => {
-                        let defaults = action
+                        let defaults: Vec<bool> = action
                             .expressions
                             .iter()
-                            .any(|e| matches!(e.kind, ExpressionKind::Default));
-                        backend.validate_update(false, defaults)?;
+                            .map(|e| matches!(e.kind, ExpressionKind::Default))
+                            .collect();
+                        backend.validate_update(false, defaults.contains(&true))?;
                         operator.expressions = action
                             .expressions
                             .into_iter()
@@ -1645,11 +1647,18 @@ impl PlanGenerator {
                     view.pushed_filters,
                 ))
             }
-            LogicalKind::Vacuum(vacuum) => Arc::new(crate::operators::PhysicalVacuum::new(
-                next_child("vacuum")?,
-                table_storage(&vacuum.table)?,
-                vacuum.column_id_map,
-            )),
+            LogicalKind::Vacuum(vacuum) => {
+                if matches!(&vacuum.table.kind, EntryKind::Table(table) if table.storage.is_none()) {
+                    return Err(Error::not_implemented(
+                        "Vacuum is only implemented for DuckDB tables",
+                    ));
+                }
+                Arc::new(crate::operators::PhysicalVacuum::new(
+                    next_child("vacuum")?,
+                    table_storage(&vacuum.table)?,
+                    vacuum.column_id_map,
+                ))
+            }
             LogicalKind::Export(export) => {
                 let context = self.context()?;
                 let catalog = context.catalog(&export.catalog)?;

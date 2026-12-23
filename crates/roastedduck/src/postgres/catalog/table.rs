@@ -36,6 +36,25 @@ pub(in crate::postgres) struct PgColumn {
 }
 
 impl PgColumn {
+    /// The type a value has to be cast to for this column. The server assigns most values
+    /// itself, but not a string to a JSONB, a UUID or an array of them.
+    pub fn assignment_type(&self) -> Option<&str> {
+        let reads_other = self.postgres.annotation != Annotation::Standard
+            || self.logical_type.contains_type(|ty| ty.id() == LogicalTypeId::Enum)
+            || (self.logical_type.id() == LogicalTypeId::Varchar && !self.is_text())
+            || self.has_other_elements();
+        self.type_name.as_deref().filter(|_| reads_other)
+    }
+
+    /// Whether the column is an array of a type that DuckDB reads as another, such as JSONB.
+    pub fn has_other_elements(&self) -> bool {
+        fn element(ty: &PostgresType) -> &PostgresType {
+            ty.children.first().map_or(ty, element)
+        }
+        self.logical_type.id() == LogicalTypeId::List
+            && element(&self.postgres).annotation != Annotation::Standard
+    }
+
     /// Whether the server compares the column as the string that DuckDB reads.
     pub fn is_text(&self) -> bool {
         match &self.type_name {
@@ -174,7 +193,7 @@ impl TableBackend for PgTable {
         client: &Arc<FunctionClient>,
         transaction: &Transaction,
         columns: &[usize],
-        defaults: bool,
+        defaults: &[bool],
     ) -> Result<Box<dyn TableMutation>> {
         let catalog = self.catalog()?;
         catalog.mark_write(transaction)?;

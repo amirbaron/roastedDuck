@@ -398,7 +398,6 @@ pub(super) struct Update {
     sql: String,
     copy: CopyIn,
     rows: CopyRows,
-    defaults: bool,
     count: u64,
 }
 
@@ -407,7 +406,7 @@ impl Update {
         pg: Arc<PgTransaction>,
         table: &PgTable,
         columns: &[&PgColumn],
-        defaults: bool,
+        defaults: &[bool],
     ) -> Result<Self> {
         let mut random = roastedduck_function::random::RandomEngine::default();
         let bits =
@@ -418,20 +417,29 @@ impl Update {
         ));
         let mut definitions = String::new();
         for column in columns {
-            definitions += &format!(
-                "{} {}, ",
-                identifier(&column.name),
-                type_sql(&column.logical_type)?
-            );
+            // The types that only the server has a name for.
+            let is_named = column
+                .logical_type
+                .contains_type(|ty| matches!(ty.id(), L::Enum | L::Struct));
+            let ty = match &column.type_name {
+                Some(name) if is_named => name.clone(),
+                _ => type_sql(&column.logical_type)?,
+            };
+            definitions += &format!("{} {ty}, ", identifier(&column.name));
         }
         pg.query(&format!(
             "CREATE LOCAL TEMPORARY TABLE {updates}({definitions}__page_id_string VARCHAR, __page_id_table BIGINT) ON COMMIT DROP;"
         ))?;
         let assignments: Vec<_> = columns
             .iter()
-            .map(|column| {
+            .zip(defaults)
+            .map(|(column, is_default)| {
                 let name = identifier(&column.name);
-                format!("{name} = {updates}.{name}")
+                match column.assignment_type() {
+                    _ if *is_default => format!("{name} = DEFAULT"),
+                    Some(ty) => format!("{name} = CAST({updates}.{name} AS {ty})"),
+                    None => format!("{name} = {updates}.{name}"),
+                }
             })
             .collect();
         let rows = CopyRows::new(CopyFormat::Text, pg.client())?;
@@ -446,7 +454,6 @@ impl Update {
             copy: rows.statement(&updates, &[]),
             pg,
             rows,
-            defaults,
             count: 0,
         })
     }
@@ -454,11 +461,6 @@ impl Update {
 
 impl TableMutation for Update {
     fn sink(&mut self, chunk: &DataChunk) -> Result<()> {
-        if self.defaults && !chunk.is_empty() {
-            return Err(Error::binder(
-                "SET DEFAULT is not yet supported for updates of a Postgres table",
-            ));
-        }
         let Some((ids, values)) = chunk.columns().split_last() else {
             return Err(Error::internal("UPDATE without row identity"));
         };

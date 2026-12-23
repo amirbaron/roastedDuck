@@ -57,6 +57,10 @@ impl<'q> Writer<'q> {
         let native = match &column.native {
             Native::Same if source == &column.ty => return Ok(sql),
             Native::Same => return self.cast(sql, source, &column.ty),
+            Native::OtherElements(name) => {
+                let sql = if source == &column.ty { sql } else { self.cast(sql, source, &column.ty)? };
+                return Ok(cast_sql(&sql, name));
+            }
             Native::Other(_) | Native::Unknown
                 if source == &column.ty && (source.id() != L::Varchar || source.alias().is_some()) =>
             {
@@ -150,7 +154,7 @@ impl<'q> Writer<'q> {
         let source = found.column();
         let is_same = source.native == column.native
             && source.ty == column.ty
-            && matches!(column.native, Native::Same | Native::Other(_));
+            && column.native != Native::Unknown;
         Ok(is_same.then(|| format!("\"excluded\".{}", source.sql())))
     }
 
