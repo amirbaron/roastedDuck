@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
+use super::kept_rows::{KeptRows, KeptRowsScan, RowKeeper};
 use crate::operator::{ErasedOperator, ErasedSink, PhysicalOperator, PhysicalRef, SinkState};
 use crate::{ExecutionContext, Operator, OperatorResult, Sink, SinkFinalize, SinkResult};
 
@@ -48,17 +49,21 @@ impl PhysicalOperator for PhysicalCrossProduct {
 }
 
 /// The materialised right input (`CrossProductGlobalState::rhs_materialized`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CrossProductGlobal {
-    chunks: Mutex<Vec<DataChunk>>,
+    added: Mutex<RowKeeper>,
+    rows: Arc<KeptRows>,
 }
 
 impl Sink for PhysicalCrossProduct {
     type Global = CrossProductGlobal;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<CrossProductGlobal> {
-        Ok(CrossProductGlobal::default())
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<CrossProductGlobal> {
+        Ok(CrossProductGlobal {
+            added: Mutex::new(RowKeeper::new(&ctx.env.buffer_manager)),
+            rows: Arc::default(),
+        })
     }
 
     fn local_sink_state(&self, _: &ExecutionContext, _: &CrossProductGlobal) -> Result<()> {
@@ -72,13 +77,8 @@ impl Sink for PhysicalCrossProduct {
         global: &CrossProductGlobal,
         (): &mut (),
     ) -> Result<SinkResult> {
-        if !chunk.is_empty() {
-            global
-                .chunks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(chunk.compacted());
-        }
+        let mut added = global.added.lock().unwrap_or_else(PoisonError::into_inner);
+        added.push(chunk)?;
         Ok(SinkResult::NeedMoreInput)
     }
 
@@ -86,17 +86,22 @@ impl Sink for PhysicalCrossProduct {
         Ok(())
     }
 
-    fn finalize(&self, _: &ExecutionContext, _: &mut CrossProductGlobal) -> Result<SinkFinalize> {
+    fn finalize(&self, _: &ExecutionContext, global: &mut CrossProductGlobal) -> Result<SinkFinalize> {
+        let added = global.added.get_mut().unwrap_or_else(PoisonError::into_inner);
+        global.rows = Arc::new(added.take());
         Ok(SinkFinalize::Ready)
     }
 }
 
-/// The right chunks and the position of a thread's `CrossProductExecutor`.
+/// The right rows and the position of a thread's `CrossProductExecutor`.
 #[derive(Debug)]
 pub struct CrossProductExecutor {
-    rhs: Arc<Vec<DataChunk>>,
-    /// The right chunk being combined with the current input, once started.
+    rhs: Arc<KeptRows>,
+    scan: KeptRowsScan,
+    /// The index of the right chunk being combined with the current input, once started.
     chunk: Option<usize>,
+    /// That chunk.
+    scan_chunk: DataChunk,
     position_in_chunk: usize,
     /// Whether the input chunk is scanned one row at a time against the whole right
     /// chunk (the input is the smaller one); otherwise the right chunk is scanned.
@@ -106,33 +111,34 @@ pub struct CrossProductExecutor {
 impl CrossProductExecutor {
     /// Advances to the next (input row or right row, right chunk) pair; `false` once
     /// the right side is exhausted for this input (`NextValue`).
-    fn next_value(&mut self, input: &DataChunk) -> bool {
-        if let Some(chunk) = self.chunk {
+    fn next_value(&mut self, input: &DataChunk) -> Result<bool> {
+        if self.chunk.is_some() {
             self.position_in_chunk += 1;
             let chunk_size = if self.scan_input_chunk {
                 input.len()
             } else {
-                self.rhs[chunk].len()
+                self.scan_chunk.len()
             };
             if self.position_in_chunk < chunk_size {
-                return true;
+                return Ok(true);
             }
         }
         let next = self.chunk.map_or(0, |chunk| chunk + 1);
-        let Some(scan_chunk) = self.rhs.get(next) else {
+        if next >= self.rhs.chunk_count() {
             self.chunk = None;
-            return false;
-        };
+            return Ok(false);
+        }
+        self.rhs.read(&mut self.scan, next, &mut self.scan_chunk)?;
         self.chunk = Some(next);
         self.position_in_chunk = 0;
         // Keep the larger chunk referenced whole so the output chunks are large.
-        self.scan_input_chunk = input.len() < scan_chunk.len();
-        true
+        self.scan_input_chunk = input.len() < self.scan_chunk.len();
+        Ok(true)
     }
 }
 
 impl Operator for PhysicalCrossProduct {
-    type Global = Arc<Vec<DataChunk>>;
+    type Global = Arc<KeptRows>;
     type Local = CrossProductExecutor;
 
     fn combines_small_chunks(&self) -> bool {
@@ -151,18 +157,15 @@ impl Operator for PhysicalCrossProduct {
         let global = sink
             .and_then(|state| state.downcast_ref::<CrossProductGlobal>())
             .ok_or_else(|| Error::internal("cross product probe requires its sink state"))?;
-        let chunks = global
-            .chunks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        Ok(Arc::new(chunks))
+        Ok(Arc::clone(&global.rows))
     }
 
     fn local_operator_state(&self, _: &ExecutionContext, rhs: &Self::Global) -> Result<CrossProductExecutor> {
         Ok(CrossProductExecutor {
             rhs: Arc::clone(rhs),
+            scan: KeptRowsScan::default(),
             chunk: None,
+            scan_chunk: DataChunk::default(),
             position_in_chunk: 0,
             scan_input_chunk: false,
         })
@@ -176,16 +179,13 @@ impl Operator for PhysicalCrossProduct {
         _: &Self::Global,
         executor: &mut CrossProductExecutor,
     ) -> Result<OperatorResult> {
-        if executor.rhs.is_empty() {
+        if executor.rhs.chunk_count() == 0 {
             return Ok(OperatorResult::Finished);
         }
-        if !executor.next_value(input) {
+        if !executor.next_value(input)? {
             return Ok(OperatorResult::NeedMoreInput);
         }
-        let Some(chunk) = executor.chunk else {
-            return Err(Error::internal("cross product without a right chunk"));
-        };
-        let scan_chunk = &executor.rhs[chunk];
+        let scan_chunk = &executor.scan_chunk;
         let position = executor.position_in_chunk;
         // One side is referenced whole, the other contributes a single (constant) row.
         let (whole, single) = if executor.scan_input_chunk {

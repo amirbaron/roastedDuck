@@ -14,7 +14,7 @@ use roastedduck_types::DataChunk;
 use super::{MetaPipelineType, OperatorStates, Pipeline, PipelineGraph, SinkSlot, operator_key};
 use crate::operators::join::HashJoinGlobalSinkState;
 use crate::operators::{
-    CteRows, PhysicalBlockwiseNLJoin, PhysicalCrossProduct, PhysicalCteScan, PhysicalHashJoin, PhysicalNestedLoopJoin,
+    KeptRows, PhysicalBlockwiseNLJoin, PhysicalCrossProduct, PhysicalCteScan, PhysicalHashJoin, PhysicalNestedLoopJoin,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,7 +257,7 @@ impl RecursiveExecution {
         }
     }
 
-    pub(crate) fn begin(&mut self, rows: &CteRows) {
+    pub(crate) fn begin(&mut self, rows: &KeptRows) {
         self.frontier_chunks = rows.chunk_count();
         self.frontier_rows = rows.count();
         if self.logger.is_none() {
@@ -269,7 +269,7 @@ impl RecursiveExecution {
         self.metrics.rows += frontier;
         self.metrics.chunks += rows.chunk_count();
         let (bytes, storage) = match rows {
-            CteRows::Chunks(chunks) => (
+            KeptRows::Chunks(chunks) => (
                 chunks.iter().map(DataChunk::allocation_size).sum::<usize>(),
                 chunks
                     .iter()
@@ -277,7 +277,7 @@ impl RecursiveExecution {
                     .map(roastedduck_types::Vector::retained_buffer_bytes)
                     .sum::<usize>(),
             ),
-            CteRows::Collection(collection) => (collection.size_in_bytes(), collection.allocation_size()),
+            KeptRows::Collection(collection) => (collection.size_in_bytes(), collection.allocation_size()),
         };
         self.metrics.storage += storage;
         self.metrics.peak_storage = self.metrics.peak_storage.max(storage);

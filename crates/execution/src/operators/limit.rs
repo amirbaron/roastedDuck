@@ -7,6 +7,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_planner::{BoundLimitNode, Expression};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value};
 
+use super::kept_rows::{KeptRows, KeptRowsScan, RowKeeper};
 use crate::operator::{
     ErasedOperator, ErasedSink, ErasedSource, OperatorPartitionInfo, OrderPreservationType, PartitionInfo,
     PhysicalOperator, PhysicalRef, SinkState,
@@ -360,7 +361,8 @@ impl Sink for PhysicalLimit {
         let count = (chunk.len() as u64).min(max_element - local.current_offset);
         let mut kept = DataChunk::default();
         slice_into(chunk, &mut kept, 0, count);
-        local.batches.entry(local.batch_index).or_default().push(kept);
+        let batch = local.batches.entry(local.batch_index).or_default();
+        batch.push(kept.compacted());
         local.current_offset += count;
         Ok(if local.current_offset == max_element {
             SinkResult::Finished
@@ -494,20 +496,20 @@ impl PhysicalOperator for PhysicalLimitPercent {
 }
 
 /// The buffered rows and the bounds, once known (`LimitPercentGlobalState`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LimitPercentGlobal {
     /// Rows seen, including those skipped by the offset.
     seen: u64,
     percent: Option<f64>,
     offset: Option<u64>,
-    chunks: Vec<DataChunk>,
+    rows: RowKeeper,
 }
 
 impl Sink for PhysicalLimitPercent {
     type Global = Mutex<LimitPercentGlobal>;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
         let percent = match &self.limit {
             BoundLimitNode::ConstantPercentage(percent) => Some(*percent),
             BoundLimitNode::ExpressionPercentage(_) => None,
@@ -520,7 +522,8 @@ impl Sink for PhysicalLimitPercent {
         Ok(Mutex::new(LimitPercentGlobal {
             percent,
             offset: initial(&self.offset, 0),
-            ..LimitPercentGlobal::default()
+            seen: 0,
+            rows: RowKeeper::new(&ctx.env.buffer_manager),
         }))
     }
 
@@ -567,7 +570,7 @@ impl Sink for PhysicalLimitPercent {
         if first < count {
             let mut kept = DataChunk::default();
             slice_into(chunk, &mut kept, first, count);
-            state.chunks.push(kept);
+            state.rows.push(&kept)?;
         }
         Ok(SinkResult::NeedMoreInput)
     }
@@ -581,66 +584,60 @@ impl Sink for PhysicalLimitPercent {
     }
 }
 
-/// The rows a buffering limit emits and the next chunk.
+/// The rows `LIMIT n%` emits: the first `emitted` of `rows`.
 #[derive(Debug)]
-pub struct BufferedChunks {
-    chunks: Vec<DataChunk>,
-    next: AtomicUsize,
+pub struct LimitPercentRows {
+    rows: KeptRows,
+    emitted: u64,
+    /// The next chunk to read, the number of rows before it and the read's state.
+    position: Mutex<(usize, u64, KeptRowsScan)>,
 }
 
 impl Source for PhysicalLimitPercent {
-    type Global = BufferedChunks;
+    type Global = LimitPercentRows;
     type Local = ();
 
-    fn global_source_state(&self, _: &ExecutionContext, sink: Option<&SinkState>) -> Result<BufferedChunks> {
+    fn global_source_state(
+        &self,
+        _: &ExecutionContext,
+        sink: Option<&SinkState>,
+    ) -> Result<LimitPercentRows> {
         let sink = sink
             .and_then(|state| state.downcast_ref::<Mutex<LimitPercentGlobal>>())
             .ok_or_else(|| Error::internal("LIMIT % source without its sink state"))?;
         let mut state = sink.lock().unwrap_or_else(PoisonError::into_inner);
-        let chunks = std::mem::take(&mut state.chunks);
-        let Some(percent) = state.percent else {
-            // LIMIT % with an expression over an empty input.
-            return Ok(BufferedChunks {
-                chunks: Vec::new(),
-                next: AtomicUsize::new(0),
-            });
-        };
-        let mut count: u64 = chunks.iter().map(|chunk| chunk.len() as u64).sum();
-        if count > 0 {
-            count += state.offset.unwrap_or_default();
-        }
-        if percent.is_nan() || !(0.0..=100.0).contains(&percent) {
-            return Err(Error::out_of_range(
-                "Limit percent out of range, should be between 0% and 100%",
-            ));
-        }
-        // Truncating like C++'s `idx_t(double)`.
-        let mut remaining = ((percent / 100.0 * count as f64) as u64).min(count);
-        let mut emitted = Vec::new();
-        for source in chunks {
-            if remaining == 0 {
-                break;
+        let rows = state.rows.take();
+        let mut emitted = 0;
+        // Without a percentage the input of LIMIT % with an expression was empty.
+        if let Some(percent) = state.percent {
+            let mut count = rows.count() as u64;
+            if count > 0 {
+                count += state.offset.unwrap_or_default();
             }
-            let take = remaining.min(source.len() as u64);
-            remaining -= take;
-            let mut kept = DataChunk::default();
-            slice_into(&source, &mut kept, 0, take);
-            emitted.push(kept);
+            if percent.is_nan() || !(0.0..=100.0).contains(&percent) {
+                return Err(Error::out_of_range(
+                    "Limit percent out of range, should be between 0% and 100%",
+                ));
+            }
+            // Truncating like C++'s `idx_t(double)`.
+            emitted = ((percent / 100.0 * count as f64) as u64).min(rows.count() as u64);
         }
-        Ok(BufferedChunks {
-            chunks: emitted,
-            next: AtomicUsize::new(0),
+        Ok(LimitPercentRows {
+            rows,
+            emitted,
+            position: Mutex::default(),
         })
     }
 
-    fn local_source_state(&self, _: &ExecutionContext, _: &BufferedChunks) -> Result<()> {
+    fn local_source_state(&self, _: &ExecutionContext, _: &LimitPercentRows) -> Result<()> {
         Ok(())
     }
 
-    fn progress(&self, global: &BufferedChunks) -> Option<f64> {
+    fn progress(&self, state: &LimitPercentRows) -> Option<f64> {
+        let (_, start, _) = *state.position.lock().unwrap_or_else(PoisonError::into_inner);
         Some(crate::operator::progress_fraction(
-            global.next.load(Ordering::Relaxed),
-            global.chunks.len(),
+            start as usize,
+            state.emitted as usize,
         ))
     }
 
@@ -648,11 +645,33 @@ impl Source for PhysicalLimitPercent {
         &self,
         _: &ExecutionContext,
         chunk: &mut DataChunk,
-        state: &BufferedChunks,
+        state: &LimitPercentRows,
         (): &mut (),
     ) -> Result<SourceResult> {
-        Ok(state.emit(chunk))
+        let mut position = state.position.lock().unwrap_or_else(PoisonError::into_inner);
+        let (index, start, scan) = &mut *position;
+        if *start >= state.emitted {
+            return Ok(SourceResult::Finished);
+        }
+        let mut source = DataChunk::default();
+        state.rows.read(scan, *index, &mut source)?;
+        let count = (state.emitted - *start).min(source.len() as u64);
+        slice_into(&source, chunk, 0, count);
+        *index += 1;
+        *start += count;
+        Ok(if *start < state.emitted {
+            SourceResult::HaveMoreOutput
+        } else {
+            SourceResult::Finished
+        })
     }
+}
+
+/// The rows a batch limit emits and the next chunk.
+#[derive(Debug)]
+pub struct BufferedChunks {
+    chunks: Vec<DataChunk>,
+    next: AtomicUsize,
 }
 
 impl BufferedChunks {

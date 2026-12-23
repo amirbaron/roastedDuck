@@ -157,7 +157,7 @@ impl Sink for PhysicalInsert {
     type Global = InsertGlobal;
     type Local = InsertLocal;
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
         let table = self.target.table(&self.transaction)?;
         // The append starts with the first row (`PhysicalInsert::Sink`): another statement
         // part appending to the table first (a data-modifying CTE) must have finished its
@@ -170,7 +170,7 @@ impl Sink for PhysicalInsert {
         Ok(InsertGlobal {
             table,
             append,
-            result: ModifyResult::default(),
+            result: ModifyResult::new(&ctx.env.buffer_manager),
             leftovers: Mutex::default(),
         })
     }
@@ -210,7 +210,7 @@ impl Sink for PhysicalInsert {
         table.local_append(state, chunk)?;
         global.result.add_count(chunk.len() as u64);
         if self.return_chunk {
-            global.result.push_returned(chunk.clone());
+            global.result.push_returned(chunk)?;
         }
         Ok(SinkResult::NeedMoreInput)
     }

@@ -2,18 +2,15 @@
 //! side, the NULL handling of their keys, and the evaluation of trailing conditions.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use roastedduck_ast::ExpressionType;
-use roastedduck_buffer::{BufferManager, MemoryTag};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::operator::{JoinCondition, JoinFilter};
+use roastedduck_row::PinProperties;
 use roastedduck_row::sort::{
     ExternalBlockIteratorState, NullOrder, OrderModifiers, OrderType, Sort, SortColumn, SortConfig,
     SortGlobalSinkState, SortKeyType, SortLocalSinkState, SortSource, SortedRun,
-};
-use roastedduck_row::{
-    ChunkIterator, HeapKeepAlive, PinProperties, RowPtr, TupleDataCollection, TupleDataLayout, ValidityType,
 };
 use roastedduck_types::{DataChunk, LogicalType, ValidityMask, Vector};
 
@@ -464,99 +461,6 @@ pub(crate) fn slice_sorted_payload(
         // payload) pinned until it is re-pinned; `keep_alive` holds those pins.
         unsafe { sorted.scan(&keys, decode_buffer, Some(&keep_alive), chunk) }
     })
-}
-
-/// Rows with random access by position, kept pinned (the positional join's buffered
-/// right side).
-#[derive(Debug)]
-pub struct MaterializedRows {
-    payload_types: Vec<LogicalType>,
-    payload: TupleDataCollection,
-    rows: Vec<RowPtr>,
-    keep_alive: HeapKeepAlive,
-}
-
-impl MaterializedRows {
-    /// Materializes columns `payload_columns` of `chunks`.
-    pub(crate) fn materialize(
-        buffer_manager: &BufferManager,
-        chunks: &[DataChunk],
-        payload_columns: &[usize],
-        payload_types: Vec<LogicalType>,
-    ) -> Result<Self> {
-        let layout_types = if payload_types.is_empty() {
-            vec![LogicalType::BOOLEAN]
-        } else {
-            payload_types.clone()
-        };
-        let layout = Arc::new(TupleDataLayout::new(layout_types, ValidityType::CanHaveNull)?);
-        let mut payload = TupleDataCollection::new(buffer_manager.clone(), layout, MemoryTag::OrderBy)?;
-        let mut append = payload.initialize_append(PinProperties::KeepEverythingPinned);
-        let mut total = 0;
-        for chunk in chunks {
-            let count = chunk.len();
-            let columns: Vec<Vector> = if payload_types.is_empty() {
-                vec![Vector::flat(LogicalType::BOOLEAN, count)]
-            } else {
-                payload_columns
-                    .iter()
-                    .map(|&column| chunk.column(column).clone())
-                    .collect()
-            };
-            payload.append(&mut append, &DataChunk::new(columns, count))?;
-            total += count;
-        }
-        payload.finalize_pin_state(&mut append.pin_state);
-        let mut rows = Vec::with_capacity(total);
-        if total > 0 {
-            let mut iterator = ChunkIterator::new(&payload, PinProperties::AlreadyPinned, false)?;
-            loop {
-                rows.extend_from_slice(iterator.row_locations());
-                if !iterator.next_chunk()? {
-                    break;
-                }
-            }
-        }
-        let keep_alive = payload.heap_keep_alive();
-        Ok(Self {
-            payload_types,
-            payload,
-            rows,
-            keep_alive,
-        })
-    }
-
-    /// Number of rows.
-    pub(crate) fn count(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// Gathers the payload of rows `indices` into `result`.
-    pub(crate) fn gather(&self, indices: &[u32], result: &mut DataChunk) -> Result<()> {
-        let count = indices.len();
-        let mut columns: Vec<Vector> = self
-            .payload_types
-            .iter()
-            .map(|ty| Vector::flat(ty.clone(), count.max(1)))
-            .collect();
-        let column_ids: Vec<usize> = (0..self.payload_types.len()).collect();
-        if count > 0 && !columns.is_empty() {
-            // SAFETY: every row of the payload stays pinned while `self` lives.
-            unsafe {
-                self.payload.gather(
-                    &self.rows,
-                    Some(indices),
-                    count,
-                    &column_ids,
-                    &mut columns,
-                    None,
-                    Some(&self.keep_alive),
-                )?;
-            }
-        }
-        result.set_columns(columns, count);
-        Ok(())
-    }
 }
 
 /// Keeps the rows of `sel` (or all `count` rows) where `left <comparison> right`

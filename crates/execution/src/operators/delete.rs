@@ -67,7 +67,9 @@ impl PhysicalDelete {
                 ));
             }
             for (&column, ty) in columns.iter().zip(&self.types) {
-                let index = usize::try_from(column).map_err(|_| roastedduck_common::Error::serialization("Invalid DELETE RETURNING column"))?;
+                let index = usize::try_from(column).map_err(|_| {
+                    roastedduck_common::Error::serialization("Invalid DELETE RETURNING column")
+                })?;
                 if input.get(index) != Some(ty) || index == self.row_id_index {
                     return Err(roastedduck_common::Error::serialization(
                         "Invalid DELETE RETURNING projection",
@@ -149,7 +151,7 @@ impl PhysicalOperator for PhysicalDelete {
 }
 
 /// The shared state of a delete.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DeleteGlobal {
     result: ModifyResult,
     /// The rows this statement returned as deleted (with `RETURNING`): a join can
@@ -161,8 +163,11 @@ impl Sink for PhysicalDelete {
     type Global = DeleteGlobal;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
-        Ok(DeleteGlobal::default())
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
+        Ok(DeleteGlobal {
+            result: ModifyResult::new(&ctx.env.buffer_manager),
+            deleted_row_ids: Mutex::default(),
+        })
     }
 
     fn local_sink_state(&self, _: &ExecutionContext, _: &Self::Global) -> Result<()> {
@@ -211,7 +216,7 @@ impl Sink for PhysicalDelete {
         if let Some(deleted) = returned {
             global
                 .result
-                .push_returned(Self::newly_deleted(global, &ids, deleted));
+                .push_returned(&Self::newly_deleted(global, &ids, deleted))?;
         }
         Ok(SinkResult::NeedMoreInput)
     }

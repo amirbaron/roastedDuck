@@ -120,7 +120,6 @@ pub struct StringHeap {
     chunks: Vec<Box<[u8]>>,
     used: usize,
     /// Memory owned elsewhere that strings may point into (see [`Vector::add_keep_alive`]).
-    #[expect(dead_code, reason = "held only to keep foreign string memory alive")]
     keep_alive: Option<KeepAlive>,
 }
 
@@ -1097,7 +1096,8 @@ impl Vector {
             return;
         };
         let capacity = self.capacity().max(last + 1);
-        self.validity_mut().set_all_invalid(rows.iter().copied(), capacity);
+        self.validity_mut()
+            .set_all_invalid(rows.iter().copied(), capacity);
         match self.ty.physical_type() {
             PhysicalType::Struct => {
                 if let Some(children) = self.struct_children_mut() {
@@ -1279,18 +1279,23 @@ impl Vector {
     /// The first `count` rows in a vector that holds nothing else, for operators that keep
     /// rows for long (DuckDB copies them into a `ColumnDataCollection`): a selection of a
     /// few rows of a large vector would otherwise keep the whole vector and its string
-    /// heaps alive. Full flat vectors are shared, not copied; LIST, STRUCT
-    /// and ARRAY rows are gathered but share their children's storage.
+    /// heaps alive, and values read in place would keep the blocks of a table in memory.
+    /// Full flat vectors with memory of their own are shared, not copied; LIST, STRUCT
+    /// and ARRAY rows are gathered but share their children's storage in that case.
     #[must_use]
     pub fn compacted(&self, count: usize) -> Self {
-        match &self.repr {
-            Repr::Constant(_) | Repr::Sequence { .. } => return self.clone(),
-            Repr::Flat(flat) if flat.capacity <= count => return self.clone(),
-            _ => {}
-        }
-        if self.ty.physical_type() != PhysicalType::Varchar {
-            return self.slice(&SelectionVector::incremental(count)).flattened(count);
-        }
+        let mut result = match &self.repr {
+            Repr::Constant(_) | Repr::Sequence { .. } => self.clone(),
+            Repr::Flat(flat) if flat.capacity <= count => self.clone(),
+            _ if self.ty.physical_type() == PhysicalType::Varchar => return self.with_copied_strings(count),
+            _ => self.slice(&SelectionVector::incremental(count)).flattened(count),
+        };
+        result.own_memory(count);
+        result
+    }
+
+    /// The first `count` strings, copied into a heap of the new vector.
+    fn with_copied_strings(&self, count: usize) -> Self {
         let mut result = Self::flat(self.ty.clone(), count.max(1));
         let mut values = Vec::with_capacity(count);
         for row in 0..count {
@@ -1303,6 +1308,57 @@ impl Vector {
         }
         result.values_mut::<StringT>()[..count].copy_from_slice(&values);
         result
+    }
+
+    /// Copies whatever the first `count` rows read from memory that belongs to somebody else,
+    /// such as a block pinned in the buffer manager, which this vector would keep there.
+    fn own_memory(&mut self, count: usize) {
+        if !self.reads_foreign_memory() {
+            return;
+        }
+        if let Repr::Shredded(data) = &self.repr {
+            self.repr = data.resolved().repr.clone();
+        }
+        let constant = matches!(self.repr, Repr::Constant(_));
+        let count = if constant { 1 } else { count };
+        if self.ty.physical_type() == PhysicalType::Varchar {
+            let mut copy = self.with_copied_strings(count);
+            if constant {
+                copy.make_constant();
+            }
+            *self = copy;
+            return;
+        }
+        let array_size = self.ty.array_child().map_or(0, |(_, size)| size as usize);
+        // Flattens other representations; their values are then copies.
+        let storage = self.storage_mut();
+        if storage.data.is_borrowed() {
+            storage.data = Arc::new((*storage.data).clone());
+        }
+        match &mut storage.aux {
+            Aux::List { child, size } => child.own_memory(*size),
+            Aux::Struct(children) => children.iter_mut().for_each(|child| child.own_memory(count)),
+            Aux::Array(child) => child.own_memory(count * array_size),
+            Aux::Strings(_) | Aux::External { .. } | Aux::None => {}
+        }
+    }
+
+    /// Whether values of this vector are in memory it only keeps alive.
+    fn reads_foreign_memory(&self) -> bool {
+        match &self.repr {
+            Repr::Flat(flat) | Repr::Constant(flat) => {
+                flat.data.is_borrowed()
+                    || match &flat.aux {
+                        Aux::Strings(heaps) => heaps.iter().any(|heap| heap.keep_alive.is_some()),
+                        Aux::List { child, .. } | Aux::Array(child) => child.reads_foreign_memory(),
+                        Aux::Struct(children) => children.iter().any(Self::reads_foreign_memory),
+                        Aux::External { .. } | Aux::None => false,
+                    }
+            }
+            Repr::Dictionary { child, .. } => child.reads_foreign_memory(),
+            Repr::Shredded(_) => true,
+            Repr::Sequence { .. } => false,
+        }
     }
 
     /// A flat copy of the first `count` rows (DuckDB's `Vector::Flatten` on a copy).
@@ -1499,6 +1555,56 @@ impl Vector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacted_vectors_own_their_memory() {
+        let numbers: Arc<Vec<u64>> = Arc::new((0..16).collect());
+        let text: Arc<Vec<u8>> = Arc::new(b"a string that is definitely not inlined".to_vec());
+        let borrowed = |ty: LogicalType, count: usize| {
+            let mut vector = Vector::flat(ty, count);
+            if vector.ty.physical_type() == PhysicalType::Varchar {
+                // SAFETY: the vector keeps the text alive.
+                let string = unsafe { StringT::from_raw(&text[..]) };
+                vector.values_mut::<StringT>().fill(string);
+                vector.add_keep_alive(text.clone());
+            } else {
+                let values = std::ptr::NonNull::from(&numbers[0]).cast();
+                // SAFETY: at most 16 aligned values, which the vector keeps alive unchanged.
+                unsafe { vector.borrow_values(values, numbers.clone()) };
+            }
+            vector
+        };
+        let fields = vec![
+            ("a".into(), LogicalType::UBIGINT),
+            ("b".into(), LogicalType::VARCHAR),
+        ];
+        let mut list = Vector::flat(LogicalType::list(LogicalType::UBIGINT), 4);
+        let entries: Vec<_> = (0..4).map(|row| ListEntry::new(row * 2, 2)).collect();
+        list.values_mut::<ListEntry>().copy_from_slice(&entries);
+        list.set_list_child(borrowed(LogicalType::UBIGINT, 8), 8);
+        let mut structs = Vector::flat(LogicalType::struct_type(fields), 4);
+        for child in structs.struct_children_mut().unwrap() {
+            *child = borrowed(child.ty.clone(), 4);
+        }
+        let mut constant = borrowed(LogicalType::VARCHAR, 1);
+        constant.make_constant();
+        let vectors = [
+            borrowed(LogicalType::UBIGINT, 4),
+            borrowed(LogicalType::VARCHAR, 4),
+            borrowed(LogicalType::VARCHAR, 8).slice(&SelectionVector::new(vec![3, 1, 0, 5])),
+            constant,
+            list,
+            structs,
+        ];
+        let kept: Vec<_> = vectors.iter().map(|vector| vector.compacted(4)).collect();
+        for (vector, kept) in vectors.iter().zip(&kept) {
+            for row in 0..4 {
+                assert_eq!(vector.get_value(row), kept.get_value(row));
+            }
+        }
+        drop(vectors);
+        assert_eq!((Arc::strong_count(&numbers), Arc::strong_count(&text)), (1, 1));
+    }
 
     #[test]
     fn nested_copies_retain_each_string_heap_once() {

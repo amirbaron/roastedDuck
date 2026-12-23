@@ -380,7 +380,7 @@ impl Sink for PhysicalBatchInsert {
             minimum_memory_per_thread,
             state: Mutex::default(),
             tasks: Mutex::default(),
-            result: ModifyResult::default(),
+            result: ModifyResult::new(&ctx.env.buffer_manager),
         })
     }
 

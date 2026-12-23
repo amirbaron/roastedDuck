@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use roastedduck_buffer::MemoryTag;
 use roastedduck_common::{Error, Result};
 use roastedduck_row::hash::hash_columns;
-use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection, ColumnDataScanState};
+use roastedduck_row::{ColumnDataAppendState, ColumnDataCollection};
 use roastedduck_types::{DataChunk, LogicalType, STANDARD_VECTOR_SIZE, Value, Vector};
 
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
@@ -28,69 +28,10 @@ use crate::operator::{
     ErasedSink, ErasedSource, OperatorPartitionData, OperatorPartitionInfo, OrderPreservationType,
     PhysicalOperator, PhysicalRef, SinkData, SinkState, set_estimated_cardinality,
 };
+use crate::operators::kept_rows::{KeptRows, KeptRowsScan, MAX_HEAP_CHUNKS, buffer_managed};
 use crate::operators::scan_batches::batch_offsets;
 use crate::operators::{CollectedRows, CollectorKind, PhysicalResultCollector};
 use crate::{ExecutionContext, Executor, QueryOptions, Sink, SinkFinalize, SinkResult, Source, SourceResult};
-
-/// The rows of a CTE.
-#[derive(Debug)]
-pub enum CteRows {
-    /// Chunks on the heap: a recursive CTE's recurring table and small working tables, and a
-    /// materialised CTE of columns the collection cannot hold (none, or `BIT`).
-    Chunks(Vec<DataChunk>),
-    /// The working table of a materialised CTE (`PhysicalCTE::working_table`) or a large one of
-    /// a recursive CTE, on the buffer manager: counted against `memory_limit`, and
-    /// spilled to the temporary directory when memory runs short.
-    Collection(ColumnDataCollection),
-}
-
-impl Default for CteRows {
-    fn default() -> Self {
-        Self::Chunks(Vec::new())
-    }
-}
-
-impl CteRows {
-    pub(crate) fn chunk_count(&self) -> usize {
-        match self {
-            Self::Chunks(chunks) => chunks.len(),
-            Self::Collection(collection) => collection.chunk_count(),
-        }
-    }
-
-    pub(crate) fn count(&self) -> usize {
-        match self {
-            Self::Chunks(chunks) => chunks.iter().map(DataChunk::len).sum(),
-            Self::Collection(collection) => collection.count(),
-        }
-    }
-
-    /// Reads chunk `index`, which exists, for the thread that owns `scan`.
-    fn read(&self, scan: &mut CteRowsScan, index: usize, chunk: &mut DataChunk) -> Result<()> {
-        match self {
-            Self::Chunks(chunks) => {
-                let source = &chunks[index];
-                chunk.set_columns(source.columns().to_vec(), source.len());
-                Ok(())
-            }
-            Self::Collection(collection) => {
-                if scan.columns.is_empty() {
-                    scan.columns = (0..collection.column_count()).collect();
-                }
-                collection.fetch_chunk(&mut scan.state, index, &scan.columns, chunk)
-            }
-        }
-    }
-}
-
-/// One thread's reads of [`CteRows`] (`ColumnDataLocalScanState`): the blocks of the chunk it
-/// read last, pinned until it reads the next.
-#[derive(Debug, Default)]
-struct CteRowsScan {
-    state: ColumnDataScanState,
-    /// The indexes of all columns.
-    columns: Vec<usize>,
-}
 
 /// The rows a CTE reference reads: the materialised CTE, or a recursive CTE's working
 /// table for the current iteration.
@@ -102,7 +43,7 @@ pub struct CteData {
     /// Recursive working tables have no materialized definition.
     order: Option<OrderPreservationType>,
     batches: bool,
-    rows: Mutex<Arc<CteRows>>,
+    rows: Mutex<Arc<KeptRows>>,
     /// Includes scans in other pipeline graphs (e.g. a recursive CTE).
     consumers: AtomicUsize,
     /// The CTE operator materialising these rows (unset for recursive working tables),
@@ -137,14 +78,14 @@ impl CteData {
     }
 
     fn set(&self, chunks: Vec<DataChunk>) {
-        self.set_rows(CteRows::Chunks(chunks));
+        self.set_rows(KeptRows::Chunks(chunks));
     }
 
-    fn set_rows(&self, rows: CteRows) {
+    fn set_rows(&self, rows: KeptRows) {
         *self.rows.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(rows);
     }
 
-    fn snapshot(&self) -> Arc<CteRows> {
+    fn snapshot(&self) -> Arc<KeptRows> {
         Arc::clone(&self.rows.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
@@ -335,10 +276,7 @@ impl PhysicalCte {
     /// readers require a copy and spilling is unavailable, retain the existing
     /// in-memory chunk fallback for those readers.
     fn buffer_managed(&self, ctx: &ExecutionContext) -> bool {
-        let types = self.children[0].types();
-        !types.is_empty()
-            && ColumnDataCollection::supports(types)
-            && ctx.env.buffer_manager.has_temporary_directory()
+        buffer_managed(&ctx.env.buffer_manager, self.children[0].types())
     }
 }
 
@@ -353,30 +291,29 @@ enum CteBatch {
 impl CteBatch {
     /// Finish the append before queuing this batch. An earlier worker may
     /// need the buffer manager to evict these blocks in order to finish.
-    fn finish(self) -> CteRows {
+    fn finish(self) -> KeptRows {
         match self {
             Self::Collection(collection, mut append) => {
                 collection.finalize_append(&mut append);
-                CteRows::Collection(collection)
+                KeptRows::Collection(collection)
             }
             Self::Chunks(mut local) => {
                 local.flush();
-                CteRows::Chunks(local.chunks)
+                KeptRows::Chunks(local.chunks)
             }
         }
     }
 }
 
-impl CteRows {
-    fn append_to(self, rows: &mut Self) -> Result<()> {
-        match (rows, self) {
-            (Self::Collection(table), Self::Collection(batch)) => table.combine(batch),
-            (Self::Chunks(chunks), Self::Chunks(mut batch)) => {
-                chunks.append(&mut batch);
-                Ok(())
-            }
-            _ => Err(Error::internal("CTE sink states of different kinds")),
+/// Adds the rows of `batch` to those of a materialised CTE, which are of the same kind.
+fn append_rows(batch: KeptRows, rows: &mut KeptRows) -> Result<()> {
+    match (rows, batch) {
+        (KeptRows::Collection(table), KeptRows::Collection(batch)) => table.combine(batch),
+        (KeptRows::Chunks(chunks), KeptRows::Chunks(mut batch)) => {
+            chunks.append(&mut batch);
+            Ok(())
         }
+        _ => Err(Error::internal("CTE sink states of different kinds")),
     }
 }
 
@@ -388,9 +325,9 @@ pub struct CteSinkLocal {
 
 #[derive(Debug, Default)]
 pub struct CteGlobal {
-    rows: CteRows,
+    rows: KeptRows,
     /// Preserve gaps and UNION arm ordering without allocating empty batches.
-    batches: BTreeMap<u64, CteRows>,
+    batches: BTreeMap<u64, KeptRows>,
 }
 
 impl PhysicalCte {
@@ -415,7 +352,7 @@ impl PhysicalCte {
         let batch = batch.finish();
         let mut state = global.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.data.batches {
-            return batch.append_to(&mut state.rows);
+            return append_rows(batch, &mut state.rows);
         }
         if state.batches.insert(local.index, batch).is_some() {
             return Err(Error::internal("Multiple writers for one materialized CTE batch"));
@@ -431,7 +368,7 @@ impl Sink for PhysicalCte {
     fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
         let mut state = CteGlobal::default();
         if self.buffer_managed(ctx) {
-            state.rows = CteRows::Collection(ColumnDataCollection::new(
+            state.rows = KeptRows::Collection(ColumnDataCollection::new(
                 ctx.env.buffer_manager.clone(),
                 self.children[0].types().to_vec(),
                 MemoryTag::ColumnData,
@@ -481,7 +418,7 @@ impl Sink for PhysicalCte {
     fn finalize(&self, _: &ExecutionContext, global: &mut Self::Global) -> Result<SinkFinalize> {
         let state = global.get_mut().unwrap_or_else(PoisonError::into_inner);
         for batch in std::mem::take(&mut state.batches).into_values() {
-            batch.append_to(&mut state.rows)?;
+            append_rows(batch, &mut state.rows)?;
         }
         self.data.set_rows(std::mem::take(&mut state.rows));
         Ok(SinkFinalize::Ready)
@@ -596,7 +533,7 @@ impl PhysicalOperator for PhysicalCteScan {
 /// One thread's scan of a CTE, with the chunks it claimed and has not read yet.
 #[derive(Debug, Default)]
 pub struct CteScanLocal {
-    scan: CteRowsScan,
+    scan: KeptRowsScan,
     batch_index: u64,
     claimed: std::ops::Range<usize>,
 }
@@ -612,7 +549,7 @@ fn chunks_per_claim(chunk_count: usize) -> usize {
 /// even when its collection spans multiple chunks or segments.
 #[derive(Debug)]
 pub struct CteScanGlobal {
-    rows: Arc<CteRows>,
+    rows: Arc<KeptRows>,
     next: AtomicUsize,
     offsets: Option<Vec<usize>>,
 }
@@ -634,11 +571,11 @@ impl Source for PhysicalCteScan {
         let offsets = ctx.source_batch_size.map(|size| {
             let threads = ctx.env.threads();
             match &*rows {
-                CteRows::Chunks(chunks) => {
+                KeptRows::Chunks(chunks) => {
                     let sizes = chunks.iter().map(DataChunk::len);
                     batch_offsets(sizes.clone(), sizes.sum(), size, threads)
                 }
-                CteRows::Collection(collection) => {
+                KeptRows::Collection(collection) => {
                     batch_offsets(collection.chunk_row_counts(), collection.count(), size, threads)
                 }
             }
@@ -786,7 +723,7 @@ impl PhysicalRecursiveCte {
         plan: &PhysicalRef,
         ctx: &ExecutionContext,
         recursive: Option<&mut RecursiveExecution>,
-    ) -> Result<CteRows> {
+    ) -> Result<KeptRows> {
         // Each worker buffers its result privately. The collector
         // publishes the chunks at combine, before the next epoch starts.
         let mut collector = PhysicalResultCollector::with_kind(
@@ -814,8 +751,8 @@ impl PhysicalRecursiveCte {
             None => Executor::execute_with(&root, Arc::clone(&ctx.env), &options)?,
         };
         Ok(match PhysicalResultCollector::take_rows(&state)? {
-            CollectedRows::Chunks(chunks) => CteRows::Chunks(CteLocal::pack_frontier(chunks)?),
-            CollectedRows::Collection(collection) => CteRows::Collection(collection),
+            CollectedRows::Chunks(chunks) => KeptRows::Chunks(CteLocal::pack_frontier(chunks)?),
+            CollectedRows::Collection(collection) => KeptRows::Collection(collection),
         })
     }
 
@@ -833,14 +770,14 @@ impl PhysicalRecursiveCte {
         &self,
         ctx: &ExecutionContext,
         seen: &mut Groups,
-        produced: CteRows,
+        produced: KeptRows,
         execution: &RecursiveExecution,
-    ) -> Result<CteRows> {
+    ) -> Result<KeptRows> {
         let collection = match produced {
-            CteRows::Chunks(chunks) => {
-                return Ok(CteRows::Chunks(seen.new_rows(ctx, &self.types, chunks, execution)?));
+            KeptRows::Chunks(chunks) => {
+                return Ok(KeptRows::Chunks(seen.new_rows(ctx, &self.types, chunks, execution)?));
             }
-            CteRows::Collection(collection) => collection,
+            KeptRows::Collection(collection) => collection,
         };
         let mut rows = ColumnDataCollection::new(
             ctx.env.buffer_manager.clone(),
@@ -865,12 +802,9 @@ impl PhysicalRecursiveCte {
             }
         }
         rows.finalize_append(&mut append);
-        Ok(CteRows::Collection(rows))
+        Ok(KeptRows::Collection(rows))
     }
 }
-
-/// How many chunks of an iteration a thread keeps on the heap (up to 128K rows).
-const MAX_HEAP_CHUNKS: usize = 64;
 
 impl PhysicalOperator for PhysicalRecursiveCte {
     fn name(&self) -> &'static str {
@@ -922,7 +856,7 @@ struct RecursiveProgress {
 }
 
 impl RecursiveProgress {
-    fn begin(&mut self, rows: &CteRows) {
+    fn begin(&mut self, rows: &KeptRows) {
         self.previous = self.current;
         self.current = rows.count();
         self.start = self.emitted;
@@ -958,10 +892,10 @@ struct Iteration {
     /// Distinct rows for UNION or persistent aggregate states by key slot.
     seen: Groups,
     /// The non-empty chunks this iteration produced; the next iteration's working table.
-    rows: CteRows,
+    rows: KeptRows,
     /// The next chunk of `rows` to return.
     next: usize,
-    scan: CteRowsScan,
+    scan: KeptRowsScan,
     /// The rows of the recurring table without `USING KEY`.
     recurring: Vec<DataChunk>,
     /// The keyed table of `USING KEY`.
@@ -1212,14 +1146,14 @@ impl PhysicalRecursiveCte {
         ctx: &ExecutionContext,
         seen: &mut Groups,
         keyed: &mut KeyedRows,
-        mut produced: CteRows,
+        mut produced: KeptRows,
         execution: &mut RecursiveExecution,
-    ) -> Result<CteRows> {
-        if let CteRows::Chunks(chunks) = &mut produced {
+    ) -> Result<KeptRows> {
+        if let KeptRows::Chunks(chunks) = &mut produced {
             chunks.retain(|chunk| !chunk.is_empty());
         }
         if let Some(keys) = &self.key_columns {
-            let CteRows::Chunks(produced) = produced else {
+            let KeptRows::Chunks(produced) = produced else {
                 return Err(Error::internal("USING KEY iterations are collected in chunks"));
             };
             let seen = seen.single()?;
@@ -1258,10 +1192,10 @@ impl PhysicalRecursiveCte {
                     }
                     return keyed
                         .selected_chunks(&self.types, changed.into_iter())
-                        .map(CteRows::Chunks);
+                        .map(KeptRows::Chunks);
                 }
             }
-            return Ok(CteRows::Chunks(produced));
+            return Ok(KeptRows::Chunks(produced));
         }
         if self.union_all {
             Ok(produced)
@@ -1353,7 +1287,7 @@ impl Source for PhysicalRecursiveCte {
                 seen,
                 rows,
                 next: 0,
-                scan: CteRowsScan::default(),
+                scan: KeptRowsScan::default(),
                 recurring: Vec::new(),
                 keyed,
                 finished: false,
@@ -1401,7 +1335,7 @@ impl Source for PhysicalRecursiveCte {
                             )?;
                         }
                     }
-                    iteration.rows = CteRows::Chunks(iteration.keyed.chunks(&self.types)?);
+                    iteration.rows = KeptRows::Chunks(iteration.keyed.chunks(&self.types)?);
                     if let Some(start) = start {
                         iteration.execution.finish_drain(start);
                     }
@@ -1412,7 +1346,7 @@ impl Source for PhysicalRecursiveCte {
             }
             if let Some(recurring) = &self.recurring_table {
                 if returns_iterations {
-                    if let CteRows::Chunks(chunks) = &iteration.rows {
+                    if let KeptRows::Chunks(chunks) = &iteration.rows {
                         iteration.recurring.extend(chunks.iter().cloned());
                     }
                     recurring.set(iteration.recurring.clone());
@@ -1422,7 +1356,7 @@ impl Source for PhysicalRecursiveCte {
             }
             anchor = false;
             iteration.execution.begin(&iteration.rows);
-            iteration.scan = CteRowsScan::default();
+            iteration.scan = KeptRowsScan::default();
             self.working_table.set_rows(std::mem::take(&mut iteration.rows));
             let mut run = || self.run(&self.parts[1], ctx, Some(&mut iteration.execution));
             let produced = match self

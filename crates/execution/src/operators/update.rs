@@ -151,7 +151,7 @@ impl PhysicalUpdate {
                 columns[column] = updates.column(index).clone();
             }
             columns.extend(old.into_iter().flatten());
-            global.result.push_returned(DataChunk::new(columns, ids.len()));
+            global.result.push_returned(&DataChunk::new(columns, ids.len()))?;
         }
         Ok(())
     }
@@ -202,7 +202,7 @@ impl PhysicalUpdate {
             let count = new_rows.len();
             let mut columns = new_rows.into_columns();
             columns.extend(old.into_iter().flatten());
-            global.result.push_returned(DataChunk::new(columns, count));
+            global.result.push_returned(&DataChunk::new(columns, count))?;
         }
         Ok(())
     }
@@ -212,9 +212,9 @@ impl Sink for PhysicalUpdate {
     type Global = UpdateGlobal;
     type Local = ();
 
-    fn global_sink_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
+    fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
         Ok(UpdateGlobal {
-            result: ModifyResult::default(),
+            result: ModifyResult::new(&ctx.env.buffer_manager),
             updated_rows: Mutex::default(),
             append: self.shared_append.clone().unwrap_or_default(),
         })
