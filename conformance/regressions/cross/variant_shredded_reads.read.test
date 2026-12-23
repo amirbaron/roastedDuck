@@ -85,9 +85,11 @@ SELECT i, v::VARCHAR, variant_typeof(v), v IS NULL, v.a, v.a IS NULL FROM forced
 7	{'a': 3, 'c': [1]}	OBJECT(a, c)	false	3	false
 
 query IIIIII
-SELECT count(*), count(v.id), count(v.nested), count(v.nested.x), count(v.name), count(v.other) FROM objects;
+SELECT count(*), count(*) FILTER (v.id IS NOT NULL), count(*) FILTER (v.nested IS NOT NULL),
+    count(*) FILTER (v.nested.x IS NOT NULL), count(*) FILTER (v.name IS NOT NULL), count(*) FILTER (v.other IS NOT NULL)
+FROM objects;
 ----
-69100	69100	69100	69100	69100	100
+69100	69000	68930	68930	68930	100
 
 query II
 SELECT count(*) FILTER (WHERE v.id IS NULL), count(*) FILTER (WHERE v.nested.x IS NULL) FROM objects;

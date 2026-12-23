@@ -670,6 +670,8 @@ CHECKPOINT x;
 SELECT count(*) FROM t WHERE v.a::BIGINT > 990000;   -- DuckDB: 0, roastedDuck: 9999
 ```
 
+`count(v.a)` counts the rows of such a row group even if they have no field `a`.
+
 roastedDuck records that such a row group is not shredded, which DuckDB reads and merges
 correctly. It does not use the statistics of a table from a file if values are stored
 unshredded, because DuckDB may have written them.

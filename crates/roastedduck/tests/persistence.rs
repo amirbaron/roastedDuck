@@ -1163,6 +1163,26 @@ fn unshredded_row_groups_count_in_the_statistics_of_a_variant() {
     assert_eq!(rows_of_the_unshredded_group(&mut con), expected);
 }
 
+/// `count(v.a)` may only become `count(*)` if every row group has the field.
+#[test]
+fn a_field_that_an_unshredded_row_group_lacks_is_not_counted() {
+    let path = temp_path("variant-missing-field");
+    let (_database, mut con) = open(":memory:");
+    con.query(format!("ATTACH '{path}' AS g (ROW_GROUP_SIZE 2048)"))
+        .unwrap();
+    con.query("USE g").unwrap();
+    con.query("SET variant_minimum_shredding_size = 1000").unwrap();
+    con.query(
+        "CREATE TABLE t AS SELECT CASE WHEN i < 2100 THEN {'a': i}::VARIANT ELSE {'b': i}::VARIANT END AS v
+         FROM range(2500) r(i)",
+    )
+    .unwrap();
+    con.query("CHECKPOINT g").unwrap();
+    let counts = con.query("SELECT count(*), count(v.a), count(v.b) FROM t").unwrap();
+    let counts: Vec<_> = (0..3).map(|column| counts.value(column, 0).to_string()).collect();
+    assert_eq!(counts, ["2500", "2100", "400"]);
+}
+
 #[test]
 fn statistics_that_duckdb_wrote_for_some_variant_row_groups_are_not_used() {
     let path = temp_path("variant-statistics-of-duckdb");
