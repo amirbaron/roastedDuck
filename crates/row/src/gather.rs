@@ -9,7 +9,7 @@ use std::sync::Arc;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{ListEntry, PhysicalType, TypeInfo, Vector};
 
-use crate::heap::{Targets, ensure_capacity, read_elements};
+use crate::heap::{Targets, ensure_capacity, mark_null, read_elements};
 use crate::layout::TupleDataLayout;
 use crate::row::{RowPtr, copy, is_valid, load};
 
@@ -159,10 +159,7 @@ pub(crate) unsafe fn gather_column(
             ),
         }
     }
-    if !nulls.is_empty() {
-        let capacity = target.row_capacity();
-        target.validity_mut().set_all_invalid(nulls, capacity);
-    }
+    mark_null(target, nulls);
     Ok(())
 }
 

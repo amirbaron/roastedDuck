@@ -982,6 +982,24 @@ impl Shell {
         source: ResultSource,
         pager_overwrite: PagerMode,
     ) -> Result<SuccessState> {
+        let stream = match &source {
+            ResultSource::Stream(stream) => Some(stream.id()),
+            ResultSource::Materialized(_) => None,
+        };
+        let rendered = self.render_source(renderer, source, pager_overwrite);
+        // A value that cannot be printed leaves the rest of the result unread.
+        if let (Err(_), Some(id), Some(conn)) = (&rendered, stream, self.conn.as_mut()) {
+            conn.close_query(id);
+        }
+        rendered
+    }
+
+    fn render_source(
+        &mut self,
+        renderer: &mut dyn ShellRenderer,
+        source: ResultSource,
+        pager_overwrite: PagerMode,
+    ) -> Result<SuccessState> {
         let mut result = RenderingQueryResult::new(source);
         self.conn()?;
         let (Some(conn), state) = (self.conn.as_mut(), &mut self.state) else {

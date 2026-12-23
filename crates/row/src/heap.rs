@@ -180,6 +180,21 @@ fn type_error(vector: &Vector) -> Error {
     ))
 }
 
+/// Marks `rows` of `target` NULL, and with them the elements of an ARRAY and the fields of a
+/// STRUCT (DuckDB's `FlatVector::SetNull`).
+pub(crate) fn mark_null(target: &mut Vector, rows: Vec<usize>) {
+    if rows.is_empty() {
+        return;
+    }
+    match target.logical_type().physical_type() {
+        PhysicalType::Array | PhysicalType::Struct => target.set_rows_null(&rows),
+        _ => {
+            let capacity = target.row_capacity();
+            target.validity_mut().set_all_invalid(rows, capacity);
+        }
+    }
+}
+
 /// Decodes an element block of `n` elements at `*heap` into `target`, advancing `*heap`.
 /// Non-inlined strings point into the heap: the caller keeps it alive.
 ///
@@ -302,10 +317,7 @@ pub(crate) unsafe fn read_elements(
                 }
             }
         }
-        if !nulls.is_empty() {
-            let capacity = target.row_capacity();
-            target.validity_mut().set_all_invalid(nulls, capacity);
-        }
+        mark_null(target, nulls);
     }
     Ok(())
 }

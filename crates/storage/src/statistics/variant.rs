@@ -507,7 +507,8 @@ fn merge_shredding(stats: &BaseStatistics, other: &BaseStatistics) -> Option<Bas
             Some(wrap_typed_value(new_typed, untyped))
         }
         _ => {
-            if typed_type.id() != other_type.id() {
+            // DECIMALs of another width or scale cannot be merged either.
+            if typed_type != other_type {
                 return None;
             }
             let mut merged = typed.clone();
