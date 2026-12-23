@@ -213,6 +213,15 @@ impl Pullup<'_> {
             }
         }
         let stop = op.node_id();
+        // The projection maps of the crossed operators count the columns of the old layout,
+        // and drop columns that a moved projection still reads. Unused columns are removed
+        // again later. (DuckDB 2.0.1 leaves the maps, and fails to bind such columns.)
+        for (depth, &child) in self.path[top..].iter().enumerate() {
+            let crossed = at_mut(self.root, &self.path[..top + depth]);
+            if let Some(map) = projection_map_mut(crossed, child) {
+                map.clear();
+            }
+        }
         if !computed {
             replace.visit_operator_until(self.root, Some(stop));
             let op = at_mut(self.root, &self.path);

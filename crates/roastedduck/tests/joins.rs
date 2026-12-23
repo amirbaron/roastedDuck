@@ -311,3 +311,32 @@ fn rows_returned_by_a_write_are_estimated() {
         "EXPLAIN INSERT INTO target SELECT i FROM range(5000) t(i)",
     );
 }
+
+/// A projection above a join reads columns that the join left out before it was moved there.
+/// `DuckDB` 2.0.1 fails with "Failed to bind column reference".
+#[test]
+fn projections_of_a_lateral_join_are_pulled_up() {
+    let mut connection = connect();
+    for statement in [
+        "CREATE TABLE customers AS FROM (VALUES (1, 'a'), (2, 'b')) t(id, name)",
+        "CREATE TABLE orders AS FROM (VALUES (1, 5), (2, 6)) t(cust, total)",
+        "CREATE VIEW v AS SELECT 'web' AS source, cust, total FROM orders",
+    ] {
+        connection.query(statement).unwrap();
+    }
+    let result = connection
+        .query(
+            "SELECT * FROM customers c JOIN LATERAL \
+             (SELECT c.name, v.source, v.total FROM v WHERE v.cust = c.id) x ON true ORDER BY id",
+        )
+        .unwrap();
+    let rows: Vec<String> = (0..result.row_count())
+        .map(|row| {
+            (0..result.column_count())
+                .map(|column| result.value(column, row).to_varchar().unwrap())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    assert_eq!(rows, ["1,a,a,web,5", "2,b,b,web,6"]);
+}
