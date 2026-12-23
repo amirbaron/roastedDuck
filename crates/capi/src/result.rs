@@ -230,7 +230,8 @@ pub(crate) fn client_chunk_count(result: &MaterializedResult) -> usize {
 }
 
 /// Chunk `index` as a client sees it, `None` after the last one: a copy in flat vectors, and all
-/// but the last chunk have `STANDARD_VECTOR_SIZE` rows, as in DuckDB's `ColumnDataCollection`.
+/// but the last chunk have `STANDARD_VECTOR_SIZE` rows. In DuckDB's `ColumnDataCollection` there can be
+/// smaller ones between them, where the rows of several threads or of a `UNION ALL` meet.
 pub(crate) fn client_chunk(
     result: &MaterializedResult,
     index: usize,
