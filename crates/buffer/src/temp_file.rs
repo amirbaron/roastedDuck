@@ -1,7 +1,7 @@
 //! Temporary files for evicted buffers (DuckDB's `TemporaryFileManager`).
 //!
 //! Buffers of the default block size are written into shared files named
-//! `duckdb_temp_storage_<SIZE>-<index>.tmp`, one slot per buffer. Freed slots are reused,
+//! `duckdb_temp_<pid>_<instance>_storage_<SIZE>-<index>.tmp`, one slot per buffer. Freed slots are reused,
 //! and files shrink (truncate) when their last slots are freed and disappear when empty.
 //! Every growth is checked against `max_temp_directory_size`.
 //!
@@ -34,6 +34,7 @@ use crate::error::{io_error, out_of_memory};
 use crate::file_buffer::{FileBuffer, FileBufferType};
 use crate::manager::TemporaryFileAccess;
 use crate::os;
+use crate::temp_owner::{TemporaryFileOwner, sweep_abandoned_files};
 
 /// Slot size classes of temporary files (DuckDB's `TemporaryBufferSize`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -295,7 +296,13 @@ impl TemporaryFile {
                 .create(true)
                 .truncate(true)
                 .open(&self.path)
-                .map_err(|err| io_error(format!("Cannot open file \"{}\": {err}", self.path.display())))?;
+                .map_err(|err| {
+                    io_error(format!(
+                        "Cannot open file \"{}\": {}",
+                        self.path.display(),
+                        roastedduck_common::os_error_text(&err)
+                    ))
+                })?;
             state.file = Some(Arc::new(file));
         }
         state
@@ -579,6 +586,8 @@ struct ManagerState {
 /// Owns the shared temporary files of one directory (DuckDB's `TemporaryFileManager`).
 pub(crate) struct TemporaryFileManager {
     directory: PathBuf,
+    /// The start of every file name: whose files they are.
+    file_prefix: String,
     access: Arc<OnceLock<TemporaryFileAccess>>,
     state: Mutex<ManagerState>,
     pub(crate) disk: DiskUsage,
@@ -589,12 +598,14 @@ pub(crate) struct TemporaryFileManager {
 impl TemporaryFileManager {
     fn new(
         directory: PathBuf,
+        file_prefix: String,
         access: Arc<OnceLock<TemporaryFileAccess>>,
         size_on_disk: Arc<AtomicU64>,
         encryption: Arc<TemporaryFileEncryption>,
     ) -> Self {
         Self {
             directory,
+            file_prefix,
             access,
             encryption,
             state: Mutex::new(ManagerState::default()),
@@ -618,7 +629,8 @@ impl TemporaryFileManager {
 
     fn file_path(&self, file: FileIdentifier) -> PathBuf {
         self.directory.join(format!(
-            "duckdb_temp_storage_{}-{}.tmp",
+            "{}storage_{}-{}.tmp",
+            self.file_prefix,
             file.size.name(),
             file.file_index
         ))
@@ -824,6 +836,7 @@ fn default_max_swap(path: &Path) -> u64 {
 pub(crate) struct TemporaryDirectoryHandle {
     path: PathBuf,
     created_directory: bool,
+    owner: TemporaryFileOwner,
     pub(crate) manager: TemporaryFileManager,
 }
 
@@ -877,31 +890,39 @@ impl TemporaryDirectoryHandle {
                     }
                 })?;
         }
-        let manager = TemporaryFileManager::new(path.clone(), access, size_on_disk, encryption);
+        let owner = TemporaryFileOwner::claim(&path)?;
+        sweep_abandoned_files(&path);
+        let manager = TemporaryFileManager::new(
+            path.clone(),
+            owner.file_prefix(),
+            access,
+            size_on_disk,
+            encryption,
+        );
         manager.set_max_swap_space(max_swap_space)?;
         Ok(Self {
             path,
             created_directory,
+            owner,
             manager,
         })
+    }
+
+    /// The file of a block that is not of the default size (`GetTemporaryPath`).
+    pub(crate) fn block_path(&self, block_id: BlockId) -> PathBuf {
+        self.path
+            .join(format!("{}block-{block_id}.block", self.owner.file_prefix()))
     }
 }
 
 impl Drop for TemporaryDirectoryHandle {
     fn drop(&mut self) {
-        // Cleanup failures leave stray files behind but must not abort shutdown.
+        // Failures leave stray files behind, which a later process removes, but must not abort
+        // shutdown.
+        self.owner.remove_files(&self.path);
         if self.created_directory {
-            let _ = std::fs::remove_dir_all(&self.path);
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(&self.path) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-            if is_file && entry.file_name().to_string_lossy().starts_with("duckdb_temp_") {
-                let _ = std::fs::remove_file(entry.path());
-            }
+            // Fails if anything else is in it: another instance may use it too.
+            let _ = std::fs::remove_dir(&self.path);
         }
     }
 }

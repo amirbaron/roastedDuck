@@ -2,7 +2,7 @@
 
 use std::alloc::Layout;
 use std::fs::OpenOptions;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -246,10 +246,6 @@ impl ManagerShared {
         lock(&self.temporary_directory.handle).clone()
     }
 
-    fn temporary_block_path(&self, block_id: BlockId) -> PathBuf {
-        Path::new(&self.temp_path()).join(format!("duckdb_temp_block-{block_id}.block"))
-    }
-
     fn evicted(&self, tag: MemoryTag) -> &AtomicU64 {
         &self.evicted_data_per_tag[tag.index()]
     }
@@ -271,7 +267,7 @@ impl ManagerShared {
         // Other sizes go into a file of their own: [size][header size][buffer], with the
         // buffer's nonce and tag in front of it when encrypted. Only a
         // completed write counts as evicted data.
-        let path = self.temporary_block_path(block_id);
+        let path = handle.block_path(block_id);
         let encrypted = self.encryption.enabled();
         let offset = if encrypted {
             16 + ENCRYPTED_BUFFER_HEADER_SIZE as u64
@@ -337,7 +333,7 @@ impl ManagerShared {
             self.evicted(tag).fetch_sub(size, Ordering::Relaxed);
             return Ok(buffer);
         }
-        let path = self.temporary_block_path(block_id);
+        let path = handle.block_path(block_id);
         let read_error =
             |err: std::io::Error| io_error(format!("Could not read from file \"{}\": {err}", path.display()));
         let file = OpenOptions::new().read(true).open(&path).map_err(read_error)?;
@@ -402,7 +398,7 @@ impl ManagerShared {
             self.evicted(tag).fetch_sub(size, Ordering::Relaxed);
             return Ok(());
         }
-        let path = self.temporary_block_path(block_id);
+        let path = handle.block_path(block_id);
         if let Ok(metadata) = std::fs::metadata(&path) {
             self.evicted(tag).fetch_sub(memory_usage, Ordering::Relaxed);
             std::fs::remove_file(&path)

@@ -165,7 +165,7 @@ fn spills_to_temp_files_and_reads_back() {
     assert!(buffers.has_files_in_temporary_directory());
     let files = buffers.temporary_files();
     assert_eq!(files.len(), 1);
-    assert!(files[0].path.ends_with("duckdb_temp_storage_DEFAULT-0.tmp"));
+    assert!(files[0].path.ends_with("_storage_DEFAULT-0.tmp"));
     assert_eq!(buffers.used_swap(), 32 * BLOCK as u64);
 
     // Every block reads back intact, in any order.
@@ -201,7 +201,7 @@ fn odd_sized_buffers_spill_to_their_own_files() {
     assert!(
         files[0]
             .path
-            .ends_with(&format!("duckdb_temp_block-{}.block", big_block.block_id()))
+            .ends_with(&format!("_block-{}.block", big_block.block_id()))
     );
     drop(filler);
     let pin = buffers.pin(&big_block).unwrap();
@@ -516,7 +516,7 @@ fn encrypted_temp_files_hide_their_data() {
     let files = buffers.temporary_files();
     let default_file = files
         .iter()
-        .find(|file| file.path.ends_with("duckdb_temp_storage_DEFAULT-0.tmp"))
+        .find(|file| file.path.ends_with("_storage_DEFAULT-0.tmp"))
         .unwrap();
     // Each slot is preceded by its 32-byte nonce and tag.
     assert_eq!(default_file.size % (BLOCK as u64 + 32), 0);
@@ -528,7 +528,7 @@ fn encrypted_temp_files_hide_their_data() {
     }
     let block_file = files
         .iter()
-        .find(|file| file.path.contains("duckdb_temp_block-"))
+        .find(|file| file.path.contains("_block-"))
         .unwrap();
     assert_eq!(
         std::fs::metadata(&block_file.path).unwrap().len(),
