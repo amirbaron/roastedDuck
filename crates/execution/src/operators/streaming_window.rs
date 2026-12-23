@@ -14,7 +14,9 @@ use roastedduck_planner::{Expression, ExpressionType};
 use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Value, Vector};
 
 use crate::aggregate_hashtable::GroupedAggregateHashTable;
-use crate::operator::{ErasedOperator, PhysicalOperator, PhysicalRef, set_estimated_cardinality};
+use crate::operator::{
+    ErasedOperator, OrderPreservationType, PhysicalOperator, PhysicalRef, set_estimated_cardinality,
+};
 use crate::window::WindowExpression;
 use crate::window::aggregate_states::WindowAggregateStates;
 use crate::window::collection::copy_into;
@@ -629,6 +631,9 @@ impl PhysicalOperator for PhysicalStreamingWindow {
     }
     fn as_operator(&self) -> Option<&dyn ErasedOperator> {
         Some(self)
+    }
+    fn operator_order(&self) -> OrderPreservationType {
+        OrderPreservationType::FixedOrder
     }
 
     fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {

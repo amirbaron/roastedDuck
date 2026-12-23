@@ -49,6 +49,12 @@ SELECT upper(payload) AS p, count(*) FROM probe JOIN build ON probe.k = build.k 
 A LONGER PAYLOAD STRING 6	343
 A LONGER PAYLOAD STRING 6 AGAIN	343
 
+# A streaming window reads the rows in order, whatever its sink needs
+query II
+SELECT count(*), bool_and(i > previous) FROM (SELECT i, lag(i, 1, -1) OVER () AS previous FROM (SELECT i FROM probe WHERE (k = 3 AND i % 20480 < 2048) OR (k < 20 AND i % 20480 >= 2048)))
+----
+144436	true
+
 # Rows keep their order when chunks of a few rows are combined
 query II
 SELECT count(*), bool_and(i > previous) FROM (SELECT i, lag(i, 1, -1) OVER () AS previous FROM (SELECT i FROM probe WHERE hash(i) % 97 = 3))

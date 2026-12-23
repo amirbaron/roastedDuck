@@ -848,10 +848,11 @@ fn select_and(
     sel: Option<&[u32]>,
     count: usize,
     true_sel: Option<&mut Vec<u32>>,
-    mut false_sel: Option<&mut Vec<u32>>,
+    false_sel: Option<&mut Vec<u32>>,
 ) -> Result<usize> {
     let mut current: Option<Vec<u32>> = sel.map(<[u32]>::to_vec);
     let mut current_count = count;
+    let mut failed_rows = Vec::new();
     for (child, child_state) in children.iter().zip(&mut state.children) {
         let mut passing = Vec::with_capacity(current_count);
         let mut failing = Vec::new();
@@ -864,9 +865,7 @@ fn select_and(
             Some(&mut passing),
             false_sel.is_some().then_some(&mut failing),
         )?;
-        if let Some(false_sel) = false_sel.as_deref_mut() {
-            false_sel.extend_from_slice(&failing);
-        }
+        failed_rows = merge_sorted(failed_rows, failing);
         current_count = passed;
         current = Some(passing);
         if current_count == 0 {
@@ -875,6 +874,9 @@ fn select_and(
     }
     if let Some(true_sel) = true_sel {
         true_sel.extend_from_slice(current.as_deref().unwrap_or_default());
+    }
+    if let Some(false_sel) = false_sel {
+        false_sel.extend_from_slice(&failed_rows);
     }
     Ok(current_count)
 }
