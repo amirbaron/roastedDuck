@@ -27,6 +27,15 @@ fn replace_table_indexes(
     for child in &mut op.children {
         replace_table_indexes(optimizer, child, replacements);
     }
+    if let LogicalKind::EmptyResult { bindings, .. } = &op.kind {
+        // The operators that defined these tables are gone.
+        for binding in bindings {
+            replacements
+                .entry(binding.table_index)
+                .or_insert_with(|| optimizer.generate_table_index());
+        }
+        return;
+    }
     let mut replace = |index: &mut u64| {
         let new_index = optimizer.generate_table_index();
         replacements.insert(*index, new_index);
@@ -57,8 +66,14 @@ fn replace_table_indexes(
         LogicalKind::DependentJoin(join) if join.join.join_type == JoinType::Mark => {
             replace(&mut join.join.mark_index);
         }
+        LogicalKind::AnyJoin {
+            join_type: JoinType::Mark,
+            mark_index,
+            ..
+        } => replace(mark_index),
         LogicalKind::Insert(insert) => replace(&mut insert.table_index),
         LogicalKind::Delete(delete) => replace(&mut delete.table_index),
+        LogicalKind::Update(update) => replace(&mut update.table_index),
         LogicalKind::CopyToFile(copy) => replace(&mut copy.table_index),
         LogicalKind::MergeInto(merge) => replace(&mut merge.table_index),
         _ => {}
@@ -75,6 +90,13 @@ fn replace_bindings(op: &mut LogicalOperator, replacements: &HashMap<u64, u64>) 
                     if let Some(&index) = replacements.get(&binding.table_index) {
                         binding.table_index = index;
                     }
+                }
+            }
+        }
+        LogicalKind::EmptyResult { bindings, .. } => {
+            for binding in bindings {
+                if let Some(&index) = replacements.get(&binding.table_index) {
+                    binding.table_index = index;
                 }
             }
         }

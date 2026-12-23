@@ -1,0 +1,63 @@
+# name: conformance/regressions/optimizer_plan_copies.test
+# description: Plans that the optimizer copies or shares keep their column bindings
+# group: [regressions]
+
+statement ok
+PRAGMA enable_verification
+
+statement ok
+CREATE TABLE a AS SELECT i AS g FROM range(5) t(i);
+
+statement ok
+CREATE TABLE b AS SELECT i AS k FROM range(3) t(i);
+
+# An inlined CTE that ends in an empty result gets its own table indexes in every copy
+query III
+WITH empty AS ((FROM b LIMIT 0) LIMIT 4)
+SELECT a.g, x.k, y.k
+FROM a JOIN empty x ON a.g = x.k JOIN empty y ON y.k = a.g, b;
+----
+
+query II
+WITH empty AS ((FROM b LIMIT 0) LIMIT 4)
+SELECT a.g, count(x.k) FROM a LEFT JOIN empty x ON a.g = x.k LEFT JOIN empty y ON y.k = a.g GROUP BY ALL ORDER BY ALL;
+----
+0	0
+1	0
+2	0
+3	0
+4	0
+
+# A subplan whose parts became shared scans may no longer offer the columns another
+# occurrence needs, and is then not shared itself
+statement ok
+CREATE TABLE facts(k BIGINT, g DOUBLE, s DOUBLE);
+
+statement ok
+INSERT INTO facts VALUES (1, 1, 5), (2, 0, NULL), (3, 7, 6);
+
+statement ok
+CREATE TABLE keys(k SMALLINT, s BOOLEAN);
+
+statement ok
+INSERT INTO keys VALUES (1, true), (0, false), (4, NULL);
+
+statement ok
+CREATE TABLE dims(k SMALLINT, g DOUBLE);
+
+statement ok
+INSERT INTO dims VALUES (1, 10), (0, 0), (NULL, 3);
+
+statement ok
+CREATE TABLE one AS SELECT 1::DOUBLE AS d;
+
+statement ok
+CREATE VIEW shared AS SELECT f.g AS k, d.g, f.s
+FROM facts f LEFT JOIN (keys x JOIN (FROM dims ORDER BY g) d ON (d.k::BOOL OR x.s)) ON f.k::BOOL;
+
+query I
+SELECT count(*) FROM (SELECT 1 FROM one JOIN (
+	(SELECT k FROM shared GROUP BY 1) p JOIN (keys JOIN shared q ON q.g::BOOL) r ON r.k::BOOL
+) ON (SELECT count(s.k) FROM shared s WHERE s.s IS DISTINCT FROM s.s) = 0);
+----
+0

@@ -423,6 +423,10 @@ impl CommonSubplanFinder {
                 // Earlier materializations made it not worth it.
                 continue;
             }
+            if !self.select_primary_again(plan, position)? {
+                // Occurrences that now read earlier materializations no longer have the columns.
+                continue;
+            }
             let cte_index = optimizer.generate_table_index();
             let cte_name = format!("__common_subplan_{cte_number}");
             cte_number += 1;
@@ -435,6 +439,29 @@ impl CommonSubplanFinder {
             clear_projection_maps(plan);
         }
         Ok(())
+    }
+
+    /// Selects the primary occurrence from what the occurrences can expose now: earlier
+    /// materializations replaced parts of them by scans of fewer columns.
+    fn select_primary_again(&mut self, plan: &LogicalOperator, position: usize) -> Result<bool> {
+        let expanded = self.subplans[position]
+            .subplans
+            .iter()
+            .map(|subplan| {
+                let path = find_path(plan, self.resolve(subplan.slot))
+                    .ok_or_else(|| Error::internal("CommonSubplanOptimizer: subplan not found"))?;
+                Ok(self.canonical_bindings(expanded_bindings(node_at(plan, &path)?)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let subplans = &mut self.subplans[position].subplans;
+        for (subplan, expanded) in subplans.iter_mut().zip(expanded) {
+            subplan.expanded_bindings = expanded;
+        }
+        let Some(primary) = select_primary(subplans) else {
+            return Ok(false);
+        };
+        subplans.swap(0, primary);
+        Ok(true)
     }
 
     /// Materializes one subplan as a CTE above its occurrences.
