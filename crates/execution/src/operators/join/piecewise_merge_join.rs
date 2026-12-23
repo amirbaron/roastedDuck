@@ -651,6 +651,10 @@ impl Operator for PhysicalPiecewiseMergeJoin {
     type Global = SinkState;
     type Local = MergeJoinProbeState;
 
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
+
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<SinkState> {
         Err(Error::internal("merge join probe requires its sink state"))
     }

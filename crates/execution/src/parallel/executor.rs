@@ -43,6 +43,8 @@ pub struct QueryOptions {
     pub profiler: Option<Arc<QueryProfiler>>,
     /// The `preserve_insertion_order` setting.
     pub preserve_insertion_order: bool,
+    /// `debug_enable_caching_operators`: filters and joins combine chunks of a few rows.
+    pub combine_small_chunks: bool,
     /// The client's interrupt flag (DuckDB's `ClientContext::interrupted`): once set, the
     /// query's tasks fail with `INTERRUPT Error: Interrupted!`.
     pub client_interrupted: Option<Arc<AtomicBool>>,
@@ -82,6 +84,7 @@ impl Default for QueryOptions {
             progress_verification: None,
             profiler: None,
             preserve_insertion_order: true,
+            combine_small_chunks: true,
             client_interrupted: None,
             estimates: CardinalityEstimates::default(),
             operator_memory_limit: None,
@@ -190,6 +193,8 @@ impl QueryExecution {
             force_external: options.force_external,
             verify_parallelism: options.verify_parallelism,
             force_fetch_row: options.force_fetch_row,
+            combine_small_chunks: options.combine_small_chunks,
+            preserve_insertion_order: options.preserve_insertion_order,
             logger: opener.as_ref().and_then(|opener| opener.logger()),
             estimates: options.estimates.clone(),
             deadline: options.deadline,

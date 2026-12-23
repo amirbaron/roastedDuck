@@ -74,7 +74,6 @@ a requirement.
 | test | asserts | rustdb |
 |---|---|---|
 | `test/issues/internal/test_5457.test` | `EXPLAIN SELECT 42` fails under `memory_limit='300KiB'` | explains it within the limit |
-| `test/sql/settings/enable_caching_operators.test_slow` | a hash-join probe over 8 MB strings with caching operators enabled runs out of memory under `memory_limit='300mb'` | streams the strings through within the limit |
 | `test/sql/json/issues/read_json_memory_usage.test` | `read_json_objects` with 8 threads runs out of memory under `memory_limit='50MiB'` | reads the file within the limit |
 
 ## C ABI extension bridge: implemented components, final verification pending

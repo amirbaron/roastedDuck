@@ -10,8 +10,9 @@ use std::time::Instant;
 use roastedduck_common::{Error, Result};
 use roastedduck_types::{DataChunk, STANDARD_VECTOR_SIZE};
 
+use super::chunk_cache::ChunkCache;
 use super::cte_exchange::BatchCursor;
-use super::pipeline::{BATCH_INCREMENT, Pipeline, SharedState};
+use super::pipeline::{BATCH_INCREMENT, CachingMode, Pipeline, SharedState};
 use crate::operator::{
     ErasedOperator, ErasedSink, ErasedSource, OperatorPartitionInfo, PartitionInfo, PhysicalRef,
 };
@@ -113,6 +114,8 @@ pub(crate) struct PipelineExecutor {
     states: PipelineStates,
     local_source_state: Box<dyn Any + Send>,
     buffered_cursor: BatchCursor,
+    /// Per operator: the rows held back because they came in small chunks.
+    caches: Vec<Option<ChunkCache>>,
     /// Per operator.
     intermediate_states: Vec<Box<dyn Any + Send>>,
     /// Taken by the final combine.
@@ -196,10 +199,18 @@ impl PipelineExecutor {
         };
         chunks.push(output_chunk(&pipeline.source));
         let mut finished_processing_idx = None;
+        let caching = pipeline.caching_mode(&ctx.client);
+        let mut caches = Vec::with_capacity(pipeline.operators.len());
         for (index, op) in pipeline.operators.iter().enumerate() {
             let operator = role(op, |op| op.as_operator())?;
             intermediate_states.push(operator.local_operator_state(&ctx, states.operators[index].as_ref())?);
             chunks.push(output_chunk(op));
+            let cached = operator.combines_small_chunks() && !operator.requires_final_execute();
+            caches.push(match caching {
+                CachingMode::None => None,
+                _ if !cached => None,
+                mode => ChunkCache::new(op.types(), mode == CachingMode::Ordered),
+            });
             if states.no_output_possible[index] {
                 // A join already knows it produces nothing: skip the pipeline.
                 finished_processing_idx = Some(usize::MAX);
@@ -217,6 +228,7 @@ impl PipelineExecutor {
             states,
             local_source_state,
             buffered_cursor: BatchCursor::default(),
+            caches,
             intermediate_states,
             local_sink_state: Some(local_sink_state),
             chunks,
@@ -411,11 +423,9 @@ impl PipelineExecutor {
             FlushState::NotStarted => (self.finished_processing_idx.unwrap_or(0), true),
         };
         while index < self.pipeline.operators.len() {
-            if !self.operator(index)?.requires_final_execute() {
-                index += 1;
-                continue;
-            }
-            if !again && self.in_process_operators.is_empty() {
+            let cached = self.caches[index].as_ref().is_some_and(|cache| !cache.is_empty());
+            let holds_rows = cached || self.operator(index)?.requires_final_execute();
+            if self.in_process_operators.is_empty() && !(again && holds_rows) {
                 again = true;
                 index += 1;
                 continue;
@@ -426,7 +436,10 @@ impl PipelineExecutor {
                 let output = index + 1;
                 self.chunks[output].reset();
                 let started = self.start_timer();
-                again = {
+                again = if let Some(cache) = self.caches[index].as_mut().filter(|_| cached) {
+                    cache.flush(&mut self.chunks[output]);
+                    false
+                } else {
                     let operator = role(&self.pipeline.operators[index], |op| op.as_operator())?;
                     operator.final_execute(
                         &self.ctx,
@@ -447,7 +460,15 @@ impl PipelineExecutor {
                     self.remaining_sink_chunk = true;
                     return Ok(false);
                 }
-                PushResult::NeedMoreInput | PushResult::Finished => {}
+                PushResult::NeedMoreInput => {}
+                PushResult::Finished => {
+                    // What an operator holds is of no use once a later one is finished.
+                    let finished = self.finished_processing_idx.unwrap_or(index);
+                    if finished > index {
+                        index = finished;
+                        again = true;
+                    }
+                }
             }
         }
         self.flush = FlushState::Done;
@@ -654,16 +675,26 @@ impl PipelineExecutor {
             }
             let operator_idx = current_idx - 1;
             let started = self.start_timer();
-            let result = {
+            let continuation = self.caches[operator_idx]
+                .as_mut()
+                .and_then(ChunkCache::take_continuation);
+            let result = if let Some((chunk, result)) = continuation {
+                self.chunks[current_idx] = chunk;
+                result
+            } else {
                 let (before, after) = self.chunks.split_at_mut(current_idx);
                 let operator = role(&self.pipeline.operators[operator_idx], |op| op.as_operator())?;
-                operator.execute(
+                let result = operator.execute(
                     &self.ctx,
                     &before[operator_idx],
                     &mut after[0],
                     self.states.operators[operator_idx].as_ref(),
                     self.intermediate_states[operator_idx].as_mut(),
-                )?
+                )?;
+                match &mut self.caches[operator_idx] {
+                    Some(cache) => cache.apply(&mut after[0], result)?,
+                    None => result,
+                }
             };
             self.record(current_idx, started);
             match result {
@@ -716,8 +747,14 @@ impl PipelineExecutor {
     fn fetch_from_source(&mut self) -> Result<SourceResult> {
         // A LIMIT in the reader can close an exchange before a later
         // UNION arm or another worker of this arm starts pulling rows.
-        if self.direct_consumers.is_empty() && self.pipeline.materialized_consumers == 0
-            && self.pipeline.buffered_output.as_ref().is_some_and(|exchange| exchange.is_closed()) {
+        if self.direct_consumers.is_empty()
+            && self.pipeline.materialized_consumers == 0
+            && self
+                .pipeline
+                .buffered_output
+                .as_ref()
+                .is_some_and(|exchange| exchange.is_closed())
+        {
             self.pipeline.early_exit();
             return Ok(SourceResult::Finished);
         }
@@ -764,6 +801,13 @@ impl PipelineExecutor {
             exchange.finish();
         }
         for mut consumer in std::mem::take(&mut self.direct_consumers) {
+            while !consumer.try_flush_caching_operators(&mut ExecutionBudget::new(usize::MAX))? {
+                if consumer.remaining_sink_chunk {
+                    return Err(Error::internal(
+                        "Direct CTE consumer did not take its last rows synchronously",
+                    ));
+                }
+            }
             consumer.push_finalize()?;
         }
         let local = self.local_sink_state.take().ok_or_else(|| {

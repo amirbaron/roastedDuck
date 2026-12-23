@@ -424,6 +424,10 @@ impl Operator for KeyJoin {
     type Global = ();
     type Local = ProbeCursor;
 
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
+
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<()> {
         Ok(())
     }

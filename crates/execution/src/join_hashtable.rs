@@ -8,6 +8,8 @@
 //! non-equality conditions with a [`RowMatcher`] and walks the chains in lockstep
 //! ([`ScanStructure`]), exactly like DuckDB, so results come out in DuckDB's order.
 
+mod dictionaries;
+
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,10 +23,13 @@ use roastedduck_row::{
     PinProperties, RadixPartitioning, RowMatcher, RowPtr, ScanState, TupleDataCollection, TupleDataLayout,
     ValidityType,
 };
-use roastedduck_types::{DataChunk, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector, VectorKind};
+use roastedduck_types::{
+    DataChunk, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Value, Vector, VectorKind,
+};
 
 use crate::aggregate_hashtable::{AggregateObject, GroupedAggregateHashTable, initial_capacity};
 use crate::operators::join::{self, propagates_build_side};
+use dictionaries::{DistinctKeys, OutputDictionaries, load_row_number};
 
 /// The error of a scalar subquery (SINGLE join) that finds more than one row.
 pub(crate) const SCALAR_SUBQUERY_ERROR: &str = "More than one row returned by a subquery used as an expression - \
@@ -441,6 +446,8 @@ pub struct JoinHashTable {
     /// A zeroed row that ends chains (`dead_end`).
     dead_end: Box<[u64]>,
     heap_keep_alive: Option<HeapKeepAlive>,
+    /// The output columns as dictionaries, if the build side is small (`dict_arrays`).
+    output_dictionaries: Option<OutputDictionaries>,
     /// Whether gathered strings are copied into the output instead of referencing the
     /// table's heap: an external join builds its partitions in rounds, and a reference that
     /// outlives its round would keep the round's heap pinned while the next round is built
@@ -577,6 +584,7 @@ impl JoinHashTable {
             pointer_table: None,
             dead_end,
             heap_keep_alive: None,
+            output_dictionaries: None,
             own_gathered_strings: false,
             radix_bits: Self::INITIAL_RADIX_BITS,
             load_factor: Self::DEFAULT_LOAD_FACTOR,
@@ -1030,6 +1038,22 @@ impl JoinHashTable {
         self.finalized = true;
     }
 
+    /// The next row of the chain `row` is in, null at its end (`GetNextPointer`).
+    ///
+    /// # Safety
+    /// `row` must be a pinned row of this finalized table, or its dead end.
+    #[inline]
+    unsafe fn next_in_chain(&self, row: RowPtr) -> RowPtr {
+        // SAFETY: the pointer slot holds the next row, or the row's number if there are
+        // output dictionaries.
+        unsafe {
+            match &self.output_dictionaries {
+                None => load_pointer(row, self.pointer_offset),
+                Some(dictionaries) => dictionaries.next(load_row_number(row, self.pointer_offset)),
+            }
+        }
+    }
+
     fn use_salt(&self) -> bool {
         self.capacity() > USE_SALT_THRESHOLD
     }
@@ -1044,8 +1068,24 @@ impl JoinHashTable {
     // ---------------------------------------------------------------------------------
 
     /// Prepares `scan` for the probe `keys` and finds the chain of every probe row whose
-    /// equality keys exist (`Probe`). `precomputed_hashes` are the keys' hashes, if known.
+    /// equality keys exist (`Probe`). `precomputed_hashes` are the keys' hashes, if known:
+    /// those of a join that builds its table in rounds, for which nothing found in one round
+    /// holds in the next.
     pub fn probe(
+        &self,
+        scan: &mut ScanStructure,
+        keys: &DataChunk,
+        state: &mut ProbeState,
+        precomputed_hashes: Option<&Vector>,
+    ) -> Result<()> {
+        if precomputed_hashes.is_none() && self.probe_distinct_keys(scan, keys, state)? {
+            return Ok(());
+        }
+        self.probe_rows(scan, keys, state, precomputed_hashes)
+    }
+
+    /// Looks up the key of every row of `keys` (see [`Self::probe`]).
+    fn probe_rows(
         &self,
         scan: &mut ScanStructure,
         keys: &DataChunk,
@@ -1679,6 +1719,8 @@ impl JoinHashTable {
         self.reset_rows();
         self.pointer_table = None;
         self.heap_keep_alive = None;
+        self.output_dictionaries = None;
+        self.dead_end.fill(0);
         self.current_partitions.fill(false);
         self.finalized = false;
     }
@@ -2003,6 +2045,8 @@ pub struct ProbeState {
     ht_offsets_and_salts: Vec<u64>,
     keys_to_compare: Vec<u32>,
     keys_no_match: Vec<u32>,
+    /// What the values of dictionary and constant keys match.
+    distinct: Option<Box<DistinctKeys>>,
 }
 
 impl ProbeState {
@@ -2263,7 +2307,7 @@ impl ScanStructure {
             let pointer = &mut self.pointers[row as usize];
             // SAFETY: chain pointers are pinned rows of `ht` (or its dead end), whose
             // pointer column holds the next row of the chain.
-            *pointer = unsafe { load_pointer(*pointer, ht.pointer_offset) };
+            *pointer = unsafe { ht.next_in_chain(*pointer) };
             if !pointer.is_null() {
                 next.push(row);
             }
@@ -2285,6 +2329,11 @@ impl ScanStructure {
         previous: &mut [Vector],
         columns: &mut Vec<Vector>,
     ) -> Result<()> {
+        // SAFETY: the selected rows are pinned rows of `ht`.
+        if let Some(vectors) = unsafe { ht.dictionary_output(rows, scan_sel, count) } {
+            columns.extend(vectors);
+            return Ok(());
+        }
         for (index, &column) in ht.output_columns.iter().enumerate() {
             let mut vector = match previous.get_mut(left_columns + index) {
                 // Reuse the buffer of the last output chunk's column when nothing else
@@ -2431,7 +2480,7 @@ impl ScanStructure {
                         }
                         loop {
                             found_flag(pointer, ht.tuple_size).store(1, Ordering::Relaxed);
-                            let next = load_pointer(pointer, ht.pointer_offset);
+                            let next = ht.next_in_chain(pointer);
                             if next.is_null() {
                                 break;
                             }

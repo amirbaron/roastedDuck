@@ -804,6 +804,9 @@ impl Sink for PhysicalHashJoin {
                 let mut table = global.hash_table.write().unwrap_or_else(PoisonError::into_inner);
                 table.finish_parallel_finalize(finalize.chains_longer_than_one.load(Ordering::Acquire));
                 table.mark_finalized();
+                let probe_rows = ctx.client.estimates.get(&self.children[0]);
+                let build_types = self.types.get(self.lhs_output_columns.len()..).unwrap_or_default();
+                table.prepare_output_dictionaries(build_types, probe_rows)?;
                 table.set_prefix_range_build(None);
                 let deferred = std::mem::take(
                     &mut *finalize
@@ -1210,6 +1213,10 @@ pub struct HashJoinProbeState {
 impl Operator for PhysicalHashJoin {
     type Global = SinkState;
     type Local = HashJoinProbeState;
+
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
 
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<SinkState> {
         Err(Error::internal("hash join probe requires its sink state"))

@@ -7192,6 +7192,7 @@ impl Connection {
             force_external: self.settings.force_external(),
             verify_parallelism: self.settings.verify_parallelism,
             force_fetch_row: self.settings.enabled("debug_force_fetch_row"),
+            combine_small_chunks: !self.settings.turned_off("debug_enable_caching_operators"),
             stack,
             deadline: self.query_deadline,
             verification_casts: (self.settings.debug_verify_vector()

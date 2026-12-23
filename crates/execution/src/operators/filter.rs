@@ -86,6 +86,10 @@ impl Operator for PhysicalFilter {
     type Global = ();
     type Local = FilterState;
 
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
+
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<()> {
         Ok(())
     }

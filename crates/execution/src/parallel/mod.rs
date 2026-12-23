@@ -2,6 +2,7 @@
 //! meta pipelines, the event graph that orders them, and the per-thread pipeline
 //! executor.
 
+mod chunk_cache;
 mod cte_delivery;
 mod cte_exchange;
 mod event;

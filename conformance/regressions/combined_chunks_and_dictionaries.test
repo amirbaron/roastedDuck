@@ -1,0 +1,86 @@
+# name: conformance/regressions/combined_chunks_and_dictionaries.test
+# description: Small chunks combined between operators, and joins that return dictionaries
+# group: [regressions]
+
+statement ok
+CREATE TABLE probe AS SELECT i, i % 50 AS k, CASE WHEN i % 7 = 0 THEN NULL ELSE 'key ' || (i % 50) END AS s FROM range(400000) t(i)
+
+statement ok
+CREATE TABLE build AS SELECT i AS k, 'key ' || i AS s, CASE WHEN i % 5 = 0 THEN NULL ELSE 'a longer payload string ' || i END AS payload, i * 1.5 AS d, DATE '2020-01-01' + i::INTEGER AS day FROM range(0, 100, 2) t(i)
+
+statement ok
+INSERT INTO build SELECT k, s, payload || ' again', d, day FROM build WHERE k < 20
+
+# The build side is small enough to be returned as dictionaries, with duplicates, NULLs and
+# keys that are dictionaries themselves
+foreach combine true false
+
+statement ok
+SET debug_enable_caching_operators=${combine}
+
+query IIIII
+SELECT count(*), count(payload), count(DISTINCT payload), sum(length(payload)), sum(d) FROM probe JOIN build USING (s)
+----
+239999	192000	28	5266284	7097106.0
+
+query III
+SELECT payload, count(*), min(i) FROM probe LEFT JOIN build USING (s) GROUP BY payload ORDER BY payload NULLS FIRST LIMIT 5
+----
+NULL	276571	0
+a longer payload string 12	6857	12
+a longer payload string 12 again	6857	12
+a longer payload string 14	6857	64
+a longer payload string 14 again	6857	64
+
+query IIII
+SELECT count(*), count(probe.i), count(payload), max(day) FROM probe FULL JOIN build ON probe.s = build.s AND probe.i % 3 = 0
+----
+422883	422858	64020	2020-04-08
+
+query III
+SELECT probe.s IS NULL, count(*), count(DISTINCT build.k) FROM probe RIGHT JOIN build ON probe.s = build.s AND probe.i > 399000 GROUP BY ALL ORDER BY ALL
+----
+false	599	25
+true	25	25
+
+query II
+SELECT upper(payload) AS p, count(*) FROM probe JOIN build ON probe.k = build.k AND probe.s = build.s WHERE probe.i % 1000 = 6 GROUP BY p ORDER BY p NULLS LAST LIMIT 4
+----
+A LONGER PAYLOAD STRING 6	343
+A LONGER PAYLOAD STRING 6 AGAIN	343
+
+# Rows keep their order when chunks of a few rows are combined
+query II
+SELECT count(*), bool_and(i > previous) FROM (SELECT i, lag(i, 1, -1) OVER () AS previous FROM (SELECT i FROM probe WHERE hash(i) % 97 = 3))
+----
+4131	true
+
+query II
+SELECT i, s FROM probe WHERE i % 40000 = 8 LIMIT 6
+----
+8	key 8
+40008	key 8
+80008	key 8
+120008	NULL
+160008	key 8
+200008	key 8
+
+query II
+SELECT i, s FROM probe WHERE i % 40000 = 8 LIMIT 3 OFFSET 4
+----
+160008	key 8
+200008	key 8
+240008	key 8
+
+# Strings made by an operator outlive the chunk they were made in
+query II
+SELECT count(*), min(x) FROM (SELECT 'made by a projection ' || i AS x FROM probe WHERE i % 1777 = 5) WHERE x LIKE '%5'
+----
+23	made by a projection 106625
+
+query II
+SELECT count(*), sum(len(l)) FROM (SELECT [i, i + 1] AS l FROM probe WHERE i % 1777 = 5) WHERE l[1] % 2 = 0
+----
+113	226
+
+endloop

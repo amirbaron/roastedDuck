@@ -135,6 +135,10 @@ impl Operator for PhysicalCrossProduct {
     type Global = Arc<Vec<DataChunk>>;
     type Local = CrossProductExecutor;
 
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
+
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<Self::Global> {
         Err(Error::internal("cross product probe requires its sink state"))
     }

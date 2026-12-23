@@ -801,6 +801,7 @@ impl PhysicalRecursiveCte {
             force_external: ctx.client.force_external,
             verify_parallelism: ctx.client.verify_parallelism,
             force_fetch_row: ctx.client.force_fetch_row,
+            combine_small_chunks: ctx.client.combine_small_chunks,
             debug_verify_vector: ctx.client.debug_verify_vector,
             verification_casts: ctx.client.verification_casts.clone(),
             ..QueryOptions::default()

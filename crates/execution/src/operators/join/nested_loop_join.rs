@@ -423,6 +423,10 @@ impl Operator for PhysicalNestedLoopJoin {
     type Global = SinkState;
     type Local = NestedLoopJoinProbeState;
 
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
+
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<SinkState> {
         Err(Error::internal("nested loop join probe requires its sink state"))
     }

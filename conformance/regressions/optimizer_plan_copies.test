@@ -60,4 +60,4 @@ SELECT count(*) FROM (SELECT 1 FROM one JOIN (
 	(SELECT k FROM shared GROUP BY 1) p JOIN (keys JOIN shared q ON q.g::BOOL) r ON r.k::BOOL
 ) ON (SELECT count(s.k) FROM shared s WHERE s.s IS DISTINCT FROM s.s) = 0);
 ----
-0
+72

@@ -1123,6 +1123,16 @@ impl Settings {
             .unwrap_or(10 * 1024 * 1024)
     }
 
+    /// Whether boolean option `option` was set to false.
+    pub(crate) fn turned_off(&self, option: &str) -> bool {
+        self.assigned.iter().any(|(name, value)| {
+            *name == option
+                && value
+                    .to_varchar()
+                    .is_ok_and(|text| text.eq_ignore_ascii_case("false") || text == "0")
+        })
+    }
+
     /// Whether boolean option `option` was set to true.
     pub(crate) fn enabled(&self, option: &str) -> bool {
         self.assigned.iter().any(|(name, value)| {

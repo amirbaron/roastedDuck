@@ -58,6 +58,10 @@ pub struct QueryClient {
     /// `debug_force_fetch_row`: table scans fetch every row on its own
     /// (`TableScanOptions::force_fetch_row`).
     pub force_fetch_row: bool,
+    /// `debug_enable_caching_operators`: filters and joins combine chunks of a few rows.
+    pub combine_small_chunks: bool,
+    /// The `preserve_insertion_order` setting.
+    pub preserve_insertion_order: bool,
     /// The connection's loggers (`Logger::Get(context)`).
     pub logger: Option<Arc<dyn roastedduck_function::logging::ClientLogger>>,
     /// The estimated cardinality of the plan's operators.

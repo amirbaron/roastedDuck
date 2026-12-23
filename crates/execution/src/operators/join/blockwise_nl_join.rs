@@ -271,6 +271,10 @@ impl Operator for PhysicalBlockwiseNLJoin {
     type Global = SinkState;
     type Local = BlockwiseNLJoinState;
 
+    fn combines_small_chunks(&self) -> bool {
+        true
+    }
+
     fn global_operator_state(&self, _: &ExecutionContext) -> Result<SinkState> {
         Err(Error::internal(
             "blockwise nested loop join probe requires its sink state",

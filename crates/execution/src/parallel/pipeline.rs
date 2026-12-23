@@ -18,6 +18,15 @@ pub(crate) type SharedState = Arc<dyn Any + Send + Sync>;
 /// (`PipelineBuildState::BATCH_INCREMENT`).
 pub(crate) const BATCH_INCREMENT: u64 = 10_000_000_000_000;
 
+/// How operators may hold rows back to combine small chunks (`OperatorCachingMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CachingMode {
+    None,
+    /// The rows of the pipeline keep their order.
+    Ordered,
+    Unordered,
+}
+
 /// One pipeline of a query (DuckDB's `Pipeline`): its operators are fixed once the plan
 /// is built; the source state and the batch indices in flight change while it runs.
 #[derive(Debug)]
@@ -153,6 +162,30 @@ impl Pipeline {
                 .operators
                 .iter()
                 .all(|op| op.supports_external_input() && op.parallel_operator())
+    }
+
+    /// Whether operators of this pipeline may hold rows back to combine small chunks
+    /// (`PhysicalOperator::SelectOperatorCachingMode`).
+    pub fn caching_mode(&self, client: &crate::QueryClient) -> CachingMode {
+        // DuckDB also caches within a batch of a sink that needs batch indices, between two
+        // outputs of a join for the same input. Our joins fill their chunks themselves.
+        if !client.combine_small_chunks
+            || self.can_stop_source_early()
+            || self.sink.required_partition_info().any_required()
+        {
+            return CachingMode::None;
+        }
+        let ordered = is_order_dependent(
+            Some(&self.source),
+            &self.operators,
+            Some(&self.sink),
+            client.preserve_insertion_order,
+        );
+        if ordered {
+            CachingMode::Ordered
+        } else {
+            CachingMode::Unordered
+        }
     }
 
     pub fn can_stop_source_early(&self) -> bool {

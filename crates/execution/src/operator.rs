@@ -482,6 +482,12 @@ pub trait Operator: PhysicalOperator {
         false
     }
 
+    /// Whether chunks of a few rows are combined before the next operator sees them, as
+    /// those of DuckDB's `CachingPhysicalOperator`s: filters and joins.
+    fn combines_small_chunks(&self) -> bool {
+        false
+    }
+
     /// Emits held-back rows after the last input chunk (DuckDB's `FinalExecute`).
     /// Returns whether it must be called again for more output.
     fn final_execute(
@@ -736,6 +742,7 @@ pub trait ErasedOperator {
         local: &mut (dyn Any + Send),
     ) -> Result<OperatorResult>;
     fn requires_final_execute(&self) -> bool;
+    fn combines_small_chunks(&self) -> bool;
     fn final_execute(
         &self,
         ctx: &ExecutionContext,
@@ -786,6 +793,9 @@ impl<T: Operator> ErasedOperator for T {
     }
     fn requires_final_execute(&self) -> bool {
         Operator::requires_final_execute(self)
+    }
+    fn combines_small_chunks(&self) -> bool {
+        Operator::combines_small_chunks(self)
     }
     fn final_execute(
         &self,
