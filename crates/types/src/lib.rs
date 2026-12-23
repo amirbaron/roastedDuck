@@ -65,7 +65,7 @@ pub use native::NativeType;
 pub use physical_type::PhysicalType;
 pub use roastedduck_common::STANDARD_VECTOR_SIZE;
 pub use schema_key::SchemaKey;
-pub use selection::{Sel, SelectionVector, append_where, partition_rows};
+pub use selection::{Gather, Sel, SelectionVector, append_where, partition_rows};
 pub use string_t::StringT;
 pub use time::{ParsedTime, Time, TimeNs, TimeTz};
 pub use timestamp::{ParsedTimestamp, Timestamp, TimestampParseError};

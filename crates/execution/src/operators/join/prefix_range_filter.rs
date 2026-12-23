@@ -497,7 +497,12 @@ impl PrefixRangeFilter {
                         sel.clear();
                         return;
                     }
-                    compact(sel, |row| matches($comparable(values[row])));
+                    let last = sel.iter().fold(0, |last, &row| last.max(row));
+                    assert!(sel.is_empty() || (last as usize) < values.len());
+                    // SAFETY: every row of `sel` was checked together.
+                    compact(sel, |row| {
+                        matches($comparable(unsafe { *values.get_unchecked(row) }))
+                    });
                 } else {
                     compact(sel, |row| {
                         values
@@ -534,9 +539,13 @@ impl PrefixRangeFilter {
 fn compact(sel: &mut Vec<u32>, keep: impl Fn(usize) -> bool) {
     let mut kept = 0;
     for index in 0..sel.len() {
-        let row = sel[index];
-        sel[kept] = row;
-        kept += usize::from(keep(row as usize));
+        // SAFETY: `kept` is at most `index`. The compiler does not see that, and a panic path
+        // makes the loop slower.
+        unsafe {
+            let row = *sel.get_unchecked(index);
+            *sel.get_unchecked_mut(kept) = row;
+            kept += usize::from(keep(row as usize));
+        }
     }
     sel.truncate(kept);
 }

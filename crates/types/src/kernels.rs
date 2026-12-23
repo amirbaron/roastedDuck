@@ -8,7 +8,7 @@ use std::convert::Infallible;
 
 use roastedduck_common::{Error, Result};
 
-use crate::{ListEntry, NativeType, SelectionVector, ValidityMask, Vector, VectorKind};
+use crate::{Gather, ListEntry, NativeType, SelectionVector, ValidityMask, Vector, VectorKind};
 
 fn is_constant(vector: &Vector) -> bool {
     vector.kind() == VectorKind::Constant
@@ -69,8 +69,11 @@ where
             }
         } else if let crate::Sel::Indices(indices) = input.sel {
             // A dictionary (e.g. a filtered scan): no per-row selection dispatch.
-            for (out, &slot) in out[..count].iter_mut().zip(&indices[..count]) {
-                *out = f(input.values[slot as usize])?;
+            for (out, value) in out
+                .iter_mut()
+                .zip(Gather::new(input.values, &indices[..count]).iter())
+            {
+                *out = f(value)?;
             }
         } else {
             for (row, out) in out[..count].iter_mut().enumerate() {
@@ -202,38 +205,34 @@ where
             }
             // Dictionaries (e.g. filtered scans): no per-row selection dispatch.
             (crate::Sel::Indices(left), crate::Sel::Indices(right)) => {
-                for ((out, &ls), &rs) in out[..count].iter_mut().zip(&left[..count]).zip(&right[..count]) {
-                    *out = f(lu.values[ls as usize], ru.values[rs as usize])?;
+                let left = Gather::new(lu.values, &left[..count]);
+                let right = Gather::new(ru.values, &right[..count]);
+                for ((out, l), r) in out.iter_mut().zip(left.iter()).zip(right.iter()) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Indices(left), crate::Sel::Constant) => {
                 let r = ru.values[0];
-                for (out, &ls) in out[..count].iter_mut().zip(&left[..count]) {
-                    *out = f(lu.values[ls as usize], r)?;
+                for (out, l) in out.iter_mut().zip(Gather::new(lu.values, &left[..count]).iter()) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Constant, crate::Sel::Indices(right)) => {
                 let l = lu.values[0];
-                for (out, &rs) in out[..count].iter_mut().zip(&right[..count]) {
-                    *out = f(l, ru.values[rs as usize])?;
+                for (out, r) in out.iter_mut().zip(Gather::new(ru.values, &right[..count]).iter()) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Indices(left), crate::Sel::Identity) => {
-                for ((out, &ls), &r) in out[..count]
-                    .iter_mut()
-                    .zip(&left[..count])
-                    .zip(&ru.values[..count])
-                {
-                    *out = f(lu.values[ls as usize], r)?;
+                let left = Gather::new(lu.values, &left[..count]);
+                for ((out, l), &r) in out.iter_mut().zip(left.iter()).zip(&ru.values[..count]) {
+                    *out = f(l, r)?;
                 }
             }
             (crate::Sel::Identity, crate::Sel::Indices(right)) => {
-                for ((out, &l), &rs) in out[..count]
-                    .iter_mut()
-                    .zip(&lu.values[..count])
-                    .zip(&right[..count])
-                {
-                    *out = f(l, ru.values[rs as usize])?;
+                let right = Gather::new(ru.values, &right[..count]);
+                for ((out, &l), r) in out.iter_mut().zip(&lu.values[..count]).zip(right.iter()) {
+                    *out = f(l, r)?;
                 }
             }
             _ => {

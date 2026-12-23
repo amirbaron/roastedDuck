@@ -7,7 +7,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId, NativeType, PhysicalType, St
 
 use super::BoundCastInfo;
 use super::decimal::{ToDecimal, to_decimal_kernel};
-use super::executor::{RowError, addressable, cast_rows, try_map_values, values_to_string};
+use super::executor::{addressable, cast_rows, try_cast_values, values_to_string};
 
 /// A numeric value that takes part in casts.
 pub trait CastNumber: NativeType + Copy {
@@ -381,11 +381,14 @@ where
     D: NativeType,
 {
     BoundCastInfo::new(|source, result, count, params| {
-        try_map_values::<S, D>(source, result, count, params, |value| {
-            value
-                .try_cast_to()
-                .ok_or_else(|| RowError::Invalid(out_of_range_message::<S, D>(value)))
-        })
+        try_cast_values(
+            source,
+            result,
+            count,
+            params,
+            S::try_cast_to,
+            out_of_range_message::<S, D>,
+        )
     })
 }
 
