@@ -17,6 +17,8 @@ pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Up to this length, comparing at every position is faster than preparing a search.
 const SHORT_STRING: usize = 32;
+/// Below this length, it is faster than a prepared search, which cannot use vectors.
+const VERY_SHORT_STRING: usize = 16;
 
 fn find_in_short(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let Some((first, rest)) = needle.split_first() else {
@@ -41,7 +43,7 @@ impl Searcher {
     }
 
     pub(crate) fn find(&self, haystack: &[u8]) -> Option<usize> {
-        if haystack.len() <= SHORT_STRING {
+        if haystack.len() < VERY_SHORT_STRING {
             return find_in_short(haystack, self.needle());
         }
         self.0.find(haystack)

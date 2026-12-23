@@ -23,7 +23,9 @@ use roastedduck_types::{
 };
 
 use crate::operator::{
-    ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState, order_names, set_estimated_cardinality};
+    ErasedSink, ErasedSource, OrderPreservationType, PhysicalOperator, PhysicalRef, SinkState, order_names,
+    set_estimated_cardinality,
+};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// `ORDER BY` with a constant `LIMIT` (and `OFFSET`) (DuckDB's `PhysicalTopN`).
@@ -321,9 +323,10 @@ impl TopNHeap {
         // last column; with more columns, the next ones decide.
         let single = self.modifiers.len() == 1;
         let mut rows = Vec::new();
-        if Self::compares_typed(column, &known.first) {
-            // `VectorOperations::DistinctLessThan` and friends: without NULLs, a value
-            // orders before the boundary's when it compares so.
+        let nulls_last = self.modifiers[0].nulls == NullOrder::NullsLast;
+        if Self::compares_typed(column, &known.first, count, nulls_last) {
+            // `VectorOperations::DistinctLessThan` and friends: a value orders before the
+            // boundary's when it compares so. NULLs are left out.
             let op = match (self.modifiers[0].order == SortOrder::Descending, single) {
                 (true, true) => CompareOp::GreaterThan,
                 (true, false) => CompareOp::GreaterThanOrEqual,
@@ -346,9 +349,9 @@ impl TopNHeap {
     }
 
     /// Whether the rows of `column` can be checked against the boundary value `first` by
-    /// comparing values instead of sort keys: neither has NULLs (whose position depends
-    /// on `NULLS FIRST/LAST`) and the type compares like its sort key.
-    fn compares_typed(column: &Vector, first: &Vector) -> bool {
+    /// comparing values instead of sort keys: the type compares like its sort key, and no
+    /// NULL can order before the boundary.
+    fn compares_typed(column: &Vector, first: &Vector, count: usize, nulls_last: bool) -> bool {
         let comparable = matches!(
             column.logical_type().physical_type(),
             PhysicalType::Bool
@@ -368,8 +371,12 @@ impl TopNHeap {
         );
         comparable
             && !first.is_null(0)
-            && column.kind() == VectorKind::Flat
-            && column.validity().is_all_valid()
+            && (nulls_last
+                || if column.kind() == VectorKind::Flat {
+                    column.validity().is_all_valid()
+                } else {
+                    (0..count).all(|row| !column.is_null(row))
+                })
     }
 
     /// DuckDB's `TopNHeap::Sink`; `boundary` is the global boundary key, if any.

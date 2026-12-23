@@ -828,8 +828,6 @@ pub struct AsOfLocalSourceState {
     global: Arc<AsOfSourceState>,
     /// The task this thread is working on, until it is counted as completed.
     task: Option<AsOfSourceTask>,
-    /// Whether this thread has handed rows to its sink.
-    produced: bool,
     probe: Option<Box<AsOfProbeBuffer>>,
     /// The right side scan of a `RIGHT` task.
     right_scanner: Option<AsOfPayloadScanner>,
@@ -1389,7 +1387,6 @@ impl Source for PhysicalAsOfJoin {
         Ok(AsOfLocalSourceState {
             global: Arc::clone(global),
             task: None,
-            produced: false,
             probe: None,
             right_scanner: None,
             lhs_executor: ExpressionExecutor::new(lhs_expressions),
@@ -1431,13 +1428,6 @@ impl Source for PhysicalAsOfJoin {
                 gsource.changed.notify_all();
                 break;
             }
-            if local.produced {
-                // The remaining tasks start once the running ones of this stage finish. This
-                // thread's sink may be waiting for it to combine (a partitioned `COPY` flushes
-                // when every producer has), so waiting here could deadlock: leave the rest
-                // to the threads that still run.
-                return Ok(SourceResult::Finished);
-            }
             // There are more tasks, but we can't execute them yet.
             drop(
                 gsource
@@ -1449,7 +1439,6 @@ impl Source for PhysicalAsOfJoin {
         if chunk.is_empty() {
             return Ok(SourceResult::Finished);
         }
-        local.produced = true;
         Ok(SourceResult::HaveMoreOutput)
     }
 

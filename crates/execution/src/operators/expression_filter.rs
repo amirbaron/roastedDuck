@@ -1,10 +1,11 @@
 //! Evaluation of expression filters pushed into table scans (DuckDB's
 //! `ExpressionFilter`, executed by the scan through an `ExpressionExecutor`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::ThreadId;
 
 use roastedduck_common::Result;
-use roastedduck_optimizer::statistics_propagator::{check_scan_filter, DivisionSettings};
+use roastedduck_optimizer::statistics_propagator::{DivisionSettings, check_scan_filter};
 use roastedduck_planner::operator::ExpressionTableFilter;
 use roastedduck_storage::TableFilter;
 use roastedduck_storage::table_filter::ExpressionFilter;
@@ -17,12 +18,26 @@ use crate::ExpressionExecutor;
 pub struct ExecutableExpressionFilter {
     filter: ExpressionTableFilter,
     settings: DivisionSettings,
+    /// The executor of each scanning thread that is not in use (`ExpressionFilterState`): it
+    /// remembers the results for the dictionary its last vector came from.
+    executors: Mutex<Vec<(ThreadId, ExpressionExecutor)>>,
 }
 
 impl ExecutableExpressionFilter {
     /// The predicate, reading the column as `BOUND_REF #0`.
     pub(crate) fn expression(&self) -> &roastedduck_planner::Expression {
         &self.filter.expression
+    }
+
+    /// The executor this thread used last, or a new one.
+    fn take_executor(&self) -> ExpressionExecutor {
+        let thread = std::thread::current().id();
+        let mut executors = self.executors.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = executors.iter().position(|(owner, _)| *owner == thread);
+        match known.map(|index| executors.swap_remove(index)) {
+            Some((_, executor)) => executor,
+            None => ExpressionExecutor::new(vec![self.filter.expression.clone()]),
+        }
     }
 }
 
@@ -37,9 +52,13 @@ impl ExpressionFilter for ExecutableExpressionFilter {
             vector.slice(&SelectionVector::new(sel.clone()))
         };
         let chunk = DataChunk::new(vec![input], sel.len());
-        let mut executor = ExpressionExecutor::new(vec![self.filter.expression.clone()]);
+        let mut executor = self.take_executor();
         let mut true_sel = Vec::new();
         executor.select(&chunk, &mut true_sel)?;
+        self.executors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((std::thread::current().id(), executor));
         let selected: Vec<u32> = true_sel.into_iter().map(|row| sel[row as usize]).collect();
         *sel = selected;
         Ok(())
@@ -107,6 +126,7 @@ pub(crate) fn bind_scan_filters(filter: TableFilter, settings: DivisionSettings)
                 Some(planned) => TableFilter::Expression(Arc::new(ExecutableExpressionFilter {
                     filter: planned.clone(),
                     settings,
+                    executors: Mutex::default(),
                 })),
                 None => TableFilter::Expression(expression),
             }

@@ -829,11 +829,6 @@ impl Settings {
             "enable_external_access" if enabled() => Err(Error::invalid_input(
                 "Cannot enable external access while database is running",
             )),
-            option @ ("allow_community_extensions" | "allow_unsigned_extensions") if enabled() => {
-                Err(Error::invalid_input(format!(
-                    "Cannot change {option} setting while database is running"
-                )))
-            }
             _ => Ok(()),
         }
     }
@@ -890,7 +885,11 @@ impl Settings {
             "standard_vector_size" => Err(Error::invalid_input(
                 "standard_vector_size is a read-only setting determined at compile time",
             )),
-            _ => Ok(()),
+            // `PhysicalReset` calls `OnSet` with the default value.
+            option => match find_option(option).and_then(|definition| definition.generic_default) {
+                Some(default) => Self::check_running_set(option, &Value::varchar(default)),
+                None => Ok(()),
+            },
         }
     }
 

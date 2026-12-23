@@ -5,9 +5,11 @@
 //! A generation is written once a thread has appended `partitioned_write_flush_threshold` rows
 //! more than at the last check and the partitions are dense enough (rows per distinct partition
 //! at least twice the threshold; `PartitionedCopyState::ShouldInitiateFlush`), and at the end.
-//! It then takes no more rows: every thread hands in its part with its next chunk, the last one
-//! puts the parts together into groups, and all threads work through the groups' [`Stage`]s
-//! before they go on sinking into the next generation.
+//! It then takes no more rows: the threads that sink hand in its parts, whoever they belong to,
+//! the last one puts the parts together into groups, and all threads work through the groups'
+//! [`Stage`]s before they go on sinking into the next generation. The part of a thread that is
+//! blocked in its source is handed in for it: the source may be waiting for the threads that
+//! wait for this flush.
 //!
 //! The rows of a group are cut into partitions and batches (`plan.rs`). A partition with at
 //! least a threshold of rows in the generation is written as a run: its batches are encoded by
@@ -58,20 +60,24 @@ struct CopyRun<'a> {
     global: &'a CopyGlobal,
 }
 
-/// The threads that take part in a generation.
-#[derive(Debug, Default)]
+/// The parts of a generation.
+#[derive(Debug)]
 struct Members {
-    /// `locals` and `combined`.
+    /// The threads that joined (`locals`).
     joined: usize,
-    combined: usize,
-    /// No thread joins any more (`CloseInput`).
-    closed: bool,
+    /// The parts nobody has begun to hand in for the flush.
+    parts: Vec<Arc<Mutex<Option<MemberRows>>>>,
+    /// The parts not handed in yet, and one more until the generation is closed. The flush is
+    /// prepared when none is left.
+    pending: usize,
 }
 
 /// The rows of one flush generation (`PartitionedCopyState`).
 #[derive(Debug)]
 struct Generation {
     members: Mutex<Members>,
+    /// No thread joins any more, and the parts belong to the flush (`CloseInput`).
+    closed: AtomicBool,
     /// The rows of the threads that keep partitions apart, once combined.
     direct: Mutex<Vec<DirectRows>>,
     /// Whether a thread met too many partitions for that: the rows are sorted.
@@ -91,7 +97,8 @@ struct Generation {
 #[derive(Debug)]
 struct Member {
     generation: Arc<Generation>,
-    rows: MemberRows,
+    /// The thread's rows, until someone hands them in. Locked for one chunk at a time.
+    rows: Arc<Mutex<Option<MemberRows>>>,
     append_count: u64,
     distinct: HyperLogLog,
 }
@@ -106,6 +113,15 @@ enum MemberRows {
 #[derive(Debug, Default)]
 pub struct PartitionedLocal {
     member: Option<Member>,
+}
+
+impl PartitionedLocal {
+    /// Leaves a closed generation, whose parts belong to the flush; whether that was so.
+    fn leave_closed(&mut self) -> bool {
+        self.member
+            .take_if(|member| member.generation.closed.load(Ordering::Acquire))
+            .is_some()
+    }
 }
 
 /// What the threads work on for a group, in this order (`PartitionedCopyStage`).
@@ -328,17 +344,17 @@ impl PartitionedCopy {
         loop {
             // What happens from here on is not missed.
             let progress = lock(&self.waiting).progress;
+            local.leave_closed();
             if local.member.is_none() {
                 local.member = self.join()?;
             }
-            let is_member = local.member.is_some();
             if let Some(member) = &local.member
                 && !member.generation.full.load(Ordering::Acquire)
             {
                 return Ok(true);
             }
-            self.help_flush(run, local)?;
-            if is_member && local.member.is_none() {
+            self.help_flush(run)?;
+            if local.leave_closed() {
                 // The thread's rows are being written: it can join the next generation.
                 continue;
             }
@@ -371,7 +387,12 @@ impl PartitionedCopy {
             Some(generation) => Arc::clone(generation),
             None => {
                 let generation = Arc::new(Generation {
-                    members: Mutex::default(),
+                    members: Mutex::new(Members {
+                        joined: 0,
+                        parts: Vec::new(),
+                        pending: 1,
+                    }),
+                    closed: AtomicBool::new(false),
                     direct: Mutex::default(),
                     sorted: AtomicBool::new(!self.input.starts_direct()),
                     sort: RwLock::new(self.input.sorted_state()?),
@@ -385,13 +406,20 @@ impl PartitionedCopy {
                 generation
             }
         };
-        lock(&generation.members).joined += 1;
-        drop(schedule);
         let rows = if generation.sorted.load(Ordering::Relaxed) {
             MemberRows::Sorting(self.input.sorting_rows())
         } else {
             MemberRows::Direct(self.input.direct_rows()?)
         };
+        let rows = Arc::new(Mutex::new(Some(rows)));
+        {
+            // Before the generation can be closed, which takes the schedule.
+            let mut members = lock(&generation.members);
+            members.joined += 1;
+            members.pending += 1;
+            members.parts.push(Arc::clone(&rows));
+        }
+        drop(schedule);
         Ok(Some(Member {
             generation,
             rows,
@@ -411,14 +439,19 @@ impl PartitionedCopy {
         chunk: &DataChunk,
     ) -> Result<bool> {
         let run = CopyRun { op, ctx, global };
-        if !self.prepare_sink(run, local)? {
-            return Ok(false);
-        }
-        let member = local
-            .member
-            .as_mut()
-            .ok_or_else(|| Error::internal("partitioned COPY without a generation"))?;
-        self.append(member, chunk)?;
+        let member = loop {
+            if !self.prepare_sink(run, local)? {
+                return Ok(false);
+            }
+            let member = local
+                .member
+                .as_mut()
+                .ok_or_else(|| Error::internal("partitioned COPY without a generation"))?;
+            // The generation may have been closed since.
+            if self.append(member, chunk)? {
+                break member;
+            }
+        };
         lock(&member.generation.distinct).merge(&member.distinct);
         let count = chunk.len() as u64;
         member.append_count += count;
@@ -428,48 +461,48 @@ impl PartitionedCopy {
             self.close_generation(run, &generation)?;
         }
         if self.flushing.load(Ordering::Acquire) {
-            self.help_flush(run, local)?;
+            self.help_flush(run)?;
         }
         Ok(true)
     }
 
-    fn append(&self, member: &mut Member, chunk: &DataChunk) -> Result<()> {
-        if matches!(member.rows, MemberRows::Direct(_)) && member.generation.sorted.load(Ordering::Relaxed) {
-            self.start_sorting(member)?;
+    /// Adds a chunk to the thread's part; `false`, with nothing added, if that is handed in
+    /// already.
+    fn append(&self, member: &mut Member, chunk: &DataChunk) -> Result<bool> {
+        let generation = &*member.generation;
+        let mut part = lock(&member.rows);
+        let Some(rows) = &mut *part else {
+            return Ok(false);
+        };
+        if matches!(rows, MemberRows::Direct(_)) && generation.sorted.load(Ordering::Relaxed) {
+            self.start_sorting(generation, rows)?;
         }
-        if let MemberRows::Direct(rows) = &mut member.rows {
-            if self.input.split_chunk(chunk, rows, &mut member.distinct)? {
-                return Ok(());
+        if let MemberRows::Direct(direct) = rows {
+            if self.input.split_chunk(chunk, direct, &mut member.distinct)? {
+                return Ok(true);
             }
-            member.generation.sorted.store(true, Ordering::Relaxed);
-            self.start_sorting(member)?;
+            generation.sorted.store(true, Ordering::Relaxed);
+            self.start_sorting(generation, rows)?;
         }
-        let MemberRows::Sorting(rows) = &mut member.rows else {
+        let MemberRows::Sorting(sorting) = rows else {
             return Err(Error::internal("partitioned COPY without a sort"));
         };
-        let sort = member
-            .generation
-            .sort
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let sort = generation.sort.read().unwrap_or_else(PoisonError::into_inner);
         self.input
-            .sort_chunk(chunk, &sort, rows, Some(&mut member.distinct))
+            .sort_chunk(chunk, &sort, sorting, Some(&mut member.distinct))?;
+        Ok(true)
     }
 
-    /// Hands the rows the thread kept apart to the sort.
-    fn start_sorting(&self, member: &mut Member) -> Result<()> {
+    /// Hands rows kept apart to the sort.
+    fn start_sorting(&self, generation: &Generation, rows: &mut MemberRows) -> Result<()> {
         let mut sorting = self.input.sorting_rows();
         if let MemberRows::Direct(direct) =
-            std::mem::replace(&mut member.rows, MemberRows::Sorting(self.input.sorting_rows()))
+            std::mem::replace(rows, MemberRows::Sorting(self.input.sorting_rows()))
         {
-            let sort = member
-                .generation
-                .sort
-                .read()
-                .unwrap_or_else(PoisonError::into_inner);
+            let sort = generation.sort.read().unwrap_or_else(PoisonError::into_inner);
             self.input.sort_direct_rows(direct, &sort, &mut sorting)?;
         }
-        member.rows = MemberRows::Sorting(sorting);
+        *rows = MemberRows::Sorting(sorting);
         Ok(())
     }
 
@@ -504,31 +537,32 @@ impl PartitionedCopy {
     /// Closes a generation that has enough rows, and writes it next (`CloseInput`,
     /// `InitializeFlush`).
     fn close_generation(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
-        let complete = {
+        let closed = {
             let mut schedule = lock(&self.schedule);
-            // Under the lock, together with the start of the flush: a member that finds the
-            // generation full, but no flush to hand its rows in to, blocks until a flush makes
-            // progress, and this one waits for that member.
+            // Under the lock, together with the start of the flush: a thread that finds the
+            // generation full, but no flush to help with, blocks until a flush makes progress.
             generation.full.store(true, Ordering::Release);
             self.schedule_flush(&mut schedule, generation)
         };
-        if complete {
-            self.prepare_flush(run, generation)?;
+        if closed {
+            self.hand_in_parts(run, generation)?;
+            self.finish_part(run, generation)?;
         }
         Ok(())
     }
 
     /// Writes a full generation, or the last one, unless another one is being written.
     fn start_flush(&self, run: CopyRun<'_>, generation: &Arc<Generation>) -> Result<()> {
-        let complete = self.schedule_flush(&mut lock(&self.schedule), generation);
-        if complete {
-            self.prepare_flush(run, generation)?;
+        let closed = self.schedule_flush(&mut lock(&self.schedule), generation);
+        if closed {
+            self.hand_in_parts(run, generation)?;
+            self.finish_part(run, generation)?;
         }
         Ok(())
     }
 
-    /// Makes the generation the one being written, unless there is one; whether every member
-    /// has handed in its rows already, so that the caller has to prepare the flush.
+    /// Closes the generation and makes it the one being written, unless there is one. If so,
+    /// the caller has to see to it that every part is handed in.
     fn schedule_flush(&self, schedule: &mut Schedule, generation: &Arc<Generation>) -> bool {
         if schedule.flushing.is_some()
             || !schedule
@@ -538,38 +572,46 @@ impl PartitionedCopy {
         {
             return false;
         }
+        generation.closed.store(true, Ordering::Release);
         schedule.flushing = schedule.sinking.take();
         self.flushing.store(true, Ordering::Release);
-        let mut members = lock(&generation.members);
-        members.closed = true;
-        members.combined == members.joined
+        true
     }
 
-    /// Hands in the thread's part of the generation being written, and works on what there is
-    /// to do.
-    fn help_flush(&self, run: CopyRun<'_>, local: &mut PartitionedLocal) -> Result<()> {
+    /// Works on what there is to do for the generation being written.
+    fn help_flush(&self, run: CopyRun<'_>) -> Result<()> {
         let Some(flushing) = lock(&self.schedule).flushing.clone() else {
             return Ok(());
         };
-        if local
-            .member
-            .as_ref()
-            .is_some_and(|member| Arc::ptr_eq(&member.generation, &flushing))
-        {
-            self.combine_member(run, local)?;
-        }
+        self.hand_in_parts(run, &flushing)?;
         self.work(run, &flushing, false)
     }
 
-    /// `PartitionedCopy::Combine`.
-    fn combine_member(&self, run: CopyRun<'_>, local: &mut PartitionedLocal) -> Result<()> {
-        let Some(mut member) = local.member.take() else {
+    /// Hands in the parts of a closed generation nobody has begun with. A thread that is
+    /// adding a chunk to its part is waited for.
+    fn hand_in_parts(&self, run: CopyRun<'_>, generation: &Generation) -> Result<()> {
+        loop {
+            let Some(part) = lock(&generation.members).parts.pop() else {
+                return Ok(());
+            };
+            self.hand_in(run, generation, &part)?;
+        }
+    }
+
+    /// Hands in a part, unless that is done (`PartitionedCopy::Combine`).
+    fn hand_in(
+        &self,
+        run: CopyRun<'_>,
+        generation: &Generation,
+        part: &Mutex<Option<MemberRows>>,
+    ) -> Result<()> {
+        let rows = lock(part).take();
+        let Some(mut rows) = rows else {
             return Ok(());
         };
-        if member.generation.sorted.load(Ordering::Relaxed) && matches!(member.rows, MemberRows::Direct(_)) {
-            self.start_sorting(&mut member)?;
+        if generation.sorted.load(Ordering::Relaxed) && matches!(rows, MemberRows::Direct(_)) {
+            self.start_sorting(generation, &mut rows)?;
         }
-        let Member { generation, rows, .. } = member;
         match rows {
             MemberRows::Direct(rows) => lock(&generation.direct).push(rows),
             MemberRows::Sorting(rows) => {
@@ -577,13 +619,19 @@ impl PartitionedCopy {
                 self.input.strategy().combine(&sort, rows.state)?;
             }
         }
+        self.finish_part(run, generation)
+    }
+
+    /// Counts a part that is handed in, or the closing of the generation; the last one prepares
+    /// the flush.
+    fn finish_part(&self, run: CopyRun<'_>, generation: &Generation) -> Result<()> {
         let complete = {
             let mut members = lock(&generation.members);
-            members.combined += 1;
-            members.closed && members.combined == members.joined
+            members.pending -= 1;
+            members.pending == 0
         };
         if complete {
-            self.prepare_flush(run, &generation)?;
+            self.prepare_flush(run, generation)?;
         }
         Ok(())
     }
@@ -597,8 +645,10 @@ impl PartitionedCopy {
         local: &mut PartitionedLocal,
     ) -> Result<()> {
         let run = CopyRun { op, ctx, global };
-        self.combine_member(run, local)?;
-        self.help_flush(run, local)
+        if let Some(member) = local.member.take() {
+            self.hand_in(run, &member.generation, &member.rows)?;
+        }
+        self.help_flush(run)
     }
 
     // Flushing.
@@ -632,7 +682,8 @@ impl PartitionedCopy {
         } else {
             let mut index: HashMap<PartitionKey, usize> = HashMap::new();
             let mut partitions: Vec<(PartitionKey, ColumnDataCollection)> = Vec::new();
-            for (key, rows) in direct.into_iter().flat_map(DirectRows::finish) {
+            for partition in direct.into_iter().flat_map(DirectRows::finish) {
+                let (key, rows) = partition?;
                 if let Some(&partition) = index.get(&key) {
                     partitions[partition].1.combine(rows)?;
                 } else {

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{
-    GeometryStorageType, ListEntry, LogicalType, LogicalTypeId, PhysicalType, SelectionVector, Value, Vector,
+    GeometryStorageType, ListEntry, LogicalType, LogicalTypeId, PhysicalType, SelectionVector, Vector,
     VectorKind, geometry,
 };
 
@@ -3219,53 +3219,86 @@ impl ColumnData {
             | ColumnKind::Struct { .. }
             | ColumnKind::Array { .. }
             | ColumnKind::Geometry { .. }
-            | ColumnKind::Variant { .. } => {
-                // Nested and shredded rows are materialised through a scan of their vector.
-                let vector_start = row / VECTOR_SIZE * VECTOR_SIZE;
-                let mut state = ColumnScanState::for_type(&self.ty);
-                self.initialize_scan_with_offset(&mut state, vector_start)?;
-                let count = (self.count() - vector_start).min(VECTOR_SIZE) as usize;
-                let mut vector = Vector::flat(self.ty.clone(), count);
-                let vector_index = (vector_start / VECTOR_SIZE) as usize;
-                self.scan(transaction, vector_index, &mut state, &mut vector, count)?;
-                let value: Value = vector.get_value((row - vector_start) as usize);
-                if result.row_capacity() <= result_index {
-                    result.resize(result_index + 1);
-                }
-                result.set_value(result_index, &value)
-            }
+            | ColumnKind::Variant { .. } => self.fetch_part_of_vector(
+                transaction,
+                &StorageIndex::default(),
+                &[row],
+                result,
+                result_index,
+            ),
         }
     }
 
-    /// Reads row `row` of the part of the column `storage_index` names into
-    /// `result[result_index]` (`FetchRow` with a `StorageIndex`): a pushed-down extract is
-    /// read through a scan of the row's vector, like nested rows.
-    pub fn fetch_row_index(
+    /// Reads the rows `rows` of the part of the column `storage_index` names into
+    /// `result[result_index..]` (`FetchRows`). Nested rows and pushed-down extracts are read
+    /// through a scan of their vector, once for rows of a vector that follow each other.
+    pub fn fetch_rows(
         &self,
         transaction: TransactionData,
         storage_index: &StorageIndex,
-        row: u64,
+        rows: &[u64],
         result: &mut Vector,
         result_index: usize,
     ) -> Result<()> {
-        if !storage_index.pushdown_extract {
-            return self.fetch_row(transaction, row, result, result_index);
+        let reads_single_rows = !storage_index.pushdown_extract
+            && match &self.kind {
+                ColumnKind::Validity | ColumnKind::Standard { .. } => true,
+                ColumnKind::Array { child, .. } => !child.has_lists(),
+                _ => false,
+            };
+        if reads_single_rows {
+            for (index, &row) in rows.iter().enumerate() {
+                self.fetch_row(transaction, row, result, result_index + index)?;
+            }
+            return Ok(());
         }
-        if row > self.count() {
+        let mut position = result_index;
+        for rows in rows.chunk_by(|row, next| row / VECTOR_SIZE == next / VECTOR_SIZE) {
+            self.fetch_part_of_vector(transaction, storage_index, rows, result, position)?;
+            position += rows.len();
+        }
+        Ok(())
+    }
+
+    /// Reads rows of one vector through a scan of it.
+    fn fetch_part_of_vector(
+        &self,
+        transaction: TransactionData,
+        storage_index: &StorageIndex,
+        rows: &[u64],
+        result: &mut Vector,
+        result_index: usize,
+    ) -> Result<()> {
+        let Some(&first) = rows.first() else {
+            return Ok(());
+        };
+        if rows.iter().any(|&row| row >= self.count()) {
             return Err(Error::internal("ColumnData::FetchRow - row_id out of range"));
         }
-        let vector_start = row / VECTOR_SIZE * VECTOR_SIZE;
-        let mut state = ColumnScanState::initialize(&self.ty, storage_index, None)?;
+        let vector_start = first / VECTOR_SIZE * VECTOR_SIZE;
+        let mut state = if storage_index.pushdown_extract {
+            ColumnScanState::initialize(&self.ty, storage_index, None)?
+        } else {
+            ColumnScanState::for_type(&self.ty)
+        };
         self.initialize_scan_with_offset(&mut state, vector_start)?;
         let count = (self.count() - vector_start).min(VECTOR_SIZE) as usize;
         let mut vector = Vector::flat(result.logical_type().clone(), count);
-        let vector_index = (vector_start / VECTOR_SIZE) as usize;
-        self.scan(transaction, vector_index, &mut state, &mut vector, count)?;
-        let value: Value = vector.get_value((row - vector_start) as usize);
-        if result.row_capacity() <= result_index {
-            result.resize(result_index + 1);
+        self.scan(
+            transaction,
+            (vector_start / VECTOR_SIZE) as usize,
+            &mut state,
+            &mut vector,
+            count,
+        )?;
+        let length = rows.len();
+        let rows: Vec<u32> = rows.iter().map(|&row| (row - vector_start) as u32).collect();
+        let rows = vector.slice(&SelectionVector::new(rows)).flattened(length);
+        let end = result_index + length;
+        if result.row_capacity() < end {
+            result.resize(end);
         }
-        result.set_value(result_index, &value)
+        copy_rows(&rows, 0, length, result, result_index)
     }
 
     /// The flat vector of this column containing row `row` (`Fetch` + `Flatten`), used as
@@ -3461,6 +3494,7 @@ mod tests {
     use super::*;
     use crate::data_table::TableIoManager;
     use roastedduck_buffer::{BufferManager, BufferManagerConfig, InMemoryBlockManager};
+    use roastedduck_types::Value;
 
     fn io() -> Arc<TableIoManager> {
         let buffer_manager = BufferManager::new(BufferManagerConfig::default()).unwrap();

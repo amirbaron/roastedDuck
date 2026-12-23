@@ -70,7 +70,7 @@ impl ColumnData {
         Ok(true)
     }
 
-    fn has_lists(&self) -> bool {
+    pub(super) fn has_lists(&self) -> bool {
         match &self.kind {
             ColumnKind::Validity | ColumnKind::Standard { .. } => false,
             ColumnKind::Array { child, .. } => child.has_lists(),

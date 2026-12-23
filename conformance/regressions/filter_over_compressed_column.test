@@ -1,0 +1,15 @@
+# name: conformance/regressions/filter_over_compressed_column.test
+# description: A filter is not moved below the projection that stores its column in a smaller type
+# group: [regressions]
+
+statement ok
+CREATE TABLE mid AS SELECT range k, range % 77 v FROM range(300000)
+
+statement ok
+CREATE TABLE small AS SELECT range k, range v FROM range(500)
+
+query I
+SELECT count(*) FROM mid a WHERE k % 777 < 2
+AND NOT EXISTS (SELECT 1 FROM small c WHERE c.k = a.k AND c.v <> a.v AND c.k < 3000)
+----
+774

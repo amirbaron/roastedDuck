@@ -1,4 +1,4 @@
-//! roastedduck: an in-process analytical SQL database, a 1:1 Rust port of DuckDB 1.5.6.
+//! roastedduck: an in-process analytical SQL database, a 1:1 Rust port of DuckDB 2.0.1.
 //!
 //! The public API mirrors DuckDB's C++ `DuckDB` / `Connection` / `MaterializedQueryResult`.
 //!

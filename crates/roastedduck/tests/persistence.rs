@@ -1178,8 +1178,12 @@ fn a_field_that_an_unshredded_row_group_lacks_is_not_counted() {
     )
     .unwrap();
     con.query("CHECKPOINT g").unwrap();
-    let counts = con.query("SELECT count(*), count(v.a), count(v.b) FROM t").unwrap();
-    let counts: Vec<_> = (0..3).map(|column| counts.value(column, 0).to_string()).collect();
+    let counts = con
+        .query("SELECT count(*), count(v.a), count(v.b) FROM t")
+        .unwrap();
+    let counts: Vec<_> = (0..3)
+        .map(|column| counts.value(column, 0).to_varchar().unwrap())
+        .collect();
     assert_eq!(counts, ["2500", "2100", "400"]);
 }
 

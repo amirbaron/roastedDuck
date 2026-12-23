@@ -15,21 +15,22 @@ impl FilterPushdown<'_> {
     pub(super) fn pushdown_projection(&mut self, mut op: LogicalOperator) -> Result<LogicalOperator> {
         let mut child_pushdown = self.child();
         let mut remain_expressions = Vec::new();
-        // Volatile and throwing filters cannot cross the projection. Filters with a barrier
+        // Volatile and throwing filters, and those over compressed columns, cannot cross the
+        // projection. Filters with a barrier
         // are the exception: a projection removes no rows, so they are evaluated on the same
         // rows below it - unless another filter stays on top, which they must follow.
         let stays_on_top = |filter: &super::Filter| {
-            let mut is_volatile = false;
+            let mut is_bound_to_projection = false;
             visit_column_refs(&filter.filter, &mut |column| {
                 if op
                     .expressions
                     .get(column.binding.column_index as usize)
-                    .is_some_and(roastedduck_planner::Expression::is_volatile)
+                    .is_some_and(|expression| expression.is_volatile() || compresses_input(expression))
                 {
-                    is_volatile = true;
+                    is_bound_to_projection = true;
                 }
             });
-            is_volatile || (can_throw(&filter.filter) && !filter.has_barrier)
+            is_bound_to_projection || (can_throw(&filter.filter) && !filter.has_barrier)
         };
         // 2.0.1: in `PreserveComputedExpressions` mode a filter over a computed expression is
         // split off below the projection, which computes the expression once.
@@ -188,5 +189,18 @@ impl FilterPushdown<'_> {
         op.children
             .insert(0, Self::add_logical_filter(lower_projection, split_expressions));
         op
+    }
+}
+
+/// Whether `expression` stores its input in a smaller type (`CMUtils::CompressesInput`). It
+/// only holds for the rows it was placed over: below, there may be values that do not fit.
+fn compresses_input(expression: &Expression) -> bool {
+    match &expression.kind {
+        ExpressionKind::Function(function) => function.function.name.starts_with(b"__internal_compress_"),
+        ExpressionKind::Cast(cast) => {
+            let size = |ty: &LogicalType| ty.physical_type().size();
+            cast.materialization && size(&expression.return_type) < size(&cast.child.return_type)
+        }
+        _ => false,
     }
 }

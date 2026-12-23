@@ -36,6 +36,11 @@ const MAX_DIRECT_PARTITIONS: usize = 64;
 const MIN_DIRECT_PARTITIONS: usize = 8;
 const DIRECT_MEMORY: usize = 4 << 20;
 
+/// A partition with this many bytes of rows gets blocks of its own. Small partitions share
+/// blocks, as one each would take far more memory than their rows. Large ones must not: each is
+/// written on its own, and would read back the spilled blocks of all.
+const SHARED_BYTES: usize = 1 << 17;
+
 /// Hashes keys that are hashes already.
 #[derive(Debug, Default)]
 struct HashOfHash(u64);
@@ -214,7 +219,8 @@ impl PartitionInput {
         global: &StrategyGlobalState,
         local: &mut SortingRows,
     ) -> Result<()> {
-        for (key, rows) in direct.finish() {
+        for partition in direct.finish() {
+            let (key, rows) = partition?;
             let mut scan = rows.initialize_scan();
             while let Some(chunk) = rows.scan(&mut scan)? {
                 let chunk = self.restore_partition_columns(&chunk, &key)?;
@@ -304,6 +310,8 @@ impl PartitionInput {
                         partitions.push(DirectPartition {
                             key: PartitionKey::new(values)?,
                             rows: allocator.share(),
+                            shared: None,
+                            shared_bytes: 0,
                         });
                         positions.push(Vec::with_capacity(STANDARD_VECTOR_SIZE));
                         index.insert(hash, partition);
@@ -350,9 +358,7 @@ impl PartitionInput {
                     }
                 })
                 .collect();
-            partitions[*partition]
-                .rows
-                .append(&DataChunk::new(columns, rows.len()))?;
+            partitions[*partition].append(&DataChunk::new(columns, rows.len()), self)?;
         }
         Ok(true)
     }
@@ -417,12 +423,46 @@ pub(super) struct SortingRows {
 struct DirectPartition {
     key: PartitionKey,
     rows: RawBatch,
+    /// The first rows, in blocks shared with the other partitions, once `rows` has its own.
+    shared: Option<ColumnDataCollection>,
+    /// The bytes `rows` takes in shared blocks.
+    shared_bytes: usize,
+}
+
+impl DirectPartition {
+    fn append(&mut self, chunk: &DataChunk, input: &PartitionInput) -> Result<()> {
+        if self.shared.is_some() {
+            return self.rows.append(chunk);
+        }
+        let before = self.rows.collection.size_in_bytes();
+        self.rows.append(chunk)?;
+        self.shared_bytes += self.rows.collection.size_in_bytes() - before;
+        if self.shared_bytes >= SHARED_BYTES {
+            let own = input.new_rows(&input.write_types)?;
+            let mut shared = std::mem::replace(&mut self.rows, own);
+            shared.finish_append();
+            self.shared = Some(shared.collection);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(PartitionKey, ColumnDataCollection)> {
+        self.rows.finish_append();
+        let rows = match self.shared {
+            Some(mut shared) => {
+                shared.combine(self.rows.collection)?;
+                shared
+            }
+            None => self.rows.collection,
+        };
+        Ok((self.key, rows))
+    }
 }
 
 /// A thread's rows, kept apart by partition.
 #[derive(Debug)]
 pub(super) struct DirectRows {
-    /// The partitions allocate from the same blocks.
+    /// The blocks partitions share until they have `SHARED_BYTES` of rows.
     allocator: RawBatch,
     /// The partition of each hash.
     index: HashMap<u64, usize, BuildHasherDefault<HashOfHash>>,
@@ -435,13 +475,10 @@ pub(super) struct DirectRows {
 
 impl DirectRows {
     /// The partitions and their rows, in the order they were first seen.
-    pub(super) fn finish(self) -> impl Iterator<Item = (PartitionKey, ColumnDataCollection)> {
+    pub(super) fn finish(self) -> impl Iterator<Item = Result<(PartitionKey, ColumnDataCollection)>> {
         self.partitions
             .into_iter()
-            .filter(|partition| partition.rows.count() > 0)
-            .map(|mut partition| {
-                partition.rows.finish_append();
-                (partition.key, partition.rows.collection)
-            })
+            .filter(|partition| partition.rows.count() > 0 || partition.shared.is_some())
+            .map(DirectPartition::finish)
     }
 }

@@ -1,0 +1,39 @@
+# name: conformance/regressions/reset_running_checks.test
+# description: RESET obeys the checks of SET: settings that cannot be loosened while the database runs
+# group: [regressions]
+
+statement ok
+SET enable_external_access = false
+
+statement error
+SET enable_external_access = true
+----
+Cannot enable external access while database is running
+
+statement error
+RESET enable_external_access
+----
+Cannot enable external access while database is running
+
+statement error
+RESET GLOBAL enable_external_access
+----
+Cannot enable external access while database is running
+
+query I
+SELECT current_setting('enable_external_access')
+----
+false
+
+statement ok
+SET allow_community_extensions = false
+
+statement error
+RESET allow_community_extensions
+----
+Cannot change allow_community_extensions setting while database is running
+
+query I
+SELECT current_setting('allow_community_extensions')
+----
+false

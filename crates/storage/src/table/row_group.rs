@@ -8,10 +8,10 @@ use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::PerColumnMetadataBlocks;
 use super::chunk_info::{DeletedRows, DeletedScanType, InsertedScanType, ScanOptions, UpdateScanType};
-use super::column_segment::{SharedSuballocation, SuballocationBlock};
 use super::column_data::{
     ColumnAppendState, ColumnData, ColumnDataType, ColumnScanState, ScanCasts, UpdateRegistration,
 };
+use super::column_segment::{SharedSuballocation, SuballocationBlock};
 use super::row_version_manager::RowVersionManager;
 use super::row_versions::RowVersions;
 use super::scan_state::{CollectionScanState, ScanFilterInfo, ScanSampling, StorageIndex};
@@ -409,10 +409,18 @@ impl RowGroup {
         for source in sources {
             match source {
                 ColumnSource::Kept(index) => {
-                    columns.push(self.columns[index].get().map_or_else(OnceLock::new, |column| {
-                        OnceLock::from(Arc::clone(column))
-                    }));
-                    pointers.push(unloaded.pointers.get(index).copied().unwrap_or_else(MetaBlockPointer::invalid));
+                    columns.push(
+                        self.columns[index]
+                            .get()
+                            .map_or_else(OnceLock::new, |column| OnceLock::from(Arc::clone(column))),
+                    );
+                    pointers.push(
+                        unloaded
+                            .pointers
+                            .get(index)
+                            .copied()
+                            .unwrap_or_else(MetaBlockPointer::invalid),
+                    );
                     data.push(Mutex::new(
                         unloaded.data[index]
                             .lock()
@@ -769,7 +777,9 @@ impl RowGroup {
             }
             // 2.0.1 `IsRootNonSelectivityOptionalFilter`: optional filters only prune row
             // groups; selectivity-optional ones (join runtime filters) also filter rows.
-            if matches!(entry.filter, TableFilter::Optional(_)) || result == FilterPropagateResult::FilterAlwaysTrue {
+            if matches!(entry.filter, TableFilter::Optional(_))
+                || result == FilterPropagateResult::FilterAlwaysTrue
+            {
                 always_true.push(index);
             }
         }
@@ -1139,30 +1149,34 @@ impl RowGroup {
             .is_none_or(|info| info.fetch(transaction, row)))
     }
 
-    /// Reads row `row` of the columns `column_ids` into `result[result_index]`
-    /// (`FetchRow`).
-    pub fn fetch_row(
+    /// Reads the rows `rows` of the columns `column_ids` into `result[result_index..]`
+    /// (`FetchRows`).
+    pub fn fetch_rows(
         &self,
         transaction: TransactionData,
         column_ids: &[StorageIndex],
-        row: u64,
+        rows: &[u64],
         row_start: u64,
         result: &mut DataChunk,
         result_index: usize,
     ) -> Result<()> {
+        let end = result_index + rows.len();
         for (index, column_id) in column_ids.iter().enumerate() {
             let vector = result.column_mut(index);
-            if vector.row_capacity() <= result_index {
-                vector.resize((result_index + 1).max(vector.row_capacity() * 2));
+            if vector.row_capacity() < end {
+                vector.resize(end.max(vector.row_capacity() * 2));
             }
             if column_id.is_row_id() {
-                vector.values_mut::<i64>()[result_index] = (row_start + row) as i64;
+                let targets = &mut vector.values_mut::<i64>()[result_index..end];
+                for (target, &row) in targets.iter_mut().zip(rows) {
+                    *target = (row_start + row) as i64;
+                }
                 continue;
             }
-            self.column(column_id.primary_index())?.fetch_row_index(
+            self.column(column_id.primary_index())?.fetch_rows(
                 transaction,
                 column_id,
-                row,
+                rows,
                 vector,
                 result_index,
             )?;

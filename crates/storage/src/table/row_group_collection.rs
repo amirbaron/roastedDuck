@@ -9,7 +9,9 @@ use roastedduck_types::{DataChunk, LogicalType, SelectionVector, Vector};
 
 use super::chunk_info::{InsertedScanType, ScanOptions, UpdateScanType};
 use super::column_data::{ColumnData, ColumnDataType, ColumnScanState};
-use super::row_group::{ColumnSource, DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord};
+use super::row_group::{
+    ColumnSource, DeleteRecord, RowGroup, RowGroupAppendState, TableScanType, UpdateRecord,
+};
 use super::row_group_reorderer::{RowGroupOrderOptions, order_row_groups};
 use super::scan_state::{CollectionScanState, ParallelCollectionScanState, ScanFilterInfo, StorageIndex};
 use super::segment_tree::{SegmentNode, SegmentTree};
@@ -398,7 +400,8 @@ impl RowGroupCollection {
             data_type_for(start_row),
         ));
         row_groups.tree.push(start_row, Arc::clone(&row_group));
-        *self.append_mode.lock().unwrap_or_else(PoisonError::into_inner) = RowGroupAppendMode::AppendToExisting;
+        *self.append_mode.lock().unwrap_or_else(PoisonError::into_inner) =
+            RowGroupAppendMode::AppendToExisting;
         SegmentNode {
             row_start: start_row,
             node: row_group,
@@ -668,9 +671,11 @@ impl RowGroupCollection {
                     // Reserve in assignment order while holding the scan lock.
                     // A worker may finish later than one handed a subsequent batch.
                     let start = node.row_start + vector_index as u64 * VECTOR_SIZE;
-                    let count =
-                        node.node
-                            .visible_row_count(transaction, vector_index, max_row.saturating_sub(start))?;
+                    let count = node.node.visible_row_count(
+                        transaction,
+                        vector_index,
+                        max_row.saturating_sub(start),
+                    )?;
                     scan_state.row_number_base = counter.fetch_add(count, Ordering::Relaxed);
                 }
                 (position, node, max_row, row_groups, vector_index)
@@ -679,7 +684,10 @@ impl RowGroupCollection {
             if scan_state.column_scans.is_empty() {
                 scan_state.column_scans =
                     RowGroup::column_scan_states(&self.types, column_ids, scan_state.casts.as_ref())?;
-                ColumnScanState::set_force_fetch_row_all(&mut scan_state.column_scans, scan_state.force_fetch_row);
+                ColumnScanState::set_force_fetch_row_all(
+                    &mut scan_state.column_scans,
+                    scan_state.force_fetch_row,
+                );
             }
             scan_state.row_groups = Some(row_groups);
             if node
@@ -708,21 +716,36 @@ impl RowGroupCollection {
     ) -> Result<()> {
         let row_groups = self.row_groups();
         let mut count = 0;
-        for &row_id in row_ids {
-            let Some((_, node)) = row_groups
+        // Rows that follow each other in a row group are read together.
+        let mut rows = Vec::with_capacity(row_ids.len().min(STANDARD_VECTOR_SIZE));
+        let mut remaining = row_ids;
+        while let Some(&first) = remaining.first() {
+            let Some(node) = row_groups
                 .tree
-                .index_of(row_id as u64)
-                .and_then(|index| row_groups.tree.get(index).map(|node| (index, node)))
+                .index_of(first as u64)
+                .and_then(|index| row_groups.tree.get(index))
             else {
+                remaining = &remaining[1..];
                 continue;
             };
-            let row = row_id as u64 - node.row_start;
-            if fetch_type == FetchType::Transactional && !node.node.fetch(transaction, row)? {
-                continue;
+            let range = node.row_start..node.row_start + node.node.count();
+            let length = remaining
+                .iter()
+                .take_while(|&&row_id| range.contains(&(row_id as u64)))
+                .count()
+                .max(1);
+            let (group, rest) = remaining.split_at(length);
+            remaining = rest;
+            rows.clear();
+            for &row_id in group {
+                let row = row_id as u64 - node.row_start;
+                if fetch_type == FetchType::Force || node.node.fetch(transaction, row)? {
+                    rows.push(row);
+                }
             }
             node.node
-                .fetch_row(transaction, column_ids, row, node.row_start, result, count)?;
-            count += 1;
+                .fetch_rows(transaction, column_ids, &rows, node.row_start, result, count)?;
+            count += rows.len();
         }
         result.set_len(count);
         Ok(())
@@ -883,10 +906,11 @@ impl RowGroupCollection {
                     )
                 };
                 let previous_allocation_size = state.current.node.allocation_size();
-                let append_stats = state
-                    .current
-                    .node
-                    .append(&mut state.row_group_append, &piece, append_count)?;
+                let append_stats =
+                    state
+                        .current
+                        .node
+                        .append(&mut state.row_group_append, &piece, append_count)?;
                 self.allocation_size.fetch_add(
                     state
                         .current
@@ -1336,7 +1360,8 @@ impl RowGroupCollection {
                 column.append(&mut append, &values, rows)?;
                 written += rows as u64;
             }
-            let mut sources: Vec<ColumnSource> = (0..node.node.column_count()).map(ColumnSource::Kept).collect();
+            let mut sources: Vec<ColumnSource> =
+                (0..node.node.column_count()).map(ColumnSource::Kept).collect();
             sources.push(ColumnSource::New(Arc::clone(&column)));
             let row_group = Arc::new(node.node.with_column_sources(&result.types, sources)?);
             row_group.set_metadata(node.node.metadata().with_added_column());
