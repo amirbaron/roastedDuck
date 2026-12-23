@@ -9,6 +9,7 @@ use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo};
 
 use crate::scalar::executor::{Str, binary, ternary, unary};
 use crate::scalar::string::caseconvert::case_convert;
+use crate::scalar::string::contains::Searcher;
 
 /// Whether `byte` starts a UTF-8 character.
 #[inline]
@@ -239,7 +240,11 @@ fn ilike(string: &[u8], pattern: &[u8], escape: Option<u8>) -> Result<bool> {
     case_convert(string, false, &mut lower_string);
     let mut lower_pattern = Vec::with_capacity(pattern.len());
     case_convert(pattern, false, &mut lower_pattern);
-    like(&lower_string, &lower_pattern, escape.map(|escape| escape.to_ascii_lowercase()))
+    like(
+        &lower_string,
+        &lower_pattern,
+        escape.map(|escape| escape.to_ascii_lowercase()),
+    )
 }
 
 /// `ILIKE` of a string without unicode (`ILikeOperatorASCII`): bytes are lowercased as
@@ -251,9 +256,8 @@ fn ilike_ascii(string: &[u8], pattern: &[u8], _: Option<u8>) -> Result<bool> {
 /// A constant pattern made only of literal segments and `%` (DuckDB's `LikeMatcher`).
 #[derive(Debug)]
 struct LikeMatcher {
-    segments: Vec<Vec<u8>>,
-    /// A searcher per segment, built once instead of per row.
-    finders: Vec<memchr::memmem::Finder<'static>>,
+    /// Built once instead of per row.
+    segments: Vec<Searcher>,
     has_start_percentage: bool,
     has_end_percentage: bool,
 }
@@ -275,7 +279,7 @@ impl LikeMatcher {
         for (i, &c) in pattern.iter().enumerate() {
             if c == 0 || c == b'%' || c == b'_' {
                 if i > last_non_pattern {
-                    segments.push(pattern[last_non_pattern..i].to_vec());
+                    segments.push(Searcher::new(&pattern[last_non_pattern..i]));
                 }
                 last_non_pattern = i + 1;
                 if c != b'%' {
@@ -290,15 +294,10 @@ impl LikeMatcher {
             }
         }
         if last_non_pattern < pattern.len() {
-            segments.push(pattern[last_non_pattern..].to_vec());
+            segments.push(Searcher::new(&pattern[last_non_pattern..]));
         }
-        let finders = segments
-            .iter()
-            .map(|segment| memchr::memmem::Finder::new(segment).into_owned())
-            .collect();
         (!segments.is_empty()).then_some(Self {
             segments,
-            finders,
             has_start_percentage,
             has_end_percentage,
         })
@@ -309,7 +308,7 @@ impl LikeMatcher {
         let mut index = 0;
         let last = self.segments.len() - 1;
         if !self.has_start_percentage {
-            let first = &self.segments[0];
+            let first = self.segments[0].needle();
             if !rest.starts_with(first) {
                 return false;
             }
@@ -321,17 +320,17 @@ impl LikeMatcher {
         }
         while index < last {
             let segment = &self.segments[index];
-            let Some(offset) = self.finders[index].find(rest) else {
+            let Some(offset) = segment.find(rest) else {
                 return false;
             };
-            rest = &rest[offset + segment.len()..];
+            rest = &rest[offset + segment.needle().len()..];
             index += 1;
         }
         let segment = &self.segments[last];
         if self.has_end_percentage {
-            self.finders[last].find(rest).is_some()
+            segment.find(rest).is_some()
         } else {
-            rest.ends_with(segment)
+            rest.ends_with(segment.needle())
         }
     }
 }

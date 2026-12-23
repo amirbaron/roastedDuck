@@ -15,13 +15,13 @@ use roastedduck_buffer::{MAXIMUM_BLOCK, MemoryTag};
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_types::{Interval, LogicalType, PhysicalType, Sel, StringT, ValidityMask, Vector};
 
-use super::{Analyzer, CompressionInfo, CompressionType, Compressor};
 use super::segment_reader::{SegmentReader, data_corruption};
-use crate::table::column_segment::SegmentType;
+use super::{Analyzer, CompressionInfo, CompressionType, Compressor};
 use crate::checkpoint::column_checkpointer::{FinishedSegment, SegmentSink};
 use crate::checkpoint::table_writer::segment_bytes;
 use crate::data_table::TableIoManager;
 use crate::statistics::{BaseStatistics, StringStatsWriter};
+use crate::table::column_segment::SegmentType;
 use crate::table::column_segment::{ColumnSegment, Layout, OverflowBlock, SegmentAppendState, SegmentBuffer};
 
 /// Size of the string dictionary header (`DICTIONARY_HEADER_SIZE`).
@@ -371,7 +371,9 @@ fn overflow_offset_out_of_bounds() -> Error {
 }
 
 fn overflow_block_not_owned() -> Error {
-    data_corruption("Corrupted uncompressed string segment: overflow string block is not owned by the segment")
+    data_corruption(
+        "Corrupted uncompressed string segment: overflow string block is not owned by the segment",
+    )
 }
 
 /// Reads a big string written by [`write_overflow_string`] or a checkpoint; returns a pin
@@ -456,7 +458,11 @@ fn read_disk_overflow_string(
     let mut pin = SegmentBuffer::new(buffer_manager.pin(&handle)?, 0);
     // SAFETY: on-disk blocks are immutable.
     let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
-    let mut reader = SegmentReader::new(block, "overflow string block").sub_reader(0, string_space, "overflow string data")?;
+    let mut reader = SegmentReader::new(block, "overflow string block").sub_reader(
+        0,
+        string_space,
+        "overflow string data",
+    )?;
     reader.set_position(offset as usize)?;
     let length = reader.read::<u32>()? as usize;
     let mut position = reader.position();
@@ -535,7 +541,9 @@ impl<'a> StringSegmentLayout<'a> {
             return Err(string_errors::invalid_dictionary());
         }
         let offset_count = segment.count() as usize;
-        if dictionary_end < DICTIONARY_HEADER_SIZE || offset_count > (dictionary_end - DICTIONARY_HEADER_SIZE) / 4 {
+        if dictionary_end < DICTIONARY_HEADER_SIZE
+            || offset_count > (dictionary_end - DICTIONARY_HEADER_SIZE) / 4
+        {
             return Err(string_errors::offset_table_out_of_bounds());
         }
         let dictionary_start = DICTIONARY_HEADER_SIZE + offset_count * 4;
@@ -573,7 +581,8 @@ impl<'a> StringSegmentLayout<'a> {
         }
         let length = current_offset - previous_offset;
         if current < 0
-            && ((length == 0 && current != previous) || (length > 0 && length as usize != BIG_STRING_MARKER_SIZE))
+            && ((length == 0 && current != previous)
+                || (length > 0 && length as usize != BIG_STRING_MARKER_SIZE))
         {
             return Err(string_errors::invalid_entry_marker());
         }
@@ -597,7 +606,11 @@ impl<'a> StringSegmentLayout<'a> {
     /// bytes and whether they are an overflow marker.
     fn entry(&self, row: usize) -> (&'a [u8], bool) {
         let current = self.offset(row);
-        let previous = if row > 0 { self.offset(row - 1).unsigned_abs() } else { 0 };
+        let previous = if row > 0 {
+            self.offset(row - 1).unsigned_abs()
+        } else {
+            0
+        };
         let offset = current.unsigned_abs() as usize;
         let length = offset - previous as usize;
         let start = self.dictionary.len() - offset;
@@ -640,7 +653,8 @@ pub(crate) fn scan(
     match segment.layout() {
         Layout::Fixed(width) if persistent => {
             // `FixedSizeScanPartial`: `GetArraySlice<T>(0, start, scan_count)`.
-            let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
+            let reader =
+                SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
             let source = reader.get_array_slice_sized(0, start, count, width)?;
             let target = result.data_bytes_mut();
             let target_start = result_offset * width;
@@ -765,16 +779,19 @@ fn scan_strings(
     let skip = usize::from(start > 0);
     let mut overflow_pins = Vec::new();
     let mut strings = Vec::with_capacity(count);
+    // The strings of these rows lie one before the other.
+    let last = offsets.last().map_or(0, |offset| offset.unsigned_abs());
+    let data_length = (last - previous.unsigned_abs()) as usize;
+    // SAFETY: dictionary bytes of published rows are immutable; the pin of `buffer` is kept
+    // alive in the result vector below.
+    let data = unsafe { buffer.bytes(dictionary_end - last as usize, data_length)? };
     for &current in &offsets[skip..skip + count] {
         let length = (current.unsigned_abs() - previous.unsigned_abs()) as usize;
         previous = current;
         if current >= 0 {
-            let position = dictionary_end - current as usize;
-            // SAFETY: dictionary bytes of published rows are immutable; the pin of
-            // `buffer` is kept alive in the result vector below.
-            let bytes = unsafe { buffer.bytes(position, length)? };
+            let position = (last - current.unsigned_abs()) as usize;
             // SAFETY: the bytes live in the pinned block kept alive by `result`.
-            strings.push(unsafe { StringT::from_raw(bytes) });
+            strings.push(unsafe { StringT::from_raw(&data[position..position + length]) });
         } else if length == 0 {
             strings.push(StringT::default());
         } else {
@@ -918,7 +935,8 @@ pub(crate) fn fetch_row(
     }
     match segment.layout() {
         Layout::Fixed(width) => {
-            let reader = SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
+            let reader =
+                SegmentReader::from_segment(persistent_bytes(buffer)?, segment, "fixed-size segment")?;
             let value = reader.get_array_element_sized(0, segment.count() as usize, row, width)?;
             let target = result.data_bytes_mut();
             copy_fixed(
