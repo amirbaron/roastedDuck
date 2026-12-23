@@ -583,6 +583,20 @@ SELECT count(x.id) FROM a LEFT JOIN (a x SEMI JOIN (SELECT id, count(*) c FROM h
 ON y.id = y.c + 7) ON a.id = x.id WHERE x.id < 2 OR a.id = a.id;  -- 3; DuckDB: 0
 ```
 
+## Plans that differ from those of DuckDB 2.0.1
+
+The join order optimizer has the join orders and estimates of DuckDB 2.0.1, with these exceptions
+(`crates/roastedduck/tests/joins.rs`, [design](../docs/v2.0-join-order.md)):
+
+- An `INSERT`, `UPDATE`, `DELETE` or `MERGE` in a CTE, and the transition table of a trigger, are
+  estimated at the rows they write. DuckDB takes none and builds a hash table on them.
+- If both inputs of a join are estimated empty, the one with the narrower rows is built. DuckDB takes
+  them for equally small and builds the right one, or the joined one.
+- Operators on empty inputs are removed in more cases.
+- A SEMI or ANTI join without an equality that has a comparison and another condition, such as
+  `x.i < y.i AND (x.k = 1 OR y.k = 2)`, is a blockwise nested loop join; DuckDB's is a nested loop join.
+- DuckDB computes a common aggregate without groups once (TPC-DS query 44); roastedDuck does not.
+
 ## Shell
 
 - `.last` shows the last result, or its full plan if that query was profiled. DuckDB keeps showing the

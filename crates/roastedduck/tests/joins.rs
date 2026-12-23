@@ -262,3 +262,39 @@ fn condition_of_a_one_sided_semi_join_stays_below_its_limit() {
         "3",
     );
 }
+
+/// `DuckDB` 2.0.1 estimates that a write in a CTE returns no rows, and builds a hash table on them.
+#[test]
+fn rows_returned_by_a_write_are_estimated() {
+    let mut connection = connect();
+    for statement in [
+        "CREATE TABLE target(i BIGINT)",
+        "CREATE TABLE copies(i BIGINT)",
+        "SET explain_output='physical_only'",
+    ] {
+        connection.query(statement).unwrap();
+    }
+    let expect_scan_of_5000 = |connection: &mut Connection, sql: &str| {
+        let result = connection.query(sql).unwrap();
+        let plan = result.value(1, 0).to_varchar().unwrap();
+        let (_, scan) = plan.split_once("CTE Scan").unwrap();
+        let (_, estimate) = scan.split_once('~').unwrap();
+        assert!(estimate.starts_with("5,000 rows"), "{plan}");
+    };
+    expect_scan_of_5000(
+        &mut connection,
+        "EXPLAIN WITH n AS (INSERT INTO target SELECT i FROM range(5000) t(i) RETURNING i) \
+         SELECT count(*) FROM n JOIN a USING (i)",
+    );
+    // The transition table of a trigger has such rows, too.
+    connection
+        .query(
+            "CREATE TRIGGER t AFTER INSERT ON target REFERENCING NEW TABLE AS n FOR EACH STATEMENT \
+             INSERT INTO copies SELECT i FROM n JOIN a USING (i)",
+        )
+        .unwrap();
+    expect_scan_of_5000(
+        &mut connection,
+        "EXPLAIN INSERT INTO target SELECT i FROM range(5000) t(i)",
+    );
+}

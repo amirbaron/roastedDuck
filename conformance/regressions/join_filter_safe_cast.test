@@ -1,0 +1,24 @@
+# name: conformance/regressions/join_filter_safe_cast.test
+# description: A join filter compares stored values if the cast of the key cannot fail.
+# group: [regressions]
+
+statement ok
+PRAGMA explain_output = PHYSICAL_ONLY;
+
+statement ok
+CREATE TABLE a AS SELECT i, i % 100 AS k FROM range(1000) t(i);
+
+# A cast that the statistics of the table prove to succeed is not computed for the join filter.
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM (SELECT i::SMALLINT AS i FROM a) x JOIN (SELECT i FROM a WHERE k = 5) y USING (i);
+----
+analyzed_plan	<!REGEX>:.*TRY_CAST.*
+
+# If it can fail, the rows it fails for still have to raise the error.
+statement ok
+INSERT INTO a VALUES (100000, 0);
+
+statement error
+SELECT count(*) FROM (SELECT i::SMALLINT AS i FROM a) x JOIN (SELECT i FROM a WHERE k = 5) y USING (i);
+----
+<REGEX>:Conversion Error.*out of range.*
