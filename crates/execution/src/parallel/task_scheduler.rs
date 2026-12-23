@@ -109,9 +109,10 @@ struct Queue {
 impl Queue {
     /// How many workers to wake so that one comes for every queued task. A worker on its way
     /// takes any task, so it counts for one queued since: waking takes a system call, and the
-    /// thread running a small query is done with several tasks before a worker runs.
-    fn workers_to_wake(&mut self) -> usize {
-        let missing = self.tasks.len().saturating_sub(self.waking);
+    /// thread running a small query is done with several tasks before a worker runs. `takers`
+    /// threads that are awake take a task next.
+    fn workers_to_wake(&mut self, takers: usize) -> usize {
+        let missing = self.tasks.len().saturating_sub(self.waking + takers);
         let count = missing.min(self.idle - self.waking);
         self.waking += count;
         count
@@ -125,9 +126,6 @@ struct Shared {
     /// Wakes background workers: one per queued task ([`Queue::workers_to_wake`]), and all
     /// of them when workers must stop.
     work: Condvar,
-    /// Wakes the query threads waiting in [`ProducerToken::wait`]: when tasks are queued
-    /// and when a query may be complete.
-    done: Condvar,
 }
 
 impl Shared {
@@ -305,6 +303,7 @@ impl TaskScheduler {
             id,
             stack: stack.max(TASK_STACK.with(Cell::get)),
             shared: Arc::clone(&self.shared),
+            done: Arc::default(),
         }
     }
 }
@@ -373,6 +372,10 @@ pub(crate) struct ProducerToken {
     /// The stack the producer's query needs, which its tasks run with.
     stack: usize,
     shared: Arc<Shared>,
+    /// Wakes the query threads waiting in [`ProducerToken::wait`]: when tasks of this producer
+    /// are queued and when its query may be complete. One per producer, so that the steps of a
+    /// query inside a query (a recursive CTE's) do not wake the thread waiting for the outer.
+    done: Arc<Condvar>,
 }
 
 impl fmt::Debug for ProducerToken {
@@ -386,6 +389,16 @@ impl fmt::Debug for ProducerToken {
 impl ProducerToken {
     /// Queues `tasks` (`ScheduleTasks`).
     pub fn schedule_tasks(&self, tasks: Vec<Box<dyn Task>>) {
+        self.schedule(tasks, 0);
+    }
+
+    /// Queues `tasks` for a thread that looks for a task as soon as it is done with what it
+    /// is doing: no worker is woken for one of them.
+    pub fn schedule_own_tasks(&self, tasks: Vec<Box<dyn Task>>) {
+        self.schedule(tasks, 1);
+    }
+
+    fn schedule(&self, tasks: Vec<Box<dyn Task>>, takers: usize) {
         if tasks.is_empty() {
             return;
         }
@@ -395,12 +408,12 @@ impl ProducerToken {
             stack: self.stack,
             task,
         }));
-        let wake = queue.workers_to_wake();
+        let wake = queue.workers_to_wake(takers);
         drop(queue);
         for _ in 0..wake {
             self.shared.work.notify_one();
         }
-        self.shared.done.notify_all();
+        self.done.notify_all();
     }
 
     /// The stack the producer's query needs.
@@ -425,7 +438,6 @@ impl ProducerToken {
                 return;
             }
             queue = self
-                .shared
                 .done
                 .wait_timeout(queue, deadline - now)
                 .unwrap_or_else(PoisonError::into_inner)
@@ -439,29 +451,25 @@ impl ProducerToken {
     pub fn wait(&self, done: impl Fn() -> bool) {
         let mut queue = self.shared.lock();
         while !done() && !queue.tasks.iter().any(|queued| queued.producer == self.id) {
-            queue = self
-                .shared
-                .done
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
+            queue = self.done.wait(queue).unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     /// Wakes the threads waiting in [`ProducerToken::wait`] to re-check their condition.
     pub fn notify(&self) {
         drop(self.shared.lock());
-        self.shared.done.notify_all();
+        self.done.notify_all();
     }
 
     /// A handle that does what [`ProducerToken::notify`] does, for the producer's tasks.
     pub fn notifier(&self) -> ProducerNotifier {
-        ProducerNotifier(Arc::clone(&self.shared))
+        ProducerNotifier(Arc::clone(&self.shared), Arc::clone(&self.done))
     }
 }
 
 /// Wakes the threads waiting in [`ProducerToken::wait`] (see [`ProducerToken::notifier`]).
 #[derive(Clone)]
-pub(crate) struct ProducerNotifier(Arc<Shared>);
+pub(crate) struct ProducerNotifier(Arc<Shared>, Arc<Condvar>);
 
 impl fmt::Debug for ProducerNotifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -472,7 +480,7 @@ impl fmt::Debug for ProducerNotifier {
 impl ProducerNotifier {
     pub fn notify(&self) {
         drop(self.0.lock());
-        self.0.done.notify_all();
+        self.1.notify_all();
     }
 }
 
@@ -519,13 +527,12 @@ mod tests {
 
     /// A task that counts its runs and wakes the query thread, as an executor's tasks
     /// do when they finish (`ProducerToken::notify`).
-    struct NotifyingCounter(Arc<AtomicUsize>, Arc<Shared>);
+    struct NotifyingCounter(Arc<AtomicUsize>, ProducerNotifier);
 
     impl Task for NotifyingCounter {
         fn execute(&mut self, _: TaskExecutionMode) -> TaskExecutionResult {
             self.0.fetch_add(1, Ordering::SeqCst);
-            drop(self.1.lock());
-            self.1.done.notify_all();
+            self.1.notify();
             TaskExecutionResult::Finished
         }
     }
@@ -538,12 +545,7 @@ mod tests {
         // The workers' last tasks may finish after the producer started waiting: they
         // must wake it.
         let tasks: Vec<Box<dyn Task>> = (0..100)
-            .map(|_| {
-                Box::new(NotifyingCounter(
-                    Arc::clone(&count),
-                    Arc::clone(&scheduler.shared),
-                )) as Box<dyn Task>
-            })
+            .map(|_| Box::new(NotifyingCounter(Arc::clone(&count), producer.notifier())) as Box<dyn Task>)
             .collect();
         producer.schedule_tasks(tasks);
         while let Some(mut task) = producer.take_task() {
@@ -564,17 +566,17 @@ mod tests {
             idle: 3,
             ..Queue::default()
         };
-        assert_eq!(queue.workers_to_wake(), 0);
+        assert_eq!(queue.workers_to_wake(0), 0);
         queue.tasks.extend([task(), task()]);
-        assert_eq!(queue.workers_to_wake(), 2);
+        assert_eq!(queue.workers_to_wake(0), 2);
         // The query's thread took both tasks and queued another one: two workers are coming.
         queue.tasks.clear();
         queue.tasks.push_back(task());
-        assert_eq!(queue.workers_to_wake(), 0);
+        assert_eq!(queue.workers_to_wake(0), 0);
         // Only one more worker is idle.
         queue.tasks.extend([task(), task(), task()]);
-        assert_eq!(queue.workers_to_wake(), 1);
-        assert_eq!(queue.workers_to_wake(), 0);
+        assert_eq!(queue.workers_to_wake(0), 1);
+        assert_eq!(queue.workers_to_wake(0), 0);
     }
 
     /// Tasks that can only finish while all of them run: a wake-up lost for one hangs them.

@@ -609,6 +609,13 @@ impl ExecutorShared {
         &self.producer
     }
 
+    /// Whether the thread that started the query does nothing else until it is complete (an
+    /// iteration of a recursive CTE): it and the workers on its tasks look for the next one as
+    /// soon as they are done with one.
+    pub fn runs_to_completion(&self) -> bool {
+        self.epoch.is_some()
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.interrupted.load(Ordering::Acquire)
     }

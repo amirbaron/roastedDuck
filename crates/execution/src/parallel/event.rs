@@ -171,7 +171,11 @@ impl Event {
             .into_iter()
             .map(|kind| Box::new(ExecutorTask::new(executor, Arc::clone(self), kind)) as Box<dyn Task>)
             .collect();
-        executor.producer().schedule_tasks(tasks);
+        if executor.runs_to_completion() {
+            executor.producer().schedule_own_tasks(tasks);
+        } else {
+            executor.producer().schedule_tasks(tasks);
+        }
     }
 
     /// One of the event's tasks finished; the last one finishes the event (`FinishTask`).
