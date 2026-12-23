@@ -9,11 +9,13 @@
 //! the exact min/max of the build keys while sinking ([`KeyRange`]) and treats them as the
 //! statistics; duplicate keys still fall back to the hash table, as in DuckDB.
 
+use std::sync::Arc;
+
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::{Error, Result};
 use roastedduck_row::RowPtr;
 use roastedduck_types::{
-    DataChunk, LogicalType, NativeType, PhysicalType, SelectionVector, ValidityMask, Vector,
+    DataChunk, DictionaryInfo, LogicalType, NativeType, PhysicalType, SelectionVector, ValidityMask, Vector,
 };
 
 use crate::join_hashtable::JoinHashTable;
@@ -221,8 +223,9 @@ pub struct PerfectHashJoinExecutor {
     /// (`is_build_dense`).
     is_build_dense: bool,
     /// One vector per build output column, holding the row of key `min + i` at slot `i`
-    /// (NULL where no row has that key).
-    perfect_hash_table: Vec<Vector>,
+    /// (NULL where no row has that key). The results are dictionary vectors of these, so
+    /// that later operators can work on the build rows once instead of on every match.
+    perfect_hash_table: Vec<(Arc<Vector>, Arc<DictionaryInfo>)>,
     /// Which slots have a build row (`bitmap_build_idx`).
     bitmap_build_idx: ValidityMask,
 }
@@ -334,7 +337,8 @@ impl PerfectHashJoinExecutor {
                 }
                 vector.set_validity(ValidityMask::from_words(words));
             }
-            self.perfect_hash_table.push(vector);
+            self.perfect_hash_table
+                .push((Arc::new(vector), Arc::new(DictionaryInfo::new(build_size))));
         }
         Ok(true)
     }
@@ -400,11 +404,9 @@ impl PerfectHashJoinExecutor {
             super::slice_columns(lhs, &state.probe_sel_vec)
         };
         let build_sel = SelectionVector::new(state.build_sel_vec.clone());
-        columns.extend(
-            self.perfect_hash_table
-                .iter()
-                .map(|vector| vector.slice(&build_sel)),
-        );
+        columns.extend(self.perfect_hash_table.iter().map(|(vector, info)| {
+            Vector::storage_dictionary(Arc::clone(vector), build_sel.clone(), Arc::clone(info))
+        }));
         result.set_columns(columns, probe_sel_count);
         Ok(())
     }

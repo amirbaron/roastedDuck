@@ -41,13 +41,15 @@ pub trait ShreddedVariant: std::fmt::Debug + Send + Sync {
     fn primitive(&self) -> Option<&Vector>;
 }
 
-/// A whole dictionary of a storage segment, shared by the dictionary vectors scanned from
-/// it (DuckDB's `VectorChildBuffer` with its `size` and `id`). Operators may work on its
-/// entries once instead of once per row, e.g. hash them once
+/// A whole dictionary, of a storage segment or of the build side of a join, shared by the
+/// dictionary vectors made of it (DuckDB's `DictionaryEntry` with its `id`). Operators may
+/// work on its entries once instead of once per row, e.g. hash them once
 /// (`DictionaryVector::GetCachedHashes`).
 #[derive(Debug)]
 pub struct DictionaryInfo {
     size: usize,
+    /// The rows hashed without the hashes of the entries.
+    hashed_rows: std::sync::atomic::AtomicUsize,
     hashes: std::sync::OnceLock<Box<[u64]>>,
 }
 
@@ -56,6 +58,7 @@ impl DictionaryInfo {
     pub fn new(size: usize) -> Self {
         Self {
             size,
+            hashed_rows: std::sync::atomic::AtomicUsize::new(0),
             hashes: std::sync::OnceLock::new(),
         }
     }
@@ -65,9 +68,19 @@ impl DictionaryInfo {
         self.size
     }
 
-    /// The hashes of the dictionary's entries, computed by `compute` on first use.
-    pub fn hashes(&self, compute: impl FnOnce() -> Vec<u64>) -> &[u64] {
-        self.hashes.get_or_init(|| compute().into_boxed_slice())
+    /// The hashes of the dictionary's entries for hashing `rows` more rows. `compute` makes
+    /// them as soon as as many rows were hashed as there are entries; `None` before that, so
+    /// that few rows of a large dictionary do not pay for all of it.
+    pub fn hashes(&self, rows: usize, compute: impl FnOnce() -> Vec<u64>) -> Option<&[u64]> {
+        if self.hashes.get().is_none() {
+            let hashed = self
+                .hashed_rows
+                .fetch_add(rows, std::sync::atomic::Ordering::Relaxed);
+            if hashed.saturating_add(rows) < self.size {
+                return None;
+            }
+        }
+        Some(self.hashes.get_or_init(|| compute().into_boxed_slice()))
     }
 }
 
@@ -506,7 +519,12 @@ impl Vector {
     pub fn sequence_with_count(ty: LogicalType, start: i64, increment: i64, count: usize) -> Self {
         Self {
             ty,
-            repr: Repr::Sequence { start, increment, count, slots: Arc::default() },
+            repr: Repr::Sequence {
+                start,
+                increment,
+                count,
+                slots: Arc::default(),
+            },
         }
     }
 
@@ -703,7 +721,10 @@ impl Vector {
                     .map_or(0, |child| child.allocation_size(size * cardinality))
             }
             PhysicalType::Struct => self.struct_children().map_or(0, |children| {
-                children.iter().map(|child| child.allocation_size(cardinality)).sum()
+                children
+                    .iter()
+                    .map(|child| child.allocation_size(cardinality))
+                    .sum()
             }),
             physical => physical.size() * cardinality,
         };
@@ -730,9 +751,12 @@ impl Vector {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
             Repr::Dictionary { child, .. } => child.storage(),
             Repr::Shredded(data) => data.resolved().storage(),
-            Repr::Sequence { start, increment, count, slots } => {
-                slots.get_or_init(|| self.sequence_slots(*start, *increment, *count))
-            }
+            Repr::Sequence {
+                start,
+                increment,
+                count,
+                slots,
+            } => slots.get_or_init(|| self.sequence_slots(*start, *increment, *count)),
         }
     }
 
@@ -751,7 +775,9 @@ impl Vector {
         }
         match &mut self.repr {
             Repr::Flat(flat) | Repr::Constant(flat) => flat,
-            Repr::Dictionary { .. } | Repr::Sequence { .. } | Repr::Shredded(_) => unreachable!("flattened above"),
+            Repr::Dictionary { .. } | Repr::Sequence { .. } | Repr::Shredded(_) => {
+                unreachable!("flattened above")
+            }
         }
     }
 
@@ -880,6 +906,7 @@ impl Vector {
     }
 
     /// Bytes of a `StringT` taken from this vector's values.
+    #[inline]
     pub fn string_value<'a>(&'a self, value: &'a StringT) -> &'a [u8] {
         // SAFETY: see `string_bytes`; the borrow ties the bytes to `self`.
         unsafe { value.as_bytes() }
@@ -955,7 +982,12 @@ impl Vector {
                 }
             } else {
                 let mut seen: std::collections::HashSet<_> = heaps.iter().map(Arc::as_ptr).collect();
-                heaps.extend(source.iter().filter(|heap| seen.insert(Arc::as_ptr(heap))).cloned());
+                heaps.extend(
+                    source
+                        .iter()
+                        .filter(|heap| seen.insert(Arc::as_ptr(heap)))
+                        .cloned(),
+                );
             }
             if old_len != 0 && old_len < heaps.len() {
                 // Keep our own appendable heap last.
@@ -1266,7 +1298,9 @@ impl Vector {
                 [row, row]
             })
             .collect();
-        let mut dictionary = self.slice(&SelectionVector::new(inverted)).flattened(verify_count);
+        let mut dictionary = self
+            .slice(&SelectionVector::new(inverted))
+            .flattened(verify_count);
         for i in 0..count {
             dictionary.set_null(i * 2);
         }
@@ -1451,11 +1485,16 @@ mod tests {
                 }
                 next.add_heap_references(&source);
                 source = next;
-                let Aux::Strings(heaps) = &source.storage().aux else { unreachable!() };
+                let Aux::Strings(heaps) = &source.storage().aux else {
+                    unreachable!()
+                };
                 assert_eq!(heaps.len(), count);
             }
             for row in 0..count {
-                assert_eq!(source.string_bytes(row), format!("long non-inline string {row}").as_bytes());
+                assert_eq!(
+                    source.string_bytes(row),
+                    format!("long non-inline string {row}").as_bytes()
+                );
             }
         }
     }

@@ -315,24 +315,22 @@ fn hash_string(vector: &Vector, value: &StringT) -> u64 {
 /// Hashes rows `0..out.len()` of `input` into `out` (combining with the hashes already
 /// there if `combine`), with a loop monomorphised per type where the vector allows one.
 fn hash_rows(input: &Vector, out: &mut [u64], combine: bool) -> Result<()> {
-    // A storage dictionary's entries are hashed once and shared by every vector scanned
-    // from it (DuckDB's `DictionaryVector::GetCachedHashes`).
-    if let Some((dictionary, sel, info)) = input.storage_dictionary_parts() {
-        let mut failed = None;
-        let hashes = info.hashes(|| {
+    // The strings of a dictionary are hashed once and shared by every vector made of it
+    // (DuckDB's `DictionaryVector::GetCachedHashes`); other types hash as fast as they load.
+    if let Some((dictionary, sel, info)) = input.storage_dictionary_parts()
+        && dictionary.logical_type().physical_type() == PhysicalType::Varchar
+    {
+        let hashes = info.hashes(out.len(), || {
             let mut hashes = vec![0; info.size()];
-            if let Err(error) = hash_rows(dictionary, &mut hashes, false) {
-                failed = Some(error);
-            }
+            hash_strings(dictionary, &mut hashes, false);
             hashes
         });
-        if let Some(error) = failed {
-            return Err(error);
+        if let Some(hashes) = hashes {
+            for (target, &index) in out.iter_mut().zip(sel.as_slice()) {
+                emit(target, hashes[index as usize], combine);
+            }
+            return Ok(());
         }
-        for (target, &index) in out.iter_mut().zip(sel.as_slice()) {
-            emit(target, hashes[index as usize], combine);
-        }
-        return Ok(());
     }
     if matches!(input.kind(), VectorKind::Flat | VectorKind::Dictionary) {
         let typed: Option<fn(&Vector, &mut [u64], bool)> = match input.logical_type().physical_type() {
@@ -419,9 +417,9 @@ pub fn hash_selected(input: &Vector, rows: &[u32], out: &mut [u64]) -> Result<()
         }
     }
     let out = &mut out[..rows.len()];
-    if input.storage_dictionary_parts().is_none()
-        && matches!(input.kind(), VectorKind::Flat | VectorKind::Dictionary)
-    {
+    let cached = input.logical_type().physical_type() == PhysicalType::Varchar
+        && input.storage_dictionary_parts().is_some();
+    if !cached && matches!(input.kind(), VectorKind::Flat | VectorKind::Dictionary) {
         type Hasher = fn(&Vector, &[u32], &mut [u64]);
         let typed: Option<Hasher> = match input.logical_type().physical_type() {
             PhysicalType::Int8 => Some(native::<i8>),
