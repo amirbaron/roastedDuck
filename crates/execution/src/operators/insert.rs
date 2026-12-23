@@ -126,6 +126,9 @@ impl PhysicalOperator for PhysicalInsert {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    fn sink_order_dependent(&self) -> bool {
+        true
+    }
     fn parallel_sink(&self) -> bool {
         self.parallel
     }

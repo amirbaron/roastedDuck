@@ -488,6 +488,9 @@ impl PhysicalOperator for PhysicalLimitPercent {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    fn sink_order_dependent(&self) -> bool {
+        true
+    }
 }
 
 /// The buffered rows and the bounds, once known (`LimitPercentGlobalState`).

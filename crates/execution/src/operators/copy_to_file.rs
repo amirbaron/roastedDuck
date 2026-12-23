@@ -1500,6 +1500,9 @@ impl PhysicalOperator for PhysicalCopyToFile {
     fn as_source(&self) -> Option<&dyn ErasedSource> {
         Some(self)
     }
+    fn sink_order_dependent(&self) -> bool {
+        true
+    }
     /// `ParallelSink`: each thread writes its own files with `PER_THREAD_OUTPUT`, prepares its
     /// own batches, or partitions its own rows.
     fn parallel_sink(&self) -> bool {
