@@ -272,16 +272,20 @@ impl BuildProbeSideOptimizer {
         }
         let lhs_cardinality = known_or_estimated_cardinality(&mut op.children[0]);
         let rhs_cardinality = known_or_estimated_cardinality(&mut op.children[1]);
-        // If both sides are estimated empty, at least one often is not: the estimate rounds down,
-        // also for the few rows of a parameter table. DuckDB takes them for equally small and
-        // builds on what the larger tables are joined to; here, the narrower rows are built.
+        let left_child_joins = child_has_joins(&op.children[0]);
+        let right_child_joins = child_has_joins(&op.children[1]);
+        // An input that is estimated empty often is not: the estimate rounds down. DuckDB takes it
+        // for smaller than anything else. If both sides are, or if a join is one side of a cross
+        // product, which goes through all rows built for every chunk of the other side, it counts
+        // as one row here, and the narrower rows are built.
         let is_estimated = lhs_cardinality.max(rhs_cardinality) > 0;
-        let build_size_of = |side: usize, rows: u64| {
-            let rows = if is_estimated { rows } else { 1 };
-            build_size(&op.children[side].types, rows)
+        let is_cross_product = matches!(op.kind, LogicalKind::CrossProduct);
+        let build_size_of = |side: usize, rows: u64, joins: usize| {
+            let is_rounded = !is_estimated || is_cross_product && joins > 0;
+            build_size(&op.children[side].types, rows.max(u64::from(is_rounded)))
         };
-        let mut left_side_build_cost = build_size_of(0, lhs_cardinality);
-        let mut right_side_build_cost = build_size_of(1, rhs_cardinality);
+        let mut left_side_build_cost = build_size_of(0, lhs_cardinality, left_child_joins);
+        let mut right_side_build_cost = build_size_of(1, rhs_cardinality, right_child_joins);
         let mut swap = false;
         if let LogicalKind::ComparisonJoin(join) = &op.kind
             && join.operator_type == LogicalOperatorType::LogicalComparisonJoin
@@ -304,8 +308,6 @@ impl BuildProbeSideOptimizer {
                     && target / MIN_TARGET_TO_SEMI_JOIN_RATIO > lhs_cardinality.max(rhs_cardinality);
             }
         }
-        let left_child_joins = child_has_joins(&op.children[0]);
-        let right_child_joins = child_has_joins(&op.children[1]);
         // A base table on the right against joins on the left: building on the
         // already-joined tuples is cheaper. Not if both are estimated empty: what was joined is
         // then more likely to be large.
