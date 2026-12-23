@@ -56,7 +56,6 @@ needless_pass_by_value = "allow"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-debug = "line-tables-only"
 panic = "unwind"
 
 [profile.dev]

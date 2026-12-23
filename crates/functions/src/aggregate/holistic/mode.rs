@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use roastedduck_common::{ContractedMulAdd, Result};
+use roastedduck_common::Result;
 use roastedduck_function::aggregate::{Aggregate, AggregateInput, AggregateOps, States, Typed};
 use roastedduck_function::{AggregateFunction, AggregateFunctionSet, BindInput, FunctionData, NullHandling};
 use roastedduck_types::{Interval, LogicalType, PhysicalType, Vector};
@@ -83,7 +83,7 @@ impl<K: StoredKind> ModeState<K> {
         let count = self.count as f64;
         frequencies.values().fold(0.0, |entropy, attr| {
             let occurrences = attr.count as f64;
-            (occurrences / count).contracted_mul_add((count / occurrences).log2(), entropy)
+            (occurrences / count).mul_add((count / occurrences).log2(), entropy)
         })
     }
 }
@@ -237,8 +237,7 @@ pub fn entropy_functions() -> AggregateFunctionSet {
     AggregateFunctionSet::single(
         "entropy",
         // 2.0.1 `GetEntropyFunction`: `NOT_ORDER_DEPENDENT`, so an ORDER BY is dropped.
-        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::DOUBLE, bind_entropy)
-            .order_independent(),
+        AggregateFunction::unbound(vec![LogicalType::ANY], LogicalType::DOUBLE, bind_entropy).order_independent(),
     )
     .renamed("entropy")
 }

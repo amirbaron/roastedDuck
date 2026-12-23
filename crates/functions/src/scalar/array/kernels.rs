@@ -5,8 +5,6 @@
 //! reference build rounds before it adds them. Its loops multiply whole groups with SIMD. On
 //! ARM64, whose baseline has fused multiply-adds, it fuses the products that are left over.
 
-use roastedduck_common::ContractedMulAdd;
-
 /// A floating point element type.
 pub(crate) trait Float: roastedduck_types::NativeType + Copy + PartialOrd {
     const ZERO: Self;
@@ -44,7 +42,7 @@ macro_rules! float {
             }
             #[inline]
             fn mul_add(self, a: Self, b: Self) -> Self {
-                ContractedMulAdd::contracted_mul_add(self, a, b)
+                <$ty>::mul_add(self, a, b)
             }
             #[inline]
             fn sqrt(self) -> Self {

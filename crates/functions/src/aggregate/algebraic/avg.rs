@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use roastedduck_common::{ContractedMulAdd, Error, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
     AggregateInput, ExportableState, RunUpdate, StateExport, StateImport, StateScalar, StateTypeInput, Unary,
@@ -332,7 +332,7 @@ impl UnaryAggregate for DoubleAverage {
 
     fn update_repeated(state: &mut AvgState<f64>, value: f64, count: usize) -> Result<()> {
         state.count += count as u64;
-        state.value = value.contracted_mul_add(count as i64 as f64, state.value);
+        state.value = value.mul_add(count as i64 as f64, state.value);
         Ok(())
     }
 

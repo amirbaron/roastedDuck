@@ -112,10 +112,10 @@ impl MultiFileOptions {
             .map(|(_, ty)| ty)
     }
 
-    /// `hive_types_schema` as DuckDB walks it: a `case_insensitive_map_t`, in libc++'s
+    /// `hive_types_schema` as DuckDB walks it: a `case_insensitive_map_t`, in the platform's
     /// iteration order.
     pub fn hive_types_in_map_order(&self) -> Vec<(&[u8], &LogicalType)> {
-        let mut map = roastedduck_common::libcxx::UnorderedOrder::default();
+        let mut map = roastedduck_common::platform_order::UnorderedOrder::default();
         for (name, _) in &self.hive_types_schema {
             map.insert(
                 roastedduck_common::libcxx::ci_hash(name),
@@ -347,9 +347,9 @@ impl MultiFileOptions {
     /// `AutoDetectHiveTypesInternal`.
     fn auto_detect_hive_types(&mut self, files: &FileList, casts: &CastFunctionSet) -> Result<()> {
         let candidates = [LogicalType::DATE, LogicalType::TIMESTAMP, LogicalType::BIGINT];
-        // An `unordered_map<string, LogicalType>`: its types join the schema in libc++'s
+        // An `unordered_map<string, LogicalType>`: its types join the schema in the platform's
         // iteration order.
-        let mut detected = roastedduck_common::libcxx::UnorderedOrder::default();
+        let mut detected = roastedduck_common::platform_order::UnorderedOrder::default();
         let mut detected_types: Vec<LogicalType> = Vec::new();
         for file in &files.files {
             let partitions = hive_parse(file);
@@ -366,7 +366,7 @@ impl MultiFileOptions {
                     .find(|candidate| text.try_cast_as(casts, candidate, true).is_ok())
                     .cloned()
                     .unwrap_or(LogicalType::VARCHAR);
-                let hash = roastedduck_common::libcxx::string_hash(name.as_bytes());
+                let hash = roastedduck_common::platform_order::string_hash(name.as_bytes());
                 let (inserted, index) = detected.insert(hash, name, |a, b| a == b);
                 if inserted {
                     detected_types.push(detected_type);

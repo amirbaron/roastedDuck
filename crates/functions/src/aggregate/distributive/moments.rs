@@ -4,7 +4,7 @@
 //! 1.5 power sums. The order of floating point operations follows the C++ source, with the
 //! multiply-adds that its compilers contract.
 
-use roastedduck_common::{ContractedMulAdd, Error, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
     ExportableState, StateExport, StateImport, StateTypeInput, Unary, UnaryAggregate,
@@ -38,11 +38,11 @@ impl<const FOURTH: bool> Moments<FOURTH> {
         self.mean += delta_n;
         if FOURTH {
             let delta_n2 = delta_n * delta_n;
-            let weight = n.contracted_mul_add(n, -(3.0 * n)) + 3.0;
-            let sum = (term1 * delta_n2).contracted_mul_add(weight, 6.0 * delta_n2 * self.m2);
-            self.m4 += (-(4.0 * delta_n)).contracted_mul_add(self.m3, sum);
+            let weight = n.mul_add(n, -(3.0 * n)) + 3.0;
+            let sum = (term1 * delta_n2).mul_add(weight, 6.0 * delta_n2 * self.m2);
+            self.m4 += (-(4.0 * delta_n)).mul_add(self.m3, sum);
         }
-        self.m3 += (term1 * delta_n).contracted_mul_add(n - 2.0, -(3.0 * delta_n * self.m2));
+        self.m3 += (term1 * delta_n).mul_add(n - 2.0, -(3.0 * delta_n * self.m2));
         self.m2 += term1;
     }
 
@@ -67,23 +67,23 @@ impl<const FOURTH: bool> Moments<FOURTH> {
         let delta_n = delta / n;
         if FOURTH {
             let delta_n2 = delta_n * delta_n;
-            let weight = nb.contracted_mul_add(nb, na.contracted_mul_add(na, -(na * nb)));
-            let second = (na * na).contracted_mul_add(source.m2, nb * nb * self.m2);
-            let third = na.contracted_mul_add(source.m3, -(nb * self.m3));
-            let mut m4 = (delta * delta_n * delta_n2 * na * nb).contracted_mul_add(weight, source.m4);
-            m4 = (6.0 * delta_n2).contracted_mul_add(second, m4);
-            self.m4 += (4.0 * delta_n).contracted_mul_add(third, m4);
+            let weight = nb.mul_add(nb, na.mul_add(na, -(na * nb)));
+            let second = (na * na).mul_add(source.m2, nb * nb * self.m2);
+            let third = na.mul_add(source.m3, -(nb * self.m3));
+            let mut m4 = (delta * delta_n * delta_n2 * na * nb).mul_add(weight, source.m4);
+            m4 = (6.0 * delta_n2).mul_add(second, m4);
+            self.m4 += (4.0 * delta_n).mul_add(third, m4);
         }
         let cube = if FOURTH {
             delta * (delta_n * delta_n)
         } else {
             delta * delta_n * delta_n
         };
-        let second = na.contracted_mul_add(source.m2, -(nb * self.m2));
-        let m3 = (cube * na * nb).contracted_mul_add(na - nb, source.m3);
-        self.m3 += (3.0 * delta_n).contracted_mul_add(second, m3);
-        self.m2 += (delta * delta_n * na).contracted_mul_add(nb, source.m2);
-        self.mean = delta_n.contracted_mul_add(nb, self.mean);
+        let second = na.mul_add(source.m2, -(nb * self.m2));
+        let m3 = (cube * na * nb).mul_add(na - nb, source.m3);
+        self.m3 += (3.0 * delta_n).mul_add(second, m3);
+        self.m2 += (delta * delta_n * na).mul_add(nb, source.m2);
+        self.mean = delta_n.mul_add(nb, self.mean);
         self.n = count;
         Ok(())
     }
@@ -219,7 +219,7 @@ impl<const BIAS_CORRECTION: bool> UnaryAggregate for Kurtosis<BIAS_CORRECTION> {
         let m4_over_m2_sqr = n * (state.m4 / state.m2) / state.m2;
         let result = if BIAS_CORRECTION {
             // Clang contracts `(n + 1) * m4_over_m2_sqr - 3 * (n - 1)` into an FMA.
-            (n - 1.0) * (n + 1.0).contracted_mul_add(m4_over_m2_sqr, -(3.0 * (n - 1.0)))
+            (n - 1.0) * (n + 1.0).mul_add(m4_over_m2_sqr, -(3.0 * (n - 1.0)))
                 / ((n - 2.0) * (n - 3.0))
         } else {
             m4_over_m2_sqr - 3.0

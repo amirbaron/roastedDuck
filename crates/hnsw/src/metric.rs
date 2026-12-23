@@ -7,8 +7,6 @@
 
 #![allow(clippy::inline_always, reason = "the kernels vectorize only as one function")]
 
-use roastedduck_common::ContractedMulAdd;
-
 use crate::vectors::Point;
 
 /// The distance an index is built for.
@@ -80,10 +78,15 @@ fn sum_wide(blocks: &[Lanes; LANES]) -> f32 {
     sum(folded)
 }
 
-/// One product added to a sum, with the rounding of the official extension.
+/// One product added to a sum, with the rounding of the target of the official extension:
+/// only the ARM compiler fuses it.
 #[inline(always)]
 fn add_product(total: f32, left: f32, right: f32) -> f32 {
-    left.contracted_mul_add(right, total)
+    if cfg!(target_arch = "aarch64") {
+        left.mul_add(right, total)
+    } else {
+        total + left * right
+    }
 }
 
 /// A sum over the pairs of coordinates of two vectors.

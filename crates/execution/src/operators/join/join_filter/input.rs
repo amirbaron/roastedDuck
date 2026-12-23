@@ -38,10 +38,13 @@ impl ExpressionFilter for KeyFilter {
         if !self.retain_nulls {
             return self.predicate.select(&input, count, sel);
         }
+        let key = if self.stored_key { vector } else { &input };
+        if input.validity().is_all_valid() {
+            return self.predicate.select(key, count, sel);
+        }
         // Preserve the incoming selection, including its order. Nulls are
         // tested after all casts, in the same coordinate space as the key.
         let mut matched = sel.clone();
-        let key = if self.stored_key { vector } else { &input };
         self.predicate.select(key, count, &mut matched)?;
         let mut passed = matched.into_iter().peekable();
         sel.retain(|row| {

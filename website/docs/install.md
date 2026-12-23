@@ -1,5 +1,9 @@
 # Installation
 
+!!! note "Intel and AMD processors"
+    On Linux x86_64, roastedDuck 2.0 needs a processor with AVX2 and FMA (`x86-64-v3`): Intel since
+    2013, AMD since 2015. DuckDB 2.0 has the same requirement.
+
 Download from [GitHub Releases](https://github.com/amirbaron/roastedDuck/releases).
 The current preview is `v2.0.1`, targeting DuckDB 2.0.1. Each release has a `SHA256SUMS` manifest,
 native SDKs, Python wheels, Swift packages, and a provenance report.

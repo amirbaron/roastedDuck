@@ -1061,12 +1061,12 @@ fn parquet_write_select(input: &CopyToSelectInput<'_>) -> Option<Vec<LogicalType
 }
 
 /// The `parquet` copy function.
-/// The entries of a `case_insensitive_map_t` filled in `entries`' order, in libc++'s
+/// The entries of a `case_insensitive_map_t` filled in `entries`' order, in the platform's
 /// iteration order.
 fn case_insensitive_map_order<'a, V>(
     entries: Vec<(&'a roastedduck_common::ByteString, V)>,
 ) -> Vec<(&'a roastedduck_common::ByteString, V)> {
-    let mut map = roastedduck_common::libcxx::UnorderedOrder::default();
+    let mut map = roastedduck_common::platform_order::UnorderedOrder::default();
     for (index, (name, _)) in entries.iter().enumerate() {
         map.insert(
             roastedduck_common::libcxx::ci_hash(name),

@@ -5,7 +5,7 @@
 use roastedduck_ast::{
     ExternalResourceOperation, ExternalResourceOptions, ExternalResourceStatement, ParsedExpression,
 };
-use roastedduck_common::libcxx::{UnorderedOrder, string_hash};
+use roastedduck_common::platform_order::{UnorderedOrder, string_hash};
 use roastedduck_common::{ByteString, CaseInsensitiveMap, Error, ErrorKind, Result};
 use roastedduck_types::Value;
 

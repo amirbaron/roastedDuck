@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use roastedduck_common::{ContractedMulAdd, Error, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_function::{FunctionClient, FunctionState, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
@@ -266,7 +266,7 @@ fn jaro_winkler_of<T: Copy + PartialEq>(pattern: &[T], text: &[T], score_cutoff:
     let mut similarity = jaro_of(pattern, text, jaro_cutoff);
     if similarity > 0.7 {
         // Clang contracts `Sim += prefix * weight * (1.0 - Sim)` into an FMA.
-        similarity = (prefix * PREFIX_WEIGHT).contracted_mul_add(1.0 - similarity, similarity);
+        similarity = (prefix * PREFIX_WEIGHT).mul_add(1.0 - similarity, similarity);
     }
     if similarity >= score_cutoff {
         similarity

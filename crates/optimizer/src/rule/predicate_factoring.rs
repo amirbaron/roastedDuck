@@ -4,7 +4,7 @@
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_common::hash::murmur_hash64;
-use roastedduck_common::libcxx::UnorderedOrder;
+use roastedduck_common::platform_order::UnorderedOrder;
 use roastedduck_planner::{ColumnBinding, Expression, ExpressionKind, LogicalOperatorType};
 
 use super::RuleOutcome;

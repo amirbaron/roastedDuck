@@ -485,6 +485,11 @@ SELECT count(x.id) FROM a LEFT JOIN (a x SEMI JOIN (SELECT id, count(*) c FROM h
 ON y.id = y.c + 7) ON a.id = x.id WHERE x.id < 2 OR a.id = a.id;  -- 3; DuckDB: 0
 ```
 
+## Last digit of `cbrt` on Linux
+
+roastedDuck's cube roots are correctly rounded on Linux. DuckDB takes them from the C library, whose
+last digit is off for about half of all values.
+
 ## Last digit of `entropy` in a window
 
 `entropy` adds one term per distinct value. DuckDB adds them in the order of a hash map,

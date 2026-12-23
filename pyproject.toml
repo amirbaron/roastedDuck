@@ -55,5 +55,6 @@ features = ["extension-module", { feature = "pyo3/abi3-py312", python-version = 
 include = [
     { path = "third_party/**", format = "sdist" },
     { path = "rust-toolchain.toml", format = "sdist" },
+    { path = ".cargo/config.toml", format = "sdist" },
     { path = "_duckdb-stubs/**/*.pyi", format = "wheel" },
 ]

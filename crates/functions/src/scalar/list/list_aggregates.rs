@@ -3,9 +3,9 @@
 //! builtin aggregate over each list; the other two collect the values in a histogram
 //! hash map.
 //!
-//! DuckDB returns the distinct values in the iteration order of its `std::unordered_map`
-//! (libc++), keyed by the value for fixed-size types and by the value's sort key otherwise;
-//! [`UnorderedOrder`] reproduces that order.
+//! DuckDB returns the distinct values in the iteration order of its `std::unordered_map`,
+//! keyed by the value for fixed-size types and by the value's sort key otherwise. That order
+//! is another one in each C++ library; [`UnorderedOrder`] has the one of the platform.
 
 use std::sync::Arc;
 
@@ -26,7 +26,7 @@ use roastedduck_types::{
 use crate::scalar::executor::addressable;
 use crate::scalar::nested::{ListInput, all_constant, list_child_type};
 use crate::signature::template;
-use roastedduck_common::libcxx::UnorderedOrder;
+use roastedduck_common::platform_order::UnorderedOrder;
 
 type BindResult = Result<Option<std::sync::Arc<dyn FunctionData>>>;
 

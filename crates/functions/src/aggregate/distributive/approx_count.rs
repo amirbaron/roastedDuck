@@ -3,7 +3,7 @@
 //! of DuckDB's hash, estimated with Ertl's improved estimator. 2.0.1's aggregate uses
 //! precision 10; distinct statistics keep precision 6.
 
-use roastedduck_common::{ContractedMulAdd, Error, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
     Aggregate, AggregateInput, StateExport, StateImport, StateLayout, StateTypeInput, States, Typed,
@@ -87,7 +87,7 @@ impl<const P: u32, const M: usize> HyperLogLogP<P, M> {
             z += f64::from(counts[k]);
             z *= 0.5;
         }
-        z = m.contracted_mul_add(sigma(f64::from(counts[0]) / m), z);
+        z = m.mul_add(sigma(f64::from(counts[0]) / m), z);
         (Self::ALPHA * m * m / z).round() as i64
     }
 }
@@ -103,7 +103,7 @@ fn sigma(mut x: f64) -> f64 {
     loop {
         x *= x;
         let previous = z;
-        z = x.contracted_mul_add(y, z);
+        z = x.mul_add(y, z);
         y += y;
         if previous == z {
             return z;
@@ -123,7 +123,7 @@ fn tau(mut x: f64) -> f64 {
         x = x.sqrt();
         let previous = z;
         y *= 0.5;
-        z = (-(1.0 - x).powf(2.0)).contracted_mul_add(y, z);
+        z = (-(1.0 - x).powf(2.0)).mul_add(y, z);
         if previous == z {
             return z / 3.0;
         }
@@ -227,9 +227,7 @@ impl Aggregate for ApproxCountDistinct {
         _: AggregateInput<'_>,
         values: &Vector,
     ) -> Result<()> {
-        let invalid = |message: String| {
-            Error::invalid_input(format!("Invalid approx_count_distinct state - {message}"))
-        };
+        let invalid = |message: String| Error::invalid_input(format!("Invalid approx_count_distinct state - {message}"));
         let fields = states.fields(values)?;
         let precisions = fields[0].unified::<u8>();
         let (entries, elements, _) = list_parts(&fields[1])?;

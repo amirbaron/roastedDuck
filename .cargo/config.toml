@@ -1,0 +1,6 @@
+# The baseline of DuckDB 2.0's own builds for x86-64 (scripts/architecture_flags.cmake): AVX2 and
+# fused multiply-adds, in Intel CPUs since 2013 and AMD CPUs since 2015. Results depend on it,
+# because C++ compilers fuse `a * b + c` where the CPU can, and Rust's `mul_add` is a slow library
+# call without the instruction.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3"]

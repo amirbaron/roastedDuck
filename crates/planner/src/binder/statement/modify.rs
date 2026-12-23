@@ -857,10 +857,10 @@ pub(super) fn bind_update_set(
     Ok(())
 }
 
-/// The columns of a `physical_index_set_t` filled from `columns`, in libc++'s iteration
+/// The columns of a `physical_index_set_t` filled from `columns`, in the platform's iteration
 /// order (`std::hash<idx_t>` is the identity).
 fn physical_index_set(columns: &[usize]) -> Vec<usize> {
-    let mut set = roastedduck_common::libcxx::UnorderedOrder::default();
+    let mut set = roastedduck_common::platform_order::UnorderedOrder::default();
     for &column in columns {
         set.insert(column as u64, column, |a, b| a == b);
     }

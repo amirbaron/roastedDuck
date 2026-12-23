@@ -263,7 +263,7 @@ pub fn bind_export(scope: &mut BindScope<'_>, stmt: &mut ExportStatement) -> Res
     // BindCopyOptions inserts evaluated values into C++'s case-insensitive
     // unordered map, then EXPORT inserts CSV defaults. Retain that real map's
     // iteration order, including its bucket growth before write-only erasure.
-    let mut option_order = roastedduck_common::libcxx::UnorderedOrder::default();
+    let mut option_order = roastedduck_common::platform_order::UnorderedOrder::default();
     for (name, _) in info.options.iter() {
         option_order.insert(roastedduck_common::libcxx::ci_hash(name), name.clone(), |a, b| {
             a.eq_ignore_ascii_case(b)

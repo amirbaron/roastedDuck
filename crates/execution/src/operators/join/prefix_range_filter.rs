@@ -458,32 +458,36 @@ impl PrefixRangeFilter {
     /// selection); NULL keys are dropped.
     fn retain(&self, keys: &Vector, sel: &mut Vec<u32>) {
         let (min, span, shift, mask) = (self.min, self.span, self.shift, self.kind.mask());
-        let in_bounds = |comparable: u64| comparable.wrapping_sub(min) & mask <= span;
+        let in_bounds = move |comparable: u64| comparable.wrapping_sub(min) & mask <= span;
         // Every bucket of a dense filter is set: it is its bounds.
         if self.dense.load(Ordering::Relaxed) {
             self.retain_where(keys, sel, in_bounds, in_bounds);
         } else {
             let bitmap = &self.bitmap[..];
-            self.retain_where(keys, sel, in_bounds, |comparable| {
+            assert!(((span >> shift) >> WORD_SHIFT) < bitmap.len() as u64);
+            self.retain_where(keys, sel, in_bounds, move |comparable| {
                 let distance = comparable.wrapping_sub(min) & mask;
                 let in_range = distance <= span;
                 let bit = distance >> shift;
                 let word = if in_range { (bit >> WORD_SHIFT) as usize } else { 0 };
-                in_range & ((bitmap[word].load(Ordering::Relaxed) >> (bit & WORD_MASK)) & 1 == 1)
+                // SAFETY: a distance in range is at most `span`, whose word was checked above.
+                let word = unsafe { bitmap.get_unchecked(word) }.load(Ordering::Relaxed);
+                in_range & ((word >> (bit & WORD_MASK)) & 1 == 1)
             });
         }
     }
 
     /// Keeps the selected rows whose key is valid and whose comparable `matches`, without a
     /// branch per row. Only comparables `in_bounds` can match. The bits of a comparable above
-    /// the width of the key are undefined.
+    /// the width of the key are undefined. The conditions own what they compare with, which
+    /// keeps it in registers during the loop.
     #[inline]
     fn retain_where(
         &self,
         keys: &Vector,
         sel: &mut Vec<u32>,
-        in_bounds: impl Fn(u64) -> bool,
-        matches: impl Fn(u64) -> bool,
+        in_bounds: impl Fn(u64) -> bool + Copy,
+        matches: impl Fn(u64) -> bool + Copy,
     ) {
         macro_rules! retain {
             ($native:ty, $comparable:expr) => {{
@@ -500,7 +504,7 @@ impl PrefixRangeFilter {
                     let last = sel.iter().fold(0, |last, &row| last.max(row));
                     assert!(sel.is_empty() || (last as usize) < values.len());
                     // SAFETY: every row of `sel` was checked together.
-                    compact(sel, |row| {
+                    compact(sel, move |row| {
                         matches($comparable(unsafe { *values.get_unchecked(row) }))
                     });
                 } else {
@@ -538,12 +542,13 @@ impl PrefixRangeFilter {
 #[inline]
 fn compact(sel: &mut Vec<u32>, keep: impl Fn(usize) -> bool) {
     let mut kept = 0;
-    for index in 0..sel.len() {
+    let rows = sel.as_mut_slice();
+    for index in 0..rows.len() {
         // SAFETY: `kept` is at most `index`. The compiler does not see that, and a panic path
         // makes the loop slower.
         unsafe {
-            let row = *sel.get_unchecked(index);
-            *sel.get_unchecked_mut(kept) = row;
+            let row = *rows.get_unchecked(index);
+            *rows.get_unchecked_mut(kept) = row;
             kept += usize::from(keep(row as usize));
         }
     }

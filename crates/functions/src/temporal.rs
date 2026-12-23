@@ -2,7 +2,7 @@
 //! `Interval`, `Date`, `Time` and `Timestamp` classes and the temporal `AddOperator`/
 //! `SubtractOperator`/`MultiplyOperator` specialisations).
 
-use roastedduck_common::{ContractedMulAdd, Error, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_types::{Date, Interval, Time, TimeTz, Timestamp};
 
 /// Microseconds in a day.
@@ -264,12 +264,11 @@ pub fn interval_multiply_double(interval: Interval, factor: f64) -> Option<Inter
     }
     let mut days = days_product as i32;
     let month_remainder = round_to_micros(
-        f64::from(interval.months).contracted_mul_add(factor, -f64::from(months))
-            * Interval::DAYS_PER_MONTH as f64,
+        f64::from(interval.months).mul_add(factor, -f64::from(months)) * Interval::DAYS_PER_MONTH as f64,
     );
     let day_remainder = month_remainder as i32;
     let mut sec_remainder = round_to_micros(
-        (f64::from(interval.days).contracted_mul_add(factor, -f64::from(days)) + month_remainder
+        (f64::from(interval.days).mul_add(factor, -f64::from(days)) + month_remainder
             - f64::from(day_remainder))
             * Interval::SECS_PER_DAY as f64,
     );
@@ -280,7 +279,7 @@ pub fn interval_multiply_double(interval: Interval, factor: f64) -> Option<Inter
     }
     days = days.checked_add(day_remainder)?;
     let micros = (interval.micros as f64)
-        .contracted_mul_add(factor, sec_remainder * Interval::MICROS_PER_SEC as f64)
+        .mul_add(factor, sec_remainder * Interval::MICROS_PER_SEC as f64)
         .round_ties_even();
     if micros.is_nan() || !(-9.223_372_036_854_776e18..9.223_372_036_854_776e18).contains(&micros) {
         return None;

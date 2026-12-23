@@ -2,7 +2,7 @@
 //! regression`): the running states, their 2.0.1 combines (counts that overflow are
 //! refused) and their exported state types.
 
-use roastedduck_common::{ContractedMulAdd, Error, Result};
+use roastedduck_common::{Error, Result};
 use roastedduck_function::aggregate::state_export::struct_fields_mut;
 use roastedduck_function::aggregate::{
     BinaryAggregate, ExportableState, StateExport, StateImport, StateTypeInput,
@@ -281,7 +281,7 @@ impl BinaryAggregate for RegrIntercept {
         }
         let x_avg = state.sum_x / state.count as f64;
         let y_avg = state.sum_y / state.count as f64;
-        Ok(Some((-slope).contracted_mul_add(x_avg, y_avg)))
+        Ok(Some((-slope).mul_add(x_avg, y_avg)))
     }
 
     roastedduck_function::exportable_state!();

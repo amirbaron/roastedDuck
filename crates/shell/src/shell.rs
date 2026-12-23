@@ -2177,10 +2177,10 @@ pub fn fatal(error: &roastedduck::Error) -> ! {
 }
 
 /// The generic parameters of `.import` (an `unordered_map<string, string>`), iterated in
-/// libc++'s order.
+/// the platform's order.
 #[derive(Debug, Default)]
 struct GenericParameters {
-    order: roastedduck_common::libcxx::UnorderedOrder<ByteString>,
+    order: roastedduck_common::platform_order::UnorderedOrder<ByteString>,
     values: Vec<ByteString>,
 }
 
@@ -2189,7 +2189,7 @@ impl GenericParameters {
     fn set(&mut self, name: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
         let name = name.as_ref();
         let value = value.as_ref();
-        let hash = roastedduck_common::libcxx::string_hash(name);
+        let hash = roastedduck_common::platform_order::string_hash(name);
         let (inserted, index) = self.order.insert(hash, ByteString::from(name), |a, b| a == b);
         if inserted {
             self.values.push(ByteString::from(value));
