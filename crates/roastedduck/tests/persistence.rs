@@ -307,7 +307,10 @@ fn a_zeroed_wal_tail_is_a_torn_tail() {
     drop(file);
     {
         let (_database, mut con) = open_without_checkpoint(&path);
-        assert_eq!(rows(&mut con, "SELECT i FROM t ORDER BY i"), vec![vec!["1"], vec!["2"]]);
+        assert_eq!(
+            rows(&mut con, "SELECT i FROM t ORDER BY i"),
+            vec![vec!["1"], vec!["2"]]
+        );
         con.query("INSERT INTO t VALUES (3)").unwrap();
     }
     let (_database, mut con) = open(&path);
@@ -596,15 +599,25 @@ fn sequence_last_values_survive_reopening() {
     };
     con.query(format!("ATTACH '{old}' AS old (STORAGE_VERSION 'v1.5.0')"))
         .unwrap();
-    con.query("CREATE SEQUENCE seq_cyc START 1 MAXVALUE 2 CYCLE").unwrap();
-    con.query("CREATE SEQUENCE old.cyc START 1 MAXVALUE 2 CYCLE").unwrap();
-    con.query("CREATE SEQUENCE old.plain START 10 INCREMENT 5").unwrap();
+    con.query("CREATE SEQUENCE seq_cyc START 1 MAXVALUE 2 CYCLE")
+        .unwrap();
+    con.query("CREATE SEQUENCE old.cyc START 1 MAXVALUE 2 CYCLE")
+        .unwrap();
+    con.query("CREATE SEQUENCE old.plain START 10 INCREMENT 5")
+        .unwrap();
     con.query("CREATE SEQUENCE old.unused").unwrap();
-    assert!(currval(&mut con, "old.cyc").unwrap_err().contains("is not yet defined"));
+    assert!(
+        currval(&mut con, "old.cyc")
+            .unwrap_err()
+            .contains("is not yet defined")
+    );
     // One database per transaction.
-    con.query("SELECT nextval('seq_cyc'), nextval('seq_cyc')").unwrap();
-    con.query("SELECT nextval('old.cyc'), nextval('old.cyc')").unwrap();
-    con.query("SELECT nextval('old.plain'), nextval('old.plain')").unwrap();
+    con.query("SELECT nextval('seq_cyc'), nextval('seq_cyc')")
+        .unwrap();
+    con.query("SELECT nextval('old.cyc'), nextval('old.cyc')")
+        .unwrap();
+    con.query("SELECT nextval('old.plain'), nextval('old.plain')")
+        .unwrap();
     assert_eq!(currval(&mut con, "old.cyc").unwrap(), "2");
     con.query("CHECKPOINT").unwrap();
     con.query("CHECKPOINT old").unwrap();
@@ -612,7 +625,10 @@ fn sequence_last_values_survive_reopening() {
     con.query(format!("ATTACH '{old}' AS old")).unwrap();
     // v1.5.0 stores no last value: the cycled counter (1) gives none, the other one 15.
     let error = currval(&mut con, "old.cyc").unwrap_err();
-    assert!(error.contains("currval: sequence is not yet defined in this session"), "{error}");
+    assert!(
+        error.contains("currval: sequence is not yet defined in this session"),
+        "{error}"
+    );
     assert_eq!(currval(&mut con, "old.plain").unwrap(), "15");
     assert!(currval(&mut con, "old.unused").is_err());
     // Upgrading to v2.0.0 writes no invented value.
@@ -687,7 +703,10 @@ fn the_last_value_of_a_sequence_used_twice_survives_wal_replay() {
 #[test]
 fn string_and_interval_statistics_survive_reopening() {
     let path = temp_path("string_interval_stats");
-    let files: Vec<String> = ["v200", "v150"].iter().map(|tag| format!("{path}.{tag}.db")).collect();
+    let files: Vec<String> = ["v200", "v150"]
+        .iter()
+        .map(|tag| format!("{path}.{tag}.db"))
+        .collect();
     for file in &files {
         let _ = std::fs::remove_file(file);
     }
@@ -700,13 +719,21 @@ fn string_and_interval_statistics_survive_reopening() {
         "SELECT count(*) FROM db.t WHERE iv BETWEEN INTERVAL 10 DAYS AND INTERVAL 20 DAYS OR iv > INTERVAL 4990 DAYS",
     ];
     let expected = vec![
-        vec![vec!["prefix_0", "prefix_999", "0", "xxxxxxxxxxxxxxxxxxx999", "00:00:00", "4999 days"]],
+        vec![vec![
+            "prefix_0",
+            "prefix_999",
+            "0",
+            "xxxxxxxxxxxxxxxxxxx999",
+            "00:00:00",
+            "4999 days",
+        ]],
         vec![vec!["356"]],
         vec![vec!["2000"]],
         vec![vec!["20"]],
     ];
     for (file, version) in files.iter().zip(["v2.0.0", "v1.5.0"]) {
-        con.query(format!("ATTACH '{file}' AS db (STORAGE_VERSION '{version}')")).unwrap();
+        con.query(format!("ATTACH '{file}' AS db (STORAGE_VERSION '{version}')"))
+            .unwrap();
         con.query(
             "CREATE TABLE db.t AS SELECT (i || ' days')::INTERVAL iv, 'prefix_' || i s, repeat('x', i % 20) || i r \
              FROM range(5000) t(i)",
@@ -1017,11 +1044,15 @@ fn a_commit_without_its_wal_flush_is_not_replayed() {
         con.query("INSERT INTO t VALUES (1)").unwrap();
         con.query("CHECKPOINT").unwrap();
         con.query("INSERT INTO t SELECT * FROM range(2, 130002)").unwrap();
-        con.query("SET debug_checkpoint_abort = 'before_wal_flush'").unwrap();
+        con.query("SET debug_checkpoint_abort = 'before_wal_flush'")
+            .unwrap();
         let error = con
             .query("INSERT INTO t SELECT * FROM range(200000, 330000)")
             .unwrap_err();
-        assert_eq!(error.to_string(), "FATAL Error: Simulated crash before WAL_FLUSH write");
+        assert_eq!(
+            error.to_string(),
+            "FATAL Error: Simulated crash before WAL_FLUSH write"
+        );
         // The database must be restarted.
         assert!(
             con.query("SELECT 1")
@@ -1097,4 +1128,53 @@ fn a_parallel_insert_keeps_what_its_threads_are_left_with() {
             [[count.to_string(), count.to_string(), "0".to_owned()]]
         );
     }
+}
+
+/// The rows of the last row group of `t`, which is too small to be shredded, that a filter on
+/// the VARIANT columns finds.
+fn rows_of_the_unshredded_group(con: &mut Connection) -> Vec<Vec<String>> {
+    rows(
+        con,
+        "SELECT (SELECT count(*) FROM t WHERE v.a::BIGINT >= 2200),
+                (SELECT count(*) FROM t WHERE s.w::BIGINT >= 2200),
+                (SELECT count(*) FROM t WHERE v.a::BIGINT = 2499)",
+    )
+}
+
+#[test]
+fn unshredded_row_groups_count_in_the_statistics_of_a_variant() {
+    let path = temp_path("variant-statistics");
+    let expected = [["300", "300", "1"]];
+    {
+        let (_database, mut con) = open(":memory:");
+        con.query(format!("ATTACH '{path}' AS g (ROW_GROUP_SIZE 2048)"))
+            .unwrap();
+        con.query("USE g").unwrap();
+        con.query("SET variant_minimum_shredding_size = 1000").unwrap();
+        con.query(
+            "CREATE TABLE t AS
+             SELECT i AS id, {'a': i}::VARIANT AS v, {'w': i::VARIANT} AS s FROM range(2500) r(i)",
+        )
+        .unwrap();
+        con.query("CHECKPOINT g").unwrap();
+        assert_eq!(rows_of_the_unshredded_group(&mut con), expected);
+    }
+    let (_database, mut con) = open(&path);
+    assert_eq!(rows_of_the_unshredded_group(&mut con), expected);
+}
+
+#[test]
+fn statistics_that_duckdb_wrote_for_some_variant_row_groups_are_not_used() {
+    let path = temp_path("variant-statistics-of-duckdb");
+    let mut bytes = vec![0; 126_976];
+    roastedduck_parquet::compression::decompress(
+        roastedduck_parquet::thrift::CompressionCodec::GZIP,
+        include_bytes!("fixtures/variant_statistics_2.0.1.db.gz"),
+        &mut bytes,
+        b"variant_statistics_2.0.1.db.gz",
+    )
+    .unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    let (_database, mut con) = open(&path);
+    assert_eq!(rows_of_the_unshredded_group(&mut con), [["300", "300", "1"]]);
 }

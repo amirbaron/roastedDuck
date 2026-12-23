@@ -1,11 +1,11 @@
 //! Apply the same range rules to one stored column and its row-group
 //! statistics. No query execution or access to a live transaction is needed.
 use super::arithmetic::{DivisionSettings, propagate_arithmetic, propagate_modulo};
-use super::expression::{is_compare_distinct, try_propagate_cast};
+use super::expression::is_compare_distinct;
 use super::{StatisticsPropagator, has_min_max};
 use roastedduck_ast::ExpressionType as E;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult as Prune};
+use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult as Prune, try_propagate_cast};
 use roastedduck_types::{LogicalTypeId, Value};
 
 /// Evaluate only the two extremal combinations of the inputs. A failed

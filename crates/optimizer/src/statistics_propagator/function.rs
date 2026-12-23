@@ -6,7 +6,7 @@ use super::arithmetic::{DivisionSettings, is_nan, propagate_abs, propagate_arith
 
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_storage::statistics::{BaseStatistics, NumericValue, find_child_stats, is_fully_shredded};
+use roastedduck_storage::statistics::{BaseStatistics, NumericValue, find_child_stats, is_fully_shredded, temporal_infinities, try_propagate_cast};
 use roastedduck_types::variant::VariantPathComponent;
 use roastedduck_types::{LogicalType, LogicalTypeId, PhysicalType, Value};
 
@@ -134,7 +134,7 @@ pub(super) fn propagate_scalar_function(
         }
         b"last_day"
             if child_stats.len() == 1
-                && super::temporal_infinities(function.children[0].return_type.id()).is_some() =>
+                && temporal_infinities(function.children[0].return_type.id()).is_some() =>
         {
             Ok(monotone_bounds(propagator, expression, child_stats, None, true))
         }
@@ -426,7 +426,7 @@ fn date_part_kind(name: impl AsRef<[u8]>) -> Option<DatePartKind> {
 /// A temporal function can produce NULL at an infinity in the interior
 /// of a range. Numeric endpoint evaluation would miss that possibility.
 pub(super) fn contains_infinity(stats: &BaseStatistics) -> bool {
-    let Some(infinities) = super::temporal_infinities(stats.logical_type().id()) else {
+    let Some(infinities) = temporal_infinities(stats.logical_type().id()) else {
         return false;
     };
     let (Some(min), Some(max)) = (numeric_min(stats), numeric_max(stats)) else {
@@ -560,7 +560,7 @@ fn propagate_date_part(
         LogicalTypeId::Date | LogicalTypeId::Timestamp
     );
     if !temporal
-        && super::temporal_infinities(input.return_type.id()).is_some()
+        && temporal_infinities(input.return_type.id()).is_some()
         && matches!(
             &*function.function.name,
             b"epoch_ns" | b"epoch_us" | b"epoch_ms" | b"epoch"
@@ -854,7 +854,7 @@ fn propagate_date_trunc(
     }
     // Unlike date parts, date_trunc preserves infinities. Keep the
     // ordinary bounds and include a negative infinity between them.
-    if let Some([negative, _]) = super::temporal_infinities(input.return_type.id())
+    if let Some([negative, _]) = temporal_infinities(input.return_type.id())
         && greater(negative, min)
         && greater(max, negative)
     {
@@ -984,7 +984,7 @@ pub(super) fn propagate_aggregate_function(
         let mut stats = if input.logical_type() == &function.return_type {
             input.clone()
         } else if input.logical_type().is_integral() && function.return_type == LogicalType::DOUBLE {
-            let Some(bounds) = super::expression::try_propagate_cast(
+            let Some(bounds) = try_propagate_cast(
                 input, input.logical_type(), &function.return_type,
             ) else { return Ok(None) };
             bounds

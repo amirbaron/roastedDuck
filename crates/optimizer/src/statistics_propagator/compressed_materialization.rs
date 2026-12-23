@@ -21,7 +21,7 @@ use roastedduck_planner::operator::LogicalAggregate;
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
 };
-use roastedduck_storage::statistics::{BaseStatistics, NumericValue};
+use roastedduck_storage::statistics::{BaseStatistics, NumericValue, try_propagate_cast};
 use roastedduck_types::{LogicalType, LogicalTypeId, Value};
 
 use super::StatisticsPropagator;
@@ -870,10 +870,10 @@ impl StatisticsPropagator<'_> {
             }));
         }
         for target in candidates.into_iter().filter(|_| allow_cast) {
-            let Some(narrow) = super::expression::try_propagate_cast(stats, &ty, target) else {
+            let Some(narrow) = try_propagate_cast(stats, &ty, target) else {
                 continue;
             };
-            let Some(restored) = super::expression::try_propagate_cast(&narrow, target, &ty) else {
+            let Some(restored) = try_propagate_cast(&narrow, target, &ty) else {
                 continue;
             };
             if stats.numeric_min() == restored.numeric_min() && stats.numeric_max() == restored.numeric_max()

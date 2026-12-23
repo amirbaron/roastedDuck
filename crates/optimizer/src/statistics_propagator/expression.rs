@@ -6,13 +6,12 @@ use std::cmp::Ordering;
 use roastedduck_ast::ExpressionType;
 use roastedduck_common::Result;
 use roastedduck_planner::{Expression, ExpressionKind};
-use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult, NumericValue, StatisticsType};
+use roastedduck_storage::statistics::{
+    BaseStatistics, FilterPropagateResult, NumericValue, try_propagate_cast,
+};
 use roastedduck_types::{LogicalTypeId, PhysicalType, Value};
 
-use super::{
-    StatisticsPropagator, function, greater, has_min_max, numeric_max, numeric_min,
-    numeric_value, set_max, set_min,
-};
+use super::{StatisticsPropagator, function, has_min_max, numeric_max, numeric_min};
 use crate::expression_util::{boolean_value, constant_or_null, try_evaluate_scalar};
 
 /// Whether the comparison treats NULLs as values.
@@ -43,10 +42,7 @@ impl StatisticsPropagator<'_> {
     }
 
     /// `PropagateExpression(Expression &, unique_ptr<Expression> &)`: by expression class.
-    fn propagate_expression_class(
-        &mut self,
-        expression: &mut Expression,
-    ) -> Result<Option<BaseStatistics>> {
+    fn propagate_expression_class(&mut self, expression: &mut Expression) -> Result<Option<BaseStatistics>> {
         match &expression.kind {
             ExpressionKind::Aggregate(_) => self.propagate_aggregate_expression(expression),
             ExpressionKind::Between(_) => self.propagate_between(expression),
@@ -506,228 +502,6 @@ impl StatisticsPropagator<'_> {
             _ => Ok(None),
         }
     }
-}
-
-/// DuckDB's `StatisticsPropagateVariant`: a cast of a fully shredded VARIANT to a
-/// primitive type has the statistics of the typed values, cast if they are of another type.
-fn propagate_variant_cast(
-    stats: &BaseStatistics,
-    target: &roastedduck_types::LogicalType,
-) -> Option<BaseStatistics> {
-    use roastedduck_storage::statistics::{is_fully_shredded, structured_type, typed_stats};
-    if target.is_nested() || target.id() == LogicalTypeId::Variant {
-        return None;
-    }
-    let variant = stats.variant()?;
-    if !variant.is_shredded() {
-        return None;
-    }
-    let shredded = variant.shredded_stats()?;
-    if !is_fully_shredded(shredded) {
-        // Partially shredded: no statistics.
-        return None;
-    }
-    let structured = structured_type(shredded.logical_type());
-    let typed = typed_stats(shredded);
-    let mut result = if structured == *target {
-        typed.clone()
-    } else {
-        try_propagate_cast(typed, &structured, target)?
-    };
-    // A NULL VARIANT (or a missing field of an extracted one) casts to NULL.
-    if stats.can_have_null() {
-        result.set_has_null();
-    }
-    Some(result)
-}
-
-/// The statistics of the field a pushed-down extract reads out of a column with `stats`
-/// (DuckDB's `BaseStatistics::PushdownExtract`, with `StructStats::PushdownExtract` and
-/// `VariantStats::PushdownExtract`): `index` is the extract's path below the column.
-pub(crate) fn pushdown_extract_statistics(
-    stats: &BaseStatistics,
-    index: &roastedduck_types::ColumnIndex,
-) -> Option<BaseStatistics> {
-    use roastedduck_storage::statistics::{StatisticsType, find_child_stats, is_fully_shredded, typed_stats};
-    use roastedduck_types::variant::VariantPathComponent;
-    match stats.stats_type() {
-        StatisticsType::Struct => {
-            let child_index = usize::try_from(index.index).ok()?;
-            let child_stats = stats.struct_children()?.get(child_index)?;
-            let child_type = stats
-                .logical_type()
-                .struct_children()?
-                .get(child_index)?
-                .1
-                .clone();
-            match index.child_indexes.first() {
-                None if index.ty != child_type => try_propagate_cast(child_stats, &child_type, &index.ty),
-                None => Some(child_stats.clone()),
-                Some(child) => pushdown_extract_statistics(child_stats, child),
-            }
-        }
-        StatisticsType::Variant => {
-            let variant = stats.variant()?;
-            if !variant.is_shredded() {
-                // Not shredded at all: no statistics.
-                return None;
-            }
-            let mut result = variant.shredded_stats()?;
-            if !is_fully_shredded(result) {
-                return None;
-            }
-            // Each field of the path, down to the last one (2.0.1 advances `index_iter`).
-            let mut current = index;
-            loop {
-                let component = VariantPathComponent::Key(current.field_name().into());
-                result = find_child_stats(result, &component)?;
-                if !is_fully_shredded(result) {
-                    return None;
-                }
-                match current.child_indexes.first() {
-                    Some(child) => current = child,
-                    None => break,
-                }
-            }
-            let shredded_child_stats = result;
-            let typed_value_stats = typed_stats(shredded_child_stats);
-            let last_index = current;
-            if !last_index.has_type() || last_index.ty.id() == LogicalTypeId::Variant {
-                // No cast pushed down: the VARIANT statistics of the field.
-                return Some(stats.wrap_extracted_field_as_variant(shredded_child_stats));
-            }
-            if !is_fully_shredded(shredded_child_stats) {
-                return None;
-            }
-            let child_type = typed_value_stats.logical_type();
-            if *child_type != last_index.ty {
-                return try_propagate_cast(typed_value_stats, child_type, &last_index.ty);
-            }
-            Some(typed_value_stats.clone())
-        }
-        _ => None,
-    }
-}
-
-/// DuckDB's `CastStatistics::CanPropagate`. Timestamp unit conversions
-/// preserve order within each time-zone family. UTC-only conversions
-/// cannot predict the bounds of a session-dependent cast.
-pub(super) fn can_propagate_cast(
-    source: &roastedduck_types::LogicalType,
-    target: &roastedduck_types::LogicalType,
-) -> bool {
-    use LogicalTypeId as T;
-    if source == target {
-        return true;
-    }
-    let numeric = |ty: &roastedduck_types::LogicalType| {
-        ty.id() != T::Enum
-            && matches!(
-                ty.physical_type(),
-                PhysicalType::Int8
-                    | PhysicalType::Int16
-                    | PhysicalType::Int32
-                    | PhysicalType::Int64
-                    | PhysicalType::Int128
-                    | PhysicalType::UInt8
-                    | PhysicalType::UInt16
-                    | PhysicalType::UInt32
-                    | PhysicalType::UInt64
-                    | PhysicalType::UInt128
-                    | PhysicalType::Float
-                    | PhysicalType::Double
-            )
-    };
-    if !numeric(source) || !numeric(target) {
-        return false;
-    }
-    let plain = matches!(
-        source.id(),
-        T::Timestamp | T::TimestampNs | T::TimestampMs | T::TimestampSec
-    );
-    let zoned = matches!(source.id(), T::TimestampTz | T::TimestampTzNs);
-    match target.id() {
-        T::Time => !plain && !zoned,
-        T::TimeTz => !zoned && source.id() != T::Time,
-        T::Timestamp | T::TimestampNs | T::TimestampMs | T::TimestampSec => !zoned,
-        T::TimestampTz | T::TimestampTzNs => !plain,
-        _ => true,
-    }
-}
-
-/// Date and timestamp negative infinity sort *after* the smallest
-/// finite value. Include each infinity in the input range even when
-/// neither endpoint is itself infinite.
-fn cast_bounds(
-    stats: &BaseStatistics,
-    target: &roastedduck_types::LogicalType,
-) -> Option<(NumericValue, NumericValue)> {
-    use roastedduck_function::cast::ValueCast;
-    let source = stats.logical_type();
-    let low = numeric_min(stats)?;
-    let high = numeric_max(stats)?;
-    let cast = |value: NumericValue| numeric_value(&value.to_value(source).try_cast(target).ok()?);
-    let (mut min, mut max) = (cast(low)?, cast(high)?);
-    let Some(infinities) = super::temporal_infinities(source.id()) else {
-        return Some((min, max));
-    };
-    if greater(min, max) {
-        std::mem::swap(&mut min, &mut max);
-    }
-    for value in infinities {
-        if greater(low, value) || greater(value, high) {
-            continue;
-        }
-        let bound = cast(value)?;
-        if greater(min, bound) {
-            min = bound;
-        }
-        if greater(bound, max) {
-            max = bound;
-        }
-    }
-    Some((min, max))
-}
-
-/// The statistics of a cast of values with `stats` (DuckDB's `CastStatistics::TryPropagate`).
-pub(super) fn try_propagate_cast(
-    stats: &BaseStatistics,
-    source: &roastedduck_types::LogicalType,
-    target: &roastedduck_types::LogicalType,
-) -> Option<BaseStatistics> {
-    use LogicalTypeId as T;
-    if source.id() == T::Variant {
-        return propagate_variant_cast(stats, target);
-    }
-    if target.id() == T::Variant {
-        return roastedduck_storage::statistics::statistics_propagate_to_variant(source, stats);
-    }
-    if source.id() == T::Geometry && target.id() == T::Geometry {
-        return Some(stats.clone());
-    }
-    if source.id() == T::Array && target.id() == T::List {
-        if stats.stats_type() != StatisticsType::Array || source.array_child()?.0 != target.child_type()? {
-            return None;
-        }
-        let mut result = BaseStatistics::create_empty(target.clone());
-        result.copy_base(stats);
-        result.child_mut()?.clone_from(stats.child()?);
-        return Some(result);
-    }
-    if !can_propagate_cast(source, target) || stats.stats_type() != StatisticsType::Numeric {
-        return None;
-    }
-    let mut result = BaseStatistics::create_empty(target.clone());
-    result.copy_base(stats);
-    if stats.can_have_no_null() {
-        if !has_min_max(stats) {
-            return None;
-        }
-        let (min, max) = cast_bounds(stats, target)?;
-        set_min(&mut result, Some(min));
-        set_max(&mut result, Some(max));
-    }
-    Some(result)
 }
 
 /// What the ranges (minimum and maximum, if known) of two operands say about

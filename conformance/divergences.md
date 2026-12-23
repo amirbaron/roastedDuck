@@ -655,6 +655,25 @@ error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck retu
 - `OFFSET` skips a number of row groups. If another connection appends row groups between planning
   and the scan, it skips the wrong ones.
 
+## Rows that filters on VARIANT fields lose in DuckDB
+
+At a checkpoint DuckDB 2.0.1 shreds the VARIANTs of row groups with at least 30,000 rows
+(`variant_minimum_shredding_size`) and leaves those of smaller ones as they are, usually the
+last of a table. The statistics of an unshredded row group say neither, and merging them into
+those of the table ignores them. A filter above the largest value of the shredded row groups
+then returns nothing:
+
+```sql
+ATTACH 'x.db' AS x; USE x;
+CREATE TABLE t AS SELECT {'a': i}::VARIANT AS v FROM range(1000000) r(i);
+CHECKPOINT x;
+SELECT count(*) FROM t WHERE v.a::BIGINT > 990000;   -- DuckDB: 0, roastedDuck: 9999
+```
+
+roastedDuck records that such a row group is not shredded, which DuckDB reads and merges
+correctly. It does not use the statistics of a table from a file if values are stored
+unshredded, because DuckDB may have written them.
+
 ## SEMI joins with a condition on one side
 
 A SEMI join whose condition refers to its right side only becomes a cross product with `LIMIT 1` of

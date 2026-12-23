@@ -154,7 +154,8 @@ impl VariantStats {
         }
     }
 
-    fn make_inconsistent(&mut self) {
+    /// Forgets how the values are shredded: the statistics do not cover all of them.
+    pub(crate) fn make_inconsistent(&mut self) {
         self.shredding_state = VariantShreddingState::Inconsistent;
         self.shredded = None;
     }

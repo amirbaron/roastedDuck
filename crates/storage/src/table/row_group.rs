@@ -734,14 +734,19 @@ impl RowGroup {
                 .iter()
                 .map(|&index| {
                     let id = column_ids.get(index)?;
-                    if id.is_virtual() || id.pushdown_extract {
+                    if id.is_virtual() {
                         return None;
                     }
                     let column = self.column(id.primary_index()).ok()?;
                     if column.update_statistics().is_some() {
                         return None;
                     }
-                    column.statistics().ok()
+                    let stats = column.statistics().ok()?;
+                    if id.pushdown_extract {
+                        stats.pushdown_extract(id.children.first()?)
+                    } else {
+                        Some(stats)
+                    }
                 })
                 .collect::<Option<Vec<_>>>();
             if inputs.is_some_and(|stats| filter.can_skip(&stats)) {
@@ -753,12 +758,9 @@ impl RowGroup {
         for (index, entry) in filters.filters().iter().enumerate() {
             let result = if entry.table_column_index.is_row_id() {
                 check_row_id_filter(&entry.filter, row_start, row_start + self.count())
-            } else if entry.table_column_index.pushdown_extract {
-                // The statistics are those of the whole column, not the extracted field.
-                FilterPropagateResult::NoPruningPossible
             } else {
                 match self.column(entry.table_column_index.primary_index()) {
-                    Ok(column) => column.check_zonemap_column(&entry.filter),
+                    Ok(column) => column.check_zonemap_column(&entry.table_column_index, &entry.filter),
                     Err(_) => FilterPropagateResult::NoPruningPossible,
                 }
             };

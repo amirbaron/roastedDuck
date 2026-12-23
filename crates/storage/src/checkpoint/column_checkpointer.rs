@@ -641,6 +641,7 @@ pub(crate) fn merge_persistent_statistics(data: &PersistentColumnData, stats: &m
         if let Some(validity) = children.next() {
             merge_persistent_statistics(validity, &mut row_group);
         }
+        let has_rows = row_group.can_have_null() || row_group.can_have_no_null();
         if let Some(variant) = row_group.variant_mut() {
             if let Some(unshredded) = children.next() {
                 merge_persistent_statistics(unshredded, &mut variant.unshredded);
@@ -649,6 +650,10 @@ pub(crate) fn merge_persistent_statistics(data: &PersistentColumnData, stats: &m
                 let mut shredded_stats = BaseStatistics::create_empty(shredded.logical_type.clone());
                 merge_persistent_statistics(shredded, &mut shredded_stats);
                 variant.set_shredded_stats(shredded_stats);
+            } else if has_rows {
+                // 2.0.1 leaves the state uninitialized; merging it into the statistics of the
+                // table then ignores this row group.
+                variant.mark_as_not_shredded();
             }
         }
         stats.merge(&row_group);

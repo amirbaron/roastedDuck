@@ -91,7 +91,9 @@ impl StatisticsPropagator<'_> {
             return Ok(());
         };
         for (_, ty, stats) in [&left, &right] {
-            if ty != &target && super::super::expression::try_propagate_cast(stats, ty, &target).is_none() {
+            if ty != &target
+                && roastedduck_storage::statistics::try_propagate_cast(stats, ty, &target).is_none()
+            {
                 return Ok(());
             }
         }

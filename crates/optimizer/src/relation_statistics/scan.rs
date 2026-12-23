@@ -7,8 +7,8 @@ use roastedduck_planner::operator::{
     COLUMN_IDENTIFIER_ROW_ID, ColumnIndex, ExpressionTableFilter, LogicalGet,
 };
 use roastedduck_planner::{ClientContext, Expression, ExpressionKind, LogicalKind, LogicalOperator};
-use roastedduck_storage::TableFilter;
 use roastedduck_storage::statistics::{BaseStatistics, FilterPropagateResult};
+use roastedduck_storage::{StorageIndex, TableFilter};
 use roastedduck_types::PhysicalType;
 use roastedduck_types::compare::CompareOp;
 
@@ -35,10 +35,8 @@ pub fn try_table_function_statistics(
 /// Once the scan produces a field, its bounds must follow the same path.
 fn projected_statistics(stats: BaseStatistics, column: &ColumnIndex) -> Option<BaseStatistics> {
     if column.is_pushdown_extract() {
-        return crate::statistics_propagator::pushdown_extract_statistics(
-            &stats,
-            column.child_indexes.first()?,
-        );
+        let field = column.child_indexes.first()?;
+        return stats.pushdown_extract(&StorageIndex::from_column_index(field, field.index));
     }
     Some(stats)
 }

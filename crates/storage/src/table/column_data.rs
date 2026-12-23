@@ -1354,11 +1354,20 @@ impl ColumnData {
     }
 
     /// Whether `filter` can be true for any value of the column (row-group zone map).
-    pub fn check_zonemap_column(&self, filter: &TableFilter) -> FilterPropagateResult {
-        match self.stats_lock() {
-            Ok(stats) => filter.check_statistics(&stats),
-            Err(_) => FilterPropagateResult::NoPruningPossible,
+    pub fn check_zonemap_column(&self, index: &StorageIndex, filter: &TableFilter) -> FilterPropagateResult {
+        let Ok(stats) = self.stats_lock() else {
+            return FilterPropagateResult::NoPruningPossible;
+        };
+        if !index.pushdown_extract {
+            return filter.check_statistics(&stats);
         }
+        index
+            .children
+            .first()
+            .and_then(|field| stats.pushdown_extract(field))
+            .map_or(FilterPropagateResult::NoPruningPossible, |stats| {
+                filter.check_statistics(&stats)
+            })
     }
 
     // ----------------------------------------------------------------------------------
@@ -2747,6 +2756,10 @@ impl ColumnData {
                         }
                         _ => variant.set_shredded_stats(layout_stats),
                     }
+                } else if validity.count() > 0 {
+                    // 2.0.1 leaves the state uninitialized, and merging these statistics
+                    // with those of shredded row groups then ignores this one's values.
+                    variant.mark_as_not_shredded();
                 }
             }
         }

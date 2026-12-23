@@ -24,7 +24,6 @@ pub use scan::check_scan_filter;
 
 pub(crate) use filter_statistics::needs_filter_statistics;
 
-pub(crate) use expression::pushdown_extract_statistics;
 pub use function::WithoutStatistics;
 mod operator;
 
@@ -204,27 +203,6 @@ fn set_max(stats: &mut BaseStatistics, value: Option<NumericValue>) {
 /// `left > right` for two bounds of the same type.
 fn greater(left: NumericValue, right: NumericValue) -> bool {
     left.compare(right) == Some(Ordering::Greater)
-}
-
-/// The two sentinel values of temporal types, in their storage type.
-fn temporal_infinities(ty: roastedduck_types::LogicalTypeId) -> Option<[NumericValue; 2]> {
-    use roastedduck_types::{Date, LogicalTypeId as T, Timestamp};
-    Some(match ty {
-        T::Date => [
-            NumericValue::I32(Date::NEG_INFINITY.0),
-            NumericValue::I32(Date::INFINITY.0),
-        ],
-        T::Timestamp
-        | T::TimestampNs
-        | T::TimestampMs
-        | T::TimestampSec
-        | T::TimestampTz
-        | T::TimestampTzNs => [
-            NumericValue::I64(Timestamp::NEG_INFINITY.0),
-            NumericValue::I64(Timestamp::INFINITY.0),
-        ],
-        _ => return None,
-    })
 }
 
 /// The bound of a constant for statistics of its type.

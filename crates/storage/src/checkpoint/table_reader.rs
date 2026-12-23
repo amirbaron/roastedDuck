@@ -47,7 +47,7 @@ pub fn read_table_data(
 ) -> Result<PersistentTableData> {
     let mut reader = MetadataReader::new(metadata, table_pointer, true)?;
     reader.track_read_pointers();
-    let (statistics, distinct, sample) = {
+    let (mut statistics, distinct, sample) = {
         let mut deserializer = StreamDeserializer::new(&mut reader);
         deserializer.begin()?;
         let statistics = deserialize_table_statistics(&mut deserializer, types)?;
@@ -62,6 +62,11 @@ pub fn read_table_data(
         row_groups.push(RowGroupPointer::deserialize_fields(&mut deserializer)?);
         deserializer.end()?;
     }
+    for (index, (stats, ty)) in statistics.iter_mut().zip(types).enumerate() {
+        if stats.has_unshredded_variants() {
+            check_variant_statistics(metadata, &row_groups, index, ty, stats);
+        }
+    }
     Ok(PersistentTableData {
         statistics,
         distinct,
@@ -74,6 +79,53 @@ pub fn read_table_data(
             blocks: reader.take_read_pointers(),
         },
     })
+}
+
+/// Corrects the statistics of column `index`, whose VARIANTs are partly stored unshredded.
+/// Those that DuckDB 2.0.1 writes for a table leave out the values of row groups that are not
+/// shredded at all. Usually that is the last one.
+fn check_variant_statistics(
+    metadata: &MetadataManager,
+    row_groups: &[RowGroupPointer],
+    index: usize,
+    ty: &LogicalType,
+    stats: &mut BaseStatistics,
+) {
+    for row_group in row_groups.iter().rev() {
+        let Some(pointer) = row_group.data_pointers.get(index) else {
+            continue;
+        };
+        match read_column(metadata, *pointer, ty) {
+            Ok(column) => forget_missed_variants(&column, stats),
+            // The scan of the column reports the error.
+            Err(_) => *stats = BaseStatistics::create_unknown(ty.clone()),
+        }
+        if !stats.has_unshredded_variants() {
+            break;
+        }
+    }
+}
+
+/// Drops the statistics of the shredded VARIANTs in `stats` for which the row group with
+/// `column` stores its rows unshredded.
+fn forget_missed_variants(column: &PersistentColumnData, stats: &mut BaseStatistics) {
+    let Some((validity, children)) = column.child_columns.split_first() else {
+        return;
+    };
+    if let Some(variant) = stats.variant_mut() {
+        let has_rows = validity.pointers.iter().any(|segment| segment.tuple_count > 0);
+        if has_rows && column.variant_shredded_type.is_none() && variant.is_shredded() {
+            variant.make_inconsistent();
+        }
+        return;
+    }
+    if let Some(fields) = stats.struct_children_mut() {
+        for (field, stats) in children.iter().zip(fields) {
+            forget_missed_variants(field, stats);
+        }
+    } else if let (Some(child), Some(stats)) = (children.first(), stats.child_mut()) {
+        forget_missed_variants(child, stats);
+    }
 }
 
 /// Reads the `PersistentColumnData` of one column (`ColumnData::Deserialize`).

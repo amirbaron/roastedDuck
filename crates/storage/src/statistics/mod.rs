@@ -2,6 +2,7 @@
 //! prefixes and nested children. Segments keep them as zone maps for filter pruning; the
 //! optimizer reads them through `DataTable::column_statistics`.
 
+mod derived;
 mod distinct;
 mod geometry;
 mod numeric;
@@ -10,6 +11,7 @@ mod string;
 mod variant;
 mod verify;
 
+pub use derived::{temporal_infinities, try_propagate_cast};
 pub use distinct::{DistinctStatistics, HLL_REGISTERS, HyperLogLog};
 pub use geometry::{GeometryStats, GeometryStatsFlags, GeometryTypeSet};
 pub use numeric::{NumericStats, NumericValue, StatsNative, maximum_value, minimum_value};
@@ -632,6 +634,17 @@ impl BaseStatistics {
             }
             (StatsData::Variant(own), StatsData::Variant(theirs)) => own.merge(theirs),
             _ => {}
+        }
+    }
+
+    /// Whether these are, at any level, statistics of shredded VARIANTs with values that are
+    /// stored unshredded.
+    pub(crate) fn has_unshredded_variants(&self) -> bool {
+        match &self.data {
+            StatsData::Variant(variant) => variant.is_shredded() && variant.unshredded.can_have_no_null(),
+            StatsData::List(child) | StatsData::Array(child) => child.has_unshredded_variants(),
+            StatsData::Struct(children) => children.iter().any(Self::has_unshredded_variants),
+            _ => false,
         }
     }
 

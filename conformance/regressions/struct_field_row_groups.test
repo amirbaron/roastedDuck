@@ -1,0 +1,104 @@
+# name: conformance/regressions/struct_field_row_groups.test
+# description: Row groups are skipped by the statistics of struct fields
+# group: [regressions]
+
+statement ok
+SET threads=1
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, CASE WHEN i >= 150000 AND i < 150100 THEN NULL ELSE {'x': i::INTEGER, 'n': {'y': i * 2, 's': 'k' || lpad(i::VARCHAR, 8, '0')}, 'z': CASE WHEN i < 122880 THEN NULL ELSE i END} END AS st FROM range(400000) r(i)
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x > 399000
+----
+999	399001	399999
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x::DOUBLE < 10.5
+----
+11	0	10
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.n.y BETWEEN 300000 AND 300300
+----
+51	150100	150150
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.n.s = 'k00150050' OR st.n.s = 'k00150150'
+----
+1	150150	150150
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x IS NULL
+----
+100	150000	150099
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x >= 0
+----
+399900	0	399999
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.z IS NOT NULL
+----
+277020	122880	399999
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x + st.n.y > 1199000
+----
+333	399667	399999
+
+statement ok
+BEGIN
+
+statement ok
+UPDATE t SET st = struct_update(st, x := 5000000) WHERE id = 7
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x > 399000
+----
+1000	7	399999
+
+statement ok
+ROLLBACK
+
+statement ok
+UPDATE t SET st = {'x': -5, 'n': {'y': -6, 's': NULL}, 'z': NULL} WHERE id = 300001
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.x < 0
+----
+1	300001	300001
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.n.y < 0
+----
+1	300001	300001
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.n.s IS NULL
+----
+101	150000	300001
+
+statement ok
+ALTER TABLE t ADD COLUMN st.w INTEGER DEFAULT 3
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.w = 3
+----
+399900	0	399999
+
+query III
+SELECT count(*), min(id), max(id) FROM t WHERE st.w IS NULL
+----
+100	150000	150099
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE st.x > 399000
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 1 / 4.*
+
+query II
+EXPLAIN ANALYZE SELECT count(*) FROM t WHERE st.n.s >= 'k00399990'
+----
+analyzed_plan	<REGEX>:.*Row Groups Scanned: 1 / 4.*

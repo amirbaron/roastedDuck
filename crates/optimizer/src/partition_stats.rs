@@ -7,12 +7,12 @@ use roastedduck_catalog::EntryKind;
 use roastedduck_common::Result;
 use roastedduck_function::PartitionRowGroup;
 use roastedduck_planner::operator::LogicalGet;
+use roastedduck_storage::StorageIndex;
 use roastedduck_storage::statistics::BaseStatistics;
 use roastedduck_storage::table::PartitionStatistics;
 use roastedduck_types::{ColumnIndex, VIRTUAL_COLUMN_START};
 
 use crate::Optimizer;
-use crate::statistics_propagator::pushdown_extract_statistics;
 
 /// A column whose partition statistics can be looked up (DuckDB's `StorageIndex`).
 #[derive(Clone, Debug)]
@@ -20,7 +20,7 @@ pub struct PartitionColumn {
     /// The physical column of a table, or the column of a table function.
     pub index: usize,
     /// The field the scan extracts from the column, if any.
-    extract: Option<ColumnIndex>,
+    extract: Option<StorageIndex>,
 }
 
 impl PartitionColumn {
@@ -29,7 +29,8 @@ impl PartitionColumn {
     pub fn new(get: &LogicalGet, column: &ColumnIndex) -> Option<Self> {
         let index = Self::root(get, column.index)?.index;
         let extract = if column.is_pushdown_extract() {
-            Some(column.child_indexes.first()?.clone())
+            let field = column.child_indexes.first()?;
+            Some(StorageIndex::from_column_index(field, field.index))
         } else {
             None
         };
@@ -77,7 +78,7 @@ impl Partition {
                 .ok()?,
         };
         match &column.extract {
-            Some(field) => pushdown_extract_statistics(&stats, field),
+            Some(field) => stats.pushdown_extract(field),
             None => Some(stats),
         }
     }
