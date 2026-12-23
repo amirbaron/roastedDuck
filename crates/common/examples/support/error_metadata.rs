@@ -34,10 +34,13 @@ pub fn compare(line: &str) -> Result<()> {
             .map(|(_, value)| value),
         Some(name.as_bytes())
     );
-    assert_eq!(
-        error.into_json().to_bytes(),
-        decode(fields[2])?,
-        "native exception metadata JSON"
-    );
+    let mut json = error.into_json().to_bytes();
+    let mut expected = decode(fields[2])?;
+    if !cfg!(target_os = "macos") {
+        // The records are from macOS. The order of the fields is that of the C++ library's hash map.
+        json.sort_unstable();
+        expected.sort_unstable();
+    }
+    assert_eq!(json, expected, "native exception metadata JSON");
     Ok(())
 }
