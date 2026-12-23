@@ -428,19 +428,6 @@ pub(crate) fn read_overflow_string_bytes(
     Ok(unsafe { pin.bytes(start, length)? }.to_vec())
 }
 
-/// The handle of on-disk overflow block `block_id` of `segment`, which must be one of the
-/// segment's overflow blocks (`UncompressedStringSegmentState::GetHandle`).
-fn overflow_block_handle(
-    segment: &ColumnSegment,
-    block_manager: &Arc<dyn roastedduck_buffer::BlockManager>,
-    block_id: i64,
-) -> Result<Arc<roastedduck_buffer::BlockHandle>> {
-    if !segment.overflow_blocks().contains(&block_id) {
-        return Err(overflow_block_not_owned());
-    }
-    Ok(segment.buffer_manager().register_block(block_manager, block_id))
-}
-
 /// Reads a big string from on-disk overflow blocks (`ReadOverflowString` for persistent
 /// blocks): `[length: u32][bytes]`, continuing in the block whose id is stored in the
 /// last 8 bytes of a full block. The string is copied into a fresh buffer.
@@ -449,14 +436,15 @@ fn read_disk_overflow_string(
     block_id: i64,
     offset: i32,
 ) -> Result<(SegmentBuffer, usize, usize)> {
-    let block_manager = segment
-        .persistent_block_manager()
-        .ok_or_else(|| Error::internal("on-disk overflow string of a transient segment"))?;
-    let buffer_manager = segment.buffer_manager();
+    let pin_block = |block_id| -> Result<SegmentBuffer> {
+        let block = segment
+            .overflow_block(block_id)
+            .ok_or_else(overflow_block_not_owned)?;
+        Ok(SegmentBuffer::new(segment.buffer_manager().pin(block)?, 0))
+    };
     let block_size = segment.block_size();
     let string_space = block_size - 8;
-    let mut handle = overflow_block_handle(segment, block_manager, block_id)?;
-    let mut pin = SegmentBuffer::new(buffer_manager.pin(&handle)?, 0);
+    let mut pin = pin_block(block_id)?;
     // SAFETY: on-disk blocks are immutable.
     let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
     let mut reader = SegmentReader::new(block, "overflow string block").sub_reader(
@@ -467,7 +455,9 @@ fn read_disk_overflow_string(
     reader.set_position(offset as usize)?;
     let length = reader.read::<u32>()? as usize;
     let mut position = reader.position();
-    let target = buffer_manager.allocate(MemoryTag::OverflowStrings, length.max(1), false)?;
+    let target = segment
+        .buffer_manager()
+        .allocate(MemoryTag::OverflowStrings, length.max(1), false)?;
     let target = SegmentBuffer::new(target, 0);
     let mut written = 0;
     while written < length {
@@ -485,8 +475,7 @@ fn read_disk_overflow_string(
             // SAFETY: as above.
             let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
             let next = SegmentReader::new(block, "overflow string block").get::<i64>(string_space)?;
-            handle = overflow_block_handle(segment, block_manager, next)?;
-            pin = SegmentBuffer::new(buffer_manager.pin(&handle)?, 0);
+            pin = pin_block(next)?;
             position = 0;
         }
     }

@@ -335,9 +335,10 @@ impl PhysicalHashJoin {
         }
         let build_side = &self.children[1];
         let rows = ctx.client.estimates.get(build_side);
-        let dictionaries = BuildDictionaries::new(payload.columns(), rows, |column| {
-            build_side.passes_dictionary(self.payload_columns[column])
-        })?;
+        let dictionaries =
+            BuildDictionaries::new(&ctx.env.buffer_manager, payload.columns(), rows, |column| {
+                build_side.passes_dictionary(self.payload_columns[column])
+            })?;
         *chosen = Some(dictionaries.clone());
         Ok(dictionaries)
     }

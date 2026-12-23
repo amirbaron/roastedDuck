@@ -89,7 +89,10 @@ impl From<TransactionData> for UpdateContext<'_> {
 
 impl<'a> From<&'a Transaction> for UpdateContext<'a> {
     fn from(owner: &'a Transaction) -> Self {
-        Self { data: owner.data(), owner: Some(owner) }
+        Self {
+            data: owner.data(),
+            owner: Some(owner),
+        }
     }
 }
 
@@ -182,6 +185,15 @@ impl Transaction {
             Some(shared) => locks.checkpoint.try_upgrade(shared),
             None => locks.checkpoint.try_exclusive(),
         }
+    }
+
+    /// Whether the transaction updated rows or changed the catalog, even if the updated rows
+    /// were deleted and inserted again.
+    fn holds_checkpoint_lock(&self) -> bool {
+        self.checkpoint_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     /// Releases the checkpoint lock when the transaction ends.
@@ -436,11 +448,14 @@ impl Transaction {
 struct CommittedUndo {
     commit_id: u64,
     undo: UndoBuffer,
-    /// Whether the transaction updated rows or changed the catalog: DuckDB keeps such a
+    /// Whether the transaction updated rows (possibly by deleting them from a table with
+    /// indexes and inserting them again) or changed the catalog: DuckDB keeps such a
     /// `DuckTransaction`, and with it its shared checkpoint lock, in
     /// `recently_committed_transactions` until no running transaction needs the older
     /// versions, which blocks checkpoints.
     blocks_checkpoint: bool,
+    /// The same for the temporary database, whose changes are not in `blocks_checkpoint`.
+    blocks_temporary_checkpoint: bool,
     /// The database the transaction wrote to; every attached database has its own
     /// recently committed transactions in DuckDB. `None` blocks every checkpoint.
     database: Option<roastedduck_common::ByteString>,
@@ -656,8 +671,9 @@ impl TransactionManager {
 
     fn user_database(transaction: &Transaction) -> bool {
         transaction.modified_database().is_none_or(|database| {
-                !database.as_bytes().eq_ignore_ascii_case(b"temp") && !database.as_bytes().eq_ignore_ascii_case(b"system")
-            })
+            !database.as_bytes().eq_ignore_ascii_case(b"temp")
+                && !database.as_bytes().eq_ignore_ascii_case(b"system")
+        })
     }
 
     /// Starts a transaction (`StartTransaction`).
@@ -731,13 +747,18 @@ impl TransactionManager {
             .map(|active| active.start)
             .min()
             .unwrap_or(TRANSACTION_ID_START);
+        let temporary = database.eq_ignore_ascii_case(b"temp");
         state.recently_committed.iter().any(|committed| {
-            committed.blocks_checkpoint
-                && committed.commit_id >= lowest_start
-                && committed
-                    .database
-                    .as_deref()
-                    .is_none_or(|written| written.eq_ignore_ascii_case(database))
+            let blocks = if temporary {
+                committed.blocks_temporary_checkpoint
+            } else {
+                committed.blocks_checkpoint
+                    && committed
+                        .database
+                        .as_deref()
+                        .is_none_or(|written| written.eq_ignore_ascii_case(database))
+            };
+            blocks && committed.commit_id >= lowest_start
         })
     }
 
@@ -794,7 +815,10 @@ impl TransactionManager {
                     state.recently_committed.push_back(CommittedUndo {
                         commit_id,
                         undo,
-                        blocks_checkpoint: properties.has_updates || properties.has_catalog_changes,
+                        blocks_checkpoint: properties.has_updates
+                            || properties.has_catalog_changes
+                            || (properties.has_index_deletes && transaction.holds_checkpoint_lock()),
+                        blocks_temporary_checkpoint: properties.has_temporary_changes,
                         database: transaction.modified_database(),
                     });
                 }
@@ -860,7 +884,8 @@ impl TransactionManager {
         let reverted = undo.rollback(transaction.transaction_id, false);
         if let Err(error) = local.and(reverted) {
             self.validity.invalidate(roastedduck_common::byte_format!(
-                "Failed to rollback transaction: {}", error.raw_message_bytes()
+                "Failed to rollback transaction: {}",
+                error.raw_message_bytes()
             ));
         }
         let cleanup = self.remove_transaction(&mut state, transaction.transaction_id);

@@ -204,6 +204,10 @@ pub(crate) enum CommitCheck {
 }
 
 impl CatalogUndo for CommitCheck {
+    fn changes_database(&self) -> bool {
+        false
+    }
+
     fn commit(&self, _: u64) {}
 
     fn rollback(&self) {}

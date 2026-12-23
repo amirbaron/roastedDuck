@@ -187,7 +187,9 @@ impl CatalogName {
         Self(
             Arc::new(std::sync::RwLock::new(Arc::from(name))),
             allocator,
-            Arc::default(),
+            Arc::new(DependencyManager::new(
+                name.eq_ignore_ascii_case(crate::TEMP_CATALOG.as_bytes()),
+            )),
         )
     }
 

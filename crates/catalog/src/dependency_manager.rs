@@ -162,6 +162,8 @@ enum Side {
 #[derive(Debug, Default)]
 struct LinkSet {
     side: Side,
+    /// Whether the links are between the temporary objects of a connection.
+    temporary: bool,
     /// Chains of versions by lower-cased key, newest first.
     chains: Mutex<BTreeMap<ByteString, Vec<Arc<LinkVersion>>>>,
 }
@@ -203,9 +205,10 @@ fn conflict_error(action: &str, version: &LinkVersion) -> Error {
 }
 
 impl LinkSet {
-    fn new(side: Side) -> Self {
+    fn new(side: Side, temporary: bool) -> Self {
         Self {
             side,
+            temporary,
             chains: Mutex::default(),
         }
     }
@@ -394,6 +397,10 @@ struct LinkChange {
 }
 
 impl CatalogUndo for LinkChange {
+    fn is_temporary(&self) -> bool {
+        self.set.temporary
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.timestamp.store(commit_id, Ordering::Release);
     }
@@ -425,14 +432,20 @@ pub struct DependencyManager {
 
 impl Default for DependencyManager {
     fn default() -> Self {
-        Self {
-            subjects: Arc::new(LinkSet::new(Side::Dependent)),
-            dependents: Arc::new(LinkSet::new(Side::Subject)),
-        }
+        Self::new(false)
     }
 }
 
 impl DependencyManager {
+    /// The dependency manager of a catalog, which may be that of a connection's `temporary`
+    /// objects.
+    pub(crate) fn new(temporary: bool) -> Self {
+        Self {
+            subjects: Arc::new(LinkSet::new(Side::Dependent, temporary)),
+            dependents: Arc::new(LinkSet::new(Side::Subject, temporary)),
+        }
+    }
+
     /// `CreateDependency`: replaces the link between the two entries `transaction` sees,
     /// keeping its flags, by `link`. Without a transaction the link is committed (a loaded
     /// checkpoint).

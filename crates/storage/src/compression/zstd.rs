@@ -174,14 +174,10 @@ impl ZstdScanState {
 
     /// `LoadPage`: an overflow page of the segment (`UncompressedStringSegmentState::GetHandle`).
     fn pin_page(segment: &ColumnSegment, block_id: BlockId) -> Result<SegmentBuffer> {
-        if !segment.overflow_blocks().contains(&block_id) {
-            return Err(zstd_errors::page_not_owned());
-        }
-        let block_manager = segment
-            .persistent_block_manager()
-            .ok_or_else(|| Error::internal("ZSTD page of a transient segment"))?;
-        let handle = segment.buffer_manager().register_block(block_manager, block_id);
-        Ok(SegmentBuffer::new(segment.buffer_manager().pin(&handle)?, 0))
+        let page = segment
+            .overflow_block(block_id)
+            .ok_or_else(zstd_errors::page_not_owned)?;
+        Ok(SegmentBuffer::new(segment.buffer_manager().pin(page)?, 0))
     }
 
     /// The bytes of `page` (an overflow page) or of the segment.

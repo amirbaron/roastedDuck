@@ -279,12 +279,15 @@ pub struct ColumnSegment {
     stats: Mutex<BaseStatistics>,
     string_state: Mutex<StringSegmentState>,
     buffer_manager: BufferManager,
-    /// The block manager of a persistent segment, for its overflow string blocks.
-    block_manager: Option<Arc<dyn BlockManager>>,
     /// The overflow string blocks of a persistent string segment
     /// (`UncompressedStringSegmentState::on_disk_blocks`): on disk, or the in-memory
     /// blocks of the segment of an in-memory database.
     overflow_blocks: Vec<BlockId>,
+    /// The registered blocks of `overflow_blocks` that are on disk. Like the segment's own
+    /// block, they are not reused for other data while the segment exists, even if a
+    /// checkpoint freed them (DuckDB registers a block when it is first read,
+    /// `UncompressedStringSegmentState::GetHandle`).
+    overflow_handles: Vec<Arc<BlockHandle>>,
     /// The size of the segment's data as last written (`data_size_in_bytes`, stored as the
     /// `byte_size` of its `DataPointer` since v2.0.0).
     byte_size: Option<u32>,
@@ -353,6 +356,8 @@ impl ColumnSegment {
                 let layout = Layout::of(&ty)?;
                 let block = buffer_manager.register_block(block_manager, block_id);
                 block.release_on_unpin();
+                let overflow_handles =
+                    Self::register_overflow_blocks(buffer_manager, block_manager, &overflow_blocks);
                 Ok(Self {
                     ty,
                     layout,
@@ -369,8 +374,8 @@ impl ColumnSegment {
                     stats: Mutex::new(stats),
                     string_state: Mutex::default(),
                     buffer_manager: buffer_manager.clone(),
-                    block_manager: Some(Arc::clone(block_manager)),
                     overflow_blocks,
+                    overflow_handles,
                     byte_size: None,
                 })
             }
@@ -395,6 +400,8 @@ impl ColumnSegment {
     ) -> Result<Self> {
         let layout = Layout::of(&ty)?;
         let block_id = block.block_id();
+        let overflow_handles =
+            Self::register_overflow_blocks(buffer_manager, block_manager, &overflow_blocks);
         Ok(Self {
             ty,
             layout,
@@ -411,8 +418,8 @@ impl ColumnSegment {
             stats: Mutex::new(stats),
             string_state: Mutex::default(),
             buffer_manager: buffer_manager.clone(),
-            block_manager: Some(Arc::clone(block_manager)),
             overflow_blocks,
+            overflow_handles,
             byte_size: None,
         })
     }
@@ -458,15 +465,32 @@ impl ColumnSegment {
             stats: Mutex::new(stats),
             string_state: Mutex::new(StringSegmentState { memory_blocks }),
             buffer_manager: buffer_manager.clone(),
-            block_manager: None,
             overflow_blocks,
+            overflow_handles: Vec::new(),
             byte_size: None,
         })
     }
 
-    /// The block manager of a persistent segment.
-    pub(crate) fn persistent_block_manager(&self) -> Option<&Arc<dyn BlockManager>> {
-        self.block_manager.as_ref()
+    fn register_overflow_blocks(
+        buffer_manager: &BufferManager,
+        block_manager: &Arc<dyn BlockManager>,
+        blocks: &[BlockId],
+    ) -> Vec<Arc<BlockHandle>> {
+        blocks
+            .iter()
+            .map(|&block_id| {
+                let block = buffer_manager.register_block(block_manager, block_id);
+                block.release_on_unpin();
+                block
+            })
+            .collect()
+    }
+
+    /// The on-disk overflow block `block_id`, unless it is not one of the segment's.
+    pub(crate) fn overflow_block(&self, block_id: BlockId) -> Option<&Arc<BlockHandle>> {
+        self.overflow_handles
+            .iter()
+            .find(|block| block.block_id() == block_id)
     }
 
     /// The overflow string blocks of a persistent string segment.
@@ -509,8 +533,8 @@ impl ColumnSegment {
             stats: Mutex::new(stats),
             string_state: Mutex::default(),
             buffer_manager: buffer_manager.clone(),
-            block_manager: None,
             overflow_blocks: Vec::new(),
+            overflow_handles: Vec::new(),
             byte_size: None,
         };
         uncompressed::init_segment(&segment)?;
@@ -544,8 +568,8 @@ impl ColumnSegment {
             stats: Mutex::new(stats),
             string_state: Mutex::default(),
             buffer_manager: buffer_manager.clone(),
-            block_manager: None,
             overflow_blocks: Vec::new(),
+            overflow_handles: Vec::new(),
             byte_size: None,
         };
         uncompressed::init_segment(&segment)?;
@@ -577,8 +601,8 @@ impl ColumnSegment {
             stats: Mutex::new(stats),
             string_state: Mutex::default(),
             buffer_manager: buffer_manager.clone(),
-            block_manager: None,
             overflow_blocks: Vec::new(),
+            overflow_handles: Vec::new(),
             byte_size: None,
         }
     }

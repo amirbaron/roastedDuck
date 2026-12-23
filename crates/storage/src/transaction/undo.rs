@@ -21,6 +21,12 @@ pub trait CatalogUndo: Send + Sync + fmt::Debug {
         false
     }
 
+    /// Whether it changes the catalog of the database the transaction writes to: not that of
+    /// temporary objects, the secrets, or nothing at all.
+    fn changes_database(&self) -> bool {
+        !self.is_temporary()
+    }
+
     /// Marks the change as committed at `commit_id`.
     fn commit(&self, commit_id: u64);
 
@@ -103,7 +109,9 @@ impl UndoEntry {
     fn is_temporary(&self) -> bool {
         match self {
             Self::Catalog(change) => change.is_temporary(),
-            Self::Append { table, .. } | Self::Delete { table, .. } | Self::Update { table, .. } => table.io().temporary,
+            Self::Append { table, .. } | Self::Delete { table, .. } | Self::Update { table, .. } => {
+                table.io().temporary
+            }
             Self::Sequence(_) => false,
         }
     }
@@ -118,8 +126,14 @@ pub struct UndoProperties {
     pub estimated_size: u64,
     /// Connection-local changes have a separate checkpoint threshold.
     pub temporary_size: u64,
+    /// Whether rows of temporary tables were updated or the temporary catalog changed. The
+    /// other flags leave temporary changes out: DuckDB's temporary database has
+    /// transactions of its own.
+    pub has_temporary_changes: bool,
     pub has_updates: bool,
     pub has_deletes: bool,
+    /// Whether rows of tables with indexes were deleted.
+    pub has_index_deletes: bool,
     pub has_catalog_changes: bool,
     pub has_dropped_entries: bool,
 }
@@ -288,20 +302,24 @@ impl UndoBuffer {
     pub fn properties(&self) -> UndoProperties {
         let mut properties = UndoProperties::default();
         for entry in &self.entries {
-            let size = if entry.is_temporary() {
+            let temporary = entry.is_temporary();
+            let size = if temporary {
                 &mut properties.temporary_size
             } else {
                 &mut properties.estimated_size
             };
             let payload = match entry {
                 UndoEntry::Catalog(change) => {
-                    properties.has_catalog_changes = true;
-                    properties.has_dropped_entries |= change.is_drop();
+                    properties.has_temporary_changes |= temporary;
+                    let changes_database = change.changes_database();
+                    properties.has_catalog_changes |= changes_database;
+                    properties.has_dropped_entries |= changes_database && change.is_drop();
                     *size += change.estimated_size();
                     CATALOG_ENTRY_SIZE
                 }
-                UndoEntry::Delete { record, .. } => {
-                    properties.has_deletes = true;
+                UndoEntry::Delete { table, record, .. } => {
+                    properties.has_deletes |= !temporary;
+                    properties.has_index_deletes |= !temporary && table.has_indexes();
                     match &record.rows {
                         // Consecutive deletes store no rows, but log a row id each.
                         DeletedRows::Consecutive(count) => {
@@ -312,7 +330,8 @@ impl UndoBuffer {
                     }
                 }
                 UndoEntry::Update { registration, .. } => {
-                    properties.has_updates = true;
+                    properties.has_temporary_changes |= temporary;
+                    properties.has_updates |= !temporary;
                     // `UpdateInfo::GetAllocSize`: a `sel_t` and a value per row of a vector.
                     update_info_size(registration.segment.type_size(), STANDARD_VECTOR_SIZE)
                 }

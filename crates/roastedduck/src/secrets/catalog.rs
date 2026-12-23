@@ -116,6 +116,10 @@ struct SecretChange {
 }
 
 impl CatalogUndo for SecretChange {
+    fn changes_database(&self) -> bool {
+        false
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.timestamp.store(commit_id, Ordering::Release);
     }
