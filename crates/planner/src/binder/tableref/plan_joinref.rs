@@ -430,49 +430,9 @@ pub fn create_join(
             conjunction(arbitrary_expressions).ok_or_else(|| Error::internal("empty join condition"))?;
         return Ok(LogicalOperator::any_join(join_type, condition, left_child, right_child));
     }
-    if !arbitrary_expressions.is_empty() {
-        if join_type == JoinType::Inner {
-            // A comparison join with a filter on top.
-            let mut join = LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
-            join.conditions = conditions;
-            let join = LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join)))
-                .with_children(vec![left_child, right_child]);
-            return Ok(LogicalOperator::new(LogicalKind::Filter {
-                projection_map: Vec::new(),
-            })
-            .with_expressions(arbitrary_expressions)
-            .with_children(vec![join]));
-        }
-        // A residual ON expression must be evaluated before null extension.
-        // Keep hash and range keys separate so it only sees candidate pairs.
-        if matches!(
-            join_type,
-            JoinType::Left | JoinType::Right | JoinType::Outer | JoinType::Semi | JoinType::Anti
-        ) && conditions.iter().any(|c| {
-            matches!(
-                c.comparison,
-                ExpressionType::CompareEqual | ExpressionType::CompareNotDistinctFrom
-                    | ExpressionType::CompareLessthan | ExpressionType::CompareLessthanorequalto
-                    | ExpressionType::CompareGreaterthan | ExpressionType::CompareGreaterthanorequalto
-            )
-        }) && !arbitrary_expressions.iter().any(Expression::has_subquery)
-        {
-            let mut join = LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
-            join.conditions = conditions;
-            join.predicate = conjunction(arbitrary_expressions);
-            return Ok(LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join)))
-                .with_children(vec![left_child, right_child]));
-        }
-        let mut predicates: Vec<Expression> = conditions
-            .into_iter()
-            .map(JoinCondition::into_expression)
-            .collect();
-        predicates.extend(arbitrary_expressions);
-        let condition = conjunction(predicates).ok_or_else(|| Error::internal("empty join condition"))?;
-        return Ok(LogicalOperator::any_join(join_type, condition, left_child, right_child));
-    }
     let mut join = LogicalComparisonJoin::new(join_type, LogicalOperatorType::LogicalComparisonJoin);
     join.conditions = conditions;
+    join.predicate = conjunction(arbitrary_expressions);
     Ok(LogicalOperator::new(LogicalKind::ComparisonJoin(Box::new(join)))
         .with_children(vec![left_child, right_child]))
 }

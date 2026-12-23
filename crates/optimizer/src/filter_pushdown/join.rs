@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use roastedduck_ast::{ExpressionType, JoinRefType, JoinType};
 use roastedduck_common::{Error, Result};
 use roastedduck_planner::binding_rewrite::{projection_map_mut, promote_join_side, remap_projection_map};
-use roastedduck_planner::operator::JoinCondition;
+use roastedduck_planner::operator::{JoinCondition, split_predicates};
 use roastedduck_planner::{
     ColumnBinding, Expression, ExpressionKind, JoinSide, LogicalKind, LogicalOperator, LogicalOperatorType,
     create_join, extract_join_conditions,
@@ -401,6 +401,11 @@ impl FilterPushdown<'_> {
                     condition.left.clone(),
                     condition.right.clone(),
                 ))?;
+            }
+            let mut residual: Vec<_> = join.predicate.iter().cloned().collect();
+            split_predicates(&mut residual);
+            for predicate in residual {
+                filter_combiner.add_filter(predicate)?;
             }
         }
         let mut remaining_filters: Vec<Filter> = Vec::new();

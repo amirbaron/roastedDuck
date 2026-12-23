@@ -106,7 +106,7 @@ impl LogicalOperator {
                 let child = self.children.first_mut().map_or(0, Self::estimate_cardinality);
                 match limit {
                     Some(Ok(value)) => child.min(value),
-                    Some(Err(percentage)) => (child as f64 * percentage) as u64,
+                    Some(Err(percentage)) => child.min((child as f64 * percentage / 100.0) as u64),
                     None => child,
                 }
             }

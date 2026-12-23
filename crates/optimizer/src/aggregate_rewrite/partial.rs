@@ -9,7 +9,7 @@ use super::{
     rebind, slot,
 };
 use crate::expression_util::{can_throw, column_bindings};
-use crate::join_order::relation_statistics::table_column_statistics;
+use crate::relation_statistics::{DomainSource, RelationStatsExtractor, table_column_statistics};
 use crate::statistics_propagator::StatisticsPropagator;
 use roastedduck_ast::{ExpressionType, JoinType};
 use roastedduck_common::STANDARD_VECTOR_SIZE;
@@ -455,8 +455,14 @@ impl OuterCount {
         };
         // Use measured distinct counts only. A min/max span cannot
         // establish the collapse ratio for sparse or computed keys.
-        let rows = source.estimated_cardinality?;
-        let keys = base_stats(optimizer, source, binding)?.distinct_count().min(rows);
+        let mut extractor = RelationStatsExtractor::new(optimizer.context());
+        let stats = extractor.extract(source)?;
+        let domain = stats.column(binding)?.total;
+        if domain.source != DomainSource::Observed {
+            return None;
+        }
+        let rows = stats.cardinality;
+        let keys = domain.count.min(rows);
         input.children[1 - side].estimated_cardinality?;
         if keys == 0
             || keys > rows / 4

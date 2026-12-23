@@ -437,6 +437,8 @@ pub struct TableFunction {
     pub dynamic_to_string: Option<TableFunctionDynamicToString>,
     /// The estimated row count of a call (`cardinality`).
     pub cardinality: Option<TableFunctionCardinality>,
+    /// Whether a call never returns more rows than `cardinality` says.
+    pub cardinality_is_maximum: bool,
     /// Whether the function has DuckDB's empty virtual column (`COLUMN_IDENTIFIER_EMPTY`,
     /// which the multi-file readers provide): a scan needing no column reads it.
     pub empty_column: bool,
@@ -528,6 +530,7 @@ impl TableFunction {
             static_explain: None,
             dynamic_to_string: None,
             cardinality: None,
+            cardinality_is_maximum: false,
             empty_column: false,
             pushdown_filters: None,
             filter_support: None,
@@ -584,6 +587,16 @@ impl TableFunction {
     ) -> Self {
         self.cardinality = Some(Arc::new(cardinality));
         self
+    }
+
+    /// Sets the cardinality callback of a function that knows how many rows it returns.
+    #[must_use]
+    pub fn with_exact_cardinality(
+        mut self,
+        cardinality: impl Fn(Option<&dyn FunctionData>) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.cardinality_is_maximum = true;
+        self.with_cardinality(cardinality)
     }
 
     /// Sets the scan callback.

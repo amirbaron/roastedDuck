@@ -1,439 +1,418 @@
-//! Join order enumeration (DuckDB's `PlanEnumerator`): the `DPhyp` dynamic program of
-//! "Dynamic Programming Strikes Back" (Moerkotte and Neumann) over connected subgraphs,
-//! with a greedy fallback (GOO) for large or slow searches.
+//! The search for the cheapest join order (DuckDB's `PlanEnumerator`): the dynamic
+//! programming over connected subgraphs of Moerkotte and Neumann's "Dynamic Programming
+//! Strikes Back", and [`super::greedy`] for join trees with too many plans.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::rc::Rc;
 
-use roastedduck_ast::JoinType;
 use roastedduck_common::{Error, Result};
 
+use super::JoinOrderSettings;
 use super::cardinality_estimator::CardinalityEstimator;
-use super::query_graph::{NeighborInfo, QueryGraphEdges};
-use super::query_graph_manager::FilterInfo;
-use super::relation_set::RelationSet;
-use super::relation_statistics::RelationStats;
+use super::cardinality_value::CardinalityValue;
+use super::join_model::JoinModel;
+use super::join_operator::OperatorType;
+use super::query_graph::{Edge, QueryGraph};
+use super::relation_set::{RelationSets, SetId, SetMap};
 
-/// Above this many relations the greedy algorithm is used directly (DuckDB's
-/// `THRESHOLD_TO_SWAP_TO_APPROXIMATE`).
-const THRESHOLD_TO_SWAP_TO_APPROXIMATE: usize = 12;
-/// The exact search gives up after this many pairs.
-const MAX_PAIRS: usize = 10_000;
-
-/// A plan for a set of relations (DuckDB's `DPJoinNode`).
-#[derive(Clone, Debug)]
-pub struct DpJoinNode {
-    pub set: RelationSet,
-    /// How the two sides are connected; `None` for leaves.
-    pub info: Option<NeighborInfo>,
-    pub is_leaf: bool,
-    pub left_set: RelationSet,
-    pub right_set: RelationSet,
-    pub cost: f64,
-    /// The cost with one row in every relation estimated to be empty. An empty relation
-    /// makes the cost of all orders of its joins zero, whatever else they read: this
-    /// decides between those.
-    pub populated_cost: f64,
-    pub cardinality: u64,
+/// How a join plan combines its inputs.
+#[derive(Debug, Clone)]
+pub struct JoinStep {
+    pub left: SetId,
+    pub right: SetId,
+    /// The original join that is applied, if it must be; else the predicates are.
+    pub operator: Option<usize>,
+    pub is_generated: bool,
+    pub predicates: Vec<usize>,
 }
 
-impl DpJoinNode {
-    fn leaf(set: RelationSet) -> Self {
-        Self {
-            left_set: set.clone(),
-            right_set: set.clone(),
-            set,
-            info: None,
-            is_leaf: true,
-            cost: 0.0,
-            populated_cost: 0.0,
-            cardinality: 0,
-        }
+/// The cheapest plan found for a set of relations (DuckDB's `DPJoinNode`).
+#[derive(Debug, Clone)]
+pub struct JoinPlan {
+    /// `None` for a single relation.
+    pub step: Option<JoinStep>,
+    pub cost: f64,
+    pub cardinality: CardinalityValue,
+}
+
+/// The candidate of [`PlanEnumerator::choose_step`]: all edges with the same join.
+struct Candidate {
+    operator: Option<usize>,
+    is_generated: bool,
+    priority: u8,
+}
+
+impl Candidate {
+    fn includes(&self, edge: &Edge) -> bool {
+        self.operator == edge.operator && self.is_generated == edge.is_generated
     }
 }
 
-/// What the enumerator needs of the query graph manager.
+/// The dynamic program was stopped as it considered too many plans.
+pub struct TooManyPlans;
+
 #[derive(Debug)]
 pub struct PlanEnumerator<'a> {
-    pub query_graph: &'a mut QueryGraphEdges,
-    pub filters: &'a [FilterInfo],
+    pub model: &'a JoinModel,
+    pub graph: QueryGraph,
+    pub sets: RelationSets,
     pub relation_count: usize,
-    /// Relations that may not take part in forced cross products (the right sides of
-    /// SEMI and ANTI joins).
-    pub no_cross_product_relations: &'a BTreeSet<usize>,
-    pub force_no_cross_product: bool,
-    pub estimator: CardinalityEstimator,
-    pub plans: HashMap<RelationSet, DpJoinNode>,
-    pairs: usize,
+    settings: JoinOrderSettings,
+    estimator: CardinalityEstimator<'a>,
+    pub plans: SetMap<JoinPlan>,
+    pair_count: usize,
+    /// All subsets of a set of neighbors.
+    subsets: HashMap<SetId, Rc<[SetId]>>,
 }
 
 impl<'a> PlanEnumerator<'a> {
+    /// Pairs of plans the dynamic program considers before it gives way to the greedy search.
+    const MAX_PAIRS: usize = 10_000;
+
+    /// The dynamic program would consider more than [`Self::MAX_PAIRS`] pairs for a plan with
+    /// so many neighbors: all their subsets.
+    const MAX_NEIGHBORS: usize = 13;
+
     pub fn new(
-        query_graph: &'a mut QueryGraphEdges,
-        filters: &'a [FilterInfo],
+        model: &'a JoinModel,
+        graph: QueryGraph,
+        mut sets: RelationSets,
         relation_count: usize,
-        no_cross_product_relations: &'a BTreeSet<usize>,
-        force_no_cross_product: bool,
+        settings: JoinOrderSettings,
+        mut estimator: CardinalityEstimator<'a>,
     ) -> Self {
+        let mut plans = SetMap::default();
+        for relation in 0..relation_count {
+            let set = sets.single(relation);
+            plans.insert(
+                set,
+                JoinPlan {
+                    step: None,
+                    cost: 0.0,
+                    cardinality: estimator.estimate(set, &mut sets),
+                },
+            );
+        }
         Self {
-            query_graph,
-            filters,
+            model,
+            graph,
+            sets,
             relation_count,
-            no_cross_product_relations,
-            force_no_cross_product,
-            estimator: CardinalityEstimator::default(),
-            plans: HashMap::new(),
-            pairs: 0,
+            settings,
+            estimator,
+            plans,
+            pair_count: 0,
+            subsets: HashMap::new(),
         }
     }
 
-    /// The single-relation plans (DuckDB's `InitLeafPlans`).
-    pub fn init_leaf_plans(&mut self, relation_stats: &[RelationStats]) {
-        self.estimator.init_equivalent_relations(self.filters);
-        for (relation, stats) in relation_stats.iter().enumerate() {
-            let set = RelationSet::single(relation);
-            let mut node = DpJoinNode::leaf(set.clone());
-            node.cardinality = stats.cardinality;
-            self.plans.insert(set.clone(), node);
-            self.estimator.init_cardinality_estimator_props(&set, stats);
-        }
-        self.estimator
-            .restrict_filter_domains(relation_stats, self.filters);
-    }
-
-    /// DuckDB's `CostModel::ComputeCost`: the join's cardinality plus its inputs' costs.
-    /// The second cost is [`DpJoinNode::populated_cost`].
-    fn compute_cost(&mut self, left: &DpJoinNode, right: &DpJoinNode) -> (f64, f64) {
-        let combination = left.set.union(&right.set);
-        let join_cardinality = self.estimator.estimate_cardinality(&combination, self.filters);
-        let populated_cardinality = if join_cardinality == 0.0 {
-            self.estimator.estimate_populated(&combination, self.filters)
+    /// Finds a plan for all relations; `false` if there is none that respects the original
+    /// joins, whose order is then kept (`SolveJoinOrder`).
+    pub fn solve(&mut self) -> Result<bool> {
+        let is_solved = if self.relation_count as u64 >= self.settings.approximate_threshold {
+            self.solve_greedily()
         } else {
-            join_cardinality
+            let mut is_complete = self.solve_exactly().is_ok();
+            if is_complete && !self.has_complete_plan() && self.activate_cross_products() {
+                is_complete = self.solve_exactly().is_ok();
+            }
+            is_complete && self.has_complete_plan() || self.solve_greedily()
         };
-        // Keep DuckDB's addition order. Adding a small fractional result
-        // before the child costs can round two otherwise equal plans to
-        // different costs and displace the first plan in EmitPair.
-        (
-            left.cost + right.cost + join_cardinality,
-            left.populated_cost + right.populated_cost + populated_cardinality,
-        )
-    }
-
-    /// DuckDB's `CreateJoinTree`: the connection with a join filter is preferred over a
-    /// cross product.
-    fn create_join_tree(
-        &mut self,
-        set: RelationSet,
-        connections: &[NeighborInfo],
-        left: &DpJoinNode,
-        right: &DpJoinNode,
-    ) -> Result<DpJoinNode> {
-        let mut best_connection = connections
-            .last()
-            .ok_or_else(|| Error::internal("join without a connection"))?;
-        'search: for connection in connections {
-            for &filter in &connection.filters {
-                if self.filters[filter].join_type != JoinType::Invalid {
-                    best_connection = connection;
-                    break 'search;
-                }
+        let is_solved = is_solved && self.has_complete_plan();
+        if self.settings.force_no_cross_product {
+            let all = self.all_relations();
+            let is_missing = if is_solved {
+                self.uses_cross_product(all)
+            } else {
+                self.graph.requires_cross_product()
+            };
+            if is_missing {
+                return Err(Error::invalid_input(
+                    "Query requires a cross-product, but 'force_no_cross_product' PRAGMA is enabled",
+                ));
             }
         }
-        let (cost, populated_cost) = self.compute_cost(left, right);
-        let cardinality = self.estimator.estimate_cardinality_rows(&set, self.filters);
-        Ok(DpJoinNode {
-            set,
-            info: Some(best_connection.clone()),
-            is_leaf: false,
-            left_set: left.set.clone(),
-            right_set: right.set.clone(),
-            cost,
-            populated_cost,
-            cardinality,
+        Ok(is_solved)
+    }
+
+    /// The sets and the best plan of each.
+    pub fn into_plans(self) -> (RelationSets, SetMap<JoinPlan>) {
+        (self.sets, self.plans)
+    }
+
+    fn all_relations(&mut self) -> SetId {
+        self.sets.of(0..self.relation_count)
+    }
+
+    fn has_complete_plan(&mut self) -> bool {
+        let all = self.all_relations();
+        self.plans.get(all).is_some()
+    }
+
+    fn uses_cross_product(&self, set: SetId) -> bool {
+        let Some(step) = self.plans.get(set).and_then(|plan| plan.step.as_ref()) else {
+            return false;
+        };
+        step.is_generated
+            || step
+                .operator
+                .is_some_and(|operator| self.is_cross_product(operator))
+            || self.uses_cross_product(step.left)
+            || self.uses_cross_product(step.right)
+    }
+
+    fn is_cross_product(&self, operator: usize) -> bool {
+        self.model.operators[operator].operator_type == OperatorType::CrossProduct
+    }
+
+    /// Lets the search use the cross products of the original plan.
+    pub fn activate_cross_products(&mut self) -> bool {
+        self.pair_count = 0;
+        !self.settings.force_no_cross_product
+            && self.graph.add_original_cross_products(self.model, &mut self.sets)
+    }
+
+    pub fn allows_cross_product(&self, left: SetId, right: SetId) -> bool {
+        !self.settings.force_no_cross_product && self.model.can_create_cross_product(left, right, &self.sets)
+    }
+
+    /// Whether the joins and predicates of the candidate are all that must be applied where
+    /// `left` and `right` are combined (`IsJoinOrderCandidate`).
+    fn is_legal(&self, candidate: &Candidate, left: SetId, right: SetId, combined: SetId) -> bool {
+        if candidate.is_generated && !self.allows_cross_product(left, right) {
+            return false;
+        }
+        let sets = &self.sets;
+        if let Some(operator) = candidate.operator.map(|operator| &self.model.operators[operator])
+            && (operator.is_completed_by(left, sets)
+                || operator.is_completed_by(right, sets)
+                || !operator.is_completed_by(combined, sets))
+        {
+            return false;
+        }
+        self.model.operators.iter().enumerate().all(|(index, operator)| {
+            let is_cross_product = operator.operator_type == OperatorType::CrossProduct;
+            if !(operator.must_apply || is_cross_product)
+                || !operator.is_completed_by(combined, sets)
+                || operator.is_completed_by(left, sets)
+                || operator.is_completed_by(right, sets)
+            {
+                return true;
+            }
+            if is_cross_product {
+                operator.is_applicable(left, right, sets)
+            } else {
+                candidate.operator == Some(index)
+            }
         })
     }
 
-    /// Records the pair's plan if it is the cheapest for its set (DuckDB's `EmitPair`).
-    fn emit_pair(
-        &mut self,
-        left: &RelationSet,
-        right: &RelationSet,
-        connections: &[NeighborInfo],
-    ) -> Result<DpJoinNode> {
-        let (Some(left_plan), Some(right_plan)) =
-            (self.plans.get(left).cloned(), self.plans.get(right).cloned())
-        else {
-            return Err(Error::internal(
-                "No left or right plan: internal error in join order optimizer",
-            ));
-        };
-        let new_set = left.union(right);
-        let new_plan = self.create_join_tree(new_set.clone(), connections, &left_plan, &right_plan)?;
-        match self.plans.get(&new_set) {
-            Some(existing)
-                if (new_plan.cost, new_plan.populated_cost) >= (existing.cost, existing.populated_cost) =>
-            {
-                Ok(existing.clone())
-            }
-            _ => {
-                self.plans.insert(new_set, new_plan.clone());
-                Ok(new_plan)
-            }
-        }
-    }
-
-    /// DuckDB's `TryEmitPair`: false once the exact search has gone on too long.
-    fn try_emit_pair(
-        &mut self,
-        left: &RelationSet,
-        right: &RelationSet,
-        connections: &[NeighborInfo],
-    ) -> Result<bool> {
-        self.pairs += 1;
-        if self.pairs >= MAX_PAIRS {
-            return Ok(false);
-        }
-        self.emit_pair(left, right, connections)?;
-        Ok(true)
-    }
-
-    fn connections(&self, node: &RelationSet, other: &RelationSet) -> Vec<NeighborInfo> {
-        self.query_graph
-            .connections(node, other)
-            .into_iter()
-            .cloned()
-            .collect()
-    }
-
-    /// DuckDB's `EmitCSG`.
-    fn emit_csg(&mut self, node: &RelationSet) -> Result<bool> {
-        if node.count() == self.relation_count {
-            return Ok(true);
-        }
-        let first = node.relations().first().copied().unwrap_or(0);
-        let mut exclusion_set: BTreeSet<usize> = (0..first).collect();
-        exclusion_set.extend(node.relations().iter().copied());
-        let mut neighbors = self.query_graph.neighbors(node, &exclusion_set);
-        if neighbors.is_empty() {
-            return Ok(true);
-        }
-        neighbors.sort_unstable_by(|a, b| b.cmp(a));
-        let mut new_exclusion_set = exclusion_set;
-        new_exclusion_set.extend(neighbors.iter().copied());
-        for neighbor in neighbors {
-            let neighbor_relation = RelationSet::single(neighbor);
-            let connections = self.connections(node, &neighbor_relation);
-            if !connections.is_empty() && !self.try_emit_pair(node, &neighbor_relation, &connections)? {
-                return Ok(false);
-            }
-            if !self.enumerate_cmp_recursive(node, &neighbor_relation, &new_exclusion_set)? {
-                return Ok(false);
-            }
-            new_exclusion_set.remove(&neighbor);
-        }
-        Ok(true)
-    }
-
-    /// Every non-empty subset of `neighbors`, by increasing size (DuckDB's
-    /// `GetAllNeighborSets`).
-    fn all_neighbor_sets(mut neighbors: Vec<usize>) -> Vec<RelationSet> {
-        neighbors.sort_unstable();
-        let mut result: Vec<Vec<usize>> = Vec::new();
-        let mut added: Vec<Vec<usize>> = neighbors.iter().map(|&neighbor| vec![neighbor]).collect();
-        result.extend(added.iter().cloned());
-        loop {
-            let mut next = Vec::new();
-            for set in &added {
-                let max = set.iter().copied().max().unwrap_or(0);
-                for &neighbor in &neighbors {
-                    if max >= neighbor || set.contains(&neighbor) {
-                        continue;
-                    }
-                    let mut new_set = set.clone();
-                    new_set.push(neighbor);
-                    next.push(new_set);
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            result.extend(next.iter().cloned());
-            added = next;
-        }
-        result.into_iter().map(RelationSet::new).collect()
-    }
-
-    /// DuckDB's `EnumerateCmpRecursive`.
-    fn enumerate_cmp_recursive(
-        &mut self,
-        left: &RelationSet,
-        right: &RelationSet,
-        exclusion_set: &BTreeSet<usize>,
-    ) -> Result<bool> {
-        let neighbors = self.query_graph.neighbors(right, exclusion_set);
-        if neighbors.is_empty() {
-            return Ok(true);
-        }
-        let mut union_sets = Vec::new();
-        for neighbor in Self::all_neighbor_sets(neighbors.clone()) {
-            let combined_set = right.union(&neighbor);
-            if self.plans.contains_key(&combined_set) {
-                let connections = self.connections(left, &combined_set);
-                if !connections.is_empty() && !self.try_emit_pair(left, &combined_set, &connections)? {
-                    return Ok(false);
-                }
-            }
-            union_sets.push(combined_set);
-        }
-        let mut new_exclusion_set = exclusion_set.clone();
-        new_exclusion_set.extend(neighbors);
-        for set in &union_sets {
-            if !self.enumerate_cmp_recursive(left, set, &new_exclusion_set)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// DuckDB's `EnumerateCSGRecursive`.
-    fn enumerate_csg_recursive(
-        &mut self,
-        node: &RelationSet,
-        exclusion_set: &BTreeSet<usize>,
-    ) -> Result<bool> {
-        let neighbors = self.query_graph.neighbors(node, exclusion_set);
-        if neighbors.is_empty() {
-            return Ok(true);
-        }
-        let mut union_sets = Vec::new();
-        for neighbor in Self::all_neighbor_sets(neighbors.clone()) {
-            let new_set = node.union(&neighbor);
-            if self.plans.contains_key(&new_set) && !self.emit_csg(&new_set)? {
-                return Ok(false);
-            }
-            union_sets.push(new_set);
-        }
-        let mut new_exclusion_set = exclusion_set.clone();
-        new_exclusion_set.extend(neighbors);
-        for set in &union_sets {
-            if !self.enumerate_csg_recursive(set, &new_exclusion_set)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// DuckDB's `SolveJoinOrderExactly`.
-    fn solve_join_order_exactly(&mut self) -> Result<bool> {
-        for i in (1..=self.relation_count).rev() {
-            let start_node = RelationSet::single(i - 1);
-            if !self.emit_csg(&start_node)? {
-                return Ok(false);
-            }
-            let exclusion_set: BTreeSet<usize> = (0..i).collect();
-            if !self.enumerate_csg_recursive(&start_node, &exclusion_set)? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Adds a cross product edge between two sets (DuckDB's
-    /// `QueryGraphManager::CreateQueryGraphCrossProduct`).
-    fn create_cross_product(&mut self, left: &RelationSet, right: &RelationSet) {
-        self.query_graph.create_edge(left, right, None);
-        self.query_graph.create_edge(right, left, None);
-    }
-
-    /// Greedy operator ordering (DuckDB's `SolveJoinOrderApproximately`).
-    fn solve_join_order_approximately(&mut self) -> Result<()> {
-        let mut join_relations: Vec<RelationSet> =
-            (0..self.relation_count).map(RelationSet::single).collect();
-        while join_relations.len() > 1 {
-            let mut best: Option<(DpJoinNode, usize, usize)> = None;
-            for i in 0..join_relations.len() {
-                for j in i + 1..join_relations.len() {
-                    let (left, right) = (join_relations[i].clone(), join_relations[j].clone());
-                    let connections = self.connections(&left, &right);
-                    if connections.is_empty() {
-                        continue;
-                    }
-                    let node = self.emit_pair(&left, &right, &connections)?;
-                    if best
-                        .as_ref()
-                        .is_none_or(|(best_node, _, _)| node.cost < best_node.cost)
-                    {
-                        let node = self.emit_pair(&left, &right, &connections)?;
-                        best = Some((node, i, j));
-                    }
-                }
-            }
-            let (best_left, best_right) = if let Some((_, left, right)) = best {
-                (left, right)
+    /// The best way to join `left` and `right` (the first part of `CreateJoinTree`): with
+    /// predicates rather than without, and an original join rather than a new cross product.
+    fn choose_step(&self, left: SetId, right: SetId, combined: SetId) -> Option<Candidate> {
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for edge in self.applicable_edges(left, right) {
+            let priority = if !edge.predicates.is_empty() {
+                3
+            } else if edge.operator.is_some() {
+                2
             } else {
-                // No connection: add a cross product between the two cheapest plans.
-                let mut smallest: [Option<(f64, usize)>; 2] = [None, None];
-                for (i, slot) in smallest.iter_mut().enumerate() {
-                    let cost = self.plans.get(&join_relations[i]).map_or(0.0, |plan| plan.cost);
-                    *slot = Some((cost, i));
-                }
-                for (i, relation) in join_relations.iter().enumerate().skip(2) {
-                    let cost = self.plans.get(relation).map_or(0.0, |plan| plan.cost);
-                    for slot in &mut smallest {
-                        if slot.is_none_or(|(smallest_cost, _)| smallest_cost > cost) {
-                            *slot = Some((cost, i));
-                            break;
-                        }
-                    }
-                }
-                let (Some((_, first)), Some((_, second))) = (smallest[0], smallest[1]) else {
-                    return Err(Error::internal("Internal error in join order optimizer"));
-                };
-                let (left, right) = (join_relations[first].clone(), join_relations[second].clone());
-                self.create_cross_product(&left, &right);
-                let connections = self.connections(&left, &right);
-                self.emit_pair(&left, &right, &connections)?;
-                (first.min(second), first.max(second))
+                1
             };
-            let new_set = join_relations[best_left].union(&join_relations[best_right]);
-            join_relations.remove(best_right);
-            join_relations.remove(best_left);
-            join_relations.push(new_set);
+            match candidates.iter_mut().find(|candidate| candidate.includes(edge)) {
+                Some(candidate) => candidate.priority = candidate.priority.max(priority),
+                None => candidates.push(Candidate {
+                    operator: edge.operator,
+                    is_generated: edge.is_generated,
+                    priority,
+                }),
+            }
+        }
+        let mut best: Option<Candidate> = None;
+        for candidate in candidates {
+            if best
+                .as_ref()
+                .is_none_or(|best| candidate.priority > best.priority)
+                && self.is_legal(&candidate, left, right, combined)
+            {
+                best = Some(candidate);
+            }
+        }
+        best
+    }
+
+    /// The edges between two plans whose joins can be applied to them.
+    fn applicable_edges(&self, left: SetId, right: SetId) -> impl Iterator<Item = &Edge> {
+        self.graph
+            .connections(left, right, &self.sets)
+            .filter(move |edge| {
+                let is_cross_product = edge.is_generated
+                    || edge
+                        .operator
+                        .is_some_and(|operator| self.is_cross_product(operator));
+                !(is_cross_product && self.settings.force_no_cross_product)
+                    && edge.operator.is_none_or(|operator| {
+                        self.model.operators[operator].is_applicable(left, right, &self.sets)
+                    })
+            })
+    }
+
+    /// Considers joining the plans of `left` and `right`. Returns the cost of the best plan
+    /// of their relations, or `None` if the two cannot be joined (`EmitPair`).
+    pub fn emit_pair(&mut self, left: SetId, right: SetId) -> Option<f64> {
+        let combined = self.sets.union(left, right);
+        let candidate = self.choose_step(left, right, combined)?;
+        let left_cost = self.plans.get(left)?.cost;
+        let right_plan = self.plans.get(right)?;
+        let (right_cost, right_rows) = (right_plan.cost, right_plan.cardinality);
+        let cardinality = self.estimator.estimate(combined, &mut self.sets);
+        // A LEFT join always builds its hash table on the right input.
+        let is_left_join = candidate
+            .operator
+            .is_some_and(|operator| self.model.operators[operator].operator_type == OperatorType::Left);
+        let build_cost = if is_left_join { right_rows.as_f64() } else { 0.0 };
+        let cost = left_cost + right_cost + build_cost + cardinality.as_f64();
+        #[allow(clippy::float_cmp, reason = "equal products of the same estimates tie")]
+        if let Some(existing) = self.plans.get(combined) {
+            // Among equal costs, prefer the larger right side. All orders of LEFT joins that
+            // keep the rows of the left side tie, and those with the smaller side on the
+            // right would be turned around by the choice of the build side.
+            let is_better = cost < existing.cost
+                || cost == existing.cost
+                    && existing
+                        .step
+                        .as_ref()
+                        .and_then(|step| self.plans.get(step.right))
+                        .is_some_and(|existing_right| right_rows > existing_right.cardinality);
+            if !is_better {
+                return Some(existing.cost);
+            }
+        }
+        let predicates = self
+            .applicable_edges(left, right)
+            .filter(|edge| candidate.includes(edge))
+            .flat_map(|edge| edge.predicates.iter().copied())
+            .collect();
+        self.plans.insert(
+            combined,
+            JoinPlan {
+                step: Some(JoinStep {
+                    left,
+                    right,
+                    operator: candidate.operator,
+                    is_generated: candidate.is_generated,
+                    predicates,
+                }),
+                cost,
+                cardinality,
+            },
+        );
+        Some(cost)
+    }
+
+    fn try_emit_pair(&mut self, left: SetId, right: SetId) -> Result<(), TooManyPlans> {
+        if self.graph.connections(left, right, &self.sets).next().is_none() {
+            return Ok(());
+        }
+        self.pair_count += 1;
+        if self.pair_count >= Self::MAX_PAIRS {
+            return Err(TooManyPlans);
+        }
+        self.emit_pair(left, right);
+        Ok(())
+    }
+
+    /// `SolveJoinOrderExactly`.
+    fn solve_exactly(&mut self) -> Result<(), TooManyPlans> {
+        for relation in (0..self.relation_count).rev() {
+            let start = self.sets.single(relation);
+            self.emit_connected_subgraph(start)?;
+            let excluded = self.sets.of(0..=relation);
+            self.enumerate_connected_subgraphs(start, excluded)?;
         }
         Ok(())
     }
 
-    /// Adds cross product edges between all pairs of relations (DuckDB's
-    /// `GenerateCrossProducts`).
-    fn generate_cross_products(&mut self) {
-        for i in 0..self.relation_count {
-            let left = RelationSet::single(i);
-            for j in 0..self.relation_count {
-                let allowed = !self.no_cross_product_relations.contains(&i)
-                    && !self.no_cross_product_relations.contains(&j);
-                if i != j && allowed {
-                    let right = RelationSet::single(j);
-                    self.create_cross_product(&left, &right);
-                }
-            }
+    /// Joins the plan of `set` with its neighbors and what they are connected to (`EmitCSG`).
+    /// Neighbors below its smallest relation were or will be the start themselves.
+    fn emit_connected_subgraph(&mut self, set: SetId) -> Result<(), TooManyPlans> {
+        let lowest = self.sets.first(set).unwrap_or(0);
+        let below = self.sets.of(0..lowest);
+        let mut excluded = self.sets.union(below, set);
+        let neighbors = self.graph.neighbors(set, excluded, &mut self.sets);
+        excluded = self.sets.union(excluded, neighbors);
+        let neighbors: Vec<_> = self.sets.relations(neighbors).collect();
+        for neighbor in neighbors.into_iter().rev() {
+            let neighbor = self.sets.single(neighbor);
+            // The edge may lead to more relations than its smallest one.
+            self.try_emit_pair(set, neighbor)?;
+            self.enumerate_complements(set, neighbor, excluded)?;
+            excluded = self.sets.difference(excluded, neighbor);
         }
+        Ok(())
     }
 
-    /// Finds the cheapest join order (DuckDB's `SolveJoinOrder`).
-    pub fn solve_join_order(&mut self) -> Result<()> {
-        if self.relation_count >= THRESHOLD_TO_SWAP_TO_APPROXIMATE || !self.solve_join_order_exactly()? {
-            self.solve_join_order_approximately()?;
+    /// Joins the plan of `left` with extensions of `right` (`EnumerateCmpRecursive`).
+    fn enumerate_complements(
+        &mut self,
+        left: SetId,
+        right: SetId,
+        excluded: SetId,
+    ) -> Result<(), TooManyPlans> {
+        let neighbors = self.graph.neighbors(right, excluded, &mut self.sets);
+        let subsets = self.subsets(neighbors)?;
+        for &subset in subsets.iter() {
+            let extended = self.sets.union(right, subset);
+            if self.plans.get(extended).is_some() {
+                self.try_emit_pair(left, extended)?;
+            }
         }
-        let total = RelationSet::new(0..self.relation_count);
-        if self.plans.contains_key(&total) {
-            return Ok(());
+        let excluded = self.sets.union(excluded, neighbors);
+        for &subset in subsets.iter() {
+            let extended = self.sets.union(right, subset);
+            self.enumerate_complements(left, extended, excluded)?;
         }
-        if self.force_no_cross_product {
-            return Err(Error::invalid_input(
-                "Query requires a cross-product, but 'force_no_cross_product' PRAGMA is enabled",
-            ));
+        Ok(())
+    }
+
+    /// Extends a connected subgraph by its neighbors (`EnumerateCSGRecursive`).
+    fn enumerate_connected_subgraphs(&mut self, set: SetId, excluded: SetId) -> Result<(), TooManyPlans> {
+        let neighbors = self.graph.neighbors(set, excluded, &mut self.sets);
+        let subsets = self.subsets(neighbors)?;
+        for &subset in subsets.iter() {
+            let extended = self.sets.union(set, subset);
+            if self.plans.get(extended).is_some() {
+                self.emit_connected_subgraph(extended)?;
+            }
         }
-        self.generate_cross_products();
-        self.solve_join_order()
+        let excluded = self.sets.union(excluded, neighbors);
+        for &subset in subsets.iter() {
+            let extended = self.sets.union(set, subset);
+            self.enumerate_connected_subgraphs(extended, excluded)?;
+        }
+        Ok(())
+    }
+
+    /// The nonempty subsets of a set, the smaller ones first (`GetAllNeighborRelationSets`).
+    fn subsets(&mut self, set: SetId) -> Result<Rc<[SetId]>, TooManyPlans> {
+        if let Some(subsets) = self.subsets.get(&set) {
+            return Ok(Rc::clone(subsets));
+        }
+        let members: Vec<_> = self.sets.relations(set).collect();
+        if members.len() > Self::MAX_NEIGHBORS {
+            return Err(TooManyPlans);
+        }
+        let mut subsets: Vec<(usize, SetId)> = vec![(0, SetId::EMPTY)];
+        let mut position = 0;
+        while let Some(&(next_member, subset)) = subsets.get(position) {
+            for (index, &member) in members.iter().enumerate().skip(next_member) {
+                let member = self.sets.single(member);
+                subsets.push((index + 1, self.sets.union(subset, member)));
+            }
+            position += 1;
+        }
+        let subsets: Rc<[_]> = subsets.into_iter().skip(1).map(|(_, subset)| subset).collect();
+        self.subsets.insert(set, Rc::clone(&subsets));
+        Ok(subsets)
     }
 }

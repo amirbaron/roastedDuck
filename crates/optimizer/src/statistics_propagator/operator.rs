@@ -24,7 +24,7 @@ use roastedduck_planner::binding_rewrite::promote_join_side;
 
 use crate::expression_util::{flip_comparison, try_evaluate_scalar};
 use crate::filter_pushdown::{FilterPushdown, empty_result};
-use crate::join_order::relation_statistics::{table_column_statistics, try_table_function_statistics};
+use crate::relation_statistics::{table_column_statistics, try_table_function_statistics};
 
 /// A placeholder while an operator is moved out of the plan.
 fn placeholder() -> LogicalOperator {
@@ -156,15 +156,25 @@ impl StatisticsPropagator<'_> {
             }
             LogicalOperatorType::LogicalLimit => {
                 // DuckDB's `PropagateStatistics(LogicalLimit)`: a constant limit bounds the
-                // rows.
-                self.propagate_child(node, 0)?;
-                Ok(match &node.kind {
-                    LogicalKind::Limit {
-                        limit: roastedduck_planner::BoundLimitNode::ConstantValue(limit),
-                        ..
-                    } => Some(NodeStatistics::new(*limit, *limit)),
-                    _ => None,
-                })
+                // rows, and has no effect on fewer rows than that.
+                let child = self.propagate_child(node, 0)?;
+                let LogicalKind::Limit {
+                    limit: BoundLimitNode::ConstantValue(limit),
+                    offset,
+                    ..
+                } = &node.kind
+                else {
+                    return Ok(None);
+                };
+                let limit = *limit;
+                if matches!(offset, BoundLimitNode::Unset)
+                    && child.is_some_and(|child| child.max_cardinality.is_some_and(|max| max < limit))
+                {
+                    let input = node.children.remove(0);
+                    *node = input;
+                    return Ok(child);
+                }
+                Ok(Some(NodeStatistics::new(limit, limit)))
             }
             _ => {
                 for index in 0..node.children.len() {
@@ -476,7 +486,11 @@ impl StatisticsPropagator<'_> {
         };
         // Like DuckDB's member `node_stats`, only set when the function has a cardinality.
         if let Some(rows) = get.table_cardinality() {
-            self.node_stats = Some(NodeStatistics::new(rows, rows));
+            let is_maximum = get.is_native_table() || get.function.cardinality_is_maximum;
+            self.node_stats = Some(NodeStatistics {
+                estimated_cardinality: Some(rows),
+                max_cardinality: is_maximum.then_some(rows),
+            });
         }
         if !get.is_native_table() && get.function.statistics.is_none() {
             // Only base table scans and functions with statistics have column statistics.
@@ -685,6 +699,8 @@ impl StatisticsPropagator<'_> {
             return Ok(self.node_stats.take());
         };
         let multiple_grouping_sets = aggregate.grouping_sets.len() > 1;
+        let grouping_sets = aggregate.grouping_sets.len().max(1) as u64;
+        let is_ungrouped = aggregate.groups.is_empty();
         let group_index = aggregate.group_index;
         let aggregate_index = aggregate.aggregate_index;
         aggregate.group_stats = vec![None; aggregate.groups.len()];
@@ -733,7 +749,20 @@ impl StatisticsPropagator<'_> {
         }
         // Whole-table count/min/max may be answered by the row group statistics.
         self.try_execute_aggregates(node)?;
-        Ok(self.node_stats.take())
+        let input = self.node_stats.take();
+        if is_ungrouped {
+            // One row, even without input.
+            return Ok(Some(NodeStatistics::new(grouping_sets, grouping_sets)));
+        }
+        if multiple_grouping_sets {
+            // Every set has as many groups as the input rows at most, and `()` always has one.
+            let sets = NodeStatistics::new(1, grouping_sets);
+            return Ok(input.and_then(|mut input| {
+                input.max_cardinality = input.max_cardinality.map(|rows| rows.max(1));
+                multiply_cardinalities(Some(input), sets)
+            }));
+        }
+        Ok(input)
     }
 
     /// DuckDB's `PropagateStatistics(LogicalCrossProduct)`.
@@ -773,7 +802,9 @@ impl StatisticsPropagator<'_> {
         self.node_stats = self.propagate_child(node, 0)?;
         // Sorting preserves its input cardinality. Cache that estimate
         // before compression can put another projection above this order.
-        if node.estimated_cardinality.is_none() {
+        // The early pass runs before the join order optimizer, which would
+        // take the estimates cached here and below for its own.
+        if !self.simplify_filters && node.estimated_cardinality.is_none() {
             node.estimate_cardinality();
         }
         if let LogicalKind::Order { orders, .. } = &mut node.kind {
@@ -934,6 +965,23 @@ impl StatisticsPropagator<'_> {
         Ok(self.node_stats.take())
     }
 
+    /// Simplifies the condition of a comparison join that is no comparison; one that always
+    /// holds is dropped.
+    fn propagate_residual(&mut self, node: &mut LogicalOperator) -> Result<()> {
+        let LogicalKind::ComparisonJoin(join) = &mut node.kind else {
+            return Ok(());
+        };
+        let Some(predicate) = &mut join.predicate else {
+            return Ok(());
+        };
+        self.propagate_expression(predicate)?;
+        if self.expression_is_constant(predicate, &Value::boolean(true)) {
+            join.predicate = None;
+            self.removed_expressions = true;
+        }
+        Ok(())
+    }
+
     /// DuckDB's `PropagateStatistics(LogicalJoin)`.
     fn propagate_join(&mut self, node: &mut LogicalOperator) -> Result<Option<NodeStatistics>> {
         // As in DuckDB, the cardinality lives in the member `node_stats`, which the
@@ -952,6 +1000,10 @@ impl StatisticsPropagator<'_> {
         let Some(join_type) = node.join_type() else {
             return Ok(self.node_stats.take());
         };
+        if !matches!(join_type, JoinType::Inner | JoinType::Semi) {
+            // The others can emit rows without a match: more than the product.
+            self.node_stats = None;
+        }
         let adds_null_on_left = is_right_outer_join(join_type);
         let adds_null_on_right = is_left_outer_join(join_type) || join_type == JoinType::Single;
         let left_bindings = if adds_null_on_left {
@@ -990,7 +1042,9 @@ impl StatisticsPropagator<'_> {
                 }
             }
             let attach = std::mem::replace(&mut self.attach_verification_stats, false);
-            let result = self.propagate_comparison_join(node);
+            let result = self
+                .propagate_comparison_join(node)
+                .and_then(|()| self.propagate_residual(node));
             self.attach_verification_stats = attach;
             result?;
             // The conditions run over pairs that repeat rows of either side: no additive

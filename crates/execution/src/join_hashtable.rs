@@ -435,6 +435,8 @@ pub struct JoinHashTable {
     pub(crate) mark_rows: Option<Box<crate::mark_join::MarkJoinRows>>,
     sink_collection: PartitionedTupleData,
     data_collection: TupleDataCollection,
+    /// The chunks of the data collection that hold each radix partition.
+    partition_chunks: Vec<std::ops::Range<usize>>,
     pointer_table: Option<PointerTable>,
     /// A zeroed row that ends chains (`dead_end`).
     dead_end: Box<[u64]>,
@@ -571,6 +573,7 @@ impl JoinHashTable {
             mark_rows: None,
             sink_collection,
             data_collection,
+            partition_chunks: Vec::new(),
             pointer_table: None,
             dead_end,
             heap_keep_alive: None,
@@ -838,7 +841,24 @@ impl JoinHashTable {
 
     /// Collects all partitions into the data collection (`Unpartition`).
     pub fn unpartition(&mut self) -> Result<()> {
-        self.data_collection = self.sink_collection.take_unpartitioned()?;
+        self.reset_rows();
+        for partition in self.sink_collection.take_partitions() {
+            self.add_partition(partition)?;
+        }
+        Ok(())
+    }
+
+    fn reset_rows(&mut self) {
+        self.data_collection.reset();
+        self.partition_chunks.clear();
+    }
+
+    /// Adds the rows of a radix partition to those the pointer table is built for.
+    fn add_partition(&mut self, partition: TupleDataCollection) -> Result<()> {
+        let start = self.data_collection.chunk_count();
+        self.data_collection.combine(partition)?;
+        self.partition_chunks
+            .push(start..self.data_collection.chunk_count());
         Ok(())
     }
 
@@ -917,6 +937,33 @@ impl JoinHashTable {
             self.chains_longer_than_one = true;
         }
         Ok(())
+    }
+
+    /// The chunks each of the parallel insert tasks of `threads` threads takes. A task stays
+    /// within one radix partition: threads that insert the same key wait for each other at
+    /// its entry, and a frequent key would stall all of them.
+    pub fn insert_tasks(&self, threads: usize) -> Vec<std::ops::Range<usize>> {
+        const MIN_CHUNKS_PER_TASK: usize = 64;
+        let tasks_per_partition = (threads / self.partition_chunks.len().max(1)).max(1);
+        self.partition_chunks
+            .iter()
+            .filter(|chunks| !chunks.is_empty())
+            .flat_map(|chunks| {
+                let per_task = if tasks_per_partition == 1 {
+                    chunks.len()
+                } else {
+                    chunks
+                        .len()
+                        .div_ceil(tasks_per_partition)
+                        .max(MIN_CHUNKS_PER_TASK)
+                };
+                let end = chunks.end;
+                chunks
+                    .clone()
+                    .step_by(per_task)
+                    .map(move |start| start..(start + per_task).min(end))
+            })
+            .collect()
     }
 
     /// [`Self::finalize`] through a shared reference, for parallel finalize tasks; returns
@@ -1629,7 +1676,7 @@ impl JoinHashTable {
 
     /// Drops the current round's rows and pointer table (`Reset`).
     pub fn reset(&mut self) {
-        self.data_collection.reset();
+        self.reset_rows();
         self.pointer_table = None;
         self.heap_keep_alive = None;
         self.current_partitions.fill(false);
@@ -1681,7 +1728,7 @@ impl JoinHashTable {
             self.current_partitions[index] = true;
             let partition = &mut self.sink_collection.partitions_mut()[index];
             let rows = std::mem::replace(partition, partition.empty_like());
-            self.data_collection.combine(rows)?;
+            self.add_partition(rows)?;
             self.completed_partitions[index] = true;
         }
         Ok(true)
@@ -2011,6 +2058,9 @@ pub struct ScanStructure {
     last_sel: Vec<u32>,
     /// Reused buffer for advancing chains.
     advance_scratch: Vec<u32>,
+    /// The matches of the current probe. The hash table's counter is shared by all threads:
+    /// adding to it at every step of a chain would make them wait for each other.
+    probe_matches: usize,
 }
 
 impl Default for ScanStructure {
@@ -2031,6 +2081,7 @@ impl Default for ScanStructure {
             last_match_count: 0,
             last_sel: Vec::new(),
             advance_scratch: Vec::with_capacity(STANDARD_VECTOR_SIZE),
+            probe_matches: 0,
         }
     }
 }
@@ -2085,7 +2136,12 @@ impl ScanStructure {
             JoinType::Outer | JoinType::Left => self.next_left_join(ht, &formats, left, result_types, result),
             JoinType::Single => self.next_single_join(ht, &formats, left, result_types, result),
             JoinType::Invalid => Err(Error::internal("Unhandled join type in JoinHashTable")),
+        }?;
+        if self.pointers_exhausted() {
+            ht.total_probe_matches
+                .fetch_add(std::mem::take(&mut self.probe_matches), Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// Resolves the non-equality conditions for the current chain rows: their matches go
@@ -2159,8 +2215,7 @@ impl ScanStructure {
             std::mem::swap(&mut self.advance_scratch, &mut self.chain_match_sel);
         }
         let matched = self.chain_match_sel.len();
-        ht.total_probe_matches
-            .fetch_add(matched, std::sync::atomic::Ordering::Relaxed);
+        self.probe_matches += matched;
         Ok(matched)
     }
 

@@ -18,6 +18,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use roastedduck_ast::{ExpressionType, JoinType};
+use roastedduck_common::tree_renderer::RenderParams;
 use roastedduck_common::{Error, Result, STANDARD_VECTOR_SIZE};
 use roastedduck_planner::Expression;
 use roastedduck_planner::operator::JoinCondition;
@@ -199,6 +200,9 @@ impl PhysicalOperator for PhysicalAsOfJoin {
     }
     fn parallel_source(&self) -> bool {
         true
+    }
+    fn params_to_string(&self, estimated_cardinality: u64) -> RenderParams {
+        super::comparison_join_params(self.join_type, &self.conditions, estimated_cardinality)
     }
 }
 

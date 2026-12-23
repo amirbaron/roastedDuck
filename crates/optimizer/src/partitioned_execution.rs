@@ -22,9 +22,9 @@ use crate::Optimizer;
 use crate::column_binding_replacer::{ColumnBindingReplacer, ReplacementBinding};
 use crate::expression_util::compare_values;
 use crate::filter_pushdown::FilterPushdown;
-use crate::join_order::relation_statistics::table_column_statistics;
 use crate::logical_operator_deep_copy::deep_copy;
 use crate::partition_stats::{Partition, PartitionColumn, partitions};
+use crate::relation_statistics::table_column_statistics;
 
 /// The most columns to try for splitting; more would read many statistics from storage.
 const MAXIMUM_COLUMNS: usize = 3;

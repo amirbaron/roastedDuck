@@ -1346,6 +1346,14 @@ impl Settings {
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false)
         };
+        let count = |name: &str, default: u64| {
+            self.other
+                .get(name)
+                .and_then(|value| value.default_cast_as(&LogicalType::UBIGINT).ok())
+                .and_then(|value| value.as_i128())
+                .and_then(|value| u64::try_from(value).ok())
+                .unwrap_or(default)
+        };
         OptimizerConfig {
             enabled: self.flag("enable_optimizer"),
             disabled: self
@@ -1362,13 +1370,8 @@ impl Settings {
                 .and_then(|value| value.default_cast_as(&LogicalType::BOOLEAN).ok())
                 .and_then(|value| value.as_bool())
                 .unwrap_or(true),
-            late_materialization_max_rows: self
-                .other
-                .get("late_materialization_max_rows")
-                .and_then(|value| value.default_cast_as(&LogicalType::UBIGINT).ok())
-                .and_then(|value| value.as_i128())
-                .and_then(|value| u64::try_from(value).ok())
-                .unwrap_or(50),
+            approximate_join_order_threshold: count("approximate_join_order_threshold", 12),
+            late_materialization_max_rows: count("late_materialization_max_rows", 50),
             verify_column_bindings: boolean("debug_verify_column_bindings"),
             verification_projection: boolean("debug_verification_projection"),
             verify_stats: boolean("debug_verify_stats"),

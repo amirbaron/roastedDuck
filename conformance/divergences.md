@@ -656,6 +656,47 @@ error. DuckDB 1.5.6 also gives the wrong row in the first case. roastedDuck retu
 - `OFFSET` skips a number of row groups. If another connection appends row groups between planning
   and the scan, it skips the wrong ones.
 
+## SEMI joins with a condition on one side
+
+A SEMI join whose condition refers to its right side only becomes a cross product with `LIMIT 1` of
+that side. The join order optimizer of DuckDB 2.0.1 can take relations and filters out from under the
+`LIMIT`. If the right side is a join itself, the `LIMIT` is lost, and a row appears once for every
+match. If it is not, the condition is evaluated after the `LIMIT`, for one row that may not be the one
+that fulfills it. roastedDuck keeps an operator that limits or removes rows, and what is below it, as
+one relation (`crates/roastedduck/tests/joins.rs`):
+
+```sql
+CREATE TABLE a AS SELECT i AS id FROM range(3) r(i);
+CREATE TABLE b AS SELECT i AS id FROM range(4) r(i);
+CREATE TABLE d AS SELECT i AS id FROM range(5) r(i);
+SELECT count(*) FROM (SELECT id, count(*) c FROM a GROUP BY id) y
+SEMI JOIN (b CROSS JOIN d) ON b.id > 1 WHERE y.id <= y.c;  -- 2; DuckDB: 20
+
+CREATE TABLE h AS SELECT unnest([1, 2, 3, 4, 5, 6, 7, 8, 9, 9]) AS id;
+SELECT count(x.id) FROM a LEFT JOIN (a x SEMI JOIN (SELECT id, count(*) c FROM h GROUP BY id) y
+ON y.id = y.c + 7) ON a.id = x.id WHERE x.id < 2 OR a.id = a.id;  -- 3; DuckDB: 0
+```
+
+## Plans that differ from those of DuckDB 2.0.1
+
+The join order optimizer has the join orders and estimates of DuckDB 2.0.1 in all queries of TPC-H, JOB
+and TPC-DS except query 44. Of 800 random queries, 33 had another order or estimate. These differences
+are known (`crates/roastedduck/tests/joins.rs`, [design](../docs/v2.0-join-order.md)):
+
+- An `INSERT`, `UPDATE`, `DELETE` or `MERGE` in a CTE, and the transition table of a trigger, are
+  estimated at the rows they write. DuckDB takes none and builds a hash table on them.
+- If both inputs of a join are estimated empty, or one is a join whose inputs are not, these count as one
+  row when the side to build is chosen. DuckDB takes them for smaller than anything else.
+- Operators on empty inputs are removed in more cases.
+- A SEMI or ANTI join without an equality that has a comparison and another condition, such as
+  `x.i < y.i AND (x.k = 1 OR y.k = 2)`, is a blockwise nested loop join; DuckDB's is a nested loop join.
+- A condition that follows from two others, such as `(x.a + x.a) % 3 <> 1` from `x.a = y.a` and
+  `(x.a + y.a) % 3 <> 1`, can stay in a filter above the scan if the scan has another filter. It then
+  lowers the estimate once more.
+- A projection above a `LATERAL` join is moved above it even if the join leaves out columns that the
+  projection reads. DuckDB fails with `INTERNAL Error: Failed to bind column reference`.
+- DuckDB computes a common aggregate without groups once (TPC-DS query 44); roastedDuck does not.
+
 ## Shell
 
 - `.last` shows the last result, or its full plan if that query was profiled. DuckDB keeps showing the

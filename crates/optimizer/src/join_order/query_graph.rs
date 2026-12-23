@@ -1,117 +1,201 @@
-//! The join hypergraph (DuckDB's `QueryGraphEdges`): edges from sets of relations to
-//! neighboring sets, each with the filters that connect them. Edges are stored in a trie
-//! keyed by the relations of the source set.
+//! The hypergraph whose edges connect sets of relations that can be joined (DuckDB's
+//! `QueryGraphEdges`).
 
-use std::collections::{BTreeSet, HashMap};
+use super::join_model::JoinModel;
+use super::join_operator::OperatorType;
+use super::predicate::PredicateSource;
+use super::relation_set::{RelationSets, SetId};
+use super::union_find::UnionFind;
 
-use super::relation_set::RelationSet;
-
-/// An edge to a neighboring set and the filters on it (DuckDB's `NeighborInfo`). An edge
-/// without filters is a cross product.
-#[derive(Clone, Debug)]
-pub struct NeighborInfo {
-    pub neighbor: RelationSet,
-    /// Indexes into the query graph manager's filters.
-    pub filters: Vec<usize>,
+/// A way to join a plan with one that has the relations of `neighbor` (DuckDB's
+/// `NeighborInfo`).
+#[derive(Debug)]
+pub struct Edge {
+    pub neighbor: SetId,
+    /// The original join that is applied; without one, the predicates are.
+    pub operator: Option<usize>,
+    /// Whether the optimizer introduced it as a cross product.
+    pub is_generated: bool,
+    pub predicates: Vec<usize>,
 }
 
-/// A trie node (DuckDB's `QueryGraphEdges::QueryEdge`).
-#[derive(Debug, Default)]
-struct QueryEdge {
-    neighbors: Vec<NeighborInfo>,
-    children: HashMap<usize, QueryEdge>,
+/// The edges from one set of relations.
+#[derive(Debug)]
+struct Source {
+    set: SetId,
+    /// The relations of `set`, by which the sources are sorted: the order in which DuckDB
+    /// visits edges decides between equally cheap plans.
+    relations: Vec<usize>,
+    edges: Vec<Edge>,
 }
 
-/// The edges of the join graph (DuckDB's `QueryGraphEdges`).
-#[derive(Debug, Default)]
-pub struct QueryGraphEdges {
-    root: QueryEdge,
+#[derive(Debug)]
+pub struct QueryGraph {
+    /// The sources by their smallest relation.
+    sources: Vec<Vec<Source>>,
+    /// The relations edges connect.
+    components: UnionFind,
+    has_original_cross_products: bool,
 }
 
-impl QueryGraphEdges {
-    /// The trie node of a set, created if needed (DuckDB's `GetQueryEdge`).
-    fn query_edge_mut(&mut self, set: &RelationSet) -> &mut QueryEdge {
-        let mut info = &mut self.root;
-        for &relation in set.relations() {
-            info = info.children.entry(relation).or_default();
-        }
-        info
-    }
-
-    /// Adds an edge from `left` to `right`, or the filter to an existing one (DuckDB's
-    /// `CreateEdge`).
-    pub fn create_edge(&mut self, left: &RelationSet, right: &RelationSet, filter: Option<usize>) {
-        let info = self.query_edge_mut(left);
-        if let Some(existing) = info.neighbors.iter_mut().find(|n| &n.neighbor == right) {
-            if let Some(filter) = filter {
-                existing.filters.push(filter);
-            }
-            return;
-        }
-        info.neighbors.push(NeighborInfo {
-            neighbor: right.clone(),
-            filters: filter.into_iter().collect(),
-        });
-    }
-
-    /// Calls `callback` on the edges of every subset of `node`, stopping when it returns
-    /// true (DuckDB's `EnumerateNeighborsDFS`).
-    fn enumerate_dfs<'a>(
-        node: &RelationSet,
-        info: &'a QueryEdge,
-        index: usize,
-        callback: &mut impl FnMut(&'a NeighborInfo) -> bool,
-    ) {
-        for neighbor in &info.neighbors {
-            if callback(neighbor) {
-                return;
-            }
-        }
-        for node_index in index..node.count() {
-            if let Some(child) = info.children.get(&node.relations()[node_index]) {
-                Self::enumerate_dfs(node, child, node_index + 1, callback);
-            }
-        }
-    }
-
-    /// Calls `callback` on every edge leaving a subset of `node` (DuckDB's
-    /// `EnumerateNeighbors`).
-    pub fn enumerate_neighbors<'a>(
-        &'a self,
-        node: &RelationSet,
-        mut callback: impl FnMut(&'a NeighborInfo) -> bool,
-    ) {
-        for (j, relation) in node.relations().iter().enumerate() {
-            if let Some(child) = self.root.children.get(relation) {
-                Self::enumerate_dfs(node, child, j + 1, &mut callback);
-            }
-        }
-    }
-
-    /// The smallest relation of every neighbor not in `exclusion_set` (DuckDB's
-    /// `GetNeighbors`); callers sort the result.
-    pub fn neighbors(&self, node: &RelationSet, exclusion_set: &BTreeSet<usize>) -> Vec<usize> {
-        let mut result = BTreeSet::new();
-        self.enumerate_neighbors(node, |info| {
-            if let Some(&first) = info.neighbor.relations().first()
-                && !exclusion_set.contains(&first)
+impl QueryGraph {
+    /// `CreateHyperGraphEdges`.
+    pub fn new(model: &JoinModel, relation_count: usize, sets: &mut RelationSets) -> Self {
+        let mut graph = Self {
+            sources: (0..relation_count).map(|_| Vec::new()).collect(),
+            components: UnionFind::new(relation_count),
+            has_original_cross_products: false,
+        };
+        for (index, predicate) in model.predicates.iter().enumerate() {
+            if let Some([left, right]) = predicate.sides
+                && !sets.intersects(left, right)
+                && model.applied_with(predicate).is_none()
             {
-                result.insert(first);
+                graph.connect([left, right], Some(index), None, false, sets);
             }
-            false
-        });
-        result.into_iter().collect()
+        }
+        for (index, operator) in model.operators.iter().enumerate() {
+            if !operator.must_apply {
+                continue;
+            }
+            let sides = [operator.left_total_set, operator.right_total_set];
+            let mut predicates = operator
+                .predicates
+                .iter()
+                .copied()
+                .filter(|&predicate| {
+                    let predicate = &model.predicates[predicate];
+                    predicate.source != PredicateSource::Residual && predicate.sides.is_some()
+                })
+                .peekable();
+            if predicates.peek().is_none() {
+                graph.connect(sides, None, Some(index), false, sets);
+            }
+            for predicate in predicates {
+                graph.connect(sides, Some(predicate), Some(index), false, sets);
+            }
+        }
+        graph
     }
 
-    /// The edges from `node` into subsets of `other` (DuckDB's `GetConnections`).
-    pub fn connections(&self, node: &RelationSet, other: &RelationSet) -> Vec<&NeighborInfo> {
-        let mut connections = Vec::new();
-        self.enumerate_neighbors(node, |info| {
-            if other.contains_set(&info.neighbor) {
-                connections.push(info);
-            }
-            false
+    /// Adds edges in both directions.
+    fn connect(
+        &mut self,
+        [left, right]: [SetId; 2],
+        predicate: Option<usize>,
+        operator: Option<usize>,
+        is_generated: bool,
+        sets: &RelationSets,
+    ) {
+        self.add_edge(left, right, predicate, operator, is_generated, sets);
+        self.add_edge(right, left, predicate, operator, is_generated, sets);
+        self.components
+            .merge_all(sets.relations(left).chain(sets.relations(right)));
+    }
+
+    fn add_edge(
+        &mut self,
+        from: SetId,
+        neighbor: SetId,
+        predicate: Option<usize>,
+        operator: Option<usize>,
+        is_generated: bool,
+        sets: &RelationSets,
+    ) {
+        let relations: Vec<_> = sets.relations(from).collect();
+        let Some(sources) = relations.first().map(|&first| &mut self.sources[first]) else {
+            return;
+        };
+        let position = sources
+            .binary_search_by(|source| source.relations.cmp(&relations))
+            .unwrap_or_else(|position| {
+                sources.insert(
+                    position,
+                    Source {
+                        set: from,
+                        relations,
+                        edges: Vec::new(),
+                    },
+                );
+                position
+            });
+        let edges = &mut sources[position].edges;
+        let existing = edges.iter_mut().find(|edge| {
+            edge.neighbor == neighbor && edge.operator == operator && edge.is_generated == is_generated
         });
-        connections
+        match existing {
+            Some(edge) => edge.predicates.extend(predicate),
+            None => edges.push(Edge {
+                neighbor,
+                operator,
+                is_generated,
+                predicates: predicate.into_iter().collect(),
+            }),
+        }
+    }
+
+    /// The edges that start in `set`.
+    fn edges_from<'a>(&'a self, set: SetId, sets: &'a RelationSets) -> impl Iterator<Item = &'a Edge> + 'a {
+        sets.relations(set)
+            .flat_map(|relation| &self.sources[relation])
+            .filter(move |source| sets.contains(set, source.set))
+            .flat_map(|source| &source.edges)
+    }
+
+    /// The edges that connect the two sets.
+    pub fn connections<'a>(
+        &'a self,
+        left: SetId,
+        right: SetId,
+        sets: &'a RelationSets,
+    ) -> impl Iterator<Item = &'a Edge> + 'a {
+        self.edges_from(left, sets)
+            .filter(move |edge| sets.contains(right, edge.neighbor))
+    }
+
+    /// The sets `set` has edges to, each represented by its smallest relation, except those
+    /// for which it is in `excluded`.
+    pub fn neighbors(&self, set: SetId, excluded: SetId, sets: &mut RelationSets) -> SetId {
+        let neighbors: Vec<_> = self
+            .edges_from(set, sets)
+            .filter_map(|edge| sets.first(edge.neighbor))
+            .filter(|&relation| !sets.contains_relation(excluded, relation))
+            .collect();
+        sets.of(neighbors)
+    }
+
+    /// Whether the relations cannot all be joined without a cross product.
+    pub fn requires_cross_product(&mut self) -> bool {
+        !self.components.is_connected()
+    }
+
+    /// Adds an edge for a cross product the original plan does not have.
+    pub fn add_cross_product(&mut self, left: SetId, right: SetId, sets: &RelationSets) {
+        self.connect([left, right], None, None, true, sets);
+    }
+
+    /// Adds edges for the cross products of the original plan, once, if the others are not
+    /// enough to join all relations. Whether they are legal is checked when they are used.
+    /// Returns whether there are new ones (`ActivateRequiredCrossProducts`).
+    pub fn add_original_cross_products(&mut self, model: &JoinModel, sets: &mut RelationSets) -> bool {
+        if std::mem::replace(&mut self.has_original_cross_products, true) {
+            return false;
+        }
+        let mut is_changed = false;
+        for (index, operator) in model.operators.iter().enumerate() {
+            if operator.operator_type != OperatorType::CrossProduct {
+                continue;
+            }
+            let [left, right] = [operator.left_relations, operator.right_relations]
+                .map(|set| sets.relations(set).collect::<Vec<_>>());
+            for &left in &left {
+                for &right in &right {
+                    let pair = [sets.single(left), sets.single(right)];
+                    self.connect(pair, None, Some(index), false, sets);
+                }
+            }
+            is_changed = true;
+        }
+        is_changed
     }
 }

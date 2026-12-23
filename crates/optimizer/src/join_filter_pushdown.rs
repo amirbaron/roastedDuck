@@ -7,17 +7,19 @@ mod cte;
 use roastedduck_function::cast::CastFunctionSet;
 
 use roastedduck_planner::{
-    ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator, LogicalOperatorType,
+    ClientContext, ColumnBinding, Expression, ExpressionKind, LogicalKind, LogicalOperator,
+    LogicalOperatorType,
 };
 use roastedduck_types::{LogicalType, LogicalTypeId};
 
 use std::sync::Arc;
 
 use roastedduck_ast::{ExpressionType, JoinType};
-use roastedduck_planner::operator::{JoinFilter, JoinFilterTarget};
+use roastedduck_planner::operator::{JoinFilter, JoinFilterTarget, LogicalGet};
 use roastedduck_storage::table_filter::DynamicTableFilterSet;
 
 use crate::filter_pushdown::supports_filter_pushdown;
+use crate::relation_statistics::table_column_statistics;
 
 /// A column a run-time filter applies to (DuckDB's `JoinFilterPushdownColumn`).
 #[derive(Clone, Debug)]
@@ -52,7 +54,7 @@ impl PushdownColumn {
         };
         self.path
             .clone()
-            .bind(casts, storage, ExpressionType::CompareLessthan)
+            .bind(casts, storage, None, ExpressionType::CompareLessthan)
             .is_some_and(|steps| steps.iter().all(|step| !step.try_cast && !step.can_fail))
     }
 }
@@ -196,33 +198,33 @@ pub fn operator_at_path<'a>(op: &'a mut LogicalOperator, path: &[usize]) -> Opti
 /// that the join fills from its build keys.
 pub fn push_join_filters(
     plan: &mut LogicalOperator,
-    casts: &CastFunctionSet,
+    context: &ClientContext,
 ) -> roastedduck_common::Result<()> {
     // Ordinary joins normalize equality condition indexes before the
     // shared scans attach additional targets to those same conditions.
-    if visit_joins(plan, casts) {
+    if visit_joins(plan, context) {
         cte::collect(plan)?;
     }
     Ok(())
 }
 
-fn visit_joins(plan: &mut LogicalOperator, casts: &CastFunctionSet) -> bool {
+fn visit_joins(plan: &mut LogicalOperator, context: &ClientContext) -> bool {
     if let LogicalKind::ComparisonJoin(join) = &plan.kind
         && join.operator_type == LogicalOperatorType::LogicalComparisonJoin
     {
-        generate_join_filters(plan, casts);
+        generate_join_filters(plan, context);
     }
     if matches!(plan.kind, LogicalKind::RecursiveCte { .. }) {
         // The recursive member reuses build state across iterations.
         // Only the seed can safely publish filters.
         if let Some(seed) = plan.children.first_mut() {
-            visit_joins(seed, casts);
+            visit_joins(seed, context);
         }
         return false;
     }
     let mut can_share = true;
     for child in &mut plan.children {
-        can_share &= visit_joins(child, casts);
+        can_share &= visit_joins(child, context);
     }
     can_share
 }
@@ -231,7 +233,7 @@ fn visit_joins(plan: &mut LogicalOperator, casts: &CastFunctionSet) -> bool {
 /// cannot change the probe cardinality, LEFT/OUTER keep every probe row (DuckDB 2.0.1's
 /// `JoinTypeIsSupported`, which no longer excludes `RIGHT_SEMI`: a probe row without a key on
 /// the build side matches nothing there either).
-const fn join_type_allows_filters(join_type: JoinType) -> bool {
+pub const fn join_type_allows_filters(join_type: JoinType) -> bool {
     !matches!(
         join_type,
         JoinType::Mark
@@ -245,7 +247,7 @@ const fn join_type_allows_filters(join_type: JoinType) -> bool {
 
 /// Whether `op` drops rows of its input somewhere: a filter, a Top-N, or a scan with
 /// table filters (DuckDB's `IsFiltering`).
-fn is_filtering(op: &LogicalOperator) -> bool {
+pub fn is_filtering(op: &LogicalOperator) -> bool {
     match &op.kind {
         LogicalKind::Get(get) => !get.table_filters.is_empty(),
         LogicalKind::Filter { .. } | LogicalKind::TopN { .. } => true,
@@ -253,8 +255,46 @@ fn is_filtering(op: &LogicalOperator) -> bool {
     }
 }
 
+/// The estimated rows of the largest scan below `probe` that a run-time filter on the join key
+/// `key` would reach (DuckDB's `MaxDynamicFilterTargetCardinality`).
+pub fn largest_filter_target(probe: &LogicalOperator, key: &Expression) -> u64 {
+    let mut column = FilterColumn {
+        join_filter: 0,
+        binding: ColumnBinding::default(),
+        path: casts::CastPath::default(),
+    };
+    if !column.descend(key, Search::Estimate) {
+        return 0;
+    }
+    let mut targets = Vec::new();
+    find_filter_targets(
+        probe,
+        vec![column],
+        &mut Vec::new(),
+        &mut targets,
+        Search::Estimate,
+        Expansion::Required,
+    );
+    let rows = |target: &FilterTarget| {
+        let scan = target.path.iter().fold(probe, |op, &index| &op.children[index]);
+        scan.estimated_cardinality.unwrap_or(0)
+    };
+    targets.iter().map(rows).max().unwrap_or(0)
+}
+
+/// The values of a scanned integer column, from the statistics of its table.
+fn value_range(
+    context: &ClientContext,
+    get: &LogicalGet,
+    column: ColumnBinding,
+) -> Option<casts::ValueRange> {
+    let column = get.column_ids.get(usize::try_from(column.column_index).ok()?)?;
+    let stats = table_column_statistics(context, get, column)?;
+    Some((stats.numeric_min()?.as_i128()?, stats.numeric_max()?.as_i128()?))
+}
+
 /// DuckDB's `GenerateJoinFilters`.
-fn generate_join_filters(op: &mut LogicalOperator, casts: &CastFunctionSet) {
+fn generate_join_filters(op: &mut LogicalOperator, context: &ClientContext) {
     let LogicalKind::ComparisonJoin(join) = &mut op.kind else {
         return;
     };
@@ -358,8 +398,10 @@ fn generate_join_filters(op: &mut LogicalOperator, casts: &CastFunctionSet) {
             let steps = match column.path {
                 casts::CastPath::StorageOnly if null_safe => continue,
                 casts::CastPath::StorageOnly => None,
+                casts::CastPath::Identity => Some(Vec::new()),
                 path => {
-                    let Some(steps) = path.bind(casts, &storage_type, comparison) else {
+                    let range = value_range(context, get, column.binding);
+                    let Some(steps) = path.bind(&context.casts, &storage_type, range, comparison) else {
                         continue;
                     };
                     Some(steps)
@@ -515,6 +557,9 @@ enum Expansion {
 enum Search {
     Order(PushdownOptions),
     Scan,
+    /// Like `Scan`, but only to know the size of what would be filtered, which must not reveal
+    /// the contents of secure views.
+    Estimate,
     Consumer,
     Definition,
 }
@@ -730,7 +775,9 @@ fn find_filter_targets(
         {
             child(0, columns, targets, Expansion::Required);
         }
-        LogicalKind::SecureView(_) if !matches!(search, Search::Order(options) if !options.cross_secure_views) =>
+        LogicalKind::SecureView(_)
+            if search != Search::Estimate
+                && !matches!(search, Search::Order(options) if !options.cross_secure_views) =>
         {
             // A join filter enters the view as a pushed WHERE filter would (it cannot fail).
             child(0, columns, targets, Expansion::Required);
@@ -755,7 +802,7 @@ fn find_join_filter_targets(
     if !inner && !join_type.is_some_and(preserves_left_input) {
         return;
     }
-    let propagate = inner && matches!(search, Search::Scan | Search::Definition);
+    let propagate = inner && matches!(search, Search::Scan | Search::Estimate | Search::Definition);
     let columns = if propagate && expansion == Expansion::Required {
         let mut graph = EqualityGraph::new();
         collect_equalities(op, &mut graph);
