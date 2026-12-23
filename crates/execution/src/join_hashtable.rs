@@ -841,18 +841,24 @@ impl JoinHashTable {
 
     /// Collects all partitions into the data collection (`Unpartition`).
     pub fn unpartition(&mut self) -> Result<()> {
-        let mut end = 0;
-        self.partition_chunks = self
-            .sink_collection
-            .partitions()
-            .iter()
-            .map(|partition| {
-                let start = end;
-                end += partition.chunk_count();
-                start..end
-            })
-            .collect();
-        self.data_collection = self.sink_collection.take_unpartitioned()?;
+        self.reset_rows();
+        for partition in self.sink_collection.take_partitions() {
+            self.add_partition(partition)?;
+        }
+        Ok(())
+    }
+
+    fn reset_rows(&mut self) {
+        self.data_collection.reset();
+        self.partition_chunks.clear();
+    }
+
+    /// Adds the rows of a radix partition to those the pointer table is built for.
+    fn add_partition(&mut self, partition: TupleDataCollection) -> Result<()> {
+        let start = self.data_collection.chunk_count();
+        self.data_collection.combine(partition)?;
+        self.partition_chunks
+            .push(start..self.data_collection.chunk_count());
         Ok(())
     }
 
@@ -1670,7 +1676,7 @@ impl JoinHashTable {
 
     /// Drops the current round's rows and pointer table (`Reset`).
     pub fn reset(&mut self) {
-        self.data_collection.reset();
+        self.reset_rows();
         self.pointer_table = None;
         self.heap_keep_alive = None;
         self.current_partitions.fill(false);
@@ -1722,7 +1728,7 @@ impl JoinHashTable {
             self.current_partitions[index] = true;
             let partition = &mut self.sink_collection.partitions_mut()[index];
             let rows = std::mem::replace(partition, partition.empty_like());
-            self.data_collection.combine(rows)?;
+            self.add_partition(rows)?;
             self.completed_partitions[index] = true;
         }
         Ok(true)

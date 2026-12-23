@@ -1,0 +1,33 @@
+# name: conformance/regressions/hash_join_parallel_external_build.test
+# description: Every round of an external hash join builds all of its partitions, also in parallel.
+# group: [regressions]
+
+require noforcestorage
+
+statement ok
+CREATE TABLE probe AS SELECT concat(i, repeat('0', 50)) AS k FROM range(200000) t(i);
+
+statement ok
+CREATE TABLE build AS SELECT concat(i, repeat('0', 50)) AS k FROM range(100000, 900000) t(i);
+
+statement ok
+PRAGMA verify_parallelism;
+
+statement ok
+SET threads=4;
+
+statement ok
+SET memory_limit='80MB';
+
+statement ok
+SET disabled_optimizers='build_side_probe_side';
+
+query I
+SELECT count(*) FROM probe JOIN build USING (k);
+----
+100000
+
+query I
+SELECT count(*) FROM probe LEFT JOIN build USING (k) WHERE build.k IS NULL;
+----
+100000
