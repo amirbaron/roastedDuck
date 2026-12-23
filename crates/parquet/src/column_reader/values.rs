@@ -81,10 +81,18 @@ pub fn valid_count(defines: Option<&[u8]>, max_define: u8, count: usize) -> usiz
 /// Marks `rows` of `result` NULL where the definition level is below the maximum.
 fn set_nulls(result: &mut Vector, defines: &[u8], max_define: u8, offset: usize, num_values: usize) {
     let capacity = result.capacity().max(offset + num_values);
-    for (row, &level) in defines.iter().enumerate().skip(offset).take(num_values) {
-        if level != max_define {
-            result.validity_mut().set_invalid(row, capacity);
+    let levels = &defines[offset..offset + num_values];
+    // The rows up to a multiple of 64, then 64 at a time: one word of the mask each.
+    let (head, words) = levels.split_at(offset.next_multiple_of(64).min(offset + num_values) - offset);
+    let mut row = offset;
+    for levels in std::iter::once(head).chain(words.chunks(64)) {
+        let nulls = (levels.iter().enumerate()).fold(0u64, |nulls, (bit, &level)| {
+            nulls | u64::from(level != max_define) << bit
+        });
+        if nulls != 0 {
+            result.validity_mut().set_word_invalid(row, nulls, capacity);
         }
+        row += levels.len();
     }
 }
 

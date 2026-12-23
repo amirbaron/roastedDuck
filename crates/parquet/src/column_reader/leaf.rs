@@ -68,9 +68,12 @@ impl ChunkBuffer {
             self.data = Vec::new();
             self.reservation = None;
             self.reservation = file.reserve_page(len)?;
-            self.data.try_reserve_exact(len).map_err(|_| Error::new(
-                roastedduck_common::ErrorKind::OutOfMemory, format!("Failed to allocate read buffer of size {len}"),
-            ))?;
+            self.data.try_reserve_exact(len).map_err(|_| {
+                Error::new(
+                    roastedduck_common::ErrorKind::OutOfMemory,
+                    format!("Failed to allocate read buffer of size {len}"),
+                )
+            })?;
         }
         resize_uninitialized(&mut self.data, len);
         self.start = offset;
@@ -248,6 +251,9 @@ pub struct LeafReader {
 
     codec: CompressionCodec,
     total_compressed_size: u64,
+    /// Whether the statistics of the column chunk tell that it only has NULLs
+    /// (`AllValuesAreNull`).
+    only_nulls: bool,
     chunk_read_offset: u64,
     group_rows_available: u64,
     chunk: ChunkBuffer,
@@ -320,6 +326,7 @@ impl LeafReader {
             strings,
             codec: CompressionCodec::UNCOMPRESSED,
             total_compressed_size: 0,
+            only_nulls: false,
             chunk_read_offset: 0,
             group_rows_available: 0,
             chunk: ChunkBuffer::default(),
@@ -435,6 +442,9 @@ impl LeafReader {
             self.chunk_read_offset = dictionary_offset as u64;
         }
         self.group_rows_available = meta.num_values as u64;
+        // A repeated column has a value per element, and for the empty lists.
+        self.only_nulls = !self.has_repeats()
+            && (meta.statistics.as_ref()).is_some_and(|stats| stats.null_count == Some(meta.num_values));
         self.codec = meta.codec;
         self.total_compressed_size = meta.total_compressed_size as u64;
         // Load the chunk lazily from its first page (`FileOffset`) on.
@@ -469,7 +479,9 @@ impl LeafReader {
     /// `ColumnReader::InitializePageIndex`: pages of a repeated column hold several values
     /// per row (lists are skipped by reading them), so only other columns skip pages.
     pub fn initialize_page_index(&mut self, page_index: &Arc<crate::page_index::RowGroupPageIndex>) {
-        if self.has_repeats() || self.context.decryption.is_some() || !page_index.has_offset_index(self.column_index)
+        if self.has_repeats()
+            || self.context.decryption.is_some()
+            || !page_index.has_offset_index(self.column_index)
         {
             return;
         }
@@ -540,15 +552,24 @@ impl LeafReader {
         };
         let locations = &offset_index.page_locations;
         let index = locations.partition_point(|location| (location.offset as u64) < header_location);
-        if locations.get(index).is_none_or(|location| location.offset as u64 != header_location) {
+        if locations
+            .get(index)
+            .is_none_or(|location| location.offset as u64 != header_location)
+        {
             return Ok(());
         }
-        let chunk_rows = self.page_index.as_ref().map_or(0, |index| index.chunk_rows(self.column_index));
+        let chunk_rows = self
+            .page_index
+            .as_ref()
+            .map_or(0, |index| index.chunk_rows(self.column_index));
         let index_rows = crate::page_index::page_row_count(offset_index, index, chunk_rows);
         let page_values = if header.type_ == PageType::DATA_PAGE {
             header.data_page_header.as_ref().map_or(0, |page| page.num_values)
         } else {
-            header.data_page_header_v2.as_ref().map_or(0, |page| page.num_values)
+            header
+                .data_page_header_v2
+                .as_ref()
+                .map_or(0, |page| page.num_values)
         };
         if page_values as u64 != index_rows {
             return Err(Error::invalid_input(roastedduck_common::byte_format!(
@@ -858,9 +879,12 @@ impl LeafReader {
                 .checked_next_power_of_two()
                 .ok_or_else(|| Error::invalid_input("Parquet page too large"))?;
             block.reservation = self.context.file.reserve_page(capacity)?;
-            block.bytes.try_reserve_exact(capacity).map_err(|_| Error::new(
-                roastedduck_common::ErrorKind::OutOfMemory, format!("Failed to allocate page of size {capacity}"),
-            ))?;
+            block.bytes.try_reserve_exact(capacity).map_err(|_| {
+                Error::new(
+                    roastedduck_common::ErrorKind::OutOfMemory,
+                    format!("Failed to allocate page of size {capacity}"),
+                )
+            })?;
         }
         resize_uninitialized(&mut block.bytes, len);
         if let Some(last) = block.last_mut() {
@@ -1062,7 +1086,8 @@ impl LeafReader {
         }
         let is_fixed = self.parquet_type == Type::FIXED_LEN_BYTE_ARRAY;
         let fixed_len = if is_fixed { self.type_length } else { 0 };
-        let too_large = || Error::invalid_input("DELTA_BYTE_ARRAY - total length is too large - corrupt file?");
+        let too_large =
+            || Error::invalid_input("DELTA_BYTE_ARRAY - total length is too large - corrupt file?");
         let mut total = 0usize;
         for (&prefix, &suffix) in prefixes.iter().zip(&suffixes) {
             // The lengths are read from the file: their sum must not wrap around.
@@ -1087,9 +1112,12 @@ impl LeafReader {
         }
         let reservation = self.context.file.reserve_page(total)?;
         let mut output = Vec::new();
-        output
-            .try_reserve_exact(total)
-            .map_err(|_| Error::new(roastedduck_common::ErrorKind::OutOfMemory, format!("Failed to allocate block of {total} bytes")))?;
+        output.try_reserve_exact(total).map_err(|_| {
+            Error::new(
+                roastedduck_common::ErrorKind::OutOfMemory,
+                format!("Failed to allocate block of {total} bytes"),
+            )
+        })?;
         let mut previous: Vec<u8> = Vec::new();
         let data = &self.block[..self.block_end];
         let mut position = self.block_position;
@@ -1113,7 +1141,10 @@ impl LeafReader {
         }
         self.block_position = position;
         Ok(PageDecoding::DeltaByteArray {
-            block: Arc::new(PageData { bytes: output, reservation }),
+            block: Arc::new(PageData {
+                bytes: output,
+                reservation,
+            }),
             position: 0,
         })
     }
@@ -1306,6 +1337,11 @@ impl LeafReader {
         repeats: &mut [u8],
         result: &mut Vector,
     ) -> Result<usize> {
+        if self.is_root && self.only_nulls {
+            *result = Vector::constant_null(result.logical_type().clone());
+            self.group_rows_available = self.group_rows_available.saturating_sub(num_values as u64);
+            return Ok(num_values);
+        }
         self.apply_pending_skips()?;
         let mut offset = 0;
         let mut to_read = num_values as u64;
@@ -1334,6 +1370,17 @@ impl LeafReader {
             *result = flat;
         }
         let all_valid = self.read_levels(count, defines, repeats, offset)?;
+        if self.only_nulls {
+            // The parent needs the levels, but there are no values.
+            if offset == 0 {
+                *result = Vector::constant_null(result.logical_type().clone());
+            } else {
+                let capacity = result.capacity();
+                (result.validity_mut()).set_all_invalid(offset..offset + count, capacity);
+            }
+            self.page_rows_available -= count as u64;
+            return Ok(());
+        }
         let defines: Option<&[u8]> = (!all_valid).then_some(&*defines);
         let max_define = self.max_define;
         match &mut self.decoding {

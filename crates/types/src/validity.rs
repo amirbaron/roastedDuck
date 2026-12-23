@@ -86,6 +86,14 @@ impl ValidityMask {
         }
     }
 
+    /// Makes the rows NULL whose bit is set in `nulls`, which starts at `row`. They must share a
+    /// word of the mask.
+    pub fn set_word_invalid(&mut self, row: usize, nulls: u64, capacity: usize) {
+        debug_assert!(nulls.leading_zeros() as usize >= row % 64);
+        let words = self.ensure_writable(capacity.max(row + 1));
+        words[row / 64] &= !(nulls << (row % 64));
+    }
+
     /// The validity of the 64 rows from `row` on, the first in the lowest bit.
     #[inline]
     pub fn word_from(&self, row: usize) -> u64 {
@@ -178,6 +186,20 @@ impl ValidityMask {
 #[cfg(test)]
 mod tests {
     use super::ValidityMask;
+
+    #[test]
+    fn a_word_of_nulls_is_the_same_as_its_rows_one_by_one() {
+        for (row, nulls) in [(0, u64::MAX), (3, 0b1011), (64, 1), (127, 1), (200, 0)] {
+            let (mut by_word, mut by_row) = (ValidityMask::all_valid(), ValidityMask::all_valid());
+            by_word.set_word_invalid(row, nulls, 256);
+            for bit in (0..64).filter(|bit| nulls >> bit & 1 == 1) {
+                by_row.set_invalid(row + bit, 256);
+            }
+            for row in 0..256 {
+                assert_eq!(by_word.is_valid(row), by_row.is_valid(row), "row {row}");
+            }
+        }
+    }
 
     #[test]
     fn count_valid_matches_row_checks() {

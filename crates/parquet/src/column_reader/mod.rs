@@ -58,7 +58,6 @@ pub enum ColumnReader {
 pub struct Int96StructReader {
     blob: LeafReader,
     logical_type: LogicalType,
-    scratch: Option<Vector>,
 }
 
 impl Int96StructReader {
@@ -70,12 +69,13 @@ impl Int96StructReader {
         result: &mut Vector,
     ) -> Result<usize> {
         use roastedduck_types::{Date, TimeNs, Value};
-        let mut blobs = self.scratch.take().unwrap_or_else(|| {
-            Vector::flat(LogicalType::BLOB, roastedduck_common::STANDARD_VECTOR_SIZE)
-        });
+        let mut blobs = Vector::flat(LogicalType::BLOB, roastedduck_common::STANDARD_VECTOR_SIZE);
         let read = self.blob.read(num_values, defines, repeats, &mut blobs)?;
         if result.logical_type() != &self.logical_type {
-            *result = Vector::flat(self.logical_type.clone(), roastedduck_common::STANDARD_VECTOR_SIZE);
+            *result = Vector::flat(
+                self.logical_type.clone(),
+                roastedduck_common::STANDARD_VECTOR_SIZE,
+            );
         }
         for row in 0..read {
             if blobs.is_null(row) {
@@ -96,7 +96,6 @@ impl Int96StructReader {
                 ]),
             )?;
         }
-        self.scratch = Some(blobs);
         Ok(read)
     }
 }
@@ -159,8 +158,6 @@ impl VariantReader {
 pub struct GeometryReader {
     blob: LeafReader,
     logical_type: LogicalType,
-    /// The BLOB values of the last read.
-    scratch: Option<Vector>,
 }
 
 impl GeometryReader {
@@ -171,12 +168,10 @@ impl GeometryReader {
         repeats: &mut [u8],
         result: &mut Vector,
     ) -> Result<usize> {
-        let mut blobs = self.scratch.take().unwrap_or_else(|| {
-            Vector::flat(
-                self.blob.logical_type().clone(),
-                roastedduck_common::STANDARD_VECTOR_SIZE,
-            )
-        });
+        let mut blobs = Vector::flat(
+            self.blob.logical_type().clone(),
+            roastedduck_common::STANDARD_VECTOR_SIZE,
+        );
         let read = self.blob.read(num_values, defines, repeats, &mut blobs)?;
         if result.logical_type() != &self.logical_type || result.kind() != roastedduck_types::VectorKind::Flat
         {
@@ -197,7 +192,6 @@ impl GeometryReader {
             let stored = result.add_string(&converted);
             result.values_mut::<roastedduck_types::StringT>()[row] = stored;
         }
-        self.scratch = Some(blobs);
         Ok(read)
     }
 }
@@ -226,7 +220,6 @@ impl ColumnReader {
                 Ok(Self::Geometry(Box::new(GeometryReader {
                     blob: LeafReader::new(context, blob)?,
                     logical_type: schema.logical_type.clone(),
-                    scratch: None,
                 })))
             }
             SchemaKind::Variant => {
@@ -237,20 +230,22 @@ impl ColumnReader {
                         "VARIANT schema type used for a non-variant type column",
                     ));
                 }
-                let (metadata_index, value_index) =
-                    match (schema.children[0].name.as_bytes(), schema.children[1].name.as_bytes()) {
-                        (b"metadata", b"value") => (0, 1),
-                        (b"value", b"metadata") => (1, 0),
-                        _ => {
-                            return Err(Error::new_bytes(
-                                roastedduck_common::ErrorKind::DataCorruption,
-                                roastedduck_common::byte_format!(
-                                    "Failed to read file \"{}\": the Variant column must have 'metadata' and 'value' as the first two columns",
-                                    context.file_name
-                                ),
-                            ));
-                        }
-                    };
+                let (metadata_index, value_index) = match (
+                    schema.children[0].name.as_bytes(),
+                    schema.children[1].name.as_bytes(),
+                ) {
+                    (b"metadata", b"value") => (0, 1),
+                    (b"value", b"metadata") => (1, 0),
+                    _ => {
+                        return Err(Error::new_bytes(
+                            roastedduck_common::ErrorKind::DataCorruption,
+                            roastedduck_common::byte_format!(
+                                "Failed to read file \"{}\": the Variant column must have 'metadata' and 'value' as the first two columns",
+                                context.file_name
+                            ),
+                        ));
+                    }
+                };
                 let children = schema
                     .children
                     .iter()
@@ -272,7 +267,6 @@ impl ColumnReader {
                         return Ok(Self::Int96Struct(Box::new(Int96StructReader {
                             blob: LeafReader::new(context, &blob_schema)?,
                             logical_type: schema.logical_type.clone(),
-                            scratch: None,
                         })));
                     }
                     return Ok(Self::Leaf(Box::new(LeafReader::new(context, schema)?)));
