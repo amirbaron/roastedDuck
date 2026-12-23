@@ -8,7 +8,7 @@ use roastedduck_common::{Error, Result};
 use roastedduck_function::{CollationHandling, ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::LogicalType;
 
-use crate::scalar::executor::{Str, StrOut, binary, ternary, unary};
+use crate::scalar::executor::{MAX_STRING_SIZE, Str, StrOut, append_repeated, binary, ternary, unary};
 use crate::scalar::string::contains::find;
 use crate::scalar::string::substring::{substring_grapheme, substring_unicode};
 use crate::scalar::string::utf8::{char_count, decode_first, grapheme_count, push_char};
@@ -110,31 +110,35 @@ fn pad_count_chars(len: usize, input: &[u8]) -> (usize, usize) {
     (bytes, chars)
 }
 
-/// DuckDB's `InsertPadding`: `len` characters of `pad`, repeated.
-fn insert_padding(len: usize, pad: &[u8], out: &mut Vec<u8>) -> bool {
-    if len > 0 && pad.is_empty() {
-        return false;
+/// The bytes `len` characters of `pad`, repeated, take (`PaddingByteCount`).
+fn padding_size(len: usize, pad: &[u8]) -> usize {
+    if len == 0 || pad.is_empty() {
+        return 0;
     }
-    let characters: Vec<&[u8]> = code_points(pad).map(|(_, bytes)| bytes).collect();
-    for index in 0..len {
-        out.extend_from_slice(characters[index % characters.len()]);
-    }
-    true
+    let (_, characters) = pad_count_chars(usize::MAX, pad);
+    let (rest, _) = pad_count_chars(len % characters, pad);
+    (len / characters) * pad.len() + rest
 }
 
 fn pad(input: &[u8], len: i32, padding: &[u8], left: bool, out: &mut Vec<u8>) -> Result<()> {
+    let name = if left { "LPAD" } else { "RPAD" };
     let len = usize::try_from(len.max(0)).unwrap_or(0);
     let (bytes, chars) = pad_count_chars(len, input);
+    let padding_size = padding_size(len - chars, padding);
+    let size = bytes + padding_size;
+    if size as u64 > MAX_STRING_SIZE {
+        return Err(Error::out_of_range(format!(
+            "Cannot create a string of size: '{size}' in {name}, the maximum supported string size is: '{MAX_STRING_SIZE}'"
+        )));
+    }
+    if len > chars && padding.is_empty() {
+        return Err(Error::invalid_input(format!("Insufficient padding in {name}.")));
+    }
+    out.reserve(size);
     if !left {
         out.extend_from_slice(&input[..bytes]);
     }
-    if !insert_padding(len - chars, padding, out) {
-        return Err(Error::invalid_input(if left {
-            "Insufficient padding in LPAD."
-        } else {
-            "Insufficient padding in RPAD."
-        }));
-    }
+    append_repeated(out, padding, padding_size);
     if left {
         out.extend_from_slice(&input[..bytes]);
     }

@@ -5,7 +5,7 @@ use roastedduck_function::{ScalarFunction, ScalarFunctionSet};
 use roastedduck_types::kernels::scatter;
 use roastedduck_types::{DataChunk, ListEntry, LogicalType, Vector};
 
-use crate::scalar::executor::{Str, StrOut, addressable, binary, ternary};
+use crate::scalar::executor::{Str, StrOut, addressable, append_repeated, binary, ternary};
 use crate::scalar::nested::{ListInput, list_child_type};
 use crate::signature::template;
 
@@ -62,10 +62,7 @@ fn repeat_string(args: &DataChunk, result: &mut Vector) -> Result<()> {
         if size > MAX_STRING_SIZE {
             return Err(crate::scalar::executor::string_too_large(size));
         }
-        out.reserve(size as usize);
-        for _ in 0..copies {
-            out.extend_from_slice(input);
-        }
+        append_repeated(out, input, size as usize);
         Ok(true)
     })
 }
