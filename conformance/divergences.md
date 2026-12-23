@@ -601,3 +601,49 @@ DuckDB 2.0.1 replaced 1.5.6's query verification with debug settings
   either.
 
 They only check queries, and do not change the result of a correct one.
+
+## Python client
+
+The client is duckdb-python 2.0.1 with another native module
+([python-bindings.md](../docs/python-bindings.md)). Every difference that is left:
+
+**Results that differ on purpose**
+
+- Seven tests of upstream's suite expect a defect of DuckDB (`xfail(strict=True)`) that roastedDuck does not
+  have, so they count as failures: `STRUCT` columns with dictionaries (four), timestamps in seconds and
+  milliseconds outside the range of microseconds (two), and the modification time that `read_text` gives for a
+  remote file whose protocol has none (one).
+- `TRY_CAST` of such a timestamp to `VARCHAR` gives `NULL`. DuckDB raises an error.
+- A table function whose name holds a lone surrogate raises `InvalidInputException`. DuckDB raises
+  `RuntimeError: std::bad_cast`. Parameters in a `Mapping` that is no `dict` raise a `TypeError` where DuckDB
+  raises that same error.
+- JSON that is not UTF-8 is quoted in an error with replacement characters where DuckDB copies the bytes.
+
+**Texts**
+
+- An error of a cast inside `executemany` does not show the line of the statement (`LINE 1: ... ^`).
+- Internal errors have no C++ stack trace.
+- `peak_buffer_memory` of a profile is 0 for queries that reserve nothing from the buffer manager; DuckDB
+  reports 32 to 64 KiB.
+
+**What comes from nanobind**
+
+Upstream builds its module with nanobind, this one with PyO3 and CPython's own types.
+
+- Functions are `builtin_function_or_method` and `method_descriptor` objects without nanobind's
+  `__nb_signature__`, and classes have the metaclass `type`. Their names, modules, docstrings and `repr`
+  are upstream's.
+- The enumerations have no `__nb_enum__`. `DuckDBPyType` has all six comparison slots, and its `__eq__`
+  and `__new__` have CPython's slot docstrings.
+- `df` has one signature where nanobind lists the same one twice.
+- The text of a `TypeError` for a wrong `self` is CPython's.
+- `_set_leak_report` does nothing, because PyO3 has no report of leaked instances. Four upstream tests read
+  that report or a nanobind signature and fail.
+- `_duckdb.__rust_engine__` is `True`.
+
+**Speed only**
+
+- A prepared statement is planned again for each set of values. DuckDB keeps the plan. It shows in
+  `executemany` of single rows whose values have the types of the columns.
+- Strings of `object` columns are copied out of Python; DuckDB points into Python's memory, which it then
+  has to keep alive.
