@@ -2201,11 +2201,9 @@ impl DatabaseInstance {
             // transaction made changes they must not see; the checkpoint lock must be free,
             // also of committed changes older transactions still need.
             if blocks_concurrent
-                || self.transactions.retains_changes(
-                    u64::MAX,
-                    database.catalog.locks().database,
-                    database.name().eq_ignore_ascii_case(b"temp"),
-                )
+                || self
+                    .transactions
+                    .retains_changes(u64::MAX, database.catalog.locks().database)
                 || database.catalog.locks().checkpoint.try_exclusive().is_none()
             {
                 return Ok(());
@@ -2285,11 +2283,10 @@ impl DatabaseInstance {
         // Committed transactions that updated rows or changed the catalog hold the
         // checkpoint lock while older transactions need their changes
         // (`recently_committed_transactions`).
-        if self.transactions.retains_changes(
-            transaction.transaction_id,
-            database.catalog.locks().database,
-            database.name().eq_ignore_ascii_case(b"temp"),
-        ) {
+        if self
+            .transactions
+            .retains_changes(transaction.transaction_id, database.catalog.locks().database)
+        {
             return None;
         }
         let checkpoint = transaction.try_checkpoint_lock(database.catalog.locks())?;

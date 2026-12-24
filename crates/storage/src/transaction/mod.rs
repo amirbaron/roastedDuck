@@ -26,7 +26,7 @@ use start_times::StartTimes;
 pub use undo::{CatalogUndo, UndoProperties};
 pub(crate) use undo::{SequenceValue, UndoBuffer, UndoEntry, update_info_size};
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -135,9 +135,9 @@ pub struct Transaction {
     local_storage: Arc<LocalStorage>,
     /// The attached database the transaction writes to (`MetaTransaction::modified_database`).
     modified_database: Mutex<Option<ModifiedDatabase>>,
-    /// Commit timestamps below the start time in a database are visible there. Shared with
-    /// the manager's list of running transactions, which is locked while a time is added.
-    start_times: Arc<StartTimes>,
+    /// Commit timestamps below the start time in a database are visible there. The manager is
+    /// locked while a time is added.
+    start_times: StartTimes,
     /// The start time in databases the transaction looks into while it ends, 0 before: the
     /// manager, which gives out the others, is locked then.
     final_start_time: AtomicU64,
@@ -159,7 +159,7 @@ impl Transaction {
             undo: Mutex::default(),
             local_storage: Arc::default(),
             modified_database: Mutex::new(None),
-            start_times: Arc::default(),
+            start_times: StartTimes::default(),
             final_start_time: AtomicU64::new(0),
             checkpoint_guard: Mutex::new(None),
             vacuum_guard: Mutex::new(None),
@@ -195,7 +195,8 @@ impl Transaction {
         }
         let mut visibility = manager.visibility();
         let start = state.next_timestamp(&mut visibility);
-        self.start_times.push(database, start);
+        visibility.start(self.transaction_id, database, start);
+        self.start_times.insert(database, start);
         start
     }
 
@@ -223,7 +224,7 @@ impl Transaction {
             .as_ref()
             .map_or_else(TransactionData::latest_committed, |manager| {
                 let visibility = manager.visibility();
-                let id = visibility.running(database).map(|(id, _)| id).min();
+                let id = visibility.running(database).iter().map(|&(id, _)| id).min();
                 TransactionData::new(
                     id.unwrap_or(self.transaction_id),
                     visibility.next_lowest_start(database),
@@ -476,15 +477,8 @@ impl Transaction {
     }
 }
 
-/// Committed undo logs with changes in the same databases, ordered by commit id: DuckDB's
-/// `recently_committed_transactions`, of which every attached database has its own.
-#[derive(Debug)]
-struct CommittedChanges {
-    databases: Vec<DatabaseId>,
-    commits: VecDeque<CommittedUndo>,
-}
-
-/// A committed undo log waiting until no transaction needs the versions it replaced.
+/// What a transaction changed in one database, waiting until nobody there needs the versions
+/// it replaced.
 #[derive(Debug)]
 struct CommittedUndo {
     commit_id: u64,
@@ -495,19 +489,6 @@ struct CommittedUndo {
     /// `recently_committed_transactions` until no running transaction needs the older
     /// versions, which blocks checkpoints.
     blocks_checkpoint: bool,
-    /// The same for the temporary database, whose changes are not in `blocks_checkpoint`.
-    blocks_temporary_checkpoint: bool,
-    /// The database the transaction wrote to. `None` blocks every checkpoint.
-    database: Option<DatabaseId>,
-}
-
-/// A running transaction as its manager sees it.
-#[derive(Debug)]
-struct ActiveTransaction {
-    id: u64,
-    /// Its `start_times`: in DuckDB it runs in the transaction manager of the databases it
-    /// looked into only.
-    start_times: Arc<StartTimes>,
 }
 
 #[derive(Debug)]
@@ -515,7 +496,9 @@ struct ManagerState {
     /// The next start timestamp / commit id.
     current_start_timestamp: u64,
     current_transaction_id: u64,
-    recently_committed: Vec<CommittedChanges>,
+    /// The changes older transactions may still need in each database, in the order of their
+    /// commits: `recently_committed_transactions` of the database's transaction manager.
+    recently_committed: HashMap<DatabaseId, VecDeque<CommittedUndo>>,
 }
 
 impl ManagerState {
@@ -527,77 +510,63 @@ impl ManagerState {
         timestamp
     }
 
-    /// Keeps the undo log of a committed transaction until nobody needs what it replaced.
-    fn keep_committed(&mut self, committed: CommittedUndo) {
-        let databases = committed.undo.databases();
-        match self
-            .recently_committed
-            .iter_mut()
-            .find(|changes| changes.databases == databases)
-        {
-            Some(changes) => changes.commits.push_back(committed),
-            None => self.recently_committed.push(CommittedChanges {
-                databases,
-                commits: VecDeque::from([committed]),
-            }),
-        }
-    }
-
-    /// Takes the committed undo logs no running transaction needs any more
-    /// (`SweepCommittedTransactions`), those of a database in the order of their commits.
-    fn sweep_committed(&mut self, visibility: &Visibility) -> Vec<CleanupTask> {
-        let mut cleanup = Vec::new();
-        let bounds: Vec<u64> = self
-            .recently_committed
-            .iter()
-            .map(|changes| {
-                let starts = changes.databases.iter();
-                starts
-                    .map(|&database| visibility.lowest_start(database, None))
-                    .min()
-                    .unwrap_or(TRANSACTION_ID_START)
+    /// Keeps the changes of a committed transaction until nobody needs what they replaced.
+    /// Returns the databases it changed.
+    fn keep_committed(
+        &mut self,
+        commit_id: u64,
+        undo: UndoBuffer,
+        holds_checkpoint_lock: bool,
+    ) -> Vec<DatabaseId> {
+        let parts = undo.split_by_database().into_iter();
+        parts
+            .map(|(database, undo)| {
+                let properties = undo.properties();
+                let commits = self.recently_committed.entry(database).or_default();
+                commits.push_back(CommittedUndo {
+                    commit_id,
+                    undo,
+                    blocks_checkpoint: properties.has_updates
+                        || properties.has_catalog_changes
+                        || properties.has_temporary_changes
+                        || (properties.has_index_deletes && holds_checkpoint_lock),
+                });
+                database
             })
-            .collect();
-        let mut swept = true;
-        while swept {
-            swept = false;
-            for (index, &lowest_active_start) in bounds.iter().enumerate() {
-                while let Some(commit_id) = self.oldest_commit(index)
-                    && commit_id < lowest_active_start
-                    && !self.follows_another(index, commit_id)
-                    && let Some(committed) = self.recently_committed[index].commits.pop_front()
-                {
-                    cleanup.push(CleanupTask {
-                        undo: committed.undo,
-                        lowest_active_start,
-                    });
-                    swept = true;
-                }
-            }
+            .collect()
+    }
+
+    /// Moves the changes in `database` no running transaction needs any more to `cleanup`
+    /// (`SweepCommittedTransactions`).
+    fn sweep_committed(
+        &mut self,
+        database: DatabaseId,
+        visibility: &Visibility,
+        cleanup: &mut Vec<CleanupTask>,
+    ) {
+        let Some(commits) = self.recently_committed.get_mut(&database) else {
+            return;
+        };
+        let lowest_active_start = visibility.lowest_start(database, None);
+        while let Some(committed) = commits.pop_front_if(|oldest| oldest.commit_id < lowest_active_start) {
+            cleanup.push(CleanupTask {
+                undo: committed.undo,
+                lowest_active_start,
+            });
         }
-        self.recently_committed
-            .retain(|changes| !changes.commits.is_empty());
-        cleanup
+        if commits.is_empty() {
+            self.recently_committed.remove(&database);
+        }
     }
+}
 
-    fn oldest_commit(&self, index: usize) -> Option<u64> {
-        let changes = self.recently_committed.get(index)?;
-        changes.commits.front().map(|committed| committed.commit_id)
-    }
-
-    /// Whether an undo log older than `commit_id` that changed one of the same databases, and
-    /// another one, is still needed.
-    fn follows_another(&self, index: usize, commit_id: u64) -> bool {
-        let databases = &self.recently_committed[index].databases;
-        (0..self.recently_committed.len()).any(|other| {
-            other != index
-                && self.oldest_commit(other).is_some_and(|older| older < commit_id)
-                && self.recently_committed[other]
-                    .databases
-                    .iter()
-                    .any(|database| databases.contains(database))
-        })
-    }
+/// The transactions that run in a database.
+#[derive(Debug, Default)]
+struct DatabaseActivity {
+    /// Their ids and start times there, the oldest first.
+    running: Vec<(u64, u64)>,
+    /// The id of the last commit since they started, 0 if there was none.
+    last_commit: u64,
 }
 
 /// The running transactions and the last commits, for whoever asks which versions are still
@@ -605,31 +574,36 @@ impl ManagerState {
 /// that one while they wait for the locks of tables and of the WAL.
 #[derive(Debug)]
 struct Visibility {
-    /// Every running transaction.
-    active: Vec<ActiveTransaction>,
-    /// The id of the last commit in each database in which transactions run, if there was one
-    /// since they started.
-    last_commits: Vec<(DatabaseId, u64)>,
+    /// The ids of all running transactions.
+    active: Vec<u64>,
+    /// The databases in which transactions run: in DuckDB a transaction is one of the
+    /// transaction manager of the databases it looked into only.
+    databases: HashMap<DatabaseId, DatabaseActivity>,
     /// Larger than every start time and commit id so far.
     next_timestamp: u64,
 }
 
 impl Visibility {
-    /// The transactions that run in `database`: their ids and start times.
-    fn running(&self, database: DatabaseId) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.active
-            .iter()
-            .filter_map(move |active| Some((active.id, active.start_times.get(database)?)))
+    /// Adds a transaction to those that run in `database`; `start` is the latest time.
+    fn start(&mut self, transaction_id: u64, database: DatabaseId, start: u64) {
+        let activity = self.databases.entry(database).or_default();
+        activity.running.push((transaction_id, start));
+    }
+
+    /// The transactions that run in `database`: their ids and start times, the oldest first.
+    fn running(&self, database: DatabaseId) -> &[(u64, u64)] {
+        self.databases
+            .get(&database)
+            .map_or(&[], |activity| &activity.running)
     }
 
     /// The start time of the oldest running transaction in `database`, without the transaction
     /// `except`; [`TRANSACTION_ID_START`] if none runs there.
     fn lowest_start(&self, database: DatabaseId, except: Option<u64>) -> u64 {
         self.running(database)
-            .filter(|(id, _)| Some(*id) != except)
-            .map(|(_, start)| start)
-            .min()
-            .unwrap_or(TRANSACTION_ID_START)
+            .iter()
+            .find(|(id, _)| Some(*id) != except)
+            .map_or(TRANSACTION_ID_START, |&(_, start)| start)
     }
 
     /// Like [`Visibility::lowest_start`], counting the transaction that starts next.
@@ -637,22 +611,34 @@ impl Visibility {
         self.lowest_start(database, None).min(self.next_timestamp)
     }
 
+    /// Whether the transactions that run in `database` started after its last commit.
+    fn all_see_last_commit(&self, database: DatabaseId) -> bool {
+        self.databases
+            .get(&database)
+            .is_none_or(|activity| activity.last_commit < self.lowest_start(database, None))
+    }
+
     /// Records the commit of a transaction in every database it looked into.
     fn committed(&mut self, transaction: &Transaction, commit_id: u64) {
-        for (database, _) in transaction.start_times.iter() {
-            match self.last_commits.iter_mut().find(|(other, _)| *other == database) {
-                Some((_, last)) => *last = commit_id,
-                None => self.last_commits.push((database, commit_id)),
+        transaction.start_times.for_each_database(|database| {
+            if let Some(activity) = self.databases.get_mut(&database) {
+                activity.last_commit = commit_id;
             }
-        }
+        });
     }
 
     /// Removes a finished transaction.
-    fn remove(&mut self, transaction_id: u64) {
-        self.active.retain(|active| active.id != transaction_id);
-        let mut last_commits = std::mem::take(&mut self.last_commits);
-        last_commits.retain(|&(database, _)| self.running(database).next().is_some());
-        self.last_commits = last_commits;
+    fn remove(&mut self, transaction: &Transaction) {
+        let finished = transaction.transaction_id;
+        self.active.retain(|&id| id != finished);
+        transaction.start_times.for_each_database(|database| {
+            if let Some(activity) = self.databases.get_mut(&database) {
+                activity.running.retain(|&(id, _)| id != finished);
+                if activity.running.is_empty() {
+                    self.databases.remove(&database);
+                }
+            }
+        });
     }
 }
 
@@ -728,11 +714,11 @@ impl Default for TransactionManager {
                 state: Mutex::new(ManagerState {
                     current_start_timestamp: 2,
                     current_transaction_id: TRANSACTION_ID_START,
-                    recently_committed: Vec::new(),
+                    recently_committed: HashMap::new(),
                 }),
                 visibility: Mutex::new(Visibility {
                     active: Vec::new(),
-                    last_commits: Vec::new(),
+                    databases: HashMap::new(),
                     next_timestamp: 2,
                 }),
                 last_commit: AtomicU64::new(0),
@@ -864,10 +850,7 @@ impl TransactionManager {
         let transaction_id = state.current_transaction_id;
         state.current_transaction_id += 1;
         let mut transaction = Transaction::new(transaction_id);
-        self.visibility().active.push(ActiveTransaction {
-            id: transaction_id,
-            start_times: Arc::clone(&transaction.start_times),
-        });
+        self.visibility().active.push(transaction_id);
         transaction.manager = Some(Arc::clone(&self.shared));
         transaction
     }
@@ -881,10 +864,7 @@ impl TransactionManager {
     /// Whether the transactions that run in `database` started after its last commit
     /// (`GetLastCommit() < LowestActiveStart()`), so that nobody needs older versions.
     pub fn all_see_last_commit(&self, database: DatabaseId) -> bool {
-        let visibility = self.visibility();
-        let lowest_start = visibility.lowest_start(database, None);
-        let mut commits = visibility.last_commits.iter();
-        !commits.any(|&(written, commit_id)| written == database && commit_id >= lowest_start)
+        self.visibility().all_see_last_commit(database)
     }
 
     /// The id of the last successful commit in any database.
@@ -913,30 +893,21 @@ impl TransactionManager {
 
     /// Whether a transaction runs in `database`.
     pub fn is_active_in(&self, database: DatabaseId) -> bool {
-        self.visibility().running(database).next().is_some()
+        !self.visibility().running(database).is_empty()
     }
 
-    /// Whether a committed transaction that updated rows or changed the catalog of `database`
-    /// (a connection's temporary one if `temporary`) is kept for a running transaction other
-    /// than `except` (by id), which in DuckDB holds the checkpoint lock shared until it is
-    /// cleaned up (`recently_committed_transactions`).
-    pub fn retains_changes(&self, except: u64, database: DatabaseId, temporary: bool) -> bool {
+    /// Whether a committed transaction that updated rows or changed the catalog of `database` is
+    /// kept for a running transaction other than `except` (by id), which in DuckDB holds the
+    /// checkpoint lock shared until it is cleaned up (`recently_committed_transactions`).
+    pub fn retains_changes(&self, except: u64, database: DatabaseId) -> bool {
         let state = self.lock();
+        let Some(commits) = state.recently_committed.get(&database) else {
+            return false;
+        };
         let lowest_start = self.visibility().lowest_start(database, Some(except));
-        let mut commits = state.recently_committed.iter().flat_map(|changes| {
-            changes
-                .commits
-                .iter()
-                .map(|committed| (&changes.databases, committed))
-        });
-        commits.any(|(databases, committed)| {
-            let blocks = if temporary {
-                committed.blocks_temporary_checkpoint && databases.contains(&database)
-            } else {
-                committed.blocks_checkpoint && committed.database.is_none_or(|written| written == database)
-            };
-            blocks && committed.commit_id >= lowest_start
-        })
+        commits
+            .iter()
+            .any(|committed| committed.blocks_checkpoint && committed.commit_id >= lowest_start)
     }
 
     /// Commits `transaction` (`CommitTransaction`). If flushing its local storage or
@@ -985,20 +956,10 @@ impl TransactionManager {
             wal_guard = None;
         }
         let undo = std::mem::take(&mut *transaction.undo());
+        let mut changed = Vec::new();
         let outcome = match result {
             Ok(()) => {
-                if !undo.is_empty() {
-                    let properties = undo.properties();
-                    state.keep_committed(CommittedUndo {
-                        commit_id,
-                        undo,
-                        blocks_checkpoint: properties.has_updates
-                            || properties.has_catalog_changes
-                            || (properties.has_index_deletes && transaction.holds_checkpoint_lock()),
-                        blocks_temporary_checkpoint: properties.has_temporary_changes,
-                        database: transaction.modified_database_id(),
-                    });
-                }
+                changed = state.keep_committed(commit_id, undo, transaction.holds_checkpoint_lock());
                 Ok(())
             }
             Err(error) => {
@@ -1040,7 +1001,7 @@ impl TransactionManager {
             checkpoint = None;
             wal_guard = None;
         }
-        let cleanup = self.remove_transaction(&mut state, transaction.transaction_id);
+        let cleanup = self.remove_transaction(&mut state, transaction, &changed);
         drop(state);
         transaction.release_checkpoint_lock();
         self.run_cleanup(cleanup);
@@ -1068,7 +1029,7 @@ impl TransactionManager {
                 error.raw_message_bytes()
             ));
         }
-        let cleanup = self.remove_transaction(&mut state, transaction.transaction_id);
+        let cleanup = self.remove_transaction(&mut state, transaction, &[]);
         drop(state);
         transaction.release_checkpoint_lock();
         self.run_cleanup(cleanup);
@@ -1081,14 +1042,28 @@ impl TransactionManager {
             .commit(writer.as_ref().map(roastedduck_common::ByteString::as_bytes))
     }
 
-    /// Removes a finished transaction from the active list and collects the committed
-    /// undo logs no running transaction needs any more (`RemoveTransaction`), to be
-    /// cleaned up with [`TransactionManager::run_cleanup`].
-    fn remove_transaction(&self, state: &mut ManagerState, transaction_id: u64) -> Vec<CleanupTask> {
+    /// Removes a finished transaction, which `changed` databases, from the active list and
+    /// collects the committed changes no running transaction needs any more
+    /// (`RemoveTransaction`), to be cleaned up with [`TransactionManager::run_cleanup`].
+    fn remove_transaction(
+        &self,
+        state: &mut ManagerState,
+        transaction: &Transaction,
+        changed: &[DatabaseId],
+    ) -> Vec<CleanupTask> {
         self.cleanups.fetch_add(1, Ordering::AcqRel);
         let mut visibility = self.visibility();
-        visibility.remove(transaction_id);
-        state.sweep_committed(&visibility)
+        visibility.remove(transaction);
+        let mut cleanup = Vec::new();
+        if !state.recently_committed.is_empty() {
+            for &database in changed {
+                state.sweep_committed(database, &visibility, &mut cleanup);
+            }
+            transaction.start_times.for_each_database(|database| {
+                state.sweep_committed(database, &visibility, &mut cleanup);
+            });
+        }
+        cleanup
     }
 
     /// Whether other transactions run in a database `transaction` changed
@@ -1096,17 +1071,17 @@ impl TransactionManager {
     fn has_others(&self, transaction: &Transaction) -> bool {
         let visibility = self.visibility();
         let has_others = |database| {
-            visibility
-                .running(database)
-                .any(|(id, _)| id != transaction.transaction_id)
+            let mut running = visibility.running(database).iter();
+            running.any(|(id, _)| *id != transaction.transaction_id)
         };
-        match transaction.modified_database_id() {
-            Some(database) => has_others(database),
-            None => transaction
-                .start_times
-                .iter()
-                .any(|(database, _)| has_others(database)),
+        if let Some(database) = transaction.modified_database_id() {
+            return has_others(database);
         }
+        let mut others = false;
+        transaction
+            .start_times
+            .for_each_database(|database| others = others || has_others(database));
+        others
     }
 }
 
@@ -1161,5 +1136,50 @@ mod tests {
         assert_eq!(reader.snapshot(first).start_time, start);
         assert_eq!(manager.lowest_active_start(first), start);
         manager.commit(&reader).unwrap();
+    }
+
+    #[derive(Debug)]
+    struct Change(DatabaseId, Arc<AtomicUsize>);
+
+    impl CatalogUndo for Change {
+        fn database(&self) -> Option<DatabaseId> {
+            Some(self.0)
+        }
+
+        fn commit(&self, _: u64) {}
+
+        fn rollback(&self) {}
+
+        fn cleanup(&self) {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_reader_holds_back_the_changes_in_its_database_only() {
+        let manager = TransactionManager::default();
+        let (first, second, third) = (DatabaseId::unique(), DatabaseId::unique(), DatabaseId::unique());
+        let cleaned: [Arc<AtomicUsize>; 3] = Default::default();
+        let change = |databases: &[(DatabaseId, usize)]| {
+            let writer = manager.begin();
+            for &(database, index) in databases {
+                writer.snapshot(database);
+                writer.push_catalog_undo(Box::new(Change(database, Arc::clone(&cleaned[index]))));
+            }
+            manager.commit(&writer).unwrap();
+        };
+        let counts = || cleaned.each_ref().map(|count| count.load(Ordering::Relaxed));
+        let reader = manager.begin();
+        reader.snapshot(first);
+        // The second change of the third database follows one the reader holds back elsewhere.
+        change(&[(first, 0), (third, 2)]);
+        change(&[(third, 2), (second, 1)]);
+        assert_eq!(counts(), [0, 1, 2]);
+        assert!(manager.retains_changes(MAX_TRANSACTION_ID, first));
+        assert!(!manager.retains_changes(reader.transaction_id, first));
+        assert!(!manager.retains_changes(MAX_TRANSACTION_ID, third));
+        manager.rollback(&reader);
+        assert_eq!(counts(), [1, 1, 2]);
+        assert!(!manager.retains_changes(MAX_TRANSACTION_ID, first));
     }
 }

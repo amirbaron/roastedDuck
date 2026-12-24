@@ -28,7 +28,7 @@ pub trait CatalogUndo: Send + Sync + fmt::Debug {
     }
 
     /// The database whose versions it changes, which the transactions that run there may need
-    /// until [`CatalogUndo::cleanup`].
+    /// until [`CatalogUndo::cleanup`]; `None` if it changes nothing.
     fn database(&self) -> Option<DatabaseId>;
 
     /// Marks the change as committed at `commit_id`.
@@ -117,6 +117,17 @@ impl UndoEntry {
                 table.io().temporary
             }
             Self::Sequence(_) => false,
+        }
+    }
+
+    /// The database with the versions that [`UndoBuffer::cleanup`] releases.
+    fn database(&self) -> Option<DatabaseId> {
+        match self {
+            Self::Catalog(change) => change.database(),
+            Self::Append { table, .. } | Self::Delete { table, .. } | Self::Update { table, .. } => {
+                Some(table.database())
+            }
+            Self::Sequence(_) => None,
         }
     }
 }
@@ -307,25 +318,27 @@ impl UndoBuffer {
         self.entries.is_empty()
     }
 
-    /// The databases with versions that [`UndoBuffer::cleanup`] releases.
-    pub fn databases(&self) -> Vec<DatabaseId> {
-        let mut databases = Vec::new();
-        for entry in &self.entries {
-            let database = match entry {
-                UndoEntry::Catalog(change) => change.database(),
-                UndoEntry::Append { table, .. }
-                | UndoEntry::Delete { table, .. }
-                | UndoEntry::Update { table, .. } => Some(table.database()),
-                UndoEntry::Sequence(_) => None,
+    /// What a committed log changed in each database, for [`UndoBuffer::cleanup`]: a DuckDB
+    /// transaction has an undo buffer per database. Changes with nothing to clean up are left
+    /// out.
+    pub fn split_by_database(self) -> Vec<(DatabaseId, Self)> {
+        let mut parts: Vec<(DatabaseId, Self)> = Vec::new();
+        for entry in self.entries {
+            let Some(database) = entry.database() else {
+                continue;
             };
-            if let Some(database) = database
-                && !databases.contains(&database)
-            {
-                databases.push(database);
+            match parts.iter_mut().find(|(other, _)| *other == database) {
+                Some((_, part)) => part.push(entry),
+                None => parts.push((
+                    database,
+                    Self {
+                        entries: vec![entry],
+                        ..Self::default()
+                    },
+                )),
             }
         }
-        databases.sort_unstable();
-        databases
+        parts
     }
 
     /// `UndoBuffer::GetProperties`.

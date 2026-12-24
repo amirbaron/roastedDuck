@@ -5,57 +5,69 @@ use std::sync::OnceLock;
 use super::DatabaseId;
 
 /// The start time of a transaction in each database it looked into. Scans read it for every
-/// chunk on every thread, so reading takes no lock: times are only ever added at the end.
+/// chunk on every thread, so reading takes no lock: a tree that only ever grows, with the
+/// bits of the database ids as the way to their nodes. Its depth stays small however many
+/// databases there are.
 #[derive(Debug, Default)]
 pub(super) struct StartTimes {
-    first: Next,
+    root: Child,
 }
 
-type Next = OnceLock<Box<StartTime>>;
+type Child = OnceLock<Box<StartTime>>;
+
+/// The bits of a database id that choose the child at every level.
+const BITS_PER_LEVEL: u32 = 2;
 
 #[derive(Debug)]
 struct StartTime {
     database: DatabaseId,
     start: u64,
-    next: Next,
+    children: [Child; 1 << BITS_PER_LEVEL],
 }
 
 impl StartTimes {
     /// The start time in `database`, if the transaction looked into it.
     pub fn get(&self, database: DatabaseId) -> Option<u64> {
-        self.iter()
-            .find(|(started, _)| *started == database)
-            .map(|(_, start)| start)
+        self.find(database).ok().map(|time| time.start)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (DatabaseId, u64)> + '_ {
-        std::iter::successors(self.first.get(), |time| time.next.get())
-            .map(|time| (time.database, time.start))
+    /// The node of `database`, or the place for it.
+    fn find(&self, database: DatabaseId) -> Result<&StartTime, &Child> {
+        let mut child = &self.root;
+        let mut path = database.0;
+        while let Some(time) = child.get() {
+            if time.database == database {
+                return Ok(time);
+            }
+            child = &time.children[path as usize % (1 << BITS_PER_LEVEL)];
+            path >>= BITS_PER_LEVEL;
+        }
+        Err(child)
     }
 
-    /// Adds the start time in another database; the caller makes sure that nobody else does.
-    pub fn push(&self, database: DatabaseId, start: u64) {
-        let mut time = Box::new(StartTime {
-            database,
-            start,
-            next: Next::new(),
-        });
-        let mut end = &self.first;
-        while let Err(returned) = end.set(time) {
-            time = returned;
-            let Some(last) = end.get() else { return };
-            end = &last.next;
+    /// Adds the start time in another database; the caller makes sure that nobody else adds
+    /// one now.
+    pub fn insert(&self, database: DatabaseId, start: u64) {
+        if let Err(place) = self.find(database) {
+            let _ = place.set(Box::new(StartTime {
+                database,
+                start,
+                children: Default::default(),
+            }));
         }
     }
-}
 
-impl Drop for StartTimes {
-    /// One after the other: a long list would need a stack frame for each.
-    fn drop(&mut self) {
-        let mut next = self.first.take();
-        while let Some(mut time) = next {
-            next = time.next.take();
+    /// Calls `visit` for each database the transaction looked into.
+    pub fn for_each_database(&self, mut visit: impl FnMut(DatabaseId)) {
+        fn descend(child: &Child, visit: &mut impl FnMut(DatabaseId)) {
+            if let Some(time) = child.get() {
+                visit(time.database);
+                for child in &time.children {
+                    descend(child, visit);
+                }
+            }
         }
+        descend(&self.root, &mut visit);
     }
 }
 
@@ -66,23 +78,22 @@ mod tests {
     #[test]
     fn times_are_found_by_database() {
         let times = StartTimes::default();
-        let databases: Vec<DatabaseId> = (0..100_000).map(|_| DatabaseId::unique()).collect();
-        assert_eq!(times.get(databases[0]), None);
-        for (start, &database) in databases.iter().enumerate().take(3) {
-            times.push(database, start as u64);
+        let ids: Vec<u64> = (0..2000)
+            .chain([u64::MAX, u64::MAX >> 1, 1 << 63, 1 << 40])
+            .collect();
+        for (start, &id) in ids.iter().enumerate() {
+            assert_eq!(times.get(DatabaseId(id)), None);
+            times.insert(DatabaseId(id), start as u64);
         }
-        assert_eq!(times.get(databases[2]), Some(2));
-        assert_eq!(times.get(databases[3]), None);
-        assert_eq!(times.iter().count(), 3);
-        // A long list is dropped without recursion.
-        let mut long = StartTimes::default();
-        for &database in &databases {
-            let rest = std::mem::take(&mut long.first);
-            long.push(database, 0);
-            if let Some(first) = long.first.get_mut() {
-                first.next = rest;
-            }
+        for (start, &id) in ids.iter().enumerate() {
+            assert_eq!(times.get(DatabaseId(id)), Some(start as u64));
         }
-        assert_eq!(long.iter().count(), databases.len());
+        assert_eq!(times.get(DatabaseId(2000)), None);
+        let mut visited = Vec::new();
+        times.for_each_database(|database| visited.push(database.0));
+        visited.sort_unstable();
+        let mut expected = ids;
+        expected.sort_unstable();
+        assert_eq!(visited, expected);
     }
 }
