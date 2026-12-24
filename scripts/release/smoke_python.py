@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise an installed preview wheel, including version identity and persistence."""
 import importlib.metadata
+import importlib.util
 import argparse
 import functools
 import http.server
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import warnings
 
 import duckdb
 
@@ -56,6 +58,13 @@ with duckdb.connect(":memory:") as con:
     con.execute("INSERT INTO vectors VALUES (1,[1,0,0]),(2,[0,1,0])")
     con.execute("CREATE INDEX h ON vectors USING HNSW(v)")
     assert con.execute("SELECT id FROM vectors ORDER BY array_distance(v,[1,0,0]::FLOAT[3]) LIMIT 1").fetchone() == (1,)
+# Columns with NULLs reach pandas without one of its warnings.
+if importlib.util.find_spec("pandas"):
+    with warnings.catch_warnings(), duckdb.connect(":memory:") as con:
+        warnings.simplefilter("error")
+        rows = "SELECT DATE '1992-07-30' AS d, true AS b UNION ALL SELECT NULL, NULL"
+        frame = con.execute(rows).df(date_as_object=True)
+        assert frame.isna().values.tolist() == [[False, False], [True, True]]
 # A real workbook round trip through the installed binding, with downloads disabled.
 with tempfile.TemporaryDirectory() as temp, duckdb.connect(":memory:") as con:
     workbook = Path(temp) / "smoke.xlsx"

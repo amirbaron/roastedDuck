@@ -162,7 +162,10 @@ fn data_frame<'py>(
         let options = PyDict::new(py);
         options.set_item("dtype", nullable_dtype(&array)?)?;
         let series = pandas.call_method("Series", (array.getattr("data")?,), Some(&options))?;
-        series.set_item(array.getattr("mask")?, PANDAS_NA.get(py)?)?;
+        // The method keeps a reference to the column. With ours alone, pandas 3.0 takes it for
+        // the temporary of a chained assignment and warns.
+        let set = series.getattr("__setitem__")?;
+        set.call1((array.getattr("mask")?, PANDAS_NA.get(py)?))?;
         arrays.set_item(name, series)?;
     }
     let frame = pandas

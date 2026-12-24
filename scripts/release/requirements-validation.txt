@@ -11,7 +11,7 @@ pytest-xdist==3.9.0
 coverage==7.18.0
 mypy==2.5.0
 packaging==26.4
-numpy==1.26.4; python_version < '3.12'
+numpy==2.4.6; python_version < '3.12'
 numpy==2.5.5; python_version >= '3.12'
 pandas==3.0.6; python_version < '3.12'
 pandas==3.1.2; python_version >= '3.12'
