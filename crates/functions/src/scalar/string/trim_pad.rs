@@ -6,9 +6,11 @@ use std::collections::{HashMap, HashSet};
 
 use roastedduck_common::{Error, Result};
 use roastedduck_function::{CollationHandling, ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::LogicalType;
+use roastedduck_types::{DataChunk, LogicalType};
 
-use crate::scalar::executor::{MAX_STRING_SIZE, Str, StrOut, append_repeated, binary, ternary, unary};
+use crate::scalar::executor::{
+    MAX_STRING_SIZE, Str, StrOut, append_repeated, binary, str_at, ternary, unary,
+};
 use crate::scalar::string::contains::find;
 use crate::scalar::string::substring::{substring_grapheme, substring_unicode};
 use crate::scalar::string::utf8::{char_count, decode_first, grapheme_count, push_char};
@@ -188,20 +190,71 @@ fn trim(input: &[u8], left: bool, right: bool, trimmed: impl Fn(i64) -> bool) ->
             begin += bytes.len();
         }
     }
-    let end = if right {
-        let mut end = begin;
-        let mut next = begin;
-        for (code, bytes) in code_points(&input[begin..]) {
-            next += bytes.len();
-            if !trimmed(code) {
-                end = next;
+    let input = &input[begin..];
+    let mut end = input.len();
+    while right && end > 0 {
+        let Some((code, length)) = last_code_point(&input[..end]) else {
+            // No valid UTF-8, whose bytes can only be told apart from the start.
+            return trim_end_forward(input, trimmed);
+        };
+        if !trimmed(code) {
+            break;
+        }
+        end -= length;
+    }
+    &input[..end]
+}
+
+/// The last code point of `input` and its length; `None` if it is no valid UTF-8.
+fn last_code_point(input: &[u8]) -> Option<(i64, usize)> {
+    let last = *input.last()?;
+    if last.is_ascii() {
+        return Some((i64::from(last), 1));
+    }
+    let length = 1 + input.iter().rev().take(4).position(|byte| byte & 0xC0 != 0x80)?;
+    let (c, decoded) = decode_first(&input[input.len() - length..])?;
+    (decoded == length).then(|| (i64::from(u32::from(c)), length))
+}
+
+fn trim_end_forward(input: &[u8], trimmed: impl Fn(i64) -> bool) -> &[u8] {
+    let mut end = 0;
+    let mut next = 0;
+    for (code, bytes) in code_points(input) {
+        next += bytes.len();
+        if !trimmed(code) {
+            end = next;
+        }
+    }
+    &input[..end]
+}
+
+/// The code points `trim` removes (`GetIgnoredCodepoints`).
+#[derive(Default)]
+struct TrimmedCharacters {
+    ascii: u128,
+    others: HashSet<i64>,
+}
+
+impl TrimmedCharacters {
+    fn new(characters: &[u8]) -> Self {
+        let mut set = Self::default();
+        for (code, _) in code_points(characters) {
+            if (0..128).contains(&code) {
+                set.ascii |= 1 << code;
+            } else {
+                set.others.insert(code);
             }
         }
-        end
-    } else {
-        input.len()
-    };
-    &input[begin..end]
+        set
+    }
+
+    fn contains(&self, code: i64) -> bool {
+        if (0..128).contains(&code) {
+            self.ascii >> code & 1 != 0
+        } else {
+            self.others.contains(&code)
+        }
+    }
 }
 
 fn trim_set(name: &str, left: bool, right: bool) -> ScalarFunctionSet {
@@ -222,9 +275,19 @@ fn trim_set(name: &str, left: bool, right: bool) -> ScalarFunctionSet {
         vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
         LogicalType::VARCHAR,
         move |args, _, result| {
+            if args.column(1).is_constant()
+                && let Some(characters) = str_at(args.column(1), 0)
+            {
+                let trimmed = TrimmedCharacters::new(characters);
+                let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
+                return unary::<Str, StrOut>(&strings, result, |input, out| {
+                    out.extend_from_slice(trim(input, left, right, |code| trimmed.contains(code)));
+                    Ok(true)
+                });
+            }
             binary::<Str, Str, StrOut>(args, result, |input, characters, out| {
-                let ignored: HashSet<i64> = code_points(characters).map(|(code, _)| code).collect();
-                out.extend_from_slice(trim(input, left, right, |code| ignored.contains(&code)));
+                let trimmed = TrimmedCharacters::new(characters);
+                out.extend_from_slice(trim(input, left, right, |code| trimmed.contains(code)));
                 Ok(true)
             })
         },

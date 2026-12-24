@@ -18,17 +18,23 @@ fn string_length_function(
     argument: LogicalType,
     length: impl Fn(&[u8]) -> i64 + Copy + Send + Sync + 'static,
 ) -> ScalarFunction {
-    ScalarFunction::new(
-        name,
-        vec![argument],
-        LogicalType::BIGINT,
-        move |args, _, result| {
-            unary::<Str, i64>(args, result, |input, out| {
-                *out = length(input);
-                Ok(true)
-            })
-        },
-    )
+    ScalarFunction::new(name, vec![argument], LogicalType::BIGINT, length_kernel(length))
+}
+
+fn length_kernel(
+    length: impl Fn(&[u8]) -> i64 + Copy + Send + Sync + 'static,
+) -> impl Fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()> + Send + Sync + 'static {
+    move |args, _, result| {
+        unary::<Str, i64>(args, result, |input, out| {
+            *out = length(input);
+            Ok(true)
+        })
+    }
+}
+
+/// The length of a string without unicode, and `strlen`: the size in bytes.
+fn byte_length(input: &[u8]) -> i64 {
+    input.len() as i64
 }
 
 fn bit_string_length(bits: &[u8]) -> i64 {
@@ -176,9 +182,10 @@ fn unbound(name: &str, arguments: Vec<LogicalType>) -> ScalarFunction {
 /// `length` (DuckDB's `LengthFun`).
 pub fn length_functions(name: &str) -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new(name);
-    set.add(string_length_function(name, LogicalType::VARCHAR, |input| {
-        char_count(input) as i64
-    }));
+    set.add(
+        string_length_function(name, LogicalType::VARCHAR, |input| char_count(input) as i64)
+            .with_ascii_kernel(length_kernel(byte_length)),
+    );
     set.add(string_length_function(name, LogicalType::BIT, bit_string_length));
     set.add(unbound(name, vec![any_list()]).with_bind(bind_length));
     set
@@ -187,11 +194,12 @@ pub fn length_functions(name: &str) -> ScalarFunctionSet {
 /// `length_grapheme` (DuckDB's `LengthGraphemeFun`).
 pub fn length_grapheme_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("length_grapheme");
-    set.add(string_length_function(
-        "length_grapheme",
-        LogicalType::VARCHAR,
-        |input| grapheme_count(input) as i64,
-    ));
+    set.add(
+        string_length_function("length_grapheme", LogicalType::VARCHAR, |input| {
+            grapheme_count(input) as i64
+        })
+        .with_ascii_kernel(length_kernel(byte_length)),
+    );
     set
 }
 
@@ -206,9 +214,11 @@ pub fn array_length_functions() -> ScalarFunctionSet {
 /// `strlen`: the size in bytes.
 pub fn strlen_functions() -> ScalarFunctionSet {
     let mut set = ScalarFunctionSet::new("strlen");
-    set.add(string_length_function("strlen", LogicalType::VARCHAR, |input| {
-        input.len() as i64
-    }));
+    set.add(string_length_function(
+        "strlen",
+        LogicalType::VARCHAR,
+        byte_length,
+    ));
     set
 }
 

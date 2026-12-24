@@ -4,10 +4,12 @@
 use std::sync::Arc;
 
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_function::{BindInput, CollationHandling, FunctionData, ScalarFunction, ScalarFunctionSet};
-use roastedduck_types::{LogicalType, LogicalTypeId, TypeInfo};
+use roastedduck_function::{
+    BindInput, CollationHandling, FunctionData, FunctionState, ScalarFunction, ScalarFunctionSet,
+};
+use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, TypeInfo, Vector};
 
-use crate::scalar::executor::{Str, binary, ternary, unary};
+use crate::scalar::executor::{Str, binary, str_at, ternary, unary};
 use crate::scalar::string::caseconvert::case_convert;
 use crate::scalar::string::contains::Searcher;
 
@@ -233,7 +235,7 @@ pub(crate) fn like(string: &[u8], pattern: &[u8], escape: Option<u8>) -> Result<
     Ok(pidx == plen && sidx == slen)
 }
 
-/// `ILIKE`: `LIKE` on the lowercased string and pattern (2.0.1's
+/// `ILIKE … ESCAPE`: `LIKE` on the lowercased string and pattern (2.0.1's
 /// `ILikeOperatorFunctionInternal`); the escape character is lowercased with the pattern.
 fn ilike(string: &[u8], pattern: &[u8], escape: Option<u8>) -> Result<bool> {
     let mut lower_string = Vec::with_capacity(string.len());
@@ -247,10 +249,66 @@ fn ilike(string: &[u8], pattern: &[u8], escape: Option<u8>) -> Result<bool> {
     )
 }
 
-/// `ILIKE` of a string without unicode (`ILikeOperatorASCII`): bytes are lowercased as
-/// ASCII and the pattern has no escape.
-fn ilike_ascii(string: &[u8], pattern: &[u8], _: Option<u8>) -> Result<bool> {
-    like(&string.to_ascii_lowercase(), &pattern.to_ascii_lowercase(), None)
+/// Appends the lowercase form of a string.
+type Lowercase = fn(&[u8], &mut Vec<u8>);
+
+fn lowercase(string: &[u8], out: &mut Vec<u8>) {
+    case_convert(string, false, out);
+}
+
+/// [`lowercase`] of a string without unicode, and of the pattern it is compared with
+/// (`ILikeOperatorASCII`).
+fn lowercase_ascii(string: &[u8], out: &mut Vec<u8>) {
+    out.extend(string.iter().map(u8::to_ascii_lowercase));
+}
+
+/// `ILIKE` without an escape (`ILikeFunction`). A constant pattern is lowercased and searched
+/// for like the constant pattern of `LIKE`.
+fn ilike_kernel(
+    lowercase: Lowercase,
+    invert: bool,
+) -> impl Fn(&DataChunk, &mut FunctionState, &mut Vector) -> Result<()> + Send + Sync + 'static {
+    move |args, _, result| {
+        let mut lower_string = Vec::new();
+        let mut lower_pattern = Vec::new();
+        if args.column(1).is_constant()
+            && let Some(pattern) = str_at(args.column(1), 0)
+        {
+            lowercase(pattern, &mut lower_pattern);
+            let matcher = LikeMatcher::new(&lower_pattern);
+            let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
+            return unary::<Str, bool>(&strings, result, |string, out| {
+                lower_string.clear();
+                lowercase(string, &mut lower_string);
+                let matches = match &matcher {
+                    Some(matcher) => matcher.matches(&lower_string),
+                    None => like(&lower_string, &lower_pattern, None)?,
+                };
+                *out = matches != invert;
+                Ok(true)
+            });
+        }
+        binary::<Str, Str, bool>(args, result, |string, pattern, out| {
+            lower_string.clear();
+            lowercase(string, &mut lower_string);
+            lower_pattern.clear();
+            lowercase(pattern, &mut lower_pattern);
+            *out = like(&lower_string, &lower_pattern, None)? != invert;
+            Ok(true)
+        })
+    }
+}
+
+fn ilike_set(name: &str, invert: bool) -> ScalarFunctionSet {
+    single(
+        ScalarFunction::new(
+            name,
+            vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
+            LogicalType::BOOLEAN,
+            ilike_kernel(lowercase, invert),
+        )
+        .with_ascii_kernel(ilike_kernel(lowercase_ascii, invert)),
+    )
 }
 
 /// A constant pattern made only of literal segments and `%` (DuckDB's `LikeMatcher`).
@@ -360,7 +418,7 @@ fn bind_like(
         let matcher = Arc::new(matcher);
         let data: Arc<dyn FunctionData> = Arc::clone(&matcher) as Arc<dyn FunctionData>;
         function.kernel = Arc::new(move |args, _, result| {
-            let strings = roastedduck_types::DataChunk::new(vec![args.column(0).clone()], args.len());
+            let strings = DataChunk::new(vec![args.column(0).clone()], args.len());
             unary::<Str, bool>(&strings, result, |string, out| {
                 *out = matcher.matches(string) != invert;
                 Ok(true)
@@ -377,27 +435,13 @@ fn binary_like(name: &str, op: Matcher, invert: bool) -> ScalarFunction {
         name,
         vec![LogicalType::VARCHAR, LogicalType::VARCHAR],
         LogicalType::BOOLEAN,
-        like_kernel(op, invert),
+        move |args, _, result| {
+            binary::<Str, Str, bool>(args, result, |string, pattern, out| {
+                *out = op(string, pattern, None)? != invert;
+                Ok(true)
+            })
+        },
     )
-}
-
-fn like_kernel(
-    op: Matcher,
-    invert: bool,
-) -> impl Fn(
-    &roastedduck_types::DataChunk,
-    &mut roastedduck_function::FunctionState,
-    &mut roastedduck_types::Vector,
-) -> Result<()>
-+ Send
-+ Sync
-+ 'static {
-    move |args, _, result| {
-        binary::<Str, Str, bool>(args, result, |string, pattern, out| {
-            *out = op(string, pattern, None)? != invert;
-            Ok(true)
-        })
-    }
 }
 
 /// DuckDB's `GetEscapeChar`; 2.0.1 matches without an escape when the string is empty.
@@ -443,8 +487,8 @@ pub fn like_functions() -> Vec<ScalarFunctionSet> {
             |string, pattern, _| Ok(glob(string, pattern)),
             false,
         )),
-        single(binary_like("~~*", ilike, false).with_ascii_kernel(like_kernel(ilike_ascii, false))),
-        single(binary_like("!~~*", ilike, true).with_ascii_kernel(like_kernel(ilike_ascii, true))),
+        ilike_set("~~*", false),
+        ilike_set("!~~*", true),
         escape_like("like_escape", like, false).fallible(),
         escape_like("not_like_escape", like, true).fallible(),
         escape_like("ilike_escape", ilike, false).fallible(),
