@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit the actual thirty installed environments, without inferred resolution."""
+"""Audit the environments that the tests installed, without inferred resolution."""
 import argparse
 import hashlib
 import json
@@ -73,7 +73,7 @@ def main():
              "inventory_sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in inventories},
              "package_records": sum(len(source["packages"]) for source in sources.values())}
     a.out.with_suffix(".inputs.json").write_text(json.dumps(proof, indent=2) + "\n")
-    print("Audited all thirty complete installed environments and the specified Rust lockfile")
+    print(f"Audited {len(inventories)} complete installed environments and the specified Rust lockfile")
 
 
 if __name__ == "__main__":

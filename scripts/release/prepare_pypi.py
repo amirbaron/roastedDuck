@@ -167,4 +167,4 @@ for record in manifest["distributions"]:
     with (args.out / name).open("rb") as stream:
         assert hashlib.file_digest(stream, "sha256").hexdigest() == record["sha256"], name
 subprocess.run(["python", "-m", "twine", "check", "--strict", *map(str, sorted(args.out.iterdir()))], check=True)
-print("Verified 16 accepted distributions for PyPI", version)
+print("Verified", len(manifest["distributions"]), "accepted distributions for PyPI", version)

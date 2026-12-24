@@ -8,6 +8,8 @@ import re
 import shutil
 import subprocess
 
+from wheel_matrix import WHEELS
+
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--input", type=Path, required=True)
@@ -22,7 +24,7 @@ for platform in ["macos-arm64", "linux-arm64", "linux-amd64"]:
     inputs = json.loads((directory / "receipts/build-inputs.json").read_text())
     assert inputs["commit"] == commit, (platform, inputs["commit"], commit)
     wheels = list((directory / "wheelhouse").glob("*.whl"))
-    assert len(wheels) == 5
+    assert len(wheels) == len(WHEELS), (platform, sorted(wheel.name for wheel in wheels))
     for wheel in wheels:
         destination = args.out / wheel.name
         assert not destination.exists()
