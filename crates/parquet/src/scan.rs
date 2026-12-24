@@ -812,8 +812,9 @@ struct PreparedFile {
     reader_filters: Vec<(usize, TableFilter)>,
     /// Global scan positions of reader filters in local scan order.
     filter_ids: Vec<usize>,
-    /// File columns whose filters depend on a live Top-N boundary.
-    dynamic_filters: Vec<(usize, TableFilter)>,
+    /// The filters that depend on a live Top-N boundary, by file column (`None` for the row
+    /// number).
+    dynamic_filters: Vec<(Option<usize>, TableFilter)>,
     /// Predicates on the virtual `file_row_group_number` column.
     group_filters: Vec<TableFilter>,
     /// The row count to emit when no column is read from the file.
@@ -838,13 +839,15 @@ impl PreparedFile {
                 return Ok(true);
             }
         }
-        let filters: Vec<_> = permutation
-            .iter()
-            .filter_map(|&index| {
-                let (position, filter) = &self.reader_filters[index];
-                Some((self.scan_columns.get(*position)?.file_index?, filter))
-            })
-            .collect();
+        let mut filters = Vec::with_capacity(permutation.len());
+        for &index in permutation {
+            let (position, filter) = &self.reader_filters[index];
+            match self.scan_columns.get(*position).map(|column| column.file_index) {
+                Some(Some(column)) => filters.push((column, filter)),
+                Some(None) if self.excluded_by_row_number(group, filter) => return Ok(true),
+                _ => {}
+            }
+        }
         crate::filter::prune_row_group(
             &self.reader,
             group,
@@ -854,9 +857,26 @@ impl PreparedFile {
         )
     }
 
+    /// Whether no row number of row group `group` passes `filter`.
+    fn excluded_by_row_number(&self, group: usize, filter: &TableFilter) -> bool {
+        use roastedduck_storage::statistics::FilterPropagateResult;
+        self.reader.row_number_statistics_of(group).is_some_and(|stats| {
+            matches!(
+                filter.check_statistics(&stats),
+                FilterPropagateResult::FilterAlwaysFalse | FilterPropagateResult::FilterFalseOrNull
+            )
+        })
+    }
+
     fn excluded_by_boundary(&self, group: usize, casts: &CastFunctionSet) -> Result<bool> {
         use roastedduck_storage::statistics::FilterPropagateResult;
         for (index, filter) in &self.dynamic_filters {
+            let Some(index) = index else {
+                if self.excluded_by_row_number(group, filter) {
+                    return Ok(true);
+                }
+                continue;
+            };
             let Some(schema) = self.reader.root_schema.children.get(*index) else {
                 continue;
             };
@@ -1134,7 +1154,7 @@ fn prepare_file(
         if !filter.has_dynamic_filter() {
             return None;
         }
-        Some((scan_columns.get(*position)?.file_index?, filter.clone()))
+        Some((scan_columns.get(*position)?.file_index, filter.clone()))
     }).collect();
     // A row-group-only projection still needs the boundaries of each group.
     let rows_only = (scan_columns.is_empty() && !mapping.sources.iter().any(|source| matches!(source,ColumnSource::RowGroupNumber)))

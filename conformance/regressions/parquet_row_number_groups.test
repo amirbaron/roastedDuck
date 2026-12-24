@@ -1,0 +1,67 @@
+# name: conformance/regressions/parquet_row_number_groups.test
+# description: Row groups without the rows with the numbers asked for are not read
+# group: [regressions]
+
+require parquet
+
+statement ok
+SET threads=1
+
+statement ok
+COPY (SELECT i, 'value ' || i AS s, {'a': i} AS t FROM range(100000) t(i)) TO '__TEST_DIR__/rn.parquet' (ROW_GROUP_SIZE 10000)
+
+# The rows of a LIMIT are fetched by their row numbers
+query II
+EXPLAIN ANALYZE SELECT * FROM '__TEST_DIR__/rn.parquet' LIMIT 15000
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 2 / 10.*
+
+query IIII
+SELECT count(*), min(i), max(s), sum(t.a) FROM (SELECT * FROM '__TEST_DIR__/rn.parquet' LIMIT 15000)
+----
+15000	0	value 9999	112492500
+
+query II
+EXPLAIN ANALYZE SELECT count(s) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number < 25000
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 3 / 10.*
+
+query III
+SELECT count(s), min(i), max(i) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number < 25000
+----
+25000	0	24999
+
+query II
+EXPLAIN ANALYZE SELECT count(s) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number IN (5, 55555)
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 2 / 10.*
+
+query III
+SELECT count(s), min(i), max(i) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number IN (5, 55555)
+----
+2	5	55555
+
+query II
+EXPLAIN ANALYZE SELECT count(s) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number BETWEEN 35000 AND 35002
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 10.*
+
+query III
+SELECT count(s), min(i), max(i) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number BETWEEN 35000 AND 35002
+----
+3	35000	35002
+
+query II
+EXPLAIN ANALYZE SELECT count(s) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number >= 99999
+----
+analyzed_plan	<REGEX>:(?s).*Row Groups Scanned: 1 / 10.*
+
+query III
+SELECT count(s), min(i), max(i) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number >= 99999
+----
+1	99999	99999
+
+query I
+SELECT count(s) FROM read_parquet('__TEST_DIR__/rn.parquet', file_row_number=true) WHERE file_row_number > 100000
+----
+0
