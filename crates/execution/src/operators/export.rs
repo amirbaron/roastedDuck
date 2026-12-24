@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use roastedduck_ast::keyword::write_optionally_quoted_bytes as write_optionally_quoted;
 
 use roastedduck_catalog::{Catalog, Transaction};
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_planner::operator::LogicalExport;
 use roastedduck_types::{DataChunk, LogicalType, Value};
@@ -141,17 +142,7 @@ impl PhysicalExport {
 
 fn write_file(path: &[u8], contents: &[u8]) -> Result<()> {
     roastedduck_function::file_system::verify_can_write(path)?;
-    if roastedduck_function::registered_files::lookup(path).is_none() {
-        return std::fs::write(roastedduck_function::file_system::native_path(path)?, contents).map_err(
-            |error| {
-                Error::new_bytes(
-                    ErrorKind::Io,
-                    roastedduck_common::byte_format!("Cannot open file \"{path}\": {error}"),
-                )
-            },
-        );
-    }
-    let mut output = roastedduck_function::registered_files::Output::create(path)?;
+    let mut output = roastedduck_function::registered_files::Output::create(path, Some(FileLock::Write))?;
     output
         .write_all(contents)
         .and_then(|()| output.flush())

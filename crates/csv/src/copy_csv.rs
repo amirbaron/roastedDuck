@@ -2,10 +2,10 @@
 //! of `COPY ... TO` and the `read_csv` reader of `COPY ... FROM`.
 
 use std::any::Any;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
 use roastedduck_function::cast::{CastFunctionSet, CastParameters};
 use roastedduck_function::copy::{
@@ -333,25 +333,17 @@ pub(crate) enum CsvSink {
 
 impl CsvSink {
     /// Creates `path` (replacing an existing file), compressed as `compression` says
-    /// (`FileSystem::OpenFile` with `FILE_FLAGS_FILE_CREATE_NEW` and the compression).
+    /// (`FileSystem::OpenFile` with `FILE_FLAGS_FILE_CREATE_NEW` and the compression), and
+    /// locked with `lock`.
     pub(crate) fn create(
         path: &[u8],
+        lock: Option<FileLock>,
         compression: &FileCompressionType,
         client: Option<&roastedduck_function::FunctionClient>,
     ) -> Result<Self> {
         let compression = compression.for_open(path, true)?;
-        roastedduck_function::file_system::verify_can_write(path)?;
-        let file = if roastedduck_function::registered_files::lookup(path).is_some() {
-            roastedduck_function::registered_files::Output::create(path)?
-        } else {
-            roastedduck_function::debug_fs::delay()?;
-            roastedduck_function::registered_files::Output::Local(
-                File::create(roastedduck_function::file_system::native_path(path)?)
-                    .map_err(|error| crate::buffer::open_error(path, &error))?,
-            )
-        };
         let file = LoggedFile {
-            file,
+            file: roastedduck_function::registered_files::Output::create(path, lock)?,
             logger: roastedduck_function::logging::FileSystemLogger::open_for(client, path),
             position: 0,
         };
@@ -551,7 +543,12 @@ fn write_csv_initialize_global(bind_data: &dyn FunctionData, path: &[u8]) -> Res
         .as_any()
         .downcast_ref::<WriteCsvData>()
         .ok_or_else(|| Error::internal("csv write without bind data"))?;
-    let sink = CsvSink::create(path, &data.options.compression, data.client.as_deref())?;
+    let sink = CsvSink::create(
+        path,
+        Some(FileLock::Write),
+        &data.options.compression,
+        data.client.as_deref(),
+    )?;
     let mut writer = CsvWriter {
         sink,
         path: path.into(),

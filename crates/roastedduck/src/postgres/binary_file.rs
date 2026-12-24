@@ -1,4 +1,5 @@
 //! Files in the binary format of Postgres's COPY (`postgres_binary_copy.cpp`).
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_function::copy::CopyGlobalState;
 use roastedduck_function::registered_files::Output;
@@ -108,19 +109,10 @@ pub(crate) fn copy_function() -> CopyFunction {
             .ok_or_else(|| Error::internal("Missing Postgres binary write data"))?;
         let _opener = roastedduck_function::file_system::activate_opener(data.client.clone());
         let rows = CopyRows::new(CopyFormat::Binary, &data.client)?;
-        roastedduck_function::file_system::verify_can_write(path)?;
-        let file = if roastedduck_function::registered_files::lookup(path).is_some() {
-            Output::create(path)?
-        } else {
-            Output::Local(
-                std::fs::File::create(roastedduck_function::file_system::native_path(path)?)
-                    .map_err(|e| roastedduck_csv::buffer::open_error(path, &e))?,
-            )
-        };
         let mut file = BufWriter::with_capacity(
             32 * 1024,
             LoggedOutput {
-                file,
+                file: Output::create(path, Some(FileLock::Write))?,
                 logger: roastedduck_function::logging::FileSystemLogger::open_for(Some(&data.client), path),
                 position: 0,
             },

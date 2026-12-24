@@ -24,12 +24,13 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::file_system::{DatabaseFileSystem, StorageFile};
+use roastedduck_ast::QualifiedName;
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::path::with_suffix;
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionNonce, EncryptionState, EncryptionTag, EncryptionVersion};
 use roastedduck_function::registered_files::OpenFlags;
 use roastedduck_serde::binary::BinarySerializer;
-use roastedduck_ast::QualifiedName;
 use roastedduck_serde::{Deserializer, SerializationOptions, SerializeObject, Serializer, StorageVersion};
 use roastedduck_types::{DataChunk, LogicalType, Vector};
 
@@ -691,7 +692,7 @@ impl WalGuard<'_> {
                 .wal
                 .block_manager
                 .file_system()
-                .open(
+                .open_with_io(
                     &path,
                     OpenFlags {
                         read: false,
@@ -699,6 +700,8 @@ impl WalGuard<'_> {
                         create: true,
                         truncate: false,
                     },
+                    crate::database_io::FileIoMode::Buffered,
+                    Some(FileLock::Write),
                 )
                 .map_err(|error| {
                     if let Some(callback) = crate::file_system::callback_error(&error) {

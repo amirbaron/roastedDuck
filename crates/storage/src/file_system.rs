@@ -1,10 +1,11 @@
 //! Database/WAL file access. Registered handles retain their backend independently of
 //! the connection's filesystem registry; local files keep native OS I/O.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
+use roastedduck_common::file_lock::{self, Access, FileLock, LockedFile};
 use roastedduck_function::registered_files::{self, Cursor, FileSystem, OpenFlags};
 
 /// Recover callback errors carried through the standard stream interfaces without
@@ -47,14 +48,16 @@ impl DatabaseFileSystem {
     }
 
     pub fn open(&self, path: &[u8], flags: OpenFlags) -> io::Result<StorageFile> {
-        self.open_with_io(path, flags, crate::database_io::FileIoMode::Buffered)
+        self.open_with_io(path, flags, crate::database_io::FileIoMode::Buffered, None)
     }
 
+    /// Opens the file at `path`, locked against other processes with `lock` if it is a local one.
     pub(crate) fn open_with_io(
         &self,
         path: &[u8],
         flags: OpenFlags,
         mode: crate::database_io::FileIoMode,
+        lock: Option<FileLock>,
     ) -> io::Result<StorageFile> {
         use crate::database_io::FileIoMode;
 
@@ -77,7 +80,7 @@ impl DatabaseFileSystem {
             .read(flags.read)
             .write(flags.write)
             .create(flags.create)
-            .truncate(flags.truncate);
+            .truncate(false);
         if mode == FileIoMode::Direct {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
             {
@@ -101,21 +104,34 @@ impl DatabaseFileSystem {
                 "DIRECT_IO is unavailable",
             ));
         }
-        let file = options.open(roastedduck_common::native_file_path(path).map_err(io::Error::other)?)?;
-        #[cfg(target_vendor = "apple")]
-        if mode == FileIoMode::Direct {
-            use std::os::fd::AsRawFd;
-            // SAFETY: the file is open and F_NOCACHE accepts an integer flag.
-            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
-                return Err(io::Error::last_os_error());
+        let native = roastedduck_common::native_file_path(path).map_err(io::Error::other)?;
+        let access = Access {
+            read: flags.read,
+            write: flags.write,
+            direct: mode == FileIoMode::Direct,
+        };
+        let file = LockedFile::open(&native, path, access, lock, || {
+            let file = options.open(&native)?;
+            #[cfg(target_vendor = "apple")]
+            if mode == FileIoMode::Direct {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the file is open and F_NOCACHE accepts an integer flag.
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
+            Ok(file)
+        })?;
+        // Not before: another process may be using the file.
+        if flags.truncate {
+            file_lock::truncate(&file)?;
         }
         Ok(StorageFile::Local(file))
     }
 
     /// The file at `path`, if there is one (`FILE_FLAGS_NULL_IF_NOT_EXISTS`).
     pub fn open_if_exists(&self, path: &[u8], flags: OpenFlags) -> io::Result<Option<StorageFile>> {
-        self.open_if_exists_with_io(path, flags, crate::database_io::FileIoMode::Buffered)
+        self.open_if_exists_with_io(path, flags, crate::database_io::FileIoMode::Buffered, None)
     }
 
     pub(crate) fn open_if_exists_with_io(
@@ -123,6 +139,7 @@ impl DatabaseFileSystem {
         path: &[u8],
         flags: OpenFlags,
         mode: crate::database_io::FileIoMode,
+        lock: Option<FileLock>,
     ) -> io::Result<Option<StorageFile>> {
         if let Some(fs) = &self.registered
             && mode == crate::database_io::FileIoMode::Buffered
@@ -132,7 +149,7 @@ impl DatabaseFileSystem {
             let opened = fs.open_if_exists(path, flags).map_err(io::Error::other)?;
             return Ok(opened.map(|handle| StorageFile::Registered(Cursor::new(handle))));
         }
-        match self.open_with_io(path, flags, mode) {
+        match self.open_with_io(path, flags, mode, lock) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             opened => opened.map(Some),
         }
@@ -178,7 +195,7 @@ impl DatabaseFileSystem {
 
 #[derive(Debug)]
 pub enum StorageFile {
-    Local(File),
+    Local(LockedFile),
     Registered(Cursor),
 }
 
@@ -277,7 +294,7 @@ mod cpp_sync_parity_tests {
             .unwrap();
         let expected = b"checkpoint body\0with binary bytes\xff";
         file.write_all(expected).unwrap();
-        let file = StorageFile::Local(file);
+        let file = StorageFile::Local(file.into());
         file.sync_data().unwrap();
         drop(file);
         let mut actual = Vec::new();
@@ -294,7 +311,7 @@ mod cpp_sync_parity_tests {
         // SAFETY: ownership of each fresh descriptor is transferred once.
         let read = unsafe { File::from_raw_fd(descriptors[0]) };
         let _write = unsafe { File::from_raw_fd(descriptors[1]) };
-        let error = StorageFile::Local(read).sync_data().unwrap_err();
+        let error = StorageFile::Local(read.into()).sync_data().unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     }
 }

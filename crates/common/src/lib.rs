@@ -10,6 +10,7 @@ pub mod byte_format;
 mod byte_string;
 pub mod collections;
 mod error;
+pub mod file_lock;
 pub mod glob;
 pub mod hash;
 pub mod json_number;

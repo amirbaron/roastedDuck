@@ -1,0 +1,45 @@
+# name: conformance/regressions/read_duckdb_attached_names.test
+# description: The names of attached databases do not get in the way of read_duckdb
+# group: [regressions]
+
+statement ok
+ATTACH '{TEST_DIR}/reader_a.db' AS a
+
+statement ok
+CREATE TABLE a.t AS SELECT 'file a' s
+
+statement ok
+ATTACH '{TEST_DIR}/reader_b.db' AS b
+
+statement ok
+CREATE TABLE b.t AS SELECT 'file b' s
+
+statement ok
+DETACH a
+
+statement ok
+DETACH b
+
+statement ok
+ATTACH '{TEST_DIR}/reader_b.db' AS "__duckdb_reader_{TEST_DIR}/reader_a.db" (READ_ONLY)
+
+query I
+FROM read_duckdb('{TEST_DIR}/reader_a.db', table_name = 't')
+----
+file a
+
+query I
+FROM "__duckdb_reader_{TEST_DIR}/reader_a.db".t
+----
+file b
+
+# two readers of one file
+query II
+FROM read_duckdb('{TEST_DIR}/reader_a.db') x, read_duckdb('{TEST_DIR}/reader_a.db') y
+----
+file a	file a
+
+query I
+SELECT count(*) FROM duckdb_databases() WHERE database_name LIKE '__duckdb_reader%'
+----
+1

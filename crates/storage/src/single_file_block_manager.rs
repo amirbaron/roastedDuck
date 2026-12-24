@@ -14,6 +14,7 @@ use std::time::Instant;
 use roastedduck_buffer::{BlockId, BlockManager, BlockRegistry, FileBuffer};
 
 use crate::unordered_map::BlockIdMap;
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::profiling::{track_read, track_write};
 use roastedduck_common::{Error, ErrorKind, Result};
 use roastedduck_crypto::{CipherType, EncryptionKeyManager, EncryptionVersion};
@@ -532,6 +533,7 @@ impl SingleFileBlockManager {
                     truncate: true,
                 },
                 options.file_io.mode,
+                Some(FileLock::Write),
             )
             .map_err(|error| {
                 if let Some(callback) = crate::file_system::callback_error(&error) {
@@ -643,9 +645,9 @@ impl SingleFileBlockManager {
             truncate: false,
         };
         let opened = if options.read_only {
-            file_system.open_if_exists_with_io(path, flags, options.file_io.mode)
+            file_system.open_if_exists_with_io(path, flags, options.file_io.mode, Some(FileLock::Read))
         } else {
-            let opened = file_system.open_with_io(path, flags, options.file_io.mode);
+            let opened = file_system.open_with_io(path, flags, options.file_io.mode, Some(FileLock::Write));
             opened.map(Some)
         };
         let file = opened

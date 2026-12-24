@@ -316,7 +316,7 @@ impl LogFile {
             roastedduck_function::file_system::create_directories(&path[..separator])?;
         }
         let mut file = match Output::open(path, ExistingFile::Append)? {
-            Output::Local(file) => StorageFile::Local(file),
+            Output::Local(file) => StorageFile::Local(file.into()),
             Output::Registered(cursor) => StorageFile::Registered(cursor),
         };
         if file.size().map_err(|error| self.write_error(&error))? == 0 {

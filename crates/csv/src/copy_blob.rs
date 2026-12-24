@@ -109,7 +109,7 @@ pub fn blob_copy_function() -> CopyFunction {
             .as_any()
             .downcast_ref::<WriteBlobData>()
             .ok_or_else(|| Error::internal("blob write without bind data"))?;
-        let sink = CsvSink::create(path, &data.compression, data.client.as_deref())?;
+        let sink = CsvSink::create(path, None, &data.compression, data.client.as_deref())?;
         Ok(Box::new(WriteBlobGlobal {
             sink: Mutex::new(sink),
             path: path.into(),

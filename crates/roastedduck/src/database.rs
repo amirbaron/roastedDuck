@@ -67,6 +67,8 @@ pub(crate) struct DatabaseInstance {
     pub(crate) databases: DatabaseManager,
     /// The servers `quack_serve` started.
     pub(crate) quack_servers: crate::quack::Servers,
+    /// The files `read_duckdb` reads.
+    pub(crate) reader_databases: crate::read_duckdb::ReaderDatabases,
     /// The name of the database opened at start-up (the default database), which
     /// `ALTER DATABASE ... SET ALIAS TO` renames.
     default_database: std::sync::RwLock<Option<roastedduck_common::ByteString>>,
@@ -850,7 +852,7 @@ fn open_query_log(path: &str) -> Result<roastedduck_storage::file_system::Storag
     use roastedduck_function::registered_files::{ExistingFile, Output};
     use roastedduck_storage::file_system::StorageFile;
     Ok(match Output::open(path.as_bytes(), ExistingFile::Overwrite)? {
-        Output::Local(file) => StorageFile::Local(file),
+        Output::Local(file) => StorageFile::Local(file.into()),
         Output::Registered(cursor) => StorageFile::Registered(cursor),
     })
 }
@@ -2492,6 +2494,7 @@ impl Database {
             system_catalog: Arc::new(system_catalog),
             databases: DatabaseManager::new(Arc::clone(&log_manager), oid_allocator),
             quack_servers: crate::quack::Servers::default(),
+            reader_databases: Mutex::default(),
             default_database: std::sync::RwLock::default(),
             casts: std::sync::RwLock::new(Arc::new(json_casts())),
             client_casts: std::sync::atomic::AtomicBool::new(false),

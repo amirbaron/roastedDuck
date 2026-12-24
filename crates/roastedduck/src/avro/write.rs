@@ -143,7 +143,7 @@ impl Writer {
         let mut sync = [0; SYNC_SIZE];
         roastedduck_crypto::generate_random_data(&mut sync)?;
         let mut file = File {
-            output: BufWriter::new(Output::create(path)?),
+            output: BufWriter::new(Output::create(path, None)?),
             sync,
             size: 0,
             rows: 0,

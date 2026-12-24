@@ -48,6 +48,8 @@ impl Mapping {
             .ok()
             .filter(|&len| len > 0 && isize::try_from(len).is_ok())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid mapping size"))?;
+        // Elsewhere the file was locked when it was opened.
+        #[cfg(not(unix))]
         if read_only {
             file.try_lock_shared()?;
         } else {

@@ -1,6 +1,7 @@
 //! Database-local filesystem callbacks. File contents remain streamed, never cached here.
 use crate::ObjectCache;
 use crate::external_file_cache::Freshness;
+use roastedduck_common::file_lock::{self, FileLock};
 use roastedduck_common::{ByteString, Error, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -257,15 +258,14 @@ impl Output {
             Self::Registered(cursor) => cursor.handle.close().map_err(std::io::Error::other),
         }
     }
-    pub fn create(path: &[u8]) -> Result<Self> {
+    /// Creates the file at `path`, or empties the one that is there. A local one is locked with `lock`.
+    pub fn create(path: &[u8], lock: Option<FileLock>) -> Result<Self> {
         crate::file_system::verify_can_write(path)?;
         crate::debug_fs::delay()?;
         if let Some(fs) = lookup(path) {
             return fs.open(path, true).map(|h| Self::Registered(Cursor::new(h)));
         }
-        std::fs::File::create(crate::file_system::native_path(path)?)
-            .map(Self::Local)
-            .map_err(|e| Error::new(roastedduck_common::ErrorKind::Io, e.to_string()))
+        file_lock::create(crate::file_system::native_path(path)?, path, lock).map(Self::Local)
     }
 
     /// `FileSystem::OpenFile` for writing on the file system of the thread's opener: the
@@ -288,13 +288,12 @@ impl Output {
             return Ok(Self::Registered(cursor));
         }
         let append = existing == ExistingFile::Append;
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
             .write(true)
             .append(append)
             .create(true)
             .truncate(existing == ExistingFile::Truncate)
             .open(crate::file_system::local_reader_path(path)?)
-            .map(Self::Local)
             .map_err(|error| {
                 Error::new_bytes(
                     roastedduck_common::ErrorKind::Io,
@@ -303,7 +302,13 @@ impl Output {
                         roastedduck_common::os_error_text(&error)
                     ),
                 )
-            })
+            })?;
+        // The logs, which are never emptied, are the ones DuckDB writes with a
+        // `BufferedFileWriter`, which locks its file.
+        if existing != ExistingFile::Truncate {
+            file_lock::lock_file(&file, path, FileLock::Write)?;
+        }
+        Ok(Self::Local(file))
     }
 }
 impl Write for Output {

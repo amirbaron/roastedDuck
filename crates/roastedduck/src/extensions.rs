@@ -842,7 +842,9 @@ fn direct_install(
                 .map_err(source_io_error)?
         } else {
             roastedduck_storage::file_system::StorageFile::Local(
-                std::fs::File::open(local_path(&file)?).map_err(source_io_error)?,
+                std::fs::File::open(local_path(&file)?)
+                    .map_err(source_io_error)?
+                    .into(),
             )
         };
         let mut magic = [0; 10];

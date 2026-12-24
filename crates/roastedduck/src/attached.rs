@@ -126,6 +126,8 @@ pub(crate) enum CloseAction {
 pub(crate) struct AttachedDatabase {
     /// The file, or `""` for an in-memory database.
     pub path: ByteString,
+    /// `path` without links and relative parts, which tells whether two databases are one file.
+    resolved_path: ByteString,
     pub catalog: Arc<Catalog>,
     pub storage: DatabaseStorage,
     pub read_only: bool,
@@ -1248,6 +1250,8 @@ impl DatabaseManager {
         catalog.finalize_registration();
         let database = Arc::new(AttachedDatabase {
             path,
+            // It is not a file.
+            resolved_path: ByteString::new(),
             catalog,
             storage,
             read_only: options.read_only(),
@@ -1420,6 +1424,7 @@ impl DatabaseManager {
                 "Cannot launch in-memory database in read-only mode!",
             ));
         }
+        let resolved_path = canonical_path(&path);
         if let Some(existing) = self.get(&name) {
             if matches!(
                 on_conflict,
@@ -1460,9 +1465,7 @@ impl DatabaseManager {
             // attached database (and the transactions using it).
             let is_duckdb = options.db_type.as_ref().is_none_or(|ty| ty == "duckdb");
             let same_path = match &existing.storage {
-                DatabaseStorage::File(_) => {
-                    !path.is_empty() && canonical_path(&existing.path) == canonical_path(&path)
-                }
+                DatabaseStorage::File(_) => !path.is_empty() && existing.resolved_path == resolved_path,
                 DatabaseStorage::InMemory(_) => is_memory,
                 DatabaseStorage::Postgres(_) | DatabaseStorage::Quack(_) => false,
             };
@@ -1495,9 +1498,10 @@ impl DatabaseManager {
                 .iter()
                 .chain(detached.iter())
                 .find(|database| {
-                    // The path of a remote database is not a file.
-                    database.catalog.backend().is_none()
-                        && canonical_path(&database.path) == canonical_path(&path)
+                    // A transaction that ends meanwhile may have closed a detached one: its
+                    // file is free again.
+                    !database.is_closed()
+                        && database.resolved_path == resolved_path
                         && !(database.read_only && options.read_only())
                 })
                 .cloned()
@@ -1506,14 +1510,10 @@ impl DatabaseManager {
             && let Some(existing) = conflict()
         {
             let existing = &existing;
-            // `DatabaseFilePathManager::InsertDatabasePath`: the same name with IF NOT
-            // EXISTS finds the file still held by the detached database.
+            // `DatabaseFilePathManager::InsertDatabasePath`: the same name with IF NOT EXISTS
+            // finds the file still held by a detached database. An attached one returned above.
             if on_conflict == OnCreateConflict::IgnoreOnConflict
                 && existing.name().eq_ignore_ascii_case(name.as_bytes())
-                && !existing.is_closed()
-                && self
-                    .get(&name)
-                    .is_none_or(|current| !Arc::ptr_eq(&current, existing))
             {
                 return Err(Error::new_bytes(
                     ErrorKind::ResourceInUse,
@@ -1617,6 +1617,8 @@ impl DatabaseManager {
         });
         catalog.finalize_registration();
         let database = Arc::new(AttachedDatabase {
+            // Again: what a link points to may not have existed before.
+            resolved_path: canonical_path(&path),
             path,
             catalog,
             storage,
@@ -1706,6 +1708,9 @@ fn is_visible(databases: &[Arc<AttachedDatabase>], database: &AttachedDatabase, 
 /// The absolute form of a database path, for recognising the same file under different
 /// names (the parent directory resolved, the file itself may not exist yet).
 fn canonical_path(path: &[u8]) -> ByteString {
+    if path.is_empty() {
+        return ByteString::new();
+    }
     if roastedduck_function::file_system::is_remote_file(path) {
         return roastedduck_function::file_system::canonicalize_path_bytes(path);
     }

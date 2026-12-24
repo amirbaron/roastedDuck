@@ -102,7 +102,7 @@ impl ReaderOptions {
 /// A file attached for reading (`AttachedDatabaseWrapper`): detached again once no reader
 /// uses it.
 #[derive(Debug)]
-struct ReaderDatabase {
+pub(crate) struct ReaderDatabase {
     database: Arc<AttachedDatabase>,
     instance: Weak<DatabaseInstance>,
 }
@@ -183,7 +183,7 @@ impl DuckDbReader {
             .collect();
         Ok(Self {
             path: path.into(),
-            database: Arc::new(database),
+            database,
             table,
             columns,
         })
@@ -211,39 +211,44 @@ impl DuckDbReader {
     }
 }
 
-/// `DuckDBReader::GetAttachedDatabase`: attaches the file read-only and hidden, under a
-/// name no user can attach (DuckDB uses invalid UTF-8; the Rust name uses U+0080), or
-/// takes the attachment another reader of the file made.
-fn attach_reader_database(instance: &Weak<DatabaseInstance>, path: &[u8]) -> Result<ReaderDatabase> {
+/// The databases that are attached to be read, by path. Readers of the same file share one, where
+/// DuckDB attaches the file for each of them.
+pub(crate) type ReaderDatabases = Mutex<HashMap<ByteString, Weak<ReaderDatabase>>>;
+
+/// `DuckDBReader::GetAttachedDatabase`: attaches the file read-only and hidden, unless it is
+/// attached for another reader.
+fn attach_reader_database(instance: &Weak<DatabaseInstance>, path: &[u8]) -> Result<Arc<ReaderDatabase>> {
     let database = Database::from_instance(instance)
         .ok_or_else(|| Error::internal("read_duckdb on a closed database"))?;
-    let name = byte_format!("{}__duckdb_reader_{path}", b"\x80".as_slice());
+    let mut readers = database
+        .instance()
+        .reader_databases
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(reader) = readers.get(path).and_then(Weak::upgrade) {
+        return Ok(reader);
+    }
     let options = AttachOptions {
         access: AccessMode::ReadOnly,
         hidden: true,
         ..AttachOptions::default()
     };
-    loop {
-        if let Some(attached) = database.attach(
+    let name = byte_format!("__duckdb_reader_{}", roastedduck_parser::build::random_uuid());
+    let attached = database
+        .attach(
             &name,
             path,
             &options,
-            roastedduck_ast::OnCreateConflict::IgnoreOnConflict,
-        )? {
-            return Ok(ReaderDatabase {
-                database: attached,
-                instance: instance.clone(),
-            });
-        }
-        // `IGNORE_ON_CONFLICT` returns the database already attached under the name; it
-        // may be detached in between, then the attach is retried.
-        if let Some(existing) = database.instance().databases.get(&name) {
-            return Ok(ReaderDatabase {
-                database: existing,
-                instance: instance.clone(),
-            });
-        }
-    }
+            roastedduck_ast::OnCreateConflict::ErrorOnConflict,
+        )?
+        .ok_or_else(|| Error::internal("read_duckdb without a database"))?;
+    let reader = Arc::new(ReaderDatabase {
+        database: attached,
+        instance: instance.clone(),
+    });
+    readers.retain(|_, reader| reader.strong_count() > 0);
+    readers.insert(path.into(), Arc::downgrade(&reader));
+    Ok(reader)
 }
 
 /// The bind data of a `read_duckdb` call (`MultiFileBindData` with `DuckDBReadBindData`).
@@ -399,7 +404,9 @@ fn bind_data(bind_data: Option<&dyn FunctionData>) -> Result<&ReadDuckDbData> {
 /// The value of a VARCHAR option (`StringValue::Get`).
 fn string_option(key: &ByteString, value: &Value) -> Result<ByteString> {
     if value.is_null() {
-        return Err(Error::binder(byte_format!("read_duckdb parameter \"{key}\" cannot be NULL")));
+        return Err(Error::binder(byte_format!(
+            "read_duckdb parameter \"{key}\" cannot be NULL"
+        )));
     }
     value.to_varchar_bytes()
 }

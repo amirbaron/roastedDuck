@@ -11,9 +11,9 @@ pub mod types;
 pub mod values;
 pub mod written_stats;
 
-use std::fs::File;
 use std::io::{BufWriter, Write as _};
 
+use roastedduck_common::file_lock::FileLock;
 use roastedduck_common::{CaseInsensitiveMap, Error, ErrorKind, Result};
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, PhysicalType, Vector};
 
@@ -142,23 +142,7 @@ pub struct FileSink {
 
 impl FileSink {
     fn create(path: &[u8]) -> Result<Self> {
-        roastedduck_function::file_system::verify_can_write(path)?;
-        let file = if roastedduck_function::registered_files::lookup(path).is_some() {
-            roastedduck_function::registered_files::Output::create(path)?
-        } else {
-            roastedduck_function::debug_fs::delay()?;
-            let file =
-                File::create(roastedduck_function::file_system::native_path(path)?).map_err(|error| {
-                    Error::new_bytes(
-                        ErrorKind::Io,
-                        roastedduck_common::byte_format!(
-                            "Cannot open file \"{path}\": {}",
-                            io_reason(&error)
-                        ),
-                    )
-                })?;
-            roastedduck_function::registered_files::Output::Local(file)
-        };
+        let file = roastedduck_function::registered_files::Output::create(path, Some(FileLock::Write))?;
         Ok(Self {
             out: BufWriter::with_capacity(1 << 20, file),
             written: 0,
