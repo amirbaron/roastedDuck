@@ -339,13 +339,26 @@ pub fn compress(src: &[u8], out: &mut Vec<u8>) {
         }
         out.push(byte | 0x80);
     }
+    out.reserve(max_compressed_length(src.len()));
     let mut table = Vec::new();
     for fragment in src.chunks(BLOCK_SIZE) {
         let table_size = calculate_table_size(fragment.len());
         table.clear();
         table.resize(table_size, 0u16);
-        compress_fragment(fragment, out, &mut table);
+        out.reserve(max_compressed_length(fragment.len()));
+        let used = out.len();
+        // SAFETY: the table has a power of two of entries, all zero; the output has room for the
+        // largest result, all of which `compress_fragment` initialises.
+        unsafe {
+            let end = compress_fragment(fragment, out.as_mut_ptr().add(used), &mut table);
+            out.set_len(end.offset_from_unsigned(out.as_ptr()));
+        }
     }
+}
+
+/// `MaxCompressedLength`, which includes the bytes that are written past the end.
+fn max_compressed_length(source: usize) -> usize {
+    32 + source + source / 6
 }
 
 /// `CalculateTableSize`: the next power of two of the fragment size, within bounds.
@@ -359,168 +372,273 @@ fn calculate_table_size(input_size: usize) -> usize {
     input_size.next_power_of_two()
 }
 
-#[inline]
-fn load32(data: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+/// # Safety
+/// Four bytes must be readable at `at`.
+#[inline(always)]
+unsafe fn load32(at: *const u8) -> u32 {
+    // SAFETY: the caller's.
+    u32::from_le(unsafe { at.cast::<u32>().read_unaligned() })
 }
 
-#[inline]
-fn load64(data: &[u8], at: usize) -> u64 {
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&data[at..at + 8]);
-    u64::from_le_bytes(bytes)
+/// # Safety
+/// Eight bytes must be readable at `at`.
+#[inline(always)]
+unsafe fn load64(at: *const u8) -> u64 {
+    // SAFETY: the caller's.
+    u64::from_le(unsafe { at.cast::<u64>().read_unaligned() })
 }
 
-/// `TableEntry`: the slot of four bytes in a table of `mask / 2 + 1` entries.
-#[inline]
-fn table_slot(bytes: u32, mask: u32) -> usize {
-    const MAGIC: u32 = 0x1e35_a7bd;
-    let hash = MAGIC.wrapping_mul(bytes) >> (31 - MAX_HASH_TABLE_BITS);
-    ((hash & mask) >> 1) as usize
-}
-
-/// `EmitLiteral`.
-fn emit_literal(out: &mut Vec<u8>, literal: &[u8]) {
-    let n = literal.len() - 1;
-    if n < 60 {
-        out.push((n << 2) as u8);
-    } else {
-        let count = (n.ilog2() >> 3) as usize + 1;
-        out.push(((59 + count) << 2) as u8);
-        out.extend_from_slice(&(n as u32).to_le_bytes()[..count]);
-    }
-    out.extend_from_slice(literal);
-}
-
-/// `EmitCopyAtMost64`.
-fn emit_copy_at_most_64(out: &mut Vec<u8>, offset: usize, len: usize) {
-    if len < 12 {
-        if offset < 2048 {
-            out.push((((len - 4) << 2) | 1 | ((offset >> 8) << 5)) as u8);
-            out.push(offset as u8);
-        } else {
-            out.push((((len - 1) << 2) | 2) as u8);
-            out.extend_from_slice(&(offset as u16).to_le_bytes());
+/// `EmitLiteral`: returns the end of the output.
+///
+/// # Safety
+/// `len` is not 0. `len` bytes must be readable at `literal`, and as many and 5 more writable at
+/// `op`; with `FAST`, 16 bytes at a time are copied, so another 15 are read and written.
+#[inline(always)]
+unsafe fn emit_literal<const FAST: bool>(op: *mut u8, literal: *const u8, len: usize) -> *mut u8 {
+    let n = len - 1;
+    // SAFETY: the caller's.
+    unsafe {
+        if FAST && len <= 16 {
+            *op = (n << 2) as u8;
+            std::ptr::copy_nonoverlapping(literal, op.add(1), 16);
+            return op.add(1 + len);
         }
-    } else {
-        out.push((((len - 1) << 2) | 2) as u8);
-        out.extend_from_slice(&(offset as u16).to_le_bytes());
+        let mut op = op;
+        if n < 60 {
+            *op = (n << 2) as u8;
+            op = op.add(1);
+        } else {
+            let count = (n.ilog2() >> 3) as usize + 1;
+            *op = ((59 + count) << 2) as u8;
+            op.add(1).cast::<u32>().write_unaligned((n as u32).to_le());
+            op = op.add(1 + count);
+        }
+        if FAST {
+            let mut copied = 0;
+            while copied < len {
+                std::ptr::copy_nonoverlapping(literal.add(copied), op.add(copied), 16);
+                copied += 16;
+            }
+        } else {
+            std::ptr::copy_nonoverlapping(literal, op, len);
+        }
+        op.add(len)
+    }
+}
+
+/// `EmitCopyAtMost64`, where `SHORT` is whether `len` is less than 12: returns the end of the
+/// output.
+///
+/// # Safety
+/// Four bytes must be writable at `op`.
+#[inline(always)]
+unsafe fn emit_copy_at_most_64<const SHORT: bool>(op: *mut u8, offset: usize, len: usize) -> *mut u8 {
+    let (offset, len) = (offset as u32, len as u32);
+    // SAFETY: the caller's.
+    unsafe {
+        if SHORT {
+            // The branch would be hard to predict.
+            let near = 1u32.wrapping_sub(4 << 2).wrapping_add((offset >> 3) & 0xe0);
+            let far = 2u32.wrapping_sub(1 << 2);
+            let element = ((len << 2) + (offset << 8)).wrapping_add(if offset < 2048 { near } else { far });
+            op.cast::<u32>().write_unaligned(element.to_le());
+            op.add(if offset < 2048 { 2 } else { 3 })
+        } else {
+            let element = 2 + ((len - 1) << 2) + (offset << 8);
+            op.cast::<u32>().write_unaligned(element.to_le());
+            op.add(3)
+        }
     }
 }
 
 /// `EmitCopy`: copies longer than 64 bytes as several, keeping at least 4 for the last.
-fn emit_copy(out: &mut Vec<u8>, offset: usize, mut len: usize) {
-    if len >= 12 {
+///
+/// # Safety
+/// The output must have room for the copies and one byte more.
+#[inline(always)]
+unsafe fn emit_copy(mut op: *mut u8, offset: usize, mut len: usize) -> *mut u8 {
+    // SAFETY: the caller's.
+    unsafe {
         while len >= 68 {
-            emit_copy_at_most_64(out, offset, 64);
+            op = emit_copy_at_most_64::<false>(op, offset, 64);
             len -= 64;
         }
         if len > 64 {
-            emit_copy_at_most_64(out, offset, 60);
+            op = emit_copy_at_most_64::<false>(op, offset, 60);
             len -= 60;
         }
-    }
-    emit_copy_at_most_64(out, offset, len);
-}
-
-/// The number of equal bytes at `a` and `b` (`b` before `a`), up to the end of `data`
-/// (`FindMatchLength`).
-fn match_length(data: &[u8], earlier: usize, at: usize) -> usize {
-    let limit = data.len();
-    let mut matched = 0;
-    while at + matched + 8 <= limit {
-        let x = load64(data, earlier + matched) ^ load64(data, at + matched);
-        if x != 0 {
-            return matched + (x.trailing_zeros() >> 3) as usize;
+        if len < 12 {
+            emit_copy_at_most_64::<true>(op, offset, len)
+        } else {
+            emit_copy_at_most_64::<false>(op, offset, len)
         }
-        matched += 8;
     }
-    while at + matched < limit && data[earlier + matched] == data[at + matched] {
-        matched += 1;
-    }
-    matched
 }
 
-/// `CompressFragment`: one block, its copies only within it.
-fn compress_fragment(input: &[u8], out: &mut Vec<u8>, table: &mut [u16]) {
-    let input_size = input.len();
-    let mask = 2 * (table.len() as u32 - 1);
+/// `FindMatchLength`: the number of equal bytes at `earlier` and `at`, up to `end`. If eight
+/// bytes are left after them, sets the first five of them in `data`.
+///
+/// # Safety
+/// `earlier < at <= end`, all in the same readable block.
+#[inline(always)]
+unsafe fn find_match_length(
+    earlier: *const u8,
+    at: *const u8,
+    end: *const u8,
+    data: &mut u64,
+) -> (usize, bool) {
+    // SAFETY: `remaining` keeps every load before `end`.
+    unsafe {
+        let remaining = end.offset_from_unsigned(at);
+        if remaining >= 16 {
+            let ours = load64(at);
+            let difference = load64(earlier) ^ ours;
+            if difference != 0 {
+                // The next bytes come from loads that do not depend on `earlier`: the
+                // processor can look for the next match before it knows this one's end.
+                let shift = difference.trailing_zeros();
+                let next = if difference as u32 == 0 {
+                    load64(at.add(4))
+                } else {
+                    ours
+                };
+                *data = next >> (shift & 24);
+                return ((shift >> 3) as usize, true);
+            }
+        }
+        let mut matched = 0;
+        while matched + 8 <= remaining {
+            let difference = load64(earlier.add(matched)) ^ load64(at.add(matched));
+            if difference != 0 {
+                matched += (difference.trailing_zeros() >> 3) as usize;
+                if matched + 8 <= remaining {
+                    *data = load64(at.add(matched));
+                }
+                return (matched, matched < 8);
+            }
+            matched += 8;
+        }
+        while matched < remaining && *earlier.add(matched) == *at.add(matched) {
+            matched += 1;
+        }
+        if matched + 8 <= remaining {
+            *data = load64(at.add(matched));
+        }
+        (matched, matched < 8)
+    }
+}
+
+/// `CompressFragment`: one block, its copies only within it. Returns the end of the output.
+///
+/// # Safety
+/// `input` has at most [`BLOCK_SIZE`] bytes, `max_compressed_length` bytes are writable at `op`,
+/// and `table` has a power of two of at most `1 << MAX_HASH_TABLE_BITS` entries, all zero.
+unsafe fn compress_fragment(input: &[u8], mut op: *mut u8, table: &mut [u16]) -> *mut u8 {
+    let base = input.as_ptr();
+    let table_mask = table.len() - 1;
+    let table = table.as_mut_ptr();
+    // `TableEntry`: replaces the last position of four bytes with the same hash.
+    //
+    // SAFETY: the slot is within the table; it holds 0 or a position it was given, and those are
+    // before `position`, which is in the input.
+    let replace = |bytes: u32, position: usize| unsafe {
+        const MAGIC: u32 = 0x1e35_a7bd;
+        let hash = MAGIC.wrapping_mul(bytes) >> (32 - MAX_HASH_TABLE_BITS);
+        let slot = table.add(hash as usize & table_mask);
+        let earlier = *slot;
+        *slot = position as u16;
+        base.add(usize::from(earlier))
+    };
     let mut ip = 0usize;
-    let ip_end = input_size;
-    if input_size >= INPUT_MARGIN_BYTES {
-        let ip_limit = input_size - INPUT_MARGIN_BYTES;
-        'main: loop {
-            // Bytes in [next_emit, ip) are emitted as a literal.
-            let next_emit = ip;
-            ip += 1;
-            let mut skip: u32 = 32;
-            let mut candidate;
-            let mut found = None;
-            if ip_limit >= ip + 16 {
-                let delta = ip;
-                for i in 0..16 {
-                    let dword = load32(input, ip + i);
-                    let slot = table_slot(dword, mask);
-                    candidate = usize::from(table[slot]);
-                    table[slot] = (delta + i) as u16;
-                    if load32(input, candidate) == dword {
-                        found = Some((i, candidate));
-                        break;
+    if input.len() >= INPUT_MARGIN_BYTES {
+        // SAFETY (whole block): up to `ip_limit` at least 15 bytes are left, so that eight can
+        // be read at `ip`, and 16 at `next_emit`, which is before it. Every element is at
+        // most as long as `max_compressed_length` accounts for, as is what is written after it.
+        let ip_limit = input.len() - INPUT_MARGIN_BYTES;
+        unsafe {
+            let end = base.add(input.len());
+            let mut preload = load32(base.add(1));
+            'main: loop {
+                // Bytes in [next_emit, ip) are emitted as a literal.
+                let next_emit = ip;
+                ip += 1;
+                let mut data = load64(base.add(ip));
+                let mut skip = 32;
+                let mut candidate = base;
+                let mut found = false;
+                if ip + 16 <= ip_limit {
+                    'near: for j in 0..4 {
+                        for k in 0..4 {
+                            let i = 4 * j + k;
+                            let bytes = if i == 0 { preload } else { data as u32 };
+                            candidate = replace(bytes, ip + i);
+                            if load32(candidate) == bytes {
+                                *op = (i << 2) as u8;
+                                std::ptr::copy_nonoverlapping(base.add(next_emit), op.add(1), 16);
+                                ip += i;
+                                op = op.add(i + 2);
+                                found = true;
+                                break 'near;
+                            }
+                            data >>= 8;
+                        }
+                        data = load64(base.add(ip + 4 * j + 4));
+                    }
+                    if !found {
+                        ip += 16;
+                        skip += 16;
                     }
                 }
-                if found.is_none() {
-                    ip += 16;
-                    skip += 16;
+                if !found {
+                    let mut bytes = data as u32;
+                    loop {
+                        // The longer nothing matches, the fewer positions are looked at.
+                        let step = skip >> 5;
+                        skip += step;
+                        let next_ip = ip + step;
+                        if next_ip > ip_limit {
+                            ip = next_emit;
+                            break 'main;
+                        }
+                        candidate = replace(bytes, ip);
+                        if load32(candidate) == bytes {
+                            break;
+                        }
+                        bytes = load32(base.add(next_ip));
+                        ip = next_ip;
+                    }
+                    op = emit_literal::<true>(op, base.add(next_emit), ip - next_emit);
                 }
-            }
-            if let Some((i, matched_candidate)) = found {
-                // A literal of the `i + 1` bytes before the match.
-                out.push((i << 2) as u8);
-                out.extend_from_slice(&input[next_emit..=next_emit + i]);
-                ip += i;
-                candidate = matched_candidate;
-            } else {
+                // Copies, as long as the bytes after one match again.
                 loop {
-                    let data = load32(input, ip);
-                    let slot = table_slot(data, mask);
-                    let bytes_between_hash_lookups = (skip >> 5) as usize;
-                    skip += skip >> 5;
-                    let next_ip = ip + bytes_between_hash_lookups;
-                    if next_ip > ip_limit {
-                        ip = next_emit;
+                    let start = base.add(ip);
+                    let (length, short) = find_match_length(candidate.add(4), start.add(4), end, &mut data);
+                    let matched = 4 + length;
+                    let offset = start.offset_from_unsigned(candidate);
+                    op = if short {
+                        emit_copy_at_most_64::<true>(op, offset, matched)
+                    } else {
+                        emit_copy(op, offset, matched)
+                    };
+                    ip += matched;
+                    if ip >= ip_limit {
                         break 'main;
                     }
-                    candidate = usize::from(table[slot]);
-                    table[slot] = ip as u16;
-                    if data == load32(input, candidate) {
+                    replace(load32(base.add(ip - 1)), ip - 1);
+                    candidate = replace(data as u32, ip);
+                    if load32(candidate) != data as u32 {
                         break;
                     }
-                    ip = next_ip;
                 }
-                emit_literal(out, &input[next_emit..ip]);
-            }
-            // Copies, as long as the bytes after one match again.
-            loop {
-                let base = ip;
-                let matched = 4 + match_length(input, candidate + 4, ip + 4);
-                ip += matched;
-                emit_copy(out, base - candidate, matched);
-                if ip >= ip_limit {
-                    break 'main;
-                }
-                table[table_slot(load32(input, ip - 1), mask)] = (ip - 1) as u16;
-                let slot = table_slot(load32(input, ip), mask);
-                candidate = usize::from(table[slot]);
-                table[slot] = ip as u16;
-                if load32(input, ip) != load32(input, candidate) {
-                    break;
-                }
+                preload = (data >> 8) as u32;
             }
         }
     }
-    if ip < ip_end {
-        emit_literal(out, &input[ip..ip_end]);
+    if ip < input.len() {
+        // SAFETY: the rest of the input, for which the output has room.
+        op = unsafe { emit_literal::<false>(op, base.add(ip), input.len() - ip) };
     }
+    op
 }
 
 #[cfg(test)]
