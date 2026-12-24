@@ -4,8 +4,11 @@ The Swift client is the one in DuckDB 2.0.1's source tree (`tools/swift/duckdb-s
 hash in [`swift/upstream.json`](../swift/upstream.json). On macOS arm64 all 133 cases pass with our
 library and with DuckDB's (2026-12-22): DuckDB's 132 tests and one that checks which library is
 loaded. On Linux x86-64 the suite and the package pass with our library (2026-12-24). Each release
-candidate runs the suite on macOS and on Linux x86-64 and arm64, and the package on Linux. The iOS
-simulator and the Apple packages have not been run at 2.0.1 yet.
+candidate runs the suite on macOS and on Linux x86-64 and arm64, and the package on Linux.
+
+The Apple package of 2.0.1 holds the library for macOS, iOS and the iOS simulator. All 133 cases pass
+with it on macOS and in the simulator (iOS 26.5, 2026-12-24), as do encrypted databases with every cipher
+and version, and exchanging files with DuckDB's library. For devices the package was only built, not run.
 
 ## What differs from DuckDB's sources
 
