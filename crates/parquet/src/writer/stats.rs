@@ -189,6 +189,21 @@ impl<T: StatValue> NumericStatistics<T> {
             self.max = value;
         }
     }
+
+    /// `update` with every one of `values`.
+    #[allow(clippy::eq_op, reason = "NaN check")]
+    pub fn update_all(&mut self, values: &[T]) {
+        if self.floating {
+            self.nan_count += values.iter().filter(|&&value| value != value).count() as u64;
+        }
+        // A NaN is neither below the minimum nor above the maximum.
+        let (mut min, mut max) = (self.min, self.max);
+        for &value in values {
+            min = if value < min { value } else { min };
+            max = if value > max { value } else { max };
+        }
+        (self.min, self.max) = (min, max);
+    }
 }
 
 impl<T: StatValue> WriterStatistics for NumericStatistics<T> {
@@ -256,6 +271,20 @@ impl<T: StatValue> WriterStatistics for NumericStatistics<T> {
 /// The longest min/max string kept (`MAX_STRING_STATISTICS_SIZE`).
 const MAX_STRING_STATISTICS_SIZE: usize = 256;
 
+/// The first eight bytes of a string as a number that orders as they do, with zeros after the
+/// end of a shorter one: strings with different prefixes compare like these.
+#[inline]
+fn string_prefix(string: &[u8]) -> u64 {
+    if let Some(prefix) = string.first_chunk::<8>() {
+        return u64::from_be_bytes(*prefix);
+    }
+    let mut prefix = [0; 8];
+    for (slot, byte) in prefix.iter_mut().zip(string) {
+        *slot = *byte;
+    }
+    u64::from_be_bytes(prefix)
+}
+
 /// `StringStatisticsState`.
 #[derive(Clone, Debug, Default)]
 #[allow(
@@ -270,6 +299,9 @@ pub struct StringStatistics {
     failed_truncate: bool,
     min: Vec<u8>,
     max: Vec<u8>,
+    /// The first bytes of the bounds (`string_prefix`), which decide most comparisons.
+    min_prefix: u64,
+    max_prefix: u64,
     /// Enum statistics are never exact (`EnumStatisticsState`).
     pub inexact: bool,
 }
@@ -285,6 +317,10 @@ impl StringStatistics {
     /// `StringStatisticsState::Update`.
     pub fn update(&mut self, value: &[u8]) {
         if self.failed_truncate {
+            return;
+        }
+        let prefix = string_prefix(value);
+        if self.has_stats && self.min_prefix < prefix && prefix < self.max_prefix {
             return;
         }
         if !self.has_stats || value < self.min.as_slice() {
@@ -313,6 +349,12 @@ impl StringStatistics {
             }
         }
         self.has_stats = true;
+        self.set_prefixes();
+    }
+
+    fn set_prefixes(&mut self) {
+        self.min_prefix = string_prefix(&self.min);
+        self.max_prefix = string_prefix(&self.max);
     }
 
     /// `TruncateMin`: a prefix (at a UTF-8 character boundary for VARCHAR).
@@ -396,6 +438,7 @@ impl WriterStatistics for StringStatistics {
             self.max_truncated = other.max_truncated;
         }
         self.has_stats = true;
+        self.set_prefixes();
     }
     fn compare_min(&self, other: &dyn WriterStatistics) -> Ordering {
         same::<Self>(other).map_or(Ordering::Equal, |other| self.min.cmp(&other.min))

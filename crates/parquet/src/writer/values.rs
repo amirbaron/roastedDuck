@@ -2,10 +2,13 @@
 //! `StandardColumnWriter`, `BooleanColumnWriter`, `FixedDecimalColumnWriter` and
 //! `EnumColumnWriter`): dictionaries, page encodings and statistics.
 
+use std::ops::Range;
+
 use roastedduck_common::{Error, Result};
-use roastedduck_types::{Vector, VectorKind};
+use roastedduck_types::{ValidityMask, Vector, VectorKind};
 
 use super::bloom::BloomFilter;
+use super::dictionary::Dictionary;
 use super::encoders::{BssEncoder, DbpEncoder, DlbaEncoder, RleBpEncoder};
 use super::stats::{
     BooleanStatistics, DecimalStatistics, StringStatistics, WriterStatistics, decimal_to_bytes,
@@ -59,14 +62,15 @@ pub trait ValueWriter: Send + std::fmt::Debug {
         self.init_stats();
         stats
     }
-    /// Whether every plain value has the same size (`TypeIsConstantSize`).
-    fn is_constant_size(&self) -> bool {
-        true
-    }
     /// The estimated encoded size of a row (`GetRowSize`).
     fn row_size(&self, vector: &Vector, row: usize) -> usize;
-    /// Starts a page holding `value_count` values (`InitializePageState`).
-    fn begin_page(&mut self, value_count: usize);
+    /// The estimated encoded size of the valid rows among the first `count`, by default of
+    /// values that all have the same size (`TypeIsConstantSize`).
+    fn rows_size(&self, vector: &Vector, count: usize) -> usize {
+        vector.validity().count_valid(0..count) * self.row_size(vector, 0)
+    }
+    /// Starts a page holding `value_count` values of the estimated size (`InitializePageState`).
+    fn begin_page(&mut self, value_count: usize, estimated_size: usize);
     /// Encodes rows `start..end` of `vector` (`WriteVector`).
     fn write_vector(&mut self, out: &mut Vec<u8>, vector: &Vector, start: usize, end: usize) -> Result<()>;
     /// Completes the page (`FlushPageState`).
@@ -107,57 +111,32 @@ enum PageEncoder {
     },
 }
 
-/// `PrimitiveDictionary`: the distinct values of a row group in first-seen order, with
-/// their plain encodings, until it would exceed its limits.
-#[derive(Debug)]
-struct Dictionary<K> {
-    indexes: super::types::FastMap<K, u32>,
-    /// The plain-encoded values in index order (`target_stream`).
-    target: Vec<u8>,
-    maximum_size: usize,
-    /// The largest `target` allowed for string values.
-    maximum_target_capacity: usize,
-    full: bool,
-    /// Bloom filter hashes of the values, in index order.
-    hashes: Vec<u64>,
-}
-
-impl<K: Eq + std::hash::Hash> Dictionary<K> {
-    fn new(maximum_size: usize, maximum_target_capacity: usize) -> Self {
-        Self {
-            indexes: super::types::FastMap::default(),
-            target: Vec::new(),
-            maximum_size,
-            maximum_target_capacity,
-            full: false,
-            hashes: Vec::new(),
+/// Visits the rows of `rows` that are valid.
+#[inline]
+fn for_each_valid(
+    validity: &ValidityMask,
+    rows: Range<usize>,
+    mut visit: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    if validity.count_valid(rows.clone()) == rows.len() {
+        return rows.into_iter().try_for_each(visit);
+    }
+    for row in rows {
+        if validity.is_valid(row) {
+            visit(row)?;
         }
     }
-
-    fn len(&self) -> usize {
-        self.indexes.len()
-    }
-
-    fn reset(&mut self) {
-        self.indexes = super::types::FastMap::default();
-        self.target = Vec::new();
-        self.hashes = Vec::new();
-    }
+    Ok(())
 }
 
 /// `StandardColumnWriter<SRC, TGT, OP>`.
 #[derive(Debug)]
 pub struct StandardWriter<T: WriteType> {
     encoding: Encoding,
-    total_value_count: usize,
-    total_string_size: usize,
     key_bit_width: u8,
-    dictionary: Dictionary<T::Key>,
-    /// Statistics of the dictionary values, used when the dictionary is written.
-    dictionary_stats: Option<T::Stats>,
+    dictionary: Dictionary<T>,
     stats: Option<T::Stats>,
     page: PageEncoder,
-    is_string: bool,
     /// Whether dictionary pages update the statistics per row (`STATS_PER_OCCURRENCE`, or the
     /// page index, which needs the bounds of every page).
     stats_per_occurrence: bool,
@@ -168,51 +147,15 @@ where
     T::Key: std::fmt::Debug,
     T::Stats: std::fmt::Debug,
 {
-    pub fn new(is_string: bool) -> Self {
+    pub fn new() -> Self {
         Self {
             encoding: Encoding::PLAIN,
-            total_value_count: 0,
-            total_string_size: 0,
             key_bit_width: 0,
             dictionary: Dictionary::new(0, 0),
-            dictionary_stats: None,
             stats: None,
             page: PageEncoder::Plain,
-            is_string,
             stats_per_occurrence: T::STATS_PER_OCCURRENCE,
         }
-    }
-
-    /// `PrimitiveDictionary::Insert<true>`.
-    fn insert(&mut self, src: T::Src<'_>) -> Result<()> {
-        if self.dictionary.full {
-            return Ok(());
-        }
-        if T::lookup(&self.dictionary.indexes, src).is_some() {
-            return Ok(());
-        }
-        let key = T::key(src);
-        let size = self.dictionary.len();
-        if size + 1 > self.dictionary.maximum_size {
-            self.dictionary.full = true;
-            return Ok(());
-        }
-        let before = self.dictionary.target.len();
-        T::write_plain(src, &mut self.dictionary.target)?;
-        if self.is_string && self.dictionary.target.len() > self.dictionary.maximum_target_capacity {
-            self.dictionary.target.truncate(before);
-            self.dictionary.full = true;
-            return Ok(());
-        }
-        self.dictionary.indexes.insert(key, size as u32);
-        self.dictionary.hashes.push(T::hash(src)?);
-        if let Some(extra) = T::extra_hash(src) {
-            self.dictionary.hashes.push(extra);
-        }
-        if let Some(stats) = &mut self.dictionary_stats {
-            T::update_stats(stats, src)?;
-        }
-        Ok(())
     }
 
     fn update_stats(&mut self, src: T::Src<'_>) -> Result<()> {
@@ -235,13 +178,10 @@ where
     fn begin_row_group(&mut self, num_rows: usize, options: &WriterOptions) {
         let maximum_size = options.dictionary_size_limit.unwrap_or(num_rows / 5);
         self.dictionary = Dictionary::new(maximum_size, options.string_dictionary_page_size_limit);
-        self.dictionary_stats = Some(T::new_stats());
         self.encoding = match options.version {
             ParquetVersion::V1 => Encoding::PLAIN_DICTIONARY,
             ParquetVersion::V2 => Encoding::RLE_DICTIONARY,
         };
-        self.total_value_count = 0;
-        self.total_string_size = 0;
         self.key_bit_width = 0;
         self.stats_per_occurrence = T::STATS_PER_OCCURRENCE || options.write_page_index;
     }
@@ -257,36 +197,28 @@ where
         levels_len: usize,
         count: usize,
     ) -> Result<()> {
-        // Which entries hold no value of this column.
-        let is_empty = parent
-            .and_then(|parent| parent.is_empty.get(levels_len..))
-            .filter(|is_empty| !is_empty.is_empty());
-        let vcount = is_empty.map_or(count, <[u8]>::len);
-        let validity = vector.validity();
-        if validity.count_valid(0..count) == 0 {
+        if self.dictionary.is_full() {
             return Ok(());
         }
+        // The entries that hold no value of this column are not in the vector.
+        let rows = parent
+            .and_then(|parent| parent.is_empty.get(levels_len..))
+            .filter(|is_empty| !is_empty.is_empty())
+            .map_or(count, |is_empty| {
+                is_empty.iter().filter(|&&is_empty| is_empty == 0).count()
+            });
         let batch = T::batch(vector);
-        let mut vector_index = 0;
-        for i in 0..vcount {
-            if is_empty.is_some_and(|is_empty| is_empty[i] != 0) {
-                continue;
-            }
-            if validity.is_valid(vector_index) {
-                let src = T::get(batch, vector_index);
-                self.insert(src)?;
-                self.total_value_count += 1;
-                self.total_string_size += T::string_bytes(src).map_or(0, <[u8]>::len);
-            }
-            vector_index += 1;
+        let validity = vector.validity();
+        if validity.count_valid(0..rows) == rows {
+            return self.dictionary.insert_rows(batch, 0..rows);
         }
-        Ok(())
+        self.dictionary
+            .insert_rows(batch, (0..rows).filter(|&row| validity.is_valid(row)))
     }
 
     fn finalize_analyze(&mut self, options: &WriterOptions) {
-        if self.dictionary.len() == 0 || self.dictionary.full {
+        if self.dictionary.len() == 0 || self.dictionary.is_full() {
             self.dictionary.reset();
-            self.dictionary_stats = None;
             self.encoding = match options.version {
                 ParquetVersion::V1 => Encoding::PLAIN,
                 ParquetVersion::V2 => match T::FALLBACK {
@@ -313,19 +245,27 @@ where
         self.stats.as_ref().map(|stats| stats as &dyn WriterStatistics)
     }
 
-    fn is_constant_size(&self) -> bool {
-        T::is_constant_size()
-    }
-
     fn row_size(&self, vector: &Vector, row: usize) -> usize {
         if self.has_dictionary() {
             usize::from(self.key_bit_width).div_ceil(8)
         } else {
-            T::row_size(T::src(vector, row))
+            T::row_size(T::get(T::batch(vector), row))
         }
     }
 
-    fn begin_page(&mut self, value_count: usize) {
+    fn rows_size(&self, vector: &Vector, count: usize) -> usize {
+        let validity = vector.validity();
+        if self.has_dictionary() || T::is_constant_size() {
+            return validity.count_valid(0..count) * self.row_size(vector, 0);
+        }
+        let batch = T::batch(vector);
+        (0..count)
+            .filter(|&row| validity.is_valid(row))
+            .map(|row| T::row_size(T::get(batch, row)))
+            .sum()
+    }
+
+    fn begin_page(&mut self, value_count: usize, estimated_size: usize) {
         self.page = match self.encoding {
             Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY => {
                 let bit_width = bit_width_from_value_count(self.dictionary.len() as u64);
@@ -340,7 +280,7 @@ where
                 initialized: false,
             },
             Encoding::DELTA_LENGTH_BYTE_ARRAY => PageEncoder::DeltaLengthByteArray {
-                encoder: DlbaEncoder::new(value_count as u64, self.total_string_size),
+                encoder: DlbaEncoder::new(value_count as u64, estimated_size),
                 initialized: false,
             },
             Encoding::BYTE_STREAM_SPLIT => {
@@ -359,9 +299,11 @@ where
 
     fn write_vector(&mut self, out: &mut Vec<u8>, vector: &Vector, start: usize, end: usize) -> Result<()> {
         let validity = vector.validity().clone();
-        if validity.count_valid(start..end) == 0 {
+        let valid = validity.count_valid(start..end);
+        if valid == 0 {
             return Ok(());
         }
+        let all_valid = valid == end - start;
         let batch = T::batch(vector);
         let mut page = std::mem::replace(&mut self.page, PageEncoder::Plain);
         let result = (|| -> Result<()> {
@@ -371,22 +313,22 @@ where
                     bit_width,
                     written_value,
                 } => {
-                    for row in start..end {
-                        if !validity.is_valid(row) {
-                            continue;
-                        }
-                        if !*written_value {
-                            out.push(*bit_width);
-                            encoder.begin_write();
-                            *written_value = true;
-                        }
-                        let src = T::get(batch, row);
-                        let index = T::lookup(&self.dictionary.indexes, src)
-                            .ok_or_else(|| Error::internal("value missing from the Parquet dictionary"))?;
-                        if self.stats_per_occurrence {
-                            self.update_stats(src)?;
-                        }
-                        encoder.write_value(out, index);
+                    // There is a value, as the vector has a valid row.
+                    if !*written_value {
+                        out.push(*bit_width);
+                        encoder.begin_write();
+                        *written_value = true;
+                    }
+                    if self.stats_per_occurrence {
+                        for_each_valid(&validity, start..end, |row| self.update_stats(T::get(batch, row)))?;
+                    }
+                    let lookup = self.dictionary.lookup();
+                    let write = |indexes: &[u32]| encoder.write_values(out, indexes);
+                    if all_valid {
+                        lookup.visit_indexes(batch, start..end, write)?;
+                    } else {
+                        let rows = (start..end).filter(|&row| validity.is_valid(row));
+                        lookup.visit_indexes(batch, rows, write)?;
                     }
                 }
                 PageEncoder::DeltaBinaryPacked { encoder, initialized } => {
@@ -438,6 +380,9 @@ where
                         T::write_plain(src, &mut bytes)?;
                         encoder.write_value(&bytes);
                     }
+                }
+                PageEncoder::Plain if all_valid => {
+                    T::write_plain_rows(batch, start..end, self.stats.as_mut(), out)?;
                 }
                 PageEncoder::Plain => {
                     for row in start..end {
@@ -505,31 +450,31 @@ where
     }
 
     fn flush_dictionary(&mut self, options: &WriterOptions) -> Result<DictionaryPage> {
-        let bloom_filter = options.enable_bloom_filters.then(|| {
+        let bloom_filter = options.enable_bloom_filters.then(|| -> Result<_> {
             let mut filter = BloomFilter::new(
                 self.dictionary.len() * T::BLOOM_ENTRIES_PER_VALUE,
                 options.bloom_filter_false_positive_ratio,
             );
-            for &hash in &self.dictionary.hashes {
-                filter.insert(hash);
-            }
-            filter
+            self.dictionary.for_each(|src| {
+                filter.insert(T::hash(src)?);
+                if let Some(hash) = T::extra_hash(src) {
+                    filter.insert(hash);
+                }
+                Ok(())
+            })?;
+            Ok(filter)
         });
         // The dictionary values make the statistics, unless every row updated them or the
         // chunk statistics are the merged page statistics (page index).
-        let dictionary_stats = self.dictionary_stats.take();
-        if let (Some(dictionary_stats), true, false, false) = (
-            dictionary_stats,
-            self.stats.is_some(),
-            self.stats_per_occurrence,
-            options.write_page_index,
-        ) {
-            self.stats = Some(dictionary_stats);
+        if !self.stats_per_occurrence
+            && let Some(stats) = &mut self.stats
+        {
+            self.dictionary.for_each(|src| T::update_stats(stats, src))?;
         }
         Ok(DictionaryPage {
-            page: std::mem::take(&mut self.dictionary.target),
+            page: self.dictionary.take_target(),
             count: self.dictionary.len(),
-            bloom_filter,
+            bloom_filter: bloom_filter.transpose()?,
         })
     }
 }
@@ -559,7 +504,7 @@ impl ValueWriter for BooleanWriter {
     fn row_size(&self, _: &Vector, _: usize) -> usize {
         1
     }
-    fn begin_page(&mut self, _: usize) {
+    fn begin_page(&mut self, _: usize, _: usize) {
         self.byte = 0;
         self.byte_position = 0;
     }
@@ -614,7 +559,7 @@ impl ValueWriter for FixedDecimalWriter {
     fn row_size(&self, _: &Vector, _: usize) -> usize {
         16
     }
-    fn begin_page(&mut self, _: usize) {}
+    fn begin_page(&mut self, _: usize, _: usize) {}
     fn write_vector(&mut self, out: &mut Vec<u8>, vector: &Vector, start: usize, end: usize) -> Result<()> {
         let validity = vector.validity();
         for (row, &value) in vector.values::<i128>().iter().enumerate().take(end).skip(start) {
@@ -657,14 +602,29 @@ impl EnumWriter {
         }
     }
 
-    fn index(vector: &Vector, row: usize) -> Result<u32> {
-        use roastedduck_types::PhysicalType as P;
-        Ok(match vector.logical_type().physical_type() {
-            P::UInt8 => u32::from(vector.values::<u8>()[row]),
-            P::UInt16 => u32::from(vector.values::<u16>()[row]),
-            P::UInt32 => vector.values::<u32>()[row],
-            _ => return Err(Error::internal("Unsupported internal enum type")),
-        })
+    fn write_indexes<T: Copy + Eq + Into<u32>>(
+        &mut self,
+        out: &mut Vec<u8>,
+        indexes: &[T],
+        validity: &ValidityMask,
+        start: usize,
+    ) {
+        let mut mark_seen = |index: T| {
+            if let Some(seen) = self.seen.get_mut(index.into() as usize) {
+                *seen = true;
+            }
+        };
+        if validity.count_valid(start..start + indexes.len()) == indexes.len() {
+            indexes.iter().copied().for_each(mark_seen);
+            self.encoder.write_values(out, indexes);
+            return;
+        }
+        for (row, &index) in indexes.iter().enumerate() {
+            if validity.is_valid(start + row) {
+                mark_seen(index);
+                self.encoder.write_value(out, index.into());
+            }
+        }
     }
 }
 
@@ -688,26 +648,26 @@ impl ValueWriter for EnumWriter {
     fn row_size(&self, _: &Vector, _: usize) -> usize {
         usize::from(self.bit_width).div_ceil(8)
     }
-    fn begin_page(&mut self, _: usize) {
+    fn begin_page(&mut self, _: usize, _: usize) {
         self.encoder = RleBpEncoder::new(self.bit_width);
         self.written_value = false;
     }
     fn write_vector(&mut self, out: &mut Vec<u8>, vector: &Vector, start: usize, end: usize) -> Result<()> {
+        use roastedduck_types::PhysicalType as P;
         let validity = vector.validity();
-        for row in start..end {
-            if !validity.is_valid(row) {
-                continue;
-            }
-            if !self.written_value {
-                out.push(self.bit_width);
-                self.encoder.begin_write();
-                self.written_value = true;
-            }
-            let index = Self::index(vector, row)?;
-            if let Some(seen) = self.seen.get_mut(index as usize) {
-                *seen = true;
-            }
-            self.encoder.write_value(out, index);
+        if validity.count_valid(start..end) == 0 {
+            return Ok(());
+        }
+        if !self.written_value {
+            out.push(self.bit_width);
+            self.encoder.begin_write();
+            self.written_value = true;
+        }
+        match vector.logical_type().physical_type() {
+            P::UInt8 => self.write_indexes(out, &vector.values::<u8>()[start..end], validity, start),
+            P::UInt16 => self.write_indexes(out, &vector.values::<u16>()[start..end], validity, start),
+            P::UInt32 => self.write_indexes(out, &vector.values::<u32>()[start..end], validity, start),
+            _ => return Err(Error::internal("Unsupported internal enum type")),
         }
         Ok(())
     }

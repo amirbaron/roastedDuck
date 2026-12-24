@@ -388,6 +388,10 @@ impl ColumnDataCollectionSegment {
                 if !pins.iter().any(|pinned| Arc::ptr_eq(pinned, pin)) {
                     pins.push(Arc::clone(pin));
                 }
+                if new_base == swizzle.ptr {
+                    // The heap is where it was when the strings were written.
+                    continue;
+                }
                 let start = v_offset + swizzle.offset as usize;
                 let rows = &mut strings[start..start + swizzle.count as usize];
                 for (row, string_slot) in (start..).zip(rows.iter_mut()) {

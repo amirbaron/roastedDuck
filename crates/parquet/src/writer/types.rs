@@ -3,12 +3,13 @@
 //! `ParquetStringOperator`, `ParquetUUIDOperator`, `ParquetIntervalOperator`,
 //! `ParquetTimeTZOperator`, `ParquetHugeintOperator`, ...).
 
-use std::hash::Hash;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 use roastedduck_common::{Error, ErrorKind, Result};
-use roastedduck_types::{NativeType, Vector};
+use roastedduck_types::{NativeType, StringT, Vector};
 
+use super::dictionary::{DictionaryValue, StringKey, StringProbe, string_key, value_key};
 use super::stats::{
     BytesStatistics, NoStatistics, NumericStatistics, StatValue, StringStatistics, WriterStatistics,
 };
@@ -27,8 +28,8 @@ pub enum FallbackEncoding {
 pub trait WriteType: Send + std::fmt::Debug + 'static {
     /// The value in the DuckDB vector (`SRC`).
     type Src<'a>: Copy;
-    /// The dictionary identity of a source value (`PrimitiveDictionary` compares `SRC`s).
-    type Key: Eq + Hash + Send + std::fmt::Debug;
+    /// What a dictionary keeps of a source value: the value, or where its bytes are.
+    type Key: Copy + Default + Send + std::fmt::Debug;
     /// The statistics collected over the Parquet values.
     type Stats: WriterStatistics + std::fmt::Debug + 'static;
 
@@ -41,17 +42,39 @@ pub trait WriteType: Send + std::fmt::Debug + 'static {
     type Batch<'a>: Copy;
     fn batch(vector: &Vector) -> Self::Batch<'_>;
     fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_>;
-    fn src(vector: &Vector, row: usize) -> Self::Src<'_> {
-        Self::get(Self::batch(vector), row)
-    }
-    fn key(src: Self::Src<'_>) -> Self::Key;
-    /// The dictionary index of a value (without building its key when it can be
-    /// looked up by reference).
-    fn lookup(indexes: &FastMap<Self::Key, u32>, src: Self::Src<'_>) -> Option<u32> {
-        indexes.get(&Self::key(src)).copied()
-    }
+    /// What a dictionary looks for a value with.
+    type Probe<'a>: Copy;
+    fn probe(batch: Self::Batch<'_>, row: usize) -> Self::Probe<'_>;
+    /// The hash of a value in a dictionary, which uses its upper 32 bits.
+    fn dictionary_hash(probe: Self::Probe<'_>) -> u64;
+    /// The key of a value whose plain encoding starts at `offset` of the dictionary page.
+    fn key(src: Self::Src<'_>, hash: u64, offset: usize) -> Self::Key;
+    /// The upper 32 bits (at least) of the hash of the value with this key.
+    fn key_hash(key: &Self::Key) -> u64;
+    /// Whether the value is the one with this key in the dictionary page `target`.
+    fn matches(key: &Self::Key, probe: Self::Probe<'_>, hash: u64, target: &[u8]) -> bool;
+    /// The value with this key in the dictionary page `target`.
+    fn value<'a>(key: &Self::Key, target: &'a [u8]) -> Self::Src<'a>;
     /// Appends the plain encoding of the Parquet value (`WriteToStream`).
     fn write_plain(src: Self::Src<'_>, out: &mut Vec<u8>) -> Result<()>;
+    /// Appends the plain encodings of all of `rows` and updates the statistics with them
+    /// (`TemplatedWritePlain<ALL_VALID>`).
+    fn write_plain_rows(
+        batch: Self::Batch<'_>,
+        rows: Range<usize>,
+        stats: Option<&mut Self::Stats>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if let Some(stats) = stats {
+            for row in rows.clone() {
+                Self::update_stats(stats, Self::get(batch, row))?;
+            }
+        }
+        for row in rows {
+            Self::write_plain(Self::get(batch, row), out)?;
+        }
+        Ok(())
+    }
     /// Updates the statistics with the value (`HandleStats`).
     fn update_stats(stats: &mut Self::Stats, src: Self::Src<'_>) -> Result<()>;
     /// The xxHash64 of the Parquet value for bloom filters (`XXHash64`).
@@ -86,70 +109,16 @@ pub trait WriteType: Send + std::fmt::Debug + 'static {
     const STATS_PER_OCCURRENCE: bool = false;
 }
 
-/// A fast hasher for the dictionaries (multiply-rotate with a final fold).
-#[derive(Default, Clone, Copy, Debug)]
-pub struct FastHasher(u64);
-
-const FAST_HASH_K: u64 = 0xf135_7aea_2e62_a9c5;
-
-impl FastHasher {
-    #[inline]
-    fn add(&mut self, value: u64) {
-        self.0 = (self.0.rotate_left(26) ^ value).wrapping_mul(FAST_HASH_K);
-    }
-}
-
-impl std::hash::Hasher for FastHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.add(u64::from_le_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut last = [0u8; 8];
-            last[..rest.len()].copy_from_slice(rest);
-            self.add(u64::from_le_bytes(last));
-        }
-    }
-    #[inline]
-    fn write_u8(&mut self, value: u8) {
-        self.add(u64::from(value));
-    }
-    #[inline]
-    fn write_u16(&mut self, value: u16) {
-        self.add(u64::from(value));
-    }
-    #[inline]
-    fn write_u32(&mut self, value: u32) {
-        self.add(u64::from(value));
-    }
-    #[inline]
-    fn write_u64(&mut self, value: u64) {
-        self.add(value);
-    }
-    #[inline]
-    fn write_usize(&mut self, value: usize) {
-        self.add(value as u64);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        let folded = u128::from(self.0) * u128::from(FAST_HASH_K);
-        (folded as u64) ^ ((folded >> 64) as u64)
-    }
-}
-
-/// The hash map of the dictionaries.
-pub type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
-
 /// `XXH64(data, len, 0)`.
 pub fn xxhash64(bytes: &[u8]) -> u64 {
     twox_hash::XxHash64::oneshot(0, bytes)
 }
 
 /// An integer or floating-point Parquet value.
-pub trait PlainNative: StatValue + Copy + Send + std::fmt::Debug + 'static {
+pub trait PlainNative: StatValue + Copy + Default + Send + std::fmt::Debug + 'static {
     fn to_le(self, out: &mut Vec<u8>);
+    /// Appends the bytes of all `values`.
+    fn extend_le(values: impl ExactSizeIterator<Item = Self>, out: &mut Vec<u8>);
     fn as_delta(self) -> i64;
 }
 
@@ -159,6 +128,15 @@ macro_rules! plain_native {
             #[inline]
             fn to_le(self, out: &mut Vec<u8>) {
                 out.extend_from_slice(&self.to_le_bytes());
+            }
+            #[inline]
+            fn extend_le(values: impl ExactSizeIterator<Item = Self>, out: &mut Vec<u8>) {
+                let start = out.len();
+                out.resize(start + values.len() * size_of::<Self>(), 0);
+                let (slots, _) = out[start..].as_chunks_mut::<{ size_of::<$ty>() }>();
+                for (slot, value) in slots.iter_mut().zip(values) {
+                    *slot = value.to_le_bytes();
+                }
             }
             #[inline]
             fn as_delta(self) -> i64 {
@@ -171,7 +149,7 @@ plain_native!(i32, i64, u32, u64, f32, f64);
 
 /// How a fixed-width DuckDB value converts to a Parquet value.
 pub trait NumericCast: Send + std::fmt::Debug + 'static {
-    type Src: NativeType + Copy + Eq + Hash + std::fmt::Debug;
+    type Src: NativeType + DictionaryValue + Eq + std::fmt::Debug;
     type Tgt: PlainNative;
     const PARQUET_TYPE: Type;
     const FALLBACK: FallbackEncoding;
@@ -206,13 +184,31 @@ impl<C: NumericCast> WriteType for Numeric<C> {
     fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
         batch[row]
     }
-    #[inline]
-    fn key(src: C::Src) -> C::Src {
-        src
-    }
+    value_key!();
     #[inline]
     fn write_plain(src: C::Src, out: &mut Vec<u8>) -> Result<()> {
         C::cast(src)?.to_le(out);
+        Ok(())
+    }
+    fn write_plain_rows(
+        batch: Self::Batch<'_>,
+        rows: Range<usize>,
+        stats: Option<&mut Self::Stats>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        // A few values at a time: converted, then compared and written.
+        let mut converted = [C::Tgt::default(); 256];
+        let mut stats = stats;
+        for values in batch[rows].chunks(converted.len()) {
+            let converted = &mut converted[..values.len()];
+            for (slot, &value) in converted.iter_mut().zip(values) {
+                *slot = C::cast(value)?;
+            }
+            if let Some(stats) = &mut stats {
+                stats.update_all(converted);
+            }
+            C::Tgt::extend_le(converted.iter().copied(), out);
+        }
         Ok(())
     }
     #[inline]
@@ -381,9 +377,7 @@ impl<const UNIT: u64> WriteType for TimestampInt96<UNIT> {
     fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
         batch[row]
     }
-    fn key(src: i64) -> i64 {
-        src
-    }
+    value_key!();
     fn write_plain(src: i64, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&Self::impala(src)?);
         Ok(())
@@ -404,29 +398,11 @@ impl<const UNIT: u64> WriteType for TimestampInt96<UNIT> {
 #[derive(Debug)]
 pub struct Float<T>(PhantomData<T>);
 
-/// The dictionary key of a float (2.0.1's `double_na_equal` / `float_na_equal`): NaNs are one
-/// key, and `0.0` and `-0.0` are two, since the comparison checks the sign bit as well.
-#[derive(Clone, Copy, Debug)]
-pub struct FloatKey(u64, bool);
-
-impl PartialEq for FloatKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.1 == other.1
-    }
-}
-impl Eq for FloatKey {}
-impl Hash for FloatKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
-        self.1.hash(state);
-    }
-}
-
 macro_rules! float_type {
     ($ty:ty, $parquet:ident) => {
         impl WriteType for Float<$ty> {
             type Src<'a> = $ty;
-            type Key = FloatKey;
+            type Key = $ty;
             type Stats = NumericStatistics<$ty>;
             const PARQUET_TYPE: Type = Type::$parquet;
             const FALLBACK: FallbackEncoding = FallbackEncoding::ByteStreamSplit;
@@ -444,17 +420,55 @@ macro_rules! float_type {
             fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
                 batch[row]
             }
+            type Probe<'a> = $ty;
             #[inline]
-            fn key(src: $ty) -> FloatKey {
-                if src.is_nan() {
-                    FloatKey(0, true)
+            fn probe(batch: Self::Batch<'_>, row: usize) -> Self::Probe<'_> {
+                batch[row]
+            }
+            #[inline]
+            fn dictionary_hash(src: $ty) -> u64 {
+                // All NaNs are one value.
+                let bits = if src.is_nan() {
+                    <$ty>::NAN.to_bits()
                 } else {
-                    FloatKey(src.to_bits() as u64, false)
-                }
+                    src.to_bits()
+                };
+                bits.dictionary_hash()
+            }
+            #[inline]
+            fn key(src: $ty, _: u64, _: usize) -> $ty {
+                src
+            }
+            #[inline]
+            fn key_hash(key: &$ty) -> u64 {
+                Self::dictionary_hash(*key)
+            }
+            #[inline]
+            fn matches(key: &$ty, src: $ty, _: u64, _: &[u8]) -> bool {
+                // `double_na_equal` / `float_na_equal`: NaNs are equal, and `0.0` and `-0.0` are
+                // not, since the comparison checks the sign bit as well.
+                key.to_bits() == src.to_bits() || (key.is_nan() && src.is_nan())
+            }
+            #[inline]
+            fn value<'a>(key: &$ty, _: &'a [u8]) -> $ty {
+                *key
             }
             #[inline]
             fn write_plain(src: $ty, out: &mut Vec<u8>) -> Result<()> {
                 out.extend_from_slice(&src.to_le_bytes());
+                Ok(())
+            }
+            fn write_plain_rows(
+                batch: Self::Batch<'_>,
+                rows: Range<usize>,
+                stats: Option<&mut Self::Stats>,
+                out: &mut Vec<u8>,
+            ) -> Result<()> {
+                let values = &batch[rows];
+                if let Some(stats) = stats {
+                    stats.update_all(values);
+                }
+                <$ty>::extend_le(values.iter().copied(), out);
                 Ok(())
             }
             #[inline]
@@ -497,9 +511,7 @@ macro_rules! huge_type {
             fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
                 batch[row]
             }
-            fn key(src: $ty) -> $ty {
-                src
-            }
+            value_key!();
             fn write_plain(src: $ty, out: &mut Vec<u8>) -> Result<()> {
                 out.extend_from_slice(&(src as f64).to_le_bytes());
                 Ok(())
@@ -519,13 +531,38 @@ macro_rules! huge_type {
 huge_type!(i128);
 huge_type!(u128);
 
+/// The values of a flat vector of strings.
+#[derive(Clone, Copy, Debug)]
+pub struct Strings<'a> {
+    vector: &'a Vector,
+    values: &'a [StringT],
+}
+
+impl<'a> Strings<'a> {
+    fn new(vector: &'a Vector) -> Self {
+        Self {
+            vector,
+            values: vector.values::<StringT>(),
+        }
+    }
+    #[inline]
+    fn get(self, row: usize) -> &'a [u8] {
+        self.vector.string_value(&self.values[row])
+    }
+    #[inline]
+    fn probe(self, row: usize) -> StringProbe<'a> {
+        let value = &self.values[row];
+        StringProbe::new(value, self.vector.string_value(value))
+    }
+}
+
 /// VARCHAR / BLOB values (`ParquetStringOperator` / `ParquetBlobOperator`).
 #[derive(Debug)]
 pub struct Bytes<const BLOB: bool>;
 
 impl<const BLOB: bool> WriteType for Bytes<BLOB> {
     type Src<'a> = &'a [u8];
-    type Key = Box<[u8]>;
+    type Key = StringKey;
     type Stats = StringStatistics;
     const PARQUET_TYPE: Type = Type::BYTE_ARRAY;
     const FALLBACK: FallbackEncoding = FallbackEncoding::DeltaLengthByteArray;
@@ -533,22 +570,15 @@ impl<const BLOB: bool> WriteType for Bytes<BLOB> {
     fn new_stats() -> StringStatistics {
         StringStatistics::new(BLOB)
     }
-    type Batch<'a> = &'a Vector;
-    #[inline]
+    type Batch<'a> = Strings<'a>;
     fn batch(vector: &Vector) -> Self::Batch<'_> {
-        vector
+        Strings::new(vector)
     }
     #[inline]
     fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
-        batch.string_bytes(row)
+        batch.get(row)
     }
-    fn key(src: &[u8]) -> Box<[u8]> {
-        src.into()
-    }
-    #[inline]
-    fn lookup(indexes: &FastMap<Box<[u8]>, u32>, src: &[u8]) -> Option<u32> {
-        indexes.get(src).copied()
-    }
+    string_key!();
     #[inline]
     fn write_plain(src: &[u8], out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&(src.len() as u32).to_le_bytes());
@@ -563,6 +593,7 @@ impl<const BLOB: bool> WriteType for Bytes<BLOB> {
     fn hash(src: &[u8]) -> Result<u64> {
         Ok(xxhash64(src))
     }
+    #[inline]
     fn row_size(src: &[u8]) -> usize {
         4 + src.len()
     }
@@ -580,7 +611,7 @@ pub struct Geometry;
 
 impl WriteType for Geometry {
     type Src<'a> = &'a [u8];
-    type Key = Box<[u8]>;
+    type Key = StringKey;
     type Stats = super::stats::GeoStatistics;
     const PARQUET_TYPE: Type = Type::BYTE_ARRAY;
     const FALLBACK: FallbackEncoding = FallbackEncoding::DeltaLengthByteArray;
@@ -588,22 +619,15 @@ impl WriteType for Geometry {
     fn new_stats() -> super::stats::GeoStatistics {
         super::stats::GeoStatistics::default()
     }
-    type Batch<'a> = &'a Vector;
-    #[inline]
+    type Batch<'a> = Strings<'a>;
     fn batch(vector: &Vector) -> Self::Batch<'_> {
-        vector
+        Strings::new(vector)
     }
     #[inline]
     fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
-        batch.string_bytes(row)
+        batch.get(row)
     }
-    fn key(src: &[u8]) -> Box<[u8]> {
-        src.into()
-    }
-    #[inline]
-    fn lookup(indexes: &FastMap<Box<[u8]>, u32>, src: &[u8]) -> Option<u32> {
-        indexes.get(src).copied()
-    }
+    string_key!();
     #[inline]
     fn write_plain(src: &[u8], out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&(src.len() as u32).to_le_bytes());
@@ -618,6 +642,7 @@ impl WriteType for Geometry {
     fn hash(src: &[u8]) -> Result<u64> {
         Ok(xxhash64(src))
     }
+    #[inline]
     fn row_size(src: &[u8]) -> usize {
         4 + src.len()
     }
@@ -654,9 +679,7 @@ impl WriteType for Uuid {
     fn get(batch: Self::Batch<'_>, row: usize) -> Self::Src<'_> {
         batch[row]
     }
-    fn key(src: i128) -> i128 {
-        src
-    }
+    value_key!();
     fn write_plain(src: i128, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&uuid_bytes(src));
         Ok(())
@@ -756,9 +779,7 @@ impl WriteType for IntervalType {
         micros.copy_from_slice(&bytes[8..16]);
         (months, days, i64::from_le_bytes(micros))
     }
-    fn key(src: IntervalParts) -> IntervalParts {
-        src
-    }
+    value_key!();
     fn write_plain(src: IntervalParts, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(&interval_bytes(src)?);
         Ok(())
@@ -810,9 +831,13 @@ mod tests {
     #[test]
     fn float_dictionary_keys_keep_the_zero_sign() {
         // `double_na_equal::operator==`: NaNs are equal, zeros compare their sign bit too.
-        assert_ne!(<Float<f64>>::key(-0.0), <Float<f64>>::key(0.0));
-        assert_ne!(<Float<f32>>::key(-0.0), <Float<f32>>::key(0.0));
-        assert_eq!(<Float<f64>>::key(f64::NAN), <Float<f64>>::key(-f64::NAN));
-        assert_eq!(<Float<f64>>::key(1.5), <Float<f64>>::key(1.5));
+        let same = |a: f64, b: f64| {
+            let hash = <Float<f64>>::dictionary_hash(b);
+            <Float<f64>>::matches(&a, b, hash, &[]) && <Float<f64>>::key_hash(&a) == hash
+        };
+        assert!(!same(-0.0, 0.0));
+        assert!(same(f64::NAN, -f64::NAN));
+        assert!(same(1.5, 1.5));
+        assert!(!<Float<f32>>::matches(&-0.0, 0.0, 0, &[]));
     }
 }

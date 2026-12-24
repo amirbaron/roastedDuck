@@ -984,17 +984,19 @@ impl PrimitiveWriter {
         let empty_count: usize = is_empty.iter().map(|&is_empty| usize::from(is_empty != 0)).sum();
         let values = vcount - empty_count;
         let valid = validity.count_valid(0..values);
-        if valid == 0 || self.values.is_constant_size() {
-            let size = if valid == 0 { 0 } else { self.values.row_size(vector, 0) * valid };
-            let info = &mut self.page_info[page];
-            if info.estimated_page_size + size < page_size_limit {
-                // No value has to be looked at: they fit on the current page.
-                info.row_count += vcount;
-                info.empty_count += empty_count;
-                info.null_count += values - valid;
-                info.estimated_page_size += size;
-                return Ok(());
-            }
+        let size = if valid == 0 {
+            0
+        } else {
+            self.values.rows_size(vector, values)
+        };
+        let info = &mut self.page_info[page];
+        if info.estimated_page_size + size < page_size_limit {
+            // They all fit on the current page.
+            info.row_count += vcount;
+            info.empty_count += empty_count;
+            info.null_count += values - valid;
+            info.estimated_page_size += size;
+            return Ok(());
         }
         let mut vector_index = 0;
         for i in 0..vcount {
@@ -1115,7 +1117,7 @@ impl PrimitiveWriter {
         if no_nulls {
             encoder.write_many(&mut intermediate, u32::from(levels[0]), count as u64);
         } else {
-            encoder.write_levels(&mut intermediate, &levels[offset..offset + count]);
+            encoder.write_values(&mut intermediate, &levels[offset..offset + count]);
         }
         encoder.finish_write(&mut intermediate);
         out.extend_from_slice(&(intermediate.len() as u32).to_le_bytes());
@@ -1152,7 +1154,7 @@ impl PrimitiveWriter {
             info.row_count,
             no_nulls,
         );
-        self.values.begin_page(non_null);
+        self.values.begin_page(non_null, info.estimated_page_size);
         Ok(())
     }
 

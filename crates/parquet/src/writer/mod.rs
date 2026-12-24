@@ -4,6 +4,7 @@
 
 pub mod bloom;
 pub mod column;
+mod dictionary;
 pub mod encoders;
 pub mod stats;
 pub mod types;
@@ -663,12 +664,12 @@ fn apply_shredding(
     Ok(())
 }
 
-fn standard<T: types::WriteType>(is_string: bool) -> Box<dyn ValueWriter>
+fn standard<T: types::WriteType>() -> Box<dyn ValueWriter>
 where
     T::Key: std::fmt::Debug,
     T::Stats: std::fmt::Debug,
 {
-    Box::new(StandardWriter::<T>::new(is_string))
+    Box::new(StandardWriter::<T>::new())
 }
 
 /// The value writer of a leaf type (the leaf cases of `CreateWriterRecursive`).
@@ -680,18 +681,18 @@ fn primitive_values(ty: &LogicalType, write_timestamp_as_int96: bool) -> Result<
     };
     if write_timestamp_as_int96 {
         match ty.id() {
-            L::Timestamp | L::TimestampTz => return Ok(standard::<TimestampInt96<1_000_000>>(false)),
-            L::TimestampMs => return Ok(standard::<TimestampInt96<1_000>>(false)),
-            L::TimestampSec => return Ok(standard::<TimestampInt96<1>>(false)),
-            L::TimestampNs | L::TimestampTzNs => return Ok(standard::<TimestampInt96<1_000_000_000>>(false)),
+            L::Timestamp | L::TimestampTz => return Ok(standard::<TimestampInt96<1_000_000>>()),
+            L::TimestampMs => return Ok(standard::<TimestampInt96<1_000>>()),
+            L::TimestampSec => return Ok(standard::<TimestampInt96<1>>()),
+            L::TimestampNs | L::TimestampTzNs => return Ok(standard::<TimestampInt96<1_000_000_000>>()),
             _ => {}
         }
     }
     Ok(match ty.id() {
         L::Boolean => Box::new(BooleanWriter::default()),
-        L::TinyInt => standard::<Numeric<TinyInt>>(false),
-        L::SmallInt => standard::<Numeric<SmallInt>>(false),
-        L::Integer | L::Date => standard::<Numeric<Integer>>(false),
+        L::TinyInt => standard::<Numeric<TinyInt>>(),
+        L::SmallInt => standard::<Numeric<SmallInt>>(),
+        L::Integer | L::Date => standard::<Numeric<Integer>>(),
         L::BigInt
         | L::Time
         | L::TimeNs
@@ -699,31 +700,31 @@ fn primitive_values(ty: &LogicalType, write_timestamp_as_int96: bool) -> Result<
         | L::TimestampTz
         | L::TimestampMs
         | L::TimestampNs
-        | L::TimestampTzNs => standard::<Numeric<BigInt>>(false),
-        L::TimeTz => standard::<Numeric<TimeTz>>(false),
-        L::HugeInt => standard::<HugeIntAsDouble<i128>>(false),
-        L::UHugeInt => standard::<HugeIntAsDouble<u128>>(false),
-        L::TimestampSec => standard::<Numeric<TimestampSec>>(false),
-        L::UTinyInt => standard::<Numeric<UTinyInt>>(false),
-        L::USmallInt => standard::<Numeric<USmallInt>>(false),
-        L::UInteger => standard::<Numeric<UInteger>>(false),
-        L::UBigInt => standard::<Numeric<UBigInt>>(false),
-        L::Float => standard::<Float<f32>>(false),
-        L::Double => standard::<Float<f64>>(false),
+        | L::TimestampTzNs => standard::<Numeric<BigInt>>(),
+        L::TimeTz => standard::<Numeric<TimeTz>>(),
+        L::HugeInt => standard::<HugeIntAsDouble<i128>>(),
+        L::UHugeInt => standard::<HugeIntAsDouble<u128>>(),
+        L::TimestampSec => standard::<Numeric<TimestampSec>>(),
+        L::UTinyInt => standard::<Numeric<UTinyInt>>(),
+        L::USmallInt => standard::<Numeric<USmallInt>>(),
+        L::UInteger => standard::<Numeric<UInteger>>(),
+        L::UBigInt => standard::<Numeric<UBigInt>>(),
+        L::Float => standard::<Float<f32>>(),
+        L::Double => standard::<Float<f64>>(),
         L::Decimal => match ty.physical_type() {
-            PhysicalType::Int16 => standard::<Numeric<SmallInt>>(false),
-            PhysicalType::Int32 => standard::<Numeric<Integer>>(false),
-            PhysicalType::Int64 => standard::<Numeric<BigInt>>(false),
+            PhysicalType::Int16 => standard::<Numeric<SmallInt>>(),
+            PhysicalType::Int32 => standard::<Numeric<Integer>>(),
+            PhysicalType::Int64 => standard::<Numeric<BigInt>>(),
             _ => Box::new(FixedDecimalWriter::default()),
         },
-        L::Blob => standard::<Bytes<true>>(true),
-        L::Geometry => standard::<types::Geometry>(true),
-        L::Varchar => standard::<Bytes<false>>(true),
-        L::Uuid => standard::<Uuid>(false),
-        L::Interval => standard::<IntervalType>(false),
+        L::Blob => standard::<Bytes<true>>(),
+        L::Geometry => standard::<types::Geometry>(),
+        L::Varchar => standard::<Bytes<false>>(),
+        L::Uuid => standard::<Uuid>(),
+        L::Interval => standard::<IntervalType>(),
         L::Enum => Box::new(EnumWriter::new(ty.enum_values().unwrap_or_default().to_vec())),
         // All values are NULL: INT32 as physical type, only the definition levels matter.
-        L::SqlNull => standard::<Numeric<Integer>>(false),
+        L::SqlNull => standard::<Numeric<Integer>>(),
         _ => {
             return Err(Error::internal(roastedduck_common::byte_format!(
                 "Unsupported type \"{ty}\" in Parquet writer"
