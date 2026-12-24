@@ -238,11 +238,11 @@ impl InstanceState {
             return Ok(true);
         };
         // The system and temporary catalogs are no attached databases.
-        if !transaction
-            .attached
-            .iter()
-            .any(|attached| Arc::ptr_eq(attached, catalog))
-            || transaction.used.with_catalog(catalog).is_some()
+        if transaction.used.uses_catalog(catalog)
+            || !transaction
+                .attached
+                .iter()
+                .any(|attached| Arc::ptr_eq(attached, catalog))
         {
             return Ok(true);
         }
@@ -5056,7 +5056,15 @@ impl Connection {
     /// attached ones of their names, also after another connection detached them.
     fn resolved_catalogs(&self, default: &[u8]) -> Vec<Arc<Catalog>> {
         let mut catalogs = self.catalogs(default);
-        for referenced in self.used_databases.referenced_catalogs() {
+        let mut referenced = self.used_databases.referenced_catalogs();
+        if referenced.is_empty() {
+            return catalogs;
+        }
+        // Most are still attached.
+        let attached: std::collections::HashSet<_> =
+            catalogs.iter().map(|catalog| catalog.locks().database).collect();
+        referenced.retain(|catalog| !attached.contains(&catalog.locks().database));
+        for referenced in referenced {
             if let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| catalog.name().eq_ignore_ascii_case(&referenced.name()))
@@ -5849,6 +5857,9 @@ impl Connection {
             if let Some(deleter) = deleter {
                 deleter.try_delete();
             }
+        }
+        if let Some(attached) = &attached {
+            self.used_databases.use_database(attached)?;
         }
         Ok(attached)
     }

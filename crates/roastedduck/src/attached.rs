@@ -1,12 +1,15 @@
 //! Attached databases (DuckDB's `AttachedDatabase` and `DatabaseManager`): the database
 //! opened first and every `ATTACH`ed one, each with its own catalog, storage and WAL.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use roastedduck_ast::{AttachInfo, OnCreateConflict};
 use roastedduck_catalog::Catalog;
 use roastedduck_common::{ByteString, Error, ErrorKind, Result, byte_format};
 use roastedduck_storage::storage_manager::{InMemoryStorageManager, StorageManager};
+use roastedduck_storage::transaction::DatabaseId;
 use roastedduck_types::{LogicalTypeId, Value};
 
 use crate::AccessMode;
@@ -438,15 +441,29 @@ impl AttachedDatabase {
 /// catalog lookups add to it while binding (`DatabaseManager::GetDatabase(context, name)`).
 #[derive(Debug, Default)]
 pub(crate) struct UsedDatabases {
-    used: Mutex<Vec<UsedDatabase>>,
+    used: Mutex<Used>,
+}
+
+#[derive(Debug, Default)]
+struct Used {
+    databases: Vec<UsedDatabase>,
+    /// The positions in `databases`.
+    by_id: HashMap<DatabaseId, usize>,
+    /// The positions of the databases by their lowercase names when the transaction first used
+    /// them (`used_databases`). A database the transaction detached itself has none
+    /// (`MetaTransaction::DetachDatabase`).
+    by_name: HashMap<ByteString, usize>,
+}
+
+impl Used {
+    fn position(&self, database: &AttachedDatabase) -> Option<usize> {
+        self.by_id.get(&database.catalog.locks().database).copied()
+    }
 }
 
 #[derive(Debug)]
 struct UsedDatabase {
     database: Arc<AttachedDatabase>,
-    /// Whether the name still finds it: not after the transaction detached it itself
-    /// (`MetaTransaction::DetachDatabase` erases it from `used_databases`).
-    by_name: bool,
     /// Whether the transaction runs in it (`MetaTransaction::GetTransaction`, its
     /// `all_transactions`), not only names it: an invalidated database fails the commit
     /// or rollback only then.
@@ -454,7 +471,7 @@ struct UsedDatabase {
 }
 
 impl UsedDatabases {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<UsedDatabase>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Used> {
         self.used.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -462,102 +479,98 @@ impl UsedDatabases {
     /// error if its name already finds another database in this transaction (one detached
     /// and replaced by another connection meanwhile).
     pub fn use_database(&self, database: &Arc<AttachedDatabase>) -> Result<()> {
+        self.lock_used(database).map(|_| ())
+    }
+
+    /// [`UsedDatabases::use_database`], with the position of the database.
+    fn lock_used(
+        &self,
+        database: &Arc<AttachedDatabase>,
+    ) -> Result<(std::sync::MutexGuard<'_, Used>, usize)> {
         let mut used = self.lock();
-        if used.iter().any(|used| Arc::ptr_eq(&used.database, database)) {
-            return Ok(());
+        if let Some(position) = used.position(database) {
+            return Ok((used, position));
         }
         let name = database.name();
-        if used
-            .iter()
-            .any(|used| used.by_name && used.database.name().eq_ignore_ascii_case(&name))
-        {
-            return Err(Error::new_bytes(
-                ErrorKind::Transaction,
-                byte_format!(
-                    "Database name \"{name}\" was already used by a different database in this transaction - commit or \
-                     roll back the transaction before using the name for another database"
-                ),
-            ));
-        }
-        used.push(UsedDatabase {
+        let position = used.databases.len();
+        match used.by_name.entry(name.to_ascii_lowercase().into()) {
+            Entry::Vacant(entry) => entry.insert(position),
+            Entry::Occupied(_) => {
+                return Err(Error::new_bytes(
+                    ErrorKind::Transaction,
+                    byte_format!(
+                        "Database name \"{name}\" was already used by a different database in this transaction - commit or \
+                         roll back the transaction before using the name for another database"
+                    ),
+                ));
+            }
+        };
+        used.by_id.insert(database.catalog.locks().database, position);
+        used.databases.push(UsedDatabase {
             database: Arc::clone(database),
-            by_name: true,
             started: false,
         });
-        Ok(())
+        Ok((used, position))
     }
 
     /// `MetaTransaction::GetTransaction`: the transaction runs in `database`, which it
     /// then uses (see [`UsedDatabases::use_database`]).
     pub fn start(&self, database: &Arc<AttachedDatabase>) -> Result<()> {
-        self.use_database(database)?;
-        if let Some(used) = self
-            .lock()
-            .iter_mut()
-            .find(|used| Arc::ptr_eq(&used.database, database))
-        {
-            used.started = true;
-        }
+        let (mut used, position) = self.lock_used(database)?;
+        used.databases[position].started = true;
         Ok(())
     }
 
     /// `MetaTransaction::TryGetTransaction`: whether the transaction runs in `database`.
     pub fn is_started(&self, database: &Arc<AttachedDatabase>) -> bool {
-        self.lock()
-            .iter()
-            .any(|used| used.started && Arc::ptr_eq(&used.database, database))
+        let used = self.lock();
+        used.position(database)
+            .is_some_and(|position| used.databases[position].started)
     }
 
     /// `MetaTransaction::GetReferencedDatabase`: the database `name` finds in this
     /// transaction.
     pub fn get(&self, name: impl AsRef<[u8]>) -> Option<Arc<AttachedDatabase>> {
-        let name = name.as_ref();
-        self.lock()
-            .iter()
-            .find(|used| used.by_name && used.database.name().eq_ignore_ascii_case(name))
-            .map(|used| Arc::clone(&used.database))
+        let used = self.lock();
+        let position = *used.by_name.get(&*name.as_ref().to_ascii_lowercase())?;
+        Some(Arc::clone(&used.databases[position].database))
     }
 
-    /// The used database whose catalog is `catalog`.
-    pub fn with_catalog(&self, catalog: &Arc<Catalog>) -> Option<Arc<AttachedDatabase>> {
-        self.lock()
-            .iter()
-            .find(|used| Arc::ptr_eq(&used.database.catalog, catalog))
-            .map(|used| Arc::clone(&used.database))
+    /// Whether the transaction uses the database whose catalog is `catalog`.
+    pub fn uses_catalog(&self, catalog: &Catalog) -> bool {
+        self.lock().by_id.contains_key(&catalog.locks().database)
     }
 
     /// The used database whose tables are stored through `io`.
     pub fn with_io(&self, io: &Arc<roastedduck_storage::TableIoManager>) -> Option<Arc<AttachedDatabase>> {
         self.lock()
+            .databases
             .iter()
             .find(|used| used.database.catalog.io().is_ok_and(|own| Arc::ptr_eq(own, io)))
             .map(|used| Arc::clone(&used.database))
     }
 
-    /// The catalogs the transaction's names find (see [`UsedDatabases::get`]).
+    /// The catalogs the transaction's names find (see [`UsedDatabases::get`]), in the order of
+    /// their first use.
     pub fn referenced_catalogs(&self) -> Vec<Arc<Catalog>> {
-        self.lock()
-            .iter()
-            .filter(|used| used.by_name)
-            .map(|used| Arc::clone(&used.database.catalog))
-            .collect()
+        let used = self.lock();
+        let mut positions: Vec<usize> = used.by_name.values().copied().collect();
+        positions.sort_unstable();
+        let databases = positions.into_iter().map(|position| &used.databases[position]);
+        databases.map(|used| Arc::clone(&used.database.catalog)).collect()
     }
 
     /// `MetaTransaction::DetachDatabase`: the transaction detached the database `name`;
     /// it keeps holding it, but the name now looks among the attached databases.
     pub fn detach(&self, name: impl AsRef<[u8]>) {
-        let name = name.as_ref();
-        for used in self.lock().iter_mut() {
-            if used.database.name().eq_ignore_ascii_case(name) {
-                used.by_name = false;
-            }
-        }
+        self.lock().by_name.remove(&*name.as_ref().to_ascii_lowercase());
     }
 
     /// The reason a database the transaction runs in was invalidated, if one was
     /// (`MetaTransaction::Commit` / `Rollback` over `all_transactions`).
     pub fn invalidated(&self) -> Option<ByteString> {
         self.lock()
+            .databases
             .iter()
             .filter(|used| used.started)
             .find_map(|used| used.database.validity.invalidated())
@@ -565,10 +578,8 @@ impl UsedDatabases {
 
     /// Lets go of every database (the transaction ended).
     pub fn take(&self) -> Vec<Arc<AttachedDatabase>> {
-        std::mem::take(&mut *self.lock())
-            .into_iter()
-            .map(|used| used.database)
-            .collect()
+        let used = std::mem::take(&mut *self.lock());
+        used.databases.into_iter().map(|used| used.database).collect()
     }
 }
 
@@ -959,20 +970,18 @@ impl DatabaseManager {
     /// still loading only with `loading`.
     pub fn catalogs(&self, default: &[u8], loading: bool) -> Vec<Arc<Catalog>> {
         let databases = self.read();
-        let visible = || {
-            databases
-                .iter()
-                .filter(|database| is_visible(&databases, database, loading))
-        };
-        let mut catalogs: Vec<Arc<Catalog>> = visible()
-            .filter(|database| database.name().eq_ignore_ascii_case(default))
-            .map(|database| Arc::clone(&database.catalog))
-            .collect();
-        catalogs.extend(
-            visible()
-                .filter(|database| !database.name().eq_ignore_ascii_case(default))
-                .map(|database| Arc::clone(&database.catalog)),
-        );
+        let visible = databases
+            .iter()
+            .filter(|database| is_visible(&databases, database, loading));
+        // Room for the ones the connection adds.
+        let mut catalogs = Vec::with_capacity(databases.len() + 2);
+        catalogs.extend(visible.map(|database| Arc::clone(&database.catalog)));
+        if let Some(position) = catalogs
+            .iter()
+            .position(|catalog: &Arc<Catalog>| catalog.name().eq_ignore_ascii_case(default))
+        {
+            catalogs[..=position].rotate_right(1);
+        }
         catalogs
     }
 

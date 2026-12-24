@@ -1,0 +1,71 @@
+# name: conformance/regressions/renamed_database_in_transaction.test
+# description: The name under which a transaction first used a database stays taken until the transaction ends
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH ':memory:' AS d
+
+statement ok
+CREATE TABLE d.t AS SELECT 1 AS i
+
+statement ok
+BEGIN
+
+query I
+FROM d.t
+----
+1
+
+statement ok
+ALTER DATABASE d SET ALIAS TO e
+
+query I
+FROM e.t
+----
+1
+
+statement error
+ATTACH ':memory:' AS d
+----
+Database name "d" was already used by a different database in this transaction
+
+statement ok
+ROLLBACK
+
+query I
+FROM e.t
+----
+1
+
+# another connection replaces the database
+statement ok reader
+BEGIN
+
+query I reader
+FROM e.t
+----
+1
+
+statement ok
+DETACH e
+
+statement ok
+ATTACH ':memory:' AS e
+
+statement ok
+CREATE TABLE e.t AS SELECT 2 AS i
+
+query I reader
+FROM E.t
+----
+1
+
+statement ok reader
+COMMIT
+
+query I reader
+FROM e.t
+----
+2
