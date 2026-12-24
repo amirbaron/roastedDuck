@@ -2,8 +2,8 @@
 //! `arg_formatter_base` and `float_writer` in `third_party/fmt/include/fmt/format.h`),
 //! shared by `printf` and `format`.
 //!
-//! Widths and precisions count bytes, as `{fmt}` does for `char` strings. The locale is
-//! DuckDB's fixed one: groups of three digits and `.` as the decimal point.
+//! Widths and precisions of strings count code points. The locale is DuckDB's fixed one:
+//! groups of three digits and `.` as the decimal point.
 
 use roastedduck_common::{Error, Result};
 
@@ -81,7 +81,7 @@ fn invalid_type(ty: u8, kind: &str) -> Error {
     ))
 }
 
-/// `basic_writer::write_padded`: `body` of `size` bytes, padded to the width.
+/// `basic_writer::write_padded`: `body` of `size` characters, padded to the width.
 pub(crate) fn write_padded(out: &mut Vec<u8>, specs: &Specs, size: usize, body: impl FnOnce(&mut Vec<u8>)) {
     let width = specs.width;
     if width <= size {
@@ -110,11 +110,30 @@ pub(crate) fn write_padded(out: &mut Vec<u8>, specs: &Specs, size: usize, body: 
 
 /// Writes `bytes` with the string specifiers (`basic_writer::write(basic_string_view, specs)`).
 pub(crate) fn write_str(out: &mut Vec<u8>, value: &[u8], specs: &Specs) {
-    let size = match usize::try_from(specs.precision) {
-        Ok(precision) if precision < value.len() => precision,
-        _ => value.len(),
+    let value = match usize::try_from(specs.precision) {
+        Ok(precision) if precision < value.len() => &value[..code_point_index(value, precision)],
+        _ => value,
     };
-    write_padded(out, specs, size, |out| out.extend_from_slice(&value[..size]));
+    // Counting is only needed if there may be padding.
+    let size = if specs.width == 0 {
+        value.len()
+    } else {
+        value.iter().filter(|&&byte| starts_code_point(byte)).count()
+    };
+    write_padded(out, specs, size, |out| out.extend_from_slice(value));
+}
+
+/// Where the code point after the first `count` ones starts (`code_point_index`).
+fn code_point_index(value: &[u8], count: usize) -> usize {
+    let starts = value
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| starts_code_point(**byte));
+    starts.map(|(index, _)| index).nth(count).unwrap_or(value.len())
+}
+
+fn starts_code_point(byte: u8) -> bool {
+    byte & 0xc0 != 0x80
 }
 
 /// A string argument (`arg_formatter_base::operator()(string_view)`).
