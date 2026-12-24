@@ -60,13 +60,13 @@ pub fn str_at(vector: &Vector, row: usize) -> Option<&[u8]> {
 }
 
 /// An argument prepared for row access.
-struct Input<'a, A: ScalarArg> {
+pub(crate) struct Input<'a, A: ScalarArg> {
     vector: &'a Vector,
     unified: Unified<'a, A::Native>,
 }
 
 impl<'a, A: ScalarArg> Input<'a, A> {
-    fn new(vector: &'a Vector) -> Self {
+    pub(crate) fn new(vector: &'a Vector) -> Self {
         Self {
             vector,
             unified: vector.unified::<A::Native>(),
@@ -74,7 +74,7 @@ impl<'a, A: ScalarArg> Input<'a, A> {
     }
 
     #[inline]
-    fn get(&self, row: usize) -> Option<A::Item<'a>> {
+    pub(crate) fn get(&self, row: usize) -> Option<A::Item<'a>> {
         let slot = self.unified.slot(row);
         self.unified
             .validity

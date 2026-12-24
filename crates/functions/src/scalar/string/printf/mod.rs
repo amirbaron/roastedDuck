@@ -13,7 +13,7 @@ use roastedduck_function::{BindInput, FunctionData, ScalarFunction, ScalarFuncti
 use roastedduck_types::{DataChunk, LogicalType, LogicalTypeId, Vector};
 
 use self::parse::Arg;
-use crate::scalar::executor::{ScalarOutput, StrOut, addressable, str_at};
+use crate::scalar::executor::{Input, ScalarOutput, Str, StrOut, addressable};
 
 /// DuckDB's `BindPrintfFunction`: each argument is cast to one of the types `{fmt}`
 /// formats natively.
@@ -39,49 +39,51 @@ fn bind_printf(
     Ok(None)
 }
 
-/// The `{fmt}` argument in row `row` of a (non-NULL) column.
-fn argument(column: &Vector, row: usize) -> Result<Arg<'_>> {
-    let value = |missing: &str| Error::internal(format!("printf argument without a {missing} value"));
-    Ok(match column.logical_type().id() {
-        LogicalTypeId::Boolean => Arg::Bool(
-            column
-                .unified::<bool>()
-                .get(row)
-                .ok_or_else(|| value("BOOLEAN"))?,
-        ),
-        LogicalTypeId::BigInt => {
-            Arg::LongLong(column.unified::<i64>().get(row).ok_or_else(|| value("BIGINT"))?)
-        }
-        LogicalTypeId::UBigInt => {
-            Arg::ULongLong(column.unified::<u64>().get(row).ok_or_else(|| value("UBIGINT"))?)
-        }
-        LogicalTypeId::HugeInt => Arg::Int128(
-            column
-                .unified::<i128>()
-                .get(row)
-                .ok_or_else(|| value("HUGEINT"))?,
-        ),
-        LogicalTypeId::UHugeInt => Arg::UInt128(
-            column
-                .unified::<u128>()
-                .get(row)
-                .ok_or_else(|| value("UHUGEINT"))?,
-        ),
-        LogicalTypeId::Double => {
-            Arg::Double(column.unified::<f64>().get(row).ok_or_else(|| value("DOUBLE"))?)
-        }
-        LogicalTypeId::Varchar => Arg::Str(str_at(column, row).ok_or_else(|| value("VARCHAR"))?),
-        _ => return Err(Error::internal("Unexpected type for printf format")),
-    })
+/// The rows of one argument.
+enum Column<'a> {
+    Bool(Input<'a, bool>),
+    LongLong(Input<'a, i64>),
+    ULongLong(Input<'a, u64>),
+    Int128(Input<'a, i128>),
+    UInt128(Input<'a, u128>),
+    Double(Input<'a, f64>),
+    Str(Input<'a, Str>),
 }
+
+impl<'a> Column<'a> {
+    fn new(column: &'a Vector) -> Result<Self> {
+        Ok(match column.logical_type().id() {
+            LogicalTypeId::Boolean => Self::Bool(Input::new(column)),
+            LogicalTypeId::BigInt => Self::LongLong(Input::new(column)),
+            LogicalTypeId::UBigInt => Self::ULongLong(Input::new(column)),
+            LogicalTypeId::HugeInt => Self::Int128(Input::new(column)),
+            LogicalTypeId::UHugeInt => Self::UInt128(Input::new(column)),
+            LogicalTypeId::Double => Self::Double(Input::new(column)),
+            LogicalTypeId::Varchar => Self::Str(Input::new(column)),
+            _ => return Err(Error::internal("Unexpected type for printf format")),
+        })
+    }
+
+    /// The `{fmt}` argument in row `row`; `None` if it is NULL.
+    fn argument(&self, row: usize) -> Option<Arg<'a>> {
+        match self {
+            Self::Bool(input) => input.get(row).map(Arg::Bool),
+            Self::LongLong(input) => input.get(row).map(Arg::LongLong),
+            Self::ULongLong(input) => input.get(row).map(Arg::ULongLong),
+            Self::Int128(input) => input.get(row).map(Arg::Int128),
+            Self::UInt128(input) => input.get(row).map(Arg::UInt128),
+            Self::Double(input) => input.get(row).map(Arg::Double),
+            Self::Str(input) => input.get(row).map(Arg::Str),
+        }
+    }
+}
+
+/// Appends the formatted arguments to a string.
+type Format = fn(&[u8], &[Arg<'_>], &mut Vec<u8>) -> Result<()>;
 
 /// DuckDB's `PrintfFunction`: a constant NULL argument makes the result NULL; otherwise
 /// rows with a NULL argument are NULL.
-fn printf_rows(
-    args: &DataChunk,
-    result: &mut Vector,
-    run: fn(&[u8], &[Arg<'_>]) -> Result<Vec<u8>>,
-) -> Result<()> {
+fn printf_rows(args: &DataChunk, result: &mut Vector, run: Format) -> Result<()> {
     let count = args.len();
     let columns: Vec<_> = args
         .columns()
@@ -97,18 +99,26 @@ fn printf_rows(
     }
     let constant = columns.iter().all(|column| column.is_constant());
     let rows = if constant { 1 } else { count };
-    let mut arguments = Vec::with_capacity(columns.len().saturating_sub(1));
+    let formats = Input::<Str>::new(&columns[0]);
+    let inputs: Vec<_> = columns[1..]
+        .iter()
+        .map(|column| Column::new(column))
+        .collect::<Result<_>>()?;
+    let mut arguments = Vec::with_capacity(inputs.len());
+    let mut formatted = Vec::new();
     StrOut::write(result, rows, |row, out| {
-        if columns.iter().any(|column| column.is_null(row)) {
+        let Some(format) = formats.get(row) else {
             return Ok(false);
-        }
-        let format =
-            str_at(&columns[0], row).ok_or_else(|| Error::internal("printf without a format string"))?;
+        };
         arguments.clear();
-        for column in &columns[1..] {
-            arguments.push(argument(column, row)?);
+        for input in &inputs {
+            let Some(argument) = input.argument(row) else {
+                return Ok(false);
+            };
+            arguments.push(argument);
         }
-        let formatted = run(format, &arguments)?;
+        formatted.clear();
+        run(format, &arguments, &mut formatted)?;
         if std::str::from_utf8(&formatted).is_err() {
             return Err(Error::invalid_input(format!(
                 "Invalid UTF8 produced by format string \"{}\" - note that %c writes a single byte, use chr(...) to \
@@ -125,7 +135,7 @@ fn printf_rows(
     Ok(())
 }
 
-fn printf_set(name: &'static str, run: fn(&[u8], &[Arg<'_>]) -> Result<Vec<u8>>) -> ScalarFunctionSet {
+fn printf_set(name: &'static str, run: Format) -> ScalarFunctionSet {
     let mut function = ScalarFunction::new(
         name,
         vec![LogicalType::VARCHAR],

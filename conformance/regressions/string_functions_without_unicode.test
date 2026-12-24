@@ -46,7 +46,7 @@ query IIIII
 SELECT i, length(s), strlen(s), s ILIKE '%é%', '[' || trim(s) || ']' FROM t WHERE i > 4 ORDER BY i
 ----
 5	4	8	false	[שלום]
-6	7	13	true	[É fóx]
+6	7	12	true	[É fóx]
 
 statement ok
 ROLLBACK

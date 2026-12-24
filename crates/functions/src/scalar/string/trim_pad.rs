@@ -324,26 +324,74 @@ pub fn instr_functions() -> ScalarFunctionSet {
     set
 }
 
-/// DuckDB's `TranslateScalarFunction`.
-fn translate(input: &[u8], from: &[u8], to: &[u8], out: &mut Vec<u8>) {
-    let from: Vec<i64> = code_points(from).map(|(code, _)| code).collect();
-    let to: Vec<i64> = code_points(to).map(|(code, _)| code).collect();
-    let mut replace: HashMap<i64, i64> = HashMap::new();
-    for (&source, &target) in from.iter().zip(&to) {
-        replace.entry(source).or_insert(target);
-    }
-    let delete: HashSet<i64> = from[to.len().min(from.len())..]
-        .iter()
-        .copied()
-        .filter(|code| !replace.contains_key(code))
-        .collect();
-    for (code, bytes) in code_points(input) {
-        if let Some(&target) = replace.get(&code) {
-            if let Some(c) = u32::try_from(target).ok().and_then(char::from_u32) {
-                push_char(out, c);
+/// What `translate` does with a character.
+#[derive(Clone, Copy)]
+enum Translated {
+    Keep,
+    Delete,
+    Replace(char),
+}
+
+/// The characters `translate` replaces or deletes (DuckDB's `TranslateScalarFunction`).
+struct Translation {
+    from: Vec<u8>,
+    to: Vec<u8>,
+    ascii: [Translated; 128],
+    others: HashMap<i64, Translated>,
+}
+
+impl Translation {
+    fn new(from: &[u8], to: &[u8]) -> Self {
+        let mut translation = Self {
+            from: from.to_vec(),
+            to: to.to_vec(),
+            ascii: [Translated::Keep; 128],
+            others: HashMap::new(),
+        };
+        let mut targets = code_points(to);
+        let mut seen = HashSet::new();
+        for (source, _) in code_points(from) {
+            let target = targets.next();
+            if !seen.insert(source) {
+                continue; // The first occurrence counts.
             }
-        } else if !delete.contains(&code) {
-            out.extend_from_slice(bytes);
+            let translated = target
+                .and_then(|(target, _)| u32::try_from(target).ok())
+                .and_then(char::from_u32)
+                .map_or(Translated::Delete, Translated::Replace);
+            match usize::try_from(source)
+                .ok()
+                .and_then(|source| translation.ascii.get_mut(source))
+            {
+                Some(slot) => *slot = translated,
+                None => {
+                    translation.others.insert(source, translated);
+                }
+            }
+        }
+        translation
+    }
+
+    fn translate(&self, input: &[u8], out: &mut Vec<u8>) {
+        let mut rest = input;
+        while let Some(&first) = rest.first() {
+            let (translated, length) = if first.is_ascii() {
+                (self.ascii[first as usize], 1)
+            } else {
+                let (code, length) =
+                    decode_first(rest).map_or((-1, 1), |(c, length)| (i64::from(u32::from(c)), length));
+                (
+                    self.others.get(&code).copied().unwrap_or(Translated::Keep),
+                    length,
+                )
+            };
+            let (character, tail) = rest.split_at(length);
+            rest = tail;
+            match translated {
+                Translated::Keep => out.extend_from_slice(character),
+                Translated::Delete => {}
+                Translated::Replace(c) => push_char(out, c),
+            }
         }
     }
 }
@@ -356,8 +404,14 @@ pub fn translate_functions() -> ScalarFunctionSet {
         vec![LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR],
         LogicalType::VARCHAR,
         |args, _, result| {
+            // Most calls translate every row in the same way.
+            let mut last: Option<Translation> = None;
             ternary::<Str, Str, Str, StrOut>(args, result, |input, from, to, out| {
-                translate(input, from, to, out);
+                let translation = match &mut last {
+                    Some(last) if last.from == from && last.to == to => last,
+                    last => last.insert(Translation::new(from, to)),
+                };
+                translation.translate(input, out);
                 Ok(true)
             })
         },
