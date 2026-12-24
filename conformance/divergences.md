@@ -59,6 +59,17 @@ because another connection altered the table. DuckDB forgets the versions of the
 connection that started in between has the larger row count, and may return them once. roastedDuck keeps the
 versions until other rows take their place, so nobody sees them.
 
+## Databases renamed while a transaction uses them
+
+DuckDB finds a database under the name it had when the transaction first used it, until the
+transaction ends, even if it was renamed with `ALTER DATABASE ... SET ALIAS` since. In roastedDuck it
+has the new name right away, in every transaction. After `BEGIN; FROM d.t; ALTER DATABASE d SET ALIAS
+TO e;` DuckDB finds the table as `d.t` and as `e.t`, roastedDuck only as `e.t`. The old name can be
+given to another database in the same transaction.
+
+If the name of an `ATTACH` is already used by another database in the transaction, both report the
+error. DuckDB leaves the new database attached, even after a `ROLLBACK`; roastedDuck does not.
+
 ## Index keys deleted by the transaction that created the index
 
 A transaction adds rows to a table, creates an index over it and deletes a row that was there before.

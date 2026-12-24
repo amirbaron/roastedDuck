@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use roastedduck_ast::{AttachInfo, OnCreateConflict};
@@ -449,21 +450,43 @@ struct Used {
     databases: Vec<UsedDatabase>,
     /// The positions in `databases`.
     by_id: HashMap<DatabaseId, usize>,
-    /// The positions of the databases by their lowercase names when the transaction first used
-    /// them (`used_databases`). A database the transaction detached itself has none
-    /// (`MetaTransaction::DetachDatabase`).
+    /// The positions of the databases their lowercase names find (`used_databases`), as of
+    /// `renames`.
     by_name: HashMap<ByteString, usize>,
+    renames: u64,
 }
+
+/// How many databases of the process were renamed.
+static RENAMES: AtomicU64 = AtomicU64::new(0);
 
 impl Used {
     fn position(&self, database: &AttachedDatabase) -> Option<usize> {
         self.by_id.get(&database.catalog.locks().database).copied()
+    }
+
+    /// Finds the names again if databases were renamed meanwhile, by any connection.
+    fn update_names(&mut self) {
+        let renames = RENAMES.load(Ordering::Acquire);
+        if self.renames == renames {
+            return;
+        }
+        self.renames = renames;
+        self.by_name.clear();
+        for (position, used) in self.databases.iter().enumerate() {
+            if used.by_name {
+                let name = used.database.name().to_ascii_lowercase().into();
+                self.by_name.entry(name).or_insert(position);
+            }
+        }
     }
 }
 
 #[derive(Debug)]
 struct UsedDatabase {
     database: Arc<AttachedDatabase>,
+    /// Whether the name still finds it: not after the transaction detached it itself
+    /// (`MetaTransaction::DetachDatabase` erases it from `used_databases`).
+    by_name: bool,
     /// Whether the transaction runs in it (`MetaTransaction::GetTransaction`, its
     /// `all_transactions`), not only names it: an invalidated database fails the commit
     /// or rollback only then.
@@ -472,7 +495,9 @@ struct UsedDatabase {
 
 impl UsedDatabases {
     fn lock(&self) -> std::sync::MutexGuard<'_, Used> {
-        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.update_names();
+        used
     }
 
     /// `MetaTransaction::UseDatabase`: holds `database` until the transaction ends. An
@@ -508,6 +533,7 @@ impl UsedDatabases {
         used.by_id.insert(database.catalog.locks().database, position);
         used.databases.push(UsedDatabase {
             database: Arc::clone(database),
+            by_name: true,
             started: false,
         });
         Ok((used, position))
@@ -553,17 +579,25 @@ impl UsedDatabases {
     /// The catalogs the transaction's names find (see [`UsedDatabases::get`]), in the order of
     /// their first use.
     pub fn referenced_catalogs(&self) -> Vec<Arc<Catalog>> {
-        let used = self.lock();
-        let mut positions: Vec<usize> = used.by_name.values().copied().collect();
-        positions.sort_unstable();
-        let databases = positions.into_iter().map(|position| &used.databases[position]);
-        databases.map(|used| Arc::clone(&used.database.catalog)).collect()
+        self.lock()
+            .databases
+            .iter()
+            .filter(|used| used.by_name)
+            .map(|used| Arc::clone(&used.database.catalog))
+            .collect()
     }
 
     /// `MetaTransaction::DetachDatabase`: the transaction detached the database `name`;
     /// it keeps holding it, but the name now looks among the attached databases.
     pub fn detach(&self, name: impl AsRef<[u8]>) {
-        self.lock().by_name.remove(&*name.as_ref().to_ascii_lowercase());
+        let name = name.as_ref();
+        let mut used = self.lock();
+        used.by_name.remove(&*name.to_ascii_lowercase());
+        for used in &mut used.databases {
+            if used.database.name().eq_ignore_ascii_case(name) {
+                used.by_name = false;
+            }
+        }
     }
 
     /// The reason a database the transaction runs in was invalidated, if one was
@@ -1135,6 +1169,7 @@ impl DatabaseManager {
             )));
         }
         database.catalog.rename(new_name);
+        RENAMES.fetch_add(1, Ordering::Release);
         Ok(true)
     }
 
@@ -1363,7 +1398,8 @@ impl DatabaseManager {
         if let Some(timer) = &mut waiting {
             timer.end();
         }
-        let path = if path == b":memory:" {
+        let is_memory = path == b":memory:";
+        let path = if is_memory {
             ByteString::new()
         } else {
             // `FileSystem::ExpandPath`: `~` (with `home_directory`) and `file:` URLs.
@@ -1420,14 +1456,17 @@ impl DatabaseManager {
                     )));
                 }
             }
-            // `Catalog::HasConflictingAttachOptions`: replacing a database file by itself
-            // keeps the attached database (and the transactions using it).
-            if on_conflict == OnCreateConflict::ReplaceOnConflict
-                && !path.is_empty()
-                && options.db_type.is_none()
-                && existing.storage.file().is_some()
-                && canonical_path(&existing.path) == canonical_path(&path)
-            {
+            // `Catalog::HasConflictingAttachOptions`: replacing a database by itself keeps the
+            // attached database (and the transactions using it).
+            let is_duckdb = options.db_type.as_ref().is_none_or(|ty| ty == "duckdb");
+            let same_path = match &existing.storage {
+                DatabaseStorage::File(_) => {
+                    !path.is_empty() && canonical_path(&existing.path) == canonical_path(&path)
+                }
+                DatabaseStorage::InMemory(_) => is_memory,
+                DatabaseStorage::Postgres(_) | DatabaseStorage::Quack(_) => false,
+            };
+            if on_conflict == OnCreateConflict::ReplaceOnConflict && is_duckdb && same_path {
                 return Ok(AttachStep::Done(None));
             }
             if on_conflict == OnCreateConflict::IgnoreOnConflict {
@@ -1460,8 +1499,6 @@ impl DatabaseManager {
                     database.catalog.backend().is_none()
                         && canonical_path(&database.path) == canonical_path(&path)
                         && !(database.read_only && options.read_only())
-                        && !(on_conflict == OnCreateConflict::ReplaceOnConflict
-                            && database.name().eq_ignore_ascii_case(name.as_bytes()))
                 })
                 .cloned()
         };
