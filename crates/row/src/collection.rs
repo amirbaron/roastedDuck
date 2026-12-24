@@ -129,15 +129,24 @@ impl TupleDataCollection {
 
     /// Bytes of row and heap data plus metadata.
     pub fn size_in_bytes(&self) -> usize {
-        let metadata: usize = self
-            .segments
+        self.data_size + self.metadata_size()
+    }
+
+    /// Bytes of the blocks that hold the rows, however full they are, plus metadata
+    /// (`GetAllocatedSizeInBytes`).
+    pub fn allocated_size_in_bytes(&self) -> usize {
+        let blocks: usize = self.segments.iter().map(|segment| segment.allocated_size).sum();
+        blocks + self.metadata_size()
+    }
+
+    fn metadata_size(&self) -> usize {
+        self.segments
             .iter()
             .map(|segment| {
                 segment.chunks.capacity() * size_of::<crate::segment::Chunk>()
                     + segment.parts.capacity() * size_of::<crate::segment::ChunkPart>()
             })
-            .sum();
-        self.data_size + metadata
+            .sum()
     }
 
     /// Releases every pin stored by `KeepEverythingPinned`.

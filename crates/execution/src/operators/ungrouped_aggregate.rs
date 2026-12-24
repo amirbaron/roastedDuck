@@ -19,10 +19,9 @@ use crate::operator::{
     ErasedSink, ErasedSource, PhysicalOperator, PhysicalRef, SinkState, set_estimated_cardinality,
 };
 use crate::operators::hash_aggregate::{
-    abandon_table, external_radix_bits, finalize_capacity, partition_bytes, partition_rows, repartitioned,
-    table_data,
+    abandon_table, finalize_capacity, partition_bytes, partition_rows, repartitioned, table_data,
 };
-use crate::operators::radix_sink::{RadixMemory, RadixSinkConfig, RadixSinkTable, initial_radix_bits};
+use crate::operators::radix_sink::{RadixMemory, RadixSinkConfig, RadixSinkTable};
 use crate::{ExecutionContext, ExpressionExecutor, Sink, SinkFinalize, SinkResult, Source, SourceResult};
 
 /// One state per aggregate, allocated together in a single aligned buffer.
@@ -385,7 +384,11 @@ impl Sink for PhysicalUngroupedAggregate {
     type Local = UngroupedLocal;
 
     fn global_sink_state(&self, ctx: &ExecutionContext) -> Result<Self::Global> {
-        let external_bits = external_radix_bits(ctx, initial_radix_bits(ctx));
+        let table_count = self
+            .aggregates
+            .iter()
+            .filter(|aggregate| aggregate.is_distinct())
+            .count();
         // Every distinct table registers with the temporary memory manager like a grouped
         // table (`RadixHTGlobalSinkState`).
         let (distinct_configs, distinct_memory): (Vec<_>, Vec<_>) = self
@@ -397,8 +400,9 @@ impl Sink for PhysicalUngroupedAggregate {
                 }
                 let table = Self::distinct_table(ctx, aggregate, initial_capacity(), 0)?;
                 let layout = table.layout();
-                let config = RadixSinkConfig::new(ctx, layout.row_width(), external_bits);
-                let memory = RadixMemory::new(ctx, &config, layout.row_width(), layout.all_constant());
+                let config = RadixSinkConfig::new(ctx, layout.row_width(), table_count);
+                let shape = (layout.row_width(), layout.all_constant());
+                let memory = RadixMemory::new(ctx, [(&config, shape)]);
                 Ok((Some(config), Some(memory)))
             })
             .collect::<Result<Vec<_>>>()?
@@ -464,28 +468,13 @@ impl Sink for PhysicalUngroupedAggregate {
                 if let (Some(config), Some(memory)) =
                     (&global.distinct_configs[index], &global.distinct_memory[index])
                 {
-                    distinct.after_add_chunk(config)?;
+                    distinct.after_add_chunk(config, Some(memory))?;
                     // A table that outgrew the thread's share of its reservation sets its
                     // tuples aside, and the aggregation goes out of core (`MaybeRepartition`).
                     let external = config.external.load(Ordering::Acquire);
                     if memory.over_thread_limit(external, distinct.table.size_in_bytes()) {
-                        let current_bits = config.radix_bits.load(Ordering::Acquire);
-                        if !config.external.swap(true, Ordering::AcqRel)
-                            && config.external_radix_bits > current_bits
-                        {
-                            // `SetRadixBitsInternal`: the threads fill more partitions now.
-                            memory.scale_minimum_reservation(
-                                1u64 << (config.external_radix_bits - current_bits),
-                            );
-                        }
-                        config
-                            .radix_bits
-                            .fetch_max(config.external_radix_bits, Ordering::AcqRel);
-                        abandon_table(
-                            &mut distinct.table,
-                            &mut local.abandoned[index],
-                            config.external_radix_bits,
-                        )?;
+                        let radix_bits = config.set_external(Some(memory));
+                        abandon_table(&mut distinct.table, &mut local.abandoned[index], radix_bits)?;
                     }
                 }
                 continue;

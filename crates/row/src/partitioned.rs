@@ -165,6 +165,14 @@ impl PartitionedTupleData {
             .sum()
     }
 
+    /// Bytes of the blocks of all partitions, however full they are.
+    pub fn allocated_size_in_bytes(&self) -> usize {
+        self.partitions
+            .iter()
+            .map(TupleDataCollection::allocated_size_in_bytes)
+            .sum()
+    }
+
     /// Adds every partition's size and row count to `sizes` / `counts`.
     pub fn add_sizes_and_counts(&self, sizes: &mut [usize], counts: &mut [usize]) {
         for ((partition, size), count) in self.partitions.iter().zip(sizes).zip(counts) {
@@ -351,7 +359,7 @@ impl PartitionedTupleData {
     }
 
     /// Moves every row into `target`, which has at least as many radix bits
-    /// (`Repartition`). Partitions are consumed one by one, so memory is freed as it goes.
+    /// (`Repartition`). Partitions are consumed chunk by chunk, so memory is freed as it goes.
     pub fn repartition(&mut self, target: &mut PartitionedTupleData) -> Result<()> {
         if self.layout.types() != target.layout.types() {
             return Err(Error::internal("repartitioning into a different layout"));
@@ -372,6 +380,8 @@ impl PartitionedTupleData {
                 target.partitions.len()
             )));
         }
+        // Rows that stay pinned could not be freed or spilled while the target fills.
+        self.unpin();
         let mut state = target.initialize_append_state(PinProperties::UnpinAfterDone);
         let multiplier = 1 << (target.radix_bits - self.radix_bits);
         for partition_index in 0..self.partitions.len() {

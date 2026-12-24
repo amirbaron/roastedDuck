@@ -342,9 +342,10 @@ impl GroupedAggregateHashTable {
         self.count
     }
 
-    /// Bytes held by the groups and the pointer table.
+    /// Bytes held by the blocks of the groups, which many partitions fill only partly, and by
+    /// the pointer table.
     pub fn size_in_bytes(&self) -> usize {
-        self.partitioned.size_in_bytes() + self.entries.len() * size_of::<u64>()
+        self.partitioned.allocated_size_in_bytes() + self.entries.len() * size_of::<u64>()
     }
 
     /// Whether the rows, which can be spilled, take a good part of the table's memory rather

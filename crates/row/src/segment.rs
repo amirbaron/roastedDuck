@@ -116,6 +116,8 @@ pub(crate) struct Segment {
     pub(crate) parts: Vec<ChunkPart>,
     pub(crate) count: usize,
     pub(crate) data_size: usize,
+    /// Bytes of the blocks, however full they are (`GetBlockAllocationSize`).
+    pub(crate) allocated_size: usize,
     /// Pins stored by `PinProperties::KeepEverythingPinned`.
     pinned_rows: Mutex<Vec<Option<Arc<BufferHandle>>>>,
     pinned_heaps: Mutex<Vec<Option<Arc<BufferHandle>>>>,
@@ -137,6 +139,7 @@ impl Segment {
             parts: Vec::new(),
             count: 0,
             data_size: 0,
+            allocated_size: 0,
             pinned_rows: Mutex::new(Vec::new()),
             pinned_heaps: Mutex::new(Vec::new()),
         }
@@ -163,6 +166,7 @@ impl Segment {
             pin.block()
                 .set_eviction_queue_index(RadixPartitioning::radix_bits(partition));
         }
+        self.allocated_size += pin.len();
         let block = DataBlock {
             handle: Mutex::new(Some(Arc::clone(pin.block()))),
             capacity: pin.len(),

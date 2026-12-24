@@ -1,0 +1,33 @@
+# name: conformance/regressions/grouping_sets_low_memory.test
+# description: Many hash tables filled at the same time share the memory limit
+# group: [regressions]
+
+require 64bit
+
+load __TEST_DIR__/grouping_sets_low_memory.db
+
+statement ok
+SET threads=8
+
+statement ok
+CREATE TABLE t AS SELECT i, (hash(i) % 10)::INTEGER a, 'g' || (hash(i * 3) % 200000) b, (i % 7)::TINYINT c, CASE WHEN i % 11 = 0 THEN NULL ELSE (hash(i * 5) % 6)::BIGINT END d, (i % 1000)::INTEGER v FROM range(1500000) r(i)
+
+foreach limit 300MB 400MB
+
+statement ok
+SET memory_limit='${limit}'
+
+query II
+SELECT count(*), sum(n) FROM (SELECT count(*) n FROM t GROUP BY GROUPING SETS ((a, b, d, v), (a, b, d, i), (a, b, d, c), (b, d, v), (b, d, c), (b, v)))
+----
+8869608	9000000
+
+endloop
+
+statement ok
+SET memory_limit='500MB'
+
+query II
+SELECT count(*), sum(x) FROM (SELECT count(DISTINCT v) + count(DISTINCT c) + count(DISTINCT i) x FROM t GROUP BY GROUPING SETS ((a, b, d), (b, d), (a, b)))
+----
+3389086	13296983
