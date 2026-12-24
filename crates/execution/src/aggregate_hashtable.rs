@@ -224,8 +224,6 @@ pub struct GroupedAggregateHashTable {
     /// claimed an empty entry, those to compare with an entry's group, and those that
     /// differed.
     probe_buffers: [Vec<u32>; 4],
-    /// Whether rows still hold aggregate states that need destroying.
-    states_live: bool,
     /// Rows added with `add_chunk` (`sink_count`).
     sink_count: usize,
     /// Whether new rows are appended without looking up their groups (`skip_lookups`);
@@ -322,7 +320,6 @@ impl GroupedAggregateHashTable {
             ht_offsets: Vec::new(),
             salts: Vec::new(),
             probe_buffers: Default::default(),
-            states_live: false,
             sink_count: 0,
             skip_lookups: false,
             hll: None,
@@ -504,12 +501,8 @@ impl GroupedAggregateHashTable {
             }
             // Just appending: every row becomes a group of its own.
             let rows: Vec<u32> = (0..count as u32).collect();
-            self.partitioned
-                .append_formatted(&mut self.append, &formats, Some(&rows), count)?;
+            self.append_groups(&formats, &rows)?;
             let locations = self.append.chunk_state.row_locations();
-            // SAFETY: the rows were just appended and are pinned; their states are fresh.
-            unsafe { initialize_states(&self.layout, locations, None, count)? };
-            self.states_live = true;
             let reverse = self.append.reverse_partition_sel();
             for row in 0..count {
                 self.addresses[row] = locations[reverse[row] as usize];
@@ -680,14 +673,24 @@ impl GroupedAggregateHashTable {
         Ok(Some(new_groups))
     }
 
-    /// Appends the groups of input rows `rows` and points their claimed entries at them.
-    fn append_new_groups(&mut self, formats: &ChunkFormat<'_>, rows: &[u32]) -> Result<()> {
+    /// Appends the groups of input rows `rows` with empty states. An error may leave some of
+    /// them behind, whose states can be destroyed.
+    fn append_groups(&mut self, formats: &ChunkFormat<'_>, rows: &[u32]) -> Result<()> {
         self.partitioned
             .append_formatted(&mut self.append, formats, Some(rows), rows.len())?;
+        // States with a destructor were initialised when the rows were added.
+        if !self.layout.has_destructor() {
+            let locations = self.append.chunk_state.row_locations();
+            // SAFETY: the rows were just appended and are pinned; their states are fresh.
+            unsafe { initialize_states(&self.layout, locations, None, rows.len())? };
+        }
+        Ok(())
+    }
+
+    /// Appends the groups of input rows `rows` and points their claimed entries at them.
+    fn append_new_groups(&mut self, formats: &ChunkFormat<'_>, rows: &[u32]) -> Result<()> {
+        self.append_groups(formats, rows)?;
         let locations = self.append.chunk_state.row_locations();
-        // SAFETY: the rows were just appended and are pinned; their states are fresh.
-        unsafe { initialize_states(&self.layout, locations, None, rows.len())? };
-        self.states_live = true;
         let reverse = self.append.reverse_partition_sel();
         for &index in rows {
             let location = locations[reverse[index as usize] as usize];
@@ -768,25 +771,40 @@ impl GroupedAggregateHashTable {
         let columns: Vec<usize> = (0..=group_count).collect();
         let mut scan = other.initialize_scan_columns(columns, PinProperties::DestroyAfterDone);
         let mut chunk = DataChunk::default();
-        while other.scan(&mut scan, &mut chunk)? {
-            let count = chunk.len();
-            let mut columns = chunk.columns().to_vec();
-            let hashes = columns
-                .pop()
-                .ok_or_else(|| Error::internal("combine scan without hash column"))?;
-            let groups = DataChunk::new(columns, count);
-            self.find_or_create_groups(&groups, &hashes)?;
+        let states_live = other.take_states();
+        let mut outcome = Ok(());
+        // After an error the other states are still destroyed.
+        while outcome.is_ok() || states_live {
+            match other.scan(&mut scan, &mut chunk) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(error) => return outcome.and(Err(error)),
+            }
             let sources = scan.chunk_state.row_locations();
-            // SAFETY: sources are pinned rows of `other` (same layout) with live states;
-            // targets are pinned rows of this table.
-            unsafe {
-                combine_states(&mut self.row_state, &self.layout, sources, &self.addresses, count)?;
-                if self.layout.has_destructor() {
-                    destroy_states(&mut self.row_state, &self.layout, sources, count)?;
-                }
+            if outcome.is_ok() {
+                outcome = self.combine_chunk(&chunk, sources);
+            }
+            if states_live {
+                // SAFETY: the rows are pinned, and `other` gave up their states.
+                unsafe { destroy_states(&mut self.row_state, &self.layout, sources, chunk.len())? };
             }
         }
-        Ok(())
+        outcome
+    }
+
+    /// Adds the states of the rows `sources` of another collection, whose groups and hashes
+    /// are `chunk`, to the groups of this table.
+    fn combine_chunk(&mut self, chunk: &DataChunk, sources: &[RowPtr]) -> Result<()> {
+        let count = chunk.len();
+        let mut columns = chunk.columns().to_vec();
+        let hashes = columns
+            .pop()
+            .ok_or_else(|| Error::internal("combine scan without hash column"))?;
+        let groups = DataChunk::new(columns, count);
+        self.find_or_create_groups(&groups, &hashes)?;
+        // SAFETY: sources are pinned rows of the same layout with live states; targets are
+        // pinned rows of this table.
+        unsafe { combine_states(&mut self.row_state, &self.layout, sources, &self.addresses, count) }
     }
 
     /// Takes the partitioned groups (with their states) out of the table, leaving it empty.
@@ -799,7 +817,6 @@ impl GroupedAggregateHashTable {
             .initialize_append_state(PinProperties::KeepEverythingPinned);
         self.entries.fill(0);
         self.count = 0;
-        self.states_live = false;
         self.dictionary_groups = DictionaryGroups::default();
         Ok(data)
     }
@@ -822,7 +839,6 @@ impl GroupedAggregateHashTable {
                 )?;
             }
         }
-        self.states_live = false;
         Ok(())
     }
 
@@ -875,40 +891,34 @@ unsafe fn finalize_rows(
         .collect();
     let mut scan = collection.initialize_scan_columns((0..group_count).collect(), pin);
     let mut groups = DataChunk::default();
-    while collection.scan(&mut scan, &mut groups)? {
+    let states_live = collection.take_states();
+    let mut outcome = Ok(());
+    // After an error the other states are still destroyed.
+    while outcome.is_ok() || states_live {
+        match collection.scan(&mut scan, &mut groups) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => return outcome.and(Err(error)),
+        }
         let count = groups.len();
         let rows = scan.chunk_state.row_locations();
-        let mut results: Vec<Vector> = aggregate_types
-            .iter()
-            .map(|ty| Vector::flat(ty.clone(), count))
-            .collect();
-        // SAFETY: forwarded from the caller; the scan keeps the rows pinned.
-        unsafe {
-            finalize_states(row_state, layout, rows, count, &mut results, 0)?;
-            if layout.has_destructor() {
-                destroy_states(row_state, layout, rows, count)?;
-            }
-        }
         let mut columns = groups.columns().to_vec();
-        columns.extend(results);
-        emit(DataChunk::new(columns, count))?;
-    }
-    Ok(())
-}
-
-impl Drop for GroupedAggregateHashTable {
-    fn drop(&mut self) {
-        if !self.states_live || !self.layout.has_destructor() {
-            return;
+        if outcome.is_ok() {
+            let mut results: Vec<Vector> = aggregate_types
+                .iter()
+                .map(|ty| Vector::flat(ty.clone(), count))
+                .collect();
+            // SAFETY: forwarded from the caller; the scan keeps the rows pinned.
+            outcome = unsafe { finalize_states(row_state, layout, rows, count, &mut results, 0) };
+            columns.extend(results);
         }
-        for partition in self.partitioned.partitions() {
-            let mut scan = partition.initialize_scan_columns(Vec::new(), PinProperties::AlreadyPinned);
-            let mut chunk = DataChunk::default();
-            while let Ok(true) = partition.scan(&mut scan, &mut chunk) {
-                let rows = &scan.chunk_state.row_locations()[..chunk.len()];
-                // SAFETY: the rows hold states that were initialised and not yet destroyed.
-                let _ = unsafe { destroy_states(&mut self.row_state, &self.layout, rows, rows.len()) };
-            }
+        if states_live {
+            // SAFETY: the rows are pinned, and the collection gave up their states.
+            unsafe { destroy_states(row_state, layout, rows, count)? };
+        }
+        if outcome.is_ok() {
+            outcome = emit(DataChunk::new(columns, count));
         }
     }
+    outcome
 }

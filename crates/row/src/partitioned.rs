@@ -17,6 +17,7 @@ use crate::layout::TupleDataLayout;
 use crate::radix::RadixPartitioning;
 use crate::row::load;
 use crate::scatter::compute_heap_sizes;
+use crate::segment::NewStates;
 use crate::state::{ChunkState, PinProperties, PinState};
 
 /// Per-thread state of appends to a [`PartitionedTupleData`]
@@ -255,7 +256,7 @@ impl PartitionedTupleData {
                     &mut state.chunk_state.heap_sizes,
                 )?;
             }
-            self.build_buffer_space(state)?;
+            self.build_buffer_space(state, NewStates::Empty)?;
             self.partitions[0].scatter(&mut state.chunk_state, formats, Some(&state.partition_sel), count);
         }
         self.count += count;
@@ -263,7 +264,7 @@ impl PartitionedTupleData {
     }
 
     /// Appends rows found by an iterator over another collection with the same layout
-    /// (used for repartitioning).
+    /// (used for repartitioning), which gave up their aggregate states.
     fn append_rows(
         &mut self,
         state: &mut PartitionedAppendState,
@@ -281,29 +282,45 @@ impl PartitionedTupleData {
                 .push(RadixPartitioning::partition_index(hash, self.radix_bits) as u32);
         }
         let single = build_partition_sel(state, None, count);
-        if let Some(partition_index) = single {
+        let built = if let Some(partition_index) = single {
             state.chunk_state.heap_sizes[..count].copy_from_slice(&input.heap_sizes[..count]);
-            let partition = &mut self.partitions[partition_index];
-            partition.build(
+            self.partitions[partition_index].build(
                 &mut state.pin_states[partition_index],
                 &mut state.chunk_state,
                 0,
                 count,
-            )?;
-            partition.copy_rows(&state.chunk_state, input, None, count);
+                NewStates::Copied,
+            )
         } else {
             for (target, &source) in state.chunk_state.heap_sizes.iter_mut().zip(&state.partition_sel) {
                 *target = input.heap_sizes[source as usize];
             }
-            self.build_buffer_space(state)?;
-            self.partitions[0].copy_rows(&state.chunk_state, input, Some(&state.partition_sel), count);
+            self.build_buffer_space(state, NewStates::Copied)
+        };
+        if let Err(error) = built {
+            // Some partitions may have rows whose states were not copied. The other states of
+            // these partitions are lost.
+            for partition in &self.partitions {
+                partition.take_states();
+            }
+            return Err(error);
+        }
+        let sel = single.is_none().then_some(state.partition_sel.as_slice());
+        self.partitions[0].copy_rows(&state.chunk_state, input, sel, count);
+        match single {
+            Some(partition) => self.partitions[partition].own_states(),
+            None => {
+                for &partition in &state.touched {
+                    self.partitions[partition as usize].own_states();
+                }
+            }
         }
         self.count += count;
         Ok(())
     }
 
     /// Reserves each touched partition's rows at its range of the partition-ordered chunk.
-    fn build_buffer_space(&mut self, state: &mut PartitionedAppendState) -> Result<()> {
+    fn build_buffer_space(&mut self, state: &mut PartitionedAppendState, states: NewStates) -> Result<()> {
         let mut offset = 0;
         for &partition_index in &state.touched {
             let length = state.counts[partition_index as usize] as usize;
@@ -313,6 +330,7 @@ impl PartitionedTupleData {
                 &mut state.chunk_state,
                 offset,
                 length,
+                states,
             )?;
             offset += length;
         }
@@ -387,6 +405,9 @@ impl PartitionedTupleData {
         for partition_index in 0..self.partitions.len() {
             let partition = &self.partitions[partition_index];
             if partition.count() > 0 {
+                // The target owns the states of the rows copied to it. After an error those
+                // of the rows left in this partition are lost.
+                partition.take_states();
                 let mut iterator = ChunkIterator::new(partition, PinProperties::DestroyAfterDone, true)?;
                 loop {
                     let count = iterator.current_chunk_count();
