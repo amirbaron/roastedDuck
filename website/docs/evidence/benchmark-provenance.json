@@ -1,12 +1,14 @@
 {
-  "candidate": "source-2551",
-  "recorded_at": "2026-11-05T23:22:55.263738+00:00",
-  "summary_sha256": "18225d06c2fc54a808bd7cd1383e2f979343b6958a693bec6e0175ea3b63883a",
+  "candidate": "4ff6ec3a",
+  "version": "2.0.1",
+  "reference": "DuckDB 2.0.1 (8d78114e90)",
+  "recorded_at": "2026-12-24T06:29:52.956044+00:00",
+  "summary_sha256": "e0cbee0c39bcab22bb5b2af1a107f97fcb28685745e924685a6dc37855d2a3bb",
   "query_configurations": 130,
   "warmups": 1,
   "timed_repetitions": 3,
   "platform": "macOS arm64",
-  "host_identification_rechecked_20261108": {
+  "host": {
     "chip": "Apple M4 Pro",
     "memory_bytes": 51539607552,
     "os": "macOS 27.0.1"
@@ -22,11 +24,11 @@
     }
   },
   "engine_images": {
-    "rust": "7399ed8ea8c2ebff8b86f4d9de3e47c71ad97e8d7699e1b8439c5c8c7afd819f",
-    "cpp": "8db9a7ccb5971b8316820f3bb387f08a2b74c47d2bbfff1cc62c8ebf6e7c0ca1"
+    "rust": "cbc10ec3da4f0aa8f3a53bcecaf1e8337b0de8ac63d10da636b820e91a5d6482",
+    "cpp": "996eb86c3f859e825ccbb5d40291d9d7c2212ed658cfe74182bea1a16fcb486d"
   },
   "notes": [
-    "Host identity rechecked during public packaging; no new benchmark run.",
-    "Original acceptance fields in the measurements are preserved; later scoped acceptance is described in the dated engineering report."
+    "The candidate is the commit of the engine. Both libraries were built on the same computer.",
+    "The results of 1.5.6 are in the repository's history, at the tag v1.5.6.post6."
   ]
 }

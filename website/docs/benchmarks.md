@@ -1,33 +1,28 @@
 # Benchmarks: inspect the tradeoff
 
-The measured candidate uses less memory on many workloads, with higher execution
-times on others. This page keeps the aggregate, every query, and the unfavorable
-cases together.
+roastedDuck uses much less memory than DuckDB on most queries, and takes a little longer on
+most of them. This page has the averages, every query, and the cases where it does worse.
 
-## Recorded comparison
+## Results of 2.0.1
 
-Measurements were collected on **macOS arm64**, with one warmup and three timed
-repetitions per engine/query configuration. TPC-H uses scale factor 10; ClickBench
-uses the retained `hits` database. There are 65 queries at 1 and 14 threads:
-**130 configurations**. These are engineering workloads, not audited TPC results.
+roastedDuck 2.0.1 ran against DuckDB 2.0.1 on December 24, 2026, on an Apple M4 Pro with 48 GiB of
+memory and macOS 27.0.1. The 22 queries of TPC-H (scale factor 10) and the 43 of ClickBench ran with
+1 and with 14 threads, which makes **130 configurations**. Each had one warm-up and three timed runs
+per engine, and both engines returned the same results. These are not audited TPC results.
 
-The local host was re-identified during public packaging as an Apple M4 Pro with
-48 GiB RAM, running macOS 27.0.1. That identification is dated November 8; the
-measurement receipts are dated November 5 and the acceptance report November 6.
-No benchmark rerun was performed for the public branding changes.
-
-| Suite / threads | Best-time geometric mean, Rust / C++ | Whole-process RSS geometric mean, Rust / C++ | Summed best time, Rust / C++ |
+| Suite / threads | Time, roastedDuck / DuckDB | Peak memory, roastedDuck / DuckDB | Total time, roastedDuck / DuckDB |
 | --- | --- | --- | --- |
-| TPC-H SF10 / 1 | 1.072 | 0.245 | 1.003 |
-| TPC-H SF10 / 14 | 1.147 | 0.313 | 1.110 |
-| ClickBench / 1 | 1.114 | 0.335 | 1.229 |
-| ClickBench / 14 | 1.156 | 0.399 | 1.254 |
+| TPC-H SF10 / 1 | 1.107 | 0.234 | 1.049 |
+| TPC-H SF10 / 14 | 1.210 | 0.298 | 1.165 |
+| ClickBench / 1 | 1.051 | 0.406 | 1.078 |
+| ClickBench / 14 | 1.091 | 0.448 | 1.081 |
 
-Time ratios above 1 mean slower. RSS ratios below 1 mean lower memory. The
-memory figure is a geometric mean of per-query process peaks, **not a guarantee
-about the largest query or total process footprint**. Whole-process RSS includes
-the Python measurement driver; interpreter-adjusted values are retained in the
-downloadable data, separately from the whole-process headline.
+A time above 1 means slower, and memory below 1 means less. The first two columns are geometric means
+over the queries, with the best of the three times. The last one compares the sums of the best times.
+
+Memory is the peak of the whole process, including the Python program that runs the queries. It is
+an average over queries, **not a promise for the largest one**. The downloads also have the
+values without Python's share.
 
 <div class="rd-benchmark" id="benchmark-explorer" data-source="../evidence/benchmark-results.json">
   <div class="rd-benchmark-controls">
@@ -39,22 +34,61 @@ downloadable data, separately from the whole-process headline.
   <div aria-live="polite" id="benchmark-output">Loading recorded measurements. The table above and downloads below remain available without JavaScript.</div>
 </div>
 
-## Cases the headline does not describe
+## Where the averages mislead
 
-- ClickBench summed best times are **22.9% / 25.4% longer** at 1 / 14 threads.
-  They do not satisfy a strict 20% total-time cap.
-- The largest single-thread ClickBench peak is **13.270 GB C++ / 13.116 GB Rust**:
-  almost no saving. At 14 threads the maxima are 11.890 / 7.970 GB.
-- Single-thread COPY is **37.5% slower with 46.0% higher median RSS**.
-- Separate whole-file stress cases retain these time / RSS ratios:
-  VARIANT **5.391× / 0.376×**, batch reclaim **3.115× / 0.774×**, compressed CSV
-  **1.494× / 1.102×**, checkpoint/index **3.042× / 0.593×**, and primary-key
-  reclaim **2.509× / 0.977×**.
-- Failed reference runs do not count as successful timing comparisons.
+- **Slowest queries.** ClickBench query 19, which looks up one user, takes 53 instead of 19 ms with one
+  thread (2.87×). The next ones are ClickBench 19 (1.68×) and 38 (1.65×) and TPC-H 5 (1.49×), each with 14
+  threads and below 0.1 s.
+- **Largest loss of time.** ClickBench query 28 takes 34.5 instead of 30.8 s with one thread.
+- **Largest peak.** It hardly shrinks with one thread: 13.9 GB instead of 15.6 GB in ClickBench. With 14
+  threads it is 8.0 instead of 11.7 GB.
+- **More memory.** The smallest ClickBench queries take up to 8 MB more than in DuckDB.
+- **Faster queries.** roastedDuck is faster in 28 of the 130 configurations.
 
-All 63 flagged configurations remain in the original summary. The dated
-[full performance report](https://github.com/amirbaron/roastedDuck/blob/main/docs/performance-final-native-20261106.md)
-contains each disposition and the separate COPY/stress profiles.
+Of the 130 configurations, 57 are marked in the data because they take over 1.25 times as long, or
+save less than 40% of the memory.
+
+### Writing Parquet with little memory
+
+This writes 2 million rows with strings of 128 bytes, in their order. The values are medians of three runs.
+
+| Threads / memory limit | Time, DuckDB / roastedDuck | Peak memory, DuckDB / roastedDuck |
+| --- | --- | --- |
+| 1 / 256 MB | 239 / 264 ms | 140 / 201 MB |
+| 14 / 512 MB | 142 / 136 ms | 1,000 / 778 MB |
+| 14 / 256 MB | runs out of memory / 257 ms | – / 690 MB |
+| 14 / 256 MB, some strings 8 times as long | runs out of memory / 392 ms | – / 842 MB |
+
+In both engines, the limit covers only a part of the memory that the process uses.
+
+### Heavy tests
+
+These are heavy files of DuckDB's own test suite: they write, checkpoint or read a lot. Times are
+medians of three runs with a memory limit of 16 GB, and memory is the highest of the three peaks.
+
+| Test | Time, DuckDB / roastedDuck | Peak memory, DuckDB / roastedDuck |
+| --- | --- | --- |
+| Many large compressed CSV files | 58.9 / 60.0 s | 3.76 / 2.69 GB |
+| Reusing space after batch inserts | 18.5 / 16.3 s | 0.38 / 0.29 GB |
+| Reusing space of a table with a primary key | 12.3 / 10.4 s | 0.23 / 0.25 GB |
+| Writing and reading `VARIANT` columns | 8.5 / 6.2 s | 9.54 / 5.52 GB |
+| Checkpoints beside inserts into an indexed table | 5.8 / 3.5 s | 1.40 / 0.85 GB |
+
+### Known slow cases
+
+These small queries were written to find weak spots. The values are CPU times with one thread.
+
+| Query | DuckDB | roastedDuck |
+| --- | --- | --- |
+| `SELECT` of 5,000 expressions | 81 ms | 622 ms |
+| `string_agg(s ORDER BY s)` in 50,000 groups | 235 ms | 1,048 ms |
+| `list()` in many groups | 23 ms | 60 ms |
+| Recursive CTE of 20,000 steps | 31 ms | 70 ms |
+| `CUBE` of 10 columns | 392 ms | 785 ms |
+| `string_agg` over window frames | 9 ms | 15 ms |
+| `max(i, 3)` over window frames | 6 ms | 9 ms |
+| Reading LZ4 Parquet files of random strings | 136 ms | 164 ms |
+| `WHERE` with 5,000 `AND` terms | 4,881 ms | 204 ms |
 
 ## Download the evidence
 
@@ -62,21 +96,21 @@ contains each disposition and the separate COPY/stress profiles.
 - [All 130 configurations, CSV](evidence/all130-queries.csv)
 - [Dataset and engine identities, JSON](evidence/benchmark-provenance.json)
 
-The original summary is copied byte-for-byte, including its historical
-acceptance fields. Later scoped acceptance is explained in the dated report;
-raw measurements and failed observations were not rewritten. The JSON contains
-best and median times, CPU observations, process peaks, individual samples, and
-outlier reasons. Dataset hashes identify the exact files used; the multi-GB
-datasets are not included in the documentation repository.
+The JSON file has the best and median times, the CPU time, the peak memory and each single run. The
+hashes of the datasets tell which files were used; the files themselves are too large for the repository.
+
+The [results of 1.5.6](https://github.com/amirbaron/roastedDuck/blob/v1.5.6.post6/website/docs/benchmarks.md)
+remain in the repository. They compare with DuckDB 1.5.6, so the two pages do not show how much faster
+2.0.1 is than 1.5.6.
 
 ## Reproduce and compare
 
 The repository's `scripts/perf/bench.py`, `data.sh`, and `suites.sh` provide a
-local comparison harness. Supply the pinned DuckDB 1.5.6 reference source and
-build, and point the environment at your data and Rust library:
+local comparison harness. Supply the source and a build of
+DuckDB 2.0.1, and point the environment at your data and Rust library:
 
 ```sh
-export DUCKDB_SRC=/absolute/path/to/duckdb-1.5.6
+export DUCKDB_SRC=/absolute/path/to/duckdb-2.0.1
 export ROASTEDDUCK_PERF_DIR=/absolute/path/to/benchmark-data
 export RUST_LIB=/absolute/path/to/roastedduck/lib/libduckdb.dylib
 

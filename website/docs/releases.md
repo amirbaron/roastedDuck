@@ -28,9 +28,21 @@ new SQL, the new storage format, the new shell and the new versions of the exten
 These were removed in DuckDB 2.0 and are gone here, too: `postgres_scan`, `postgres_attach` and
 `pg_clear_cache`; use `ATTACH` and `postgres_clear_cache`.
 
-Fixed on the way, and present in roastedDuck 1.5.6.post6: a query could miss rows
-that were committed just before a checkpoint it ran beside, and wrong rows could come from
-`STRUCT` columns after an `UPDATE`, or from `ORDER BY ... LIMIT` beside inserts or after deletes.
+On Linux x86_64, roastedDuck now needs a processor with AVX2 and FMA (x86-64-v3), like DuckDB 2.0.
+
+### Errors of 1.5.6.post6 that are fixed
+
+**Two processes could write to the same database file.** roastedDuck 1.5.6.post6 does not lock its files, so
+a second process could open a database that was in use, and the rows that one of them wrote were lost. In
+2.0.1, the second process gets the same error as with DuckDB, whichever of the two engines has the file open.
+With 1.5.6.post6, open a file for writing in one process at a time.
+
+Also fixed:
+
+- A query could miss rows that were committed just before a checkpoint it ran beside.
+- Wrong rows could come from `STRUCT` columns after an `UPDATE`, or from `ORDER BY ... LIMIT` beside inserts
+  or after deletes.
+- Reading `GEOMETRY` columns with `NULL`s from Parquet files returned too many `NULL`s.
 
 The [compatibility guide](compatibility.md) lists what differs from DuckDB.
 

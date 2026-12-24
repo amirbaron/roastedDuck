@@ -9,44 +9,34 @@ A 2.0 release also opens the files of DuckDB 1.5 and older. See the
 
 ## Supported scope
 
-| Surface | Recorded candidate evidence | Boundary |
+| Surface | What was tested | Boundary |
 | --- | --- | --- |
-| macOS arm64 | Native SQL, shell, C API/ADBC, Python, Go, Swift | Other Mac architectures are outside the preview |
-| Linux arm64 | SQL, shell, C API/ADBC, Python, Go, Swift | No Linux benchmark headline |
-| Linux x86_64 | Same functional target | Current package/client CI runs natively; historical full-corpus qualification used translation |
-| Python | Normal CPython 3.11–3.15 | Fresh source-built wheel qualification and ordinary PyPI installs; matching nonpasses retained |
-| iOS arm64 simulator | 133 Swift cases and four encrypted checkpoint/reopen profiles | Simulator evidence only |
-| iOS arm64 device | Signed build | Physical execution/provisioning unverified |
-| Windows, Intel Mac, other clients | Outside release scope | No support claim |
+| macOS arm64 | SQL, shell, C API, ADBC, Python, Go, Swift | Other Mac architectures are not supported |
+| Linux arm64 | SQL, C API, ADBC, Python, Go, Swift | No published benchmark |
+| Linux x86_64 | Same as Linux arm64 | Needs a CPU with AVX2 and FMA (x86-64-v3), like DuckDB 2.0 |
+| Python | CPython 3.11 to 3.15 | Wheels are built from source and tested on each platform |
+| iOS arm64 simulator | 133 Swift tests and encrypted databases, with 1.5.6 | Simulator only |
+| iOS arm64 device | Signed build | Never run on a physical device |
+| Windows, Intel Macs, other clients | Not tested | Not supported |
 
-## Current post2 qualification
+## Test results of 2.0.1
 
-The [post2 producer](https://github.com/amirbaron/roastedDuck/actions/runs/42760325168)
-passed native-client and encryption gates on all three platforms and all 15 paired
-Python ABI cells. Each Python cell recorded 3,455 regular passes, 28 skips,
-8 expected failures and 1 unexpected pass, with matching C++/Rust verdicts.
-The [official-index installation run](https://github.com/amirbaron/roastedDuck/actions/runs/42785009114)
-verified all 15 published wheels in fresh environments.
+DuckDB's own tests ran on roastedDuck, on every platform.
 
-## Recorded November 6 qualification
+| Tests | macOS arm64 | Linux arm64 and x86_64 |
+| --- | --- | --- |
+| DuckDB's SQL tests, 7,024 files | 6,953 pass, 42 skipped, 29 fail | 6,955 pass, 39 skipped, 30 fail |
+| Python client, each of 5 versions | about 18,060 pass, 18 fail | the same |
+| Go client | 1,007 pass | the same |
+| Swift client | 133 pass | the same |
+| ADBC | 105 pass | the same |
 
-| Gate | Original result |
-| --- | --- |
-| macOS SQL corpus | 4,826 PASS / 30 SKIP / 14 raw FAIL across 4,870 files |
-| Linux SQL corpus, each architecture | 4,828 PASS / 28 SKIP / 14 raw FAIL |
-| Workspace harnesses | 1,089 PASS; zero failures; seven ignores, two separately exercised |
-| C API | 30 harnesses / 155 public cases per engine/target |
-| ADBC | 64 cases / 3,040 assertions per engine/target |
-| Python macOS | 30,743 passes / 392 matching nonpasses per engine |
-| Python Linux | 61,486 passes / 784 matching nonpasses per engine |
-| Selected clients | Go 652 cases; Swift 133 cases per scoped platform/engine |
-| Distribution | 300 original payload files and symlink targets preserved after extraction |
+Of the SQL tests that fail, 26 load a C++ test extension, which roastedDuck cannot do. The others check
+internals of the C++ engine, and one on Linux depends on the order of a sum. The Python tests have
+43 or 44 results that differ from DuckDB's. Each is
+[listed with its reason](https://github.com/amirbaron/roastedDuck/blob/main/python/test-differences.json).
 
-These results describe the frozen source2551 candidate, not every future
-commit. The original 1.5.6 preview preserved those native bytes. The post1 security
-revision and post2 branding/validation revision have their own client, encryption
-and installation reports. Neither claims a rerun of the entire historical corpus
-or benchmark matrix.
+The [release notes](releases.md) link to the runs.
 
 ## Bundled extensions
 
@@ -70,24 +60,13 @@ are listed in the repository, with their reasons.
 
 ## Known exceptions
 
-- **14 raw SQL failures:** eleven require private C++ engine-internal extension
-  fixtures; three expect an out-of-memory error where Rust succeeds. The latter
-  does not prove peak-memory equivalence or exercise later skipped assertions.
-- **Shell:** metadata, native frames, and some invalid UTF-8 behavior differ.
-  Universal byte-for-byte parity is not claimed.
-- **Reference incidents:** original C++ concurrency failures and x86_64 crashes
-  remain recorded. Their causes are not established; they are not speedup evidence.
-- **Shared skips and expected failures:** retained as nonpasses, including
-  Python dependency/version conditions and five ignored diagnostics.
-- **Swift:** upstream Sendable/pointer warnings remain. Strict Swift 6 mode is
-  not a new compatibility claim.
-- **Go:** use `duckdb_use_lib,duckdb_arrow` with the selected Rust library. The
-  upstream client's default bundled C++ engine is outside this contract.
-- **Performance:** aggregate memory savings do not apply to every query;
-  [all measured outliers](benchmarks.md) remain visible.
-- **Hardware:** physical iOS execution remains unverified.
+- **C++ extensions** cannot be loaded. The bundled ones are part of the engine.
+- **Shell:** some messages and stack traces differ, as does the handling of invalid UTF-8 in a few places.
+- **Go:** build with the tags `duckdb_use_lib,duckdb_arrow` and roastedDuck's library. The client
+  brings DuckDB's C++ engine otherwise.
+- **Swift:** the client gives warnings about `Sendable` in Swift 6, as with DuckDB.
+- **Performance:** some queries are slower than in DuckDB. The [benchmarks](benchmarks.md) show each one.
+- **iOS:** never run on a physical device.
 
-The detailed dated engineering report is
-[release-known-exceptions.md](https://github.com/amirbaron/roastedDuck/blob/main/docs/release-known-exceptions.md).
-Its historical local evidence paths are archival references; the public
-[evidence files](benchmarks.md#download-the-evidence) are available separately.
+The [engineering report of 1.5.6](https://github.com/amirbaron/roastedDuck/blob/main/docs/release-known-exceptions.md)
+has the results of the versions before.
