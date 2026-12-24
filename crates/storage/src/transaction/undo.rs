@@ -10,7 +10,7 @@ use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use crate::data_table::DataTable;
 use crate::index::IndexRemovalType;
 use crate::table::{DeleteRecord, DeletedRows, UpdateRegistration};
-use crate::transaction::{NOT_DELETED_ID, Transaction};
+use crate::transaction::{DatabaseId, NOT_DELETED_ID, Transaction};
 use crate::wal::{StorageCommitState, WalBatch};
 
 /// A catalog change in the undo log; implemented by the catalog for its version records
@@ -26,6 +26,10 @@ pub trait CatalogUndo: Send + Sync + fmt::Debug {
     fn changes_database(&self) -> bool {
         !self.is_temporary()
     }
+
+    /// The database whose versions it changes, which the transactions that run there may need
+    /// until [`CatalogUndo::cleanup`].
+    fn database(&self) -> Option<DatabaseId>;
 
     /// Marks the change as committed at `commit_id`.
     fn commit(&self, commit_id: u64);
@@ -301,6 +305,27 @@ impl UndoBuffer {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The databases with versions that [`UndoBuffer::cleanup`] releases.
+    pub fn databases(&self) -> Vec<DatabaseId> {
+        let mut databases = Vec::new();
+        for entry in &self.entries {
+            let database = match entry {
+                UndoEntry::Catalog(change) => change.database(),
+                UndoEntry::Append { table, .. }
+                | UndoEntry::Delete { table, .. }
+                | UndoEntry::Update { table, .. } => Some(table.database()),
+                UndoEntry::Sequence(_) => None,
+            };
+            if let Some(database) = database
+                && !databases.contains(&database)
+            {
+                databases.push(database);
+            }
+        }
+        databases.sort_unstable();
+        databases
     }
 
     /// `UndoBuffer::GetProperties`.

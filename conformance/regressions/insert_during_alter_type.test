@@ -1,0 +1,45 @@
+# name: conformance/regressions/insert_during_alter_type.test
+# description: An insert that fails while another connection changes the type of a column takes the change back
+# group: [regressions]
+
+statement ok
+ATTACH '__TEST_DIR__/insert_during_alter_type.db' AS d
+
+statement ok
+CREATE TABLE d.pair(k BIGINT, v BIGINT)
+
+statement ok
+INSERT INTO d.pair SELECT 7, 1 FROM range(150000)
+
+concurrentloop x 0 8
+
+loop i 0 300
+
+onlyif x=0
+statement maybe
+ALTER TABLE d.pair ALTER v TYPE INTEGER
+----
+
+onlyif x=0
+statement maybe
+ALTER TABLE d.pair ALTER v TYPE BIGINT
+----
+
+skipif x=0
+statement maybe
+INSERT INTO d.pair SELECT 7 * (${x} + 1), ${x} + 1 FROM range(1000)
+----
+
+endloop
+
+endloop
+
+query I
+SELECT count(*) FROM d.pair WHERE k <> v * 7 AND k <> 7
+----
+0
+
+query I
+SELECT count(*) FROM d.pair WHERE k = 7
+----
+150000

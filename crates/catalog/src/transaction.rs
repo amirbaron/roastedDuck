@@ -66,6 +66,30 @@ impl CatalogUndo for CatalogChange {
             .eq_ignore_ascii_case(crate::TEMP_CATALOG.as_bytes())
     }
 
+    fn database(&self) -> Option<DatabaseId> {
+        Some(self.set.database())
+    }
+
+    /// `CommitState::CommitEntry`: an insert into the table that failed to commit made the
+    /// previous storage the main table again, and cut the columns it shares with the new one.
+    fn verify_commit(&self, _: &Transaction) -> Result<()> {
+        match &self.hook {
+            StorageHook::AlteredTable(previous) | StorageHook::AddedUniqueConstraint(previous, _)
+                if previous.is_main_table() =>
+            {
+                Err(roastedduck_common::Error::new_bytes(
+                    roastedduck_common::ErrorKind::Transaction,
+                    roastedduck_common::byte_format!(
+                        "Failed to alter table {} because the underlying table state was reverted by a \
+                         concurrent transaction",
+                        self.name
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.commit(commit_id);
         if let StorageHook::DroppedTable(table) = &self.hook {
@@ -205,6 +229,10 @@ pub(crate) enum CommitCheck {
 impl CatalogUndo for CommitCheck {
     fn changes_database(&self) -> bool {
         false
+    }
+
+    fn database(&self) -> Option<DatabaseId> {
+        None
     }
 
     fn commit(&self, _: u64) {}

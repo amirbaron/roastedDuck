@@ -401,7 +401,7 @@ impl DataTable {
             position: ParallelCollectionScanState::default(),
             unfinished: Mutex::default(),
             spare_bytes: Mutex::default(),
-            snapshot: transaction.oldest_active_snapshot(),
+            snapshot: transaction.oldest_active_snapshot(self.database()),
             column_ids: columns
                 .iter()
                 .map(|&column| StorageIndex::from(column))

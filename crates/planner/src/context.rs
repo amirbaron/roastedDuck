@@ -214,12 +214,9 @@ pub trait DatabaseState: std::fmt::Debug + Send + Sync {
         Some(catalog)
     }
 
-    /// `MetaTransaction::GetTransaction` for a catalog met while looking through every
-    /// attached database (`Catalog::GetSchemas` with the client's transaction): the
-    /// transaction uses its database from then on. An error if the database's name already
-    /// finds another database in this transaction.
-    fn start_transaction(&self, _catalog: &Arc<Catalog>) -> Result<()> {
-        Ok(())
+    /// See [`ClientContext::start_transaction`].
+    fn start_transaction(&self, _catalog: &Arc<Catalog>) -> Result<bool> {
+        Ok(true)
     }
 }
 
@@ -1136,6 +1133,17 @@ impl ClientContext {
         )))
     }
 
+    /// `MetaTransaction::GetTransaction` for a catalog met while looking through every
+    /// attached database (`Catalog::GetSchemas` with the client's transaction): the
+    /// transaction uses its database from then on, so that no other connection closes it.
+    /// `false` if the database was detached since the catalogs were listed, an error if its
+    /// name already finds another database in this transaction.
+    pub fn start_transaction(&self, catalog: &Arc<Catalog>) -> Result<bool> {
+        self.database_state
+            .as_ref()
+            .map_or(Ok(true), |state| state.start_transaction(catalog))
+    }
+
     /// DuckDB's `Catalog::CreateMissingEntryException`.
     fn missing_entry_error(
         &self,
@@ -1157,8 +1165,8 @@ impl ClientContext {
                 break;
             }
             // `GetSchemas` scans the catalog in the client's transaction.
-            if let Some(state) = &self.database_state {
-                state.start_transaction(catalog)?;
+            if !self.start_transaction(catalog)? {
+                continue;
             }
             for (schema, _) in catalog.scan_schemas(&self.function_client, &self.transaction)? {
                 let key = (ByteString::from(catalog.name().as_ref()), schema);

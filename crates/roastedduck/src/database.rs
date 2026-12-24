@@ -224,8 +224,8 @@ impl roastedduck_planner::DatabaseState for InstanceState {
         None
     }
 
-    fn start_transaction(&self, catalog: &Arc<Catalog>) -> Result<()> {
-        self.transaction_uses(catalog).map(|_| ())
+    fn start_transaction(&self, catalog: &Arc<Catalog>) -> Result<bool> {
+        self.transaction_uses(catalog)
     }
 }
 
@@ -2155,7 +2155,9 @@ impl DatabaseInstance {
             crate::attached::DatabaseStorage::File(storage) => storage,
             crate::attached::DatabaseStorage::InMemory(storage) => {
                 storage.add_wal_size(estimated_size);
-                if storage.wal_size() <= threshold || skip_checkpoint || self.transactions.active_count() > 0
+                if storage.wal_size() <= threshold
+                    || skip_checkpoint
+                    || self.transactions.is_active_in(database.catalog.locks().database)
                 {
                     return Ok(());
                 }
@@ -2194,7 +2196,7 @@ impl DatabaseInstance {
             return Ok(());
         }
         let no_wal_writes = wal.lock().no_writes();
-        if self.transactions.active_count() > 0 {
+        if self.transactions.is_active_in(database.catalog.locks().database) {
             // Other transactions may need older data: a concurrent checkpoint, unless this
             // transaction made changes they must not see; the checkpoint lock must be free,
             // also of committed changes older transactions still need.

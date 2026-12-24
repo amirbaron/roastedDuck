@@ -128,6 +128,10 @@ impl CatalogUndo for SecretChange {
         false
     }
 
+    fn database(&self) -> Option<DatabaseId> {
+        Some(DatabaseId::SYSTEM)
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.timestamp.store(commit_id, Ordering::Release);
     }

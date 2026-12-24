@@ -410,6 +410,10 @@ impl CatalogUndo for LinkChange {
         self.set.temporary
     }
 
+    fn database(&self) -> Option<DatabaseId> {
+        Some(self.set.database)
+    }
+
     fn commit(&self, commit_id: u64) {
         self.version.timestamp.store(commit_id, Ordering::Release);
     }

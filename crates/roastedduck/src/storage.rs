@@ -323,8 +323,7 @@ pub(crate) fn create_checkpoint(
     // A database that closes waits for a checkpoint that runs.
     let _running = storage.checkpoint_running();
     let replace_in_memory = exclusive.is_some()
-        && transactions
-            .is_none_or(|transactions| transactions.last_commit() < transactions.lowest_active_start());
+        && transactions.is_none_or(|transactions| transactions.all_see_last_commit(locks.database));
     // A full checkpoint only vacuums when no transaction inserting or deleting rows runs
     // (`TryGetVacuumLock`; otherwise it is a concurrent one), and no committed
     // transaction is being cleaned up (see `vacuum_allowed`).
@@ -360,10 +359,9 @@ pub(crate) fn create_checkpoint(
             },
             replace_in_memory,
             vacuum_lock.is_some(),
-            transactions.map_or(
-                u64::MAX,
-                roastedduck_catalog::TransactionManager::lowest_active_start,
-            ),
+            transactions.map_or(u64::MAX, |transactions| {
+                transactions.lowest_active_start(locks.database)
+            }),
         )
     });
     drop(vacuum_lock);
@@ -463,8 +461,7 @@ pub(crate) fn create_in_memory_checkpoint(
         return Ok(());
     }
     let full_checkpoint = vacuum_allowed(transactions)
-        && transactions
-            .is_none_or(|transactions| transactions.last_commit() < transactions.lowest_active_start());
+        && transactions.is_none_or(|transactions| transactions.all_see_last_commit(locks.database));
     // Committed updates older transactions must not see hold the checkpoint lock in
     // DuckDB (`recently_committed_transactions`): compressing would fold them in.
     if !full_checkpoint
@@ -487,10 +484,9 @@ pub(crate) fn create_in_memory_checkpoint(
             storage,
             full_checkpoint,
             vacuum_only,
-            transactions.map_or(
-                u64::MAX,
-                roastedduck_catalog::TransactionManager::lowest_active_start,
-            ),
+            transactions.map_or(u64::MAX, |transactions| {
+                transactions.lowest_active_start(locks.database)
+            }),
         )
     })
     .map_err(failed)?;

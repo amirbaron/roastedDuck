@@ -557,9 +557,10 @@ impl DataTable {
         self.row_groups
             .initialize_scan(&mut state, &column_ids, &mut filters)?;
         let mut chunk = DataChunk::with_types(&types, STANDARD_VECTOR_SIZE);
+        let snapshot = transaction.oldest_active_snapshot(self.database());
         while self.row_groups.scan_all(
             TableScanType::OmitPermanentlyDeleted,
-            transaction.oldest_active_snapshot(),
+            snapshot,
             &mut state,
             &column_ids,
             &mut filters,

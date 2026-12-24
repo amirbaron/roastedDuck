@@ -52,6 +52,13 @@ These 26 files of DuckDB 2.0.1 load the demo binaries, and each one stops at tha
 which is built against version 2 of the C API (`duckdb_v2.h`). DuckDB still changes that interface,
 so it is not ported yet. The other demos use the private C++ classes.
 
+## Rows of an insert that failed at its commit
+
+An `INSERT` adds its rows to the table when it commits, and takes them back if the commit fails, for example
+because another connection altered the table. DuckDB forgets the versions of these rows. A scan of another
+connection that started in between has the larger row count, and may return them once. roastedDuck keeps the
+versions until other rows take their place, so nobody sees them.
+
 ## Index keys deleted by the transaction that created the index
 
 A transaction adds rows to a table, creates an index over it and deletes a row that was there before.

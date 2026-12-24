@@ -202,9 +202,10 @@ fn visible_catalogs(context: &ClientContext) -> impl Iterator<Item = &Arc<Catalo
 }
 
 /// `Catalog::GetAllSchemas`: the schemas of every visible catalog, ordered by catalog
-/// and schema name.
+/// and schema name, without those of a database another connection replaced.
 fn all_schemas(context: &ClientContext) -> Vec<(ByteString, Arc<CatalogEntry>)> {
     let mut schemas: Vec<(ByteString, Arc<CatalogEntry>)> = visible_catalogs(context)
+        .filter(|catalog| context.start_transaction(catalog).unwrap_or(false))
         .flat_map(|catalog| {
             catalog
                 .schemas()

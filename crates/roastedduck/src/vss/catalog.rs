@@ -92,6 +92,9 @@ struct InfoRows(Vec<Vec<Value>>);
 fn info_rows(context: &Arc<ClientContext>) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     for catalog in &context.catalogs {
+        if !context.start_transaction(catalog)? {
+            continue;
+        }
         for schema in catalog.schemas().scan(&context.transaction) {
             let Some(contents) = schema.as_schema() else {
                 continue;

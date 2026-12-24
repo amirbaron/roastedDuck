@@ -44,7 +44,7 @@ impl PartitionStatistics {
         let (count, uncommitted, deletes) = match row_group.version_info_if_loaded() {
             Some(info) => (
                 row_group.visible_row_count(transaction, 0, total)?,
-                info.has_uncommitted_changes(),
+                info.has_uncommitted_changes(total),
                 info.has_deletes(),
             ),
             None => (total, false, false),

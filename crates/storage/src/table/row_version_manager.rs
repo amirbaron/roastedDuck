@@ -9,7 +9,7 @@ use roastedduck_buffer::{BufferManager, MemoryReservation, MemoryTag};
 use super::chunk_info::{ChunkVectorInfo, DeletedRows, ScanOptions, VersionCompression};
 use crate::VECTOR_SIZE;
 use crate::metadata::{MetaBlockPointer, MetadataManager, MetadataWriter};
-use crate::transaction::TransactionData;
+use crate::transaction::{MAX_TRANSACTION_ID, TransactionData};
 
 #[derive(Debug, Default)]
 struct VersionState {
@@ -158,12 +158,13 @@ impl RowVersionManager {
             .any(ChunkVectorInfo::any_deleted)
     }
 
-    /// Whether a transaction that has not committed inserted or deleted a row
-    /// (`HasUncommittedChanges`).
-    pub fn has_uncommitted_changes(&self) -> bool {
+    /// Whether a transaction that has not committed inserted or deleted one of the first
+    /// `count` rows (`HasUncommittedChanges`).
+    pub fn has_uncommitted_changes(&self, count: u64) -> bool {
         self.lock()
             .vectors
             .iter()
+            .take(count.div_ceil(VECTOR_SIZE) as usize)
             .flatten()
             .any(ChunkVectorInfo::has_uncommitted_changes)
     }
@@ -282,12 +283,14 @@ impl RowVersionManager {
         }
     }
 
-    /// Forgets the versions of rows at and after `new_count` (`RevertAppend`).
+    /// Takes back the rows at and after `new_count` (`RevertAppend`). DuckDB forgets their
+    /// versions, and a scan that started before, with the larger row count, sees them; here
+    /// nobody does until other rows take their place.
     pub fn revert_append(&self, new_count: u64) {
         let mut state = self.lock_change();
         let first_vector = new_count.div_ceil(VECTOR_SIZE) as usize;
-        for slot in state.vectors.iter_mut().skip(first_vector) {
-            *slot = None;
+        for info in state.vectors.iter_mut().skip(first_vector).flatten() {
+            *info = ChunkVectorInfo::new(info.start, MAX_TRANSACTION_ID);
         }
     }
 
@@ -447,7 +450,20 @@ mod tests {
         // the full first vector is cleaned up, the partial second one is kept
         assert_eq!(manager.sel_vector(later, 0, &mut sel, 2048), 2048);
         assert_eq!(sel, Vec::<u32>::new());
+        // no scan sees the rows of an append that was taken back
+        manager.append_version_info(transaction, 3000, 6000);
         manager.revert_append(2048);
-        assert_eq!(manager.sel_vector(other, 1, &mut sel, 10), 10);
+        assert!(manager.has_uncommitted_changes(3000));
+        assert!(!manager.has_uncommitted_changes(2048));
+        for vector in [1, 2] {
+            assert_eq!(manager.sel_vector(later, vector, &mut sel, 10), 0);
+        }
+        // but those that take their place
+        manager.append_version_info(TransactionData::new(TRANSACTION_ID_START + 2, 4), 2048, 2060);
+        assert_eq!(manager.sel_vector(later, 1, &mut sel, 12), 0);
+        manager.commit_append(5, 2048, 12);
+        assert_eq!(manager.sel_vector(later, 1, &mut sel, 12), 0);
+        let latest = ScanOptions::new(TransactionData::new(TRANSACTION_ID_START + 3, 6));
+        assert_eq!(manager.sel_vector(latest, 1, &mut sel, 12), 12);
     }
 }

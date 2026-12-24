@@ -1,0 +1,152 @@
+# name: conformance/regressions/reader_in_another_database.test
+# description: A transaction holds back clean-ups and checkpoints only in the databases it looked into
+# group: [regressions]
+
+require skip_reload
+
+statement ok
+ATTACH '__TEST_DIR__/reader_in_another_database.db' AS d
+
+statement ok
+ATTACH '__TEST_DIR__/reader_in_another_database_2.db' AS e
+
+statement ok
+CREATE TABLE e.t AS SELECT 1 AS i
+
+statement ok
+CREATE TABLE d.t AS SELECT i, i AS v FROM range(1000) r(i)
+
+statement ok reader
+BEGIN
+
+query I reader
+SELECT i FROM e.t
+----
+1
+
+# nobody needs the old versions of d.t
+statement ok
+UPDATE d.t SET v = v + 1
+
+statement ok
+CREATE INDEX t_v ON d.t(v)
+
+query I
+SELECT i FROM d.t WHERE v = 5
+----
+4
+
+statement ok
+DROP INDEX d.t_v
+
+statement ok
+UPDATE d.t SET v = v
+
+statement ok
+ALTER TABLE d.t ADD PRIMARY KEY (i)
+
+# the checkpoint of DETACH finds no other transaction
+statement ok
+UPDATE d.t SET v = -1 WHERE i = 5
+
+statement ok
+INSERT INTO d.t VALUES (1000, 7)
+
+statement ok
+DETACH d
+
+statement ok
+ATTACH '__TEST_DIR__/reader_in_another_database.db' AS d
+
+query III
+SELECT count(*), sum(i), sum(v) FROM d.t
+----
+1001	500500	500500
+
+# in its own database the reader keeps the old versions
+statement ok
+UPDATE e.t SET i = 2
+
+statement error
+CHECKPOINT e
+----
+there are other write transactions active
+
+query I reader
+SELECT i FROM e.t
+----
+1
+
+statement ok reader
+COMMIT
+
+statement ok
+CHECKPOINT e
+
+query I
+SELECT i FROM e.t
+----
+2
+
+# a reader of both databases
+statement ok reader
+BEGIN
+
+query II reader
+SELECT d.i, e.i FROM d.t AS d, e.t AS e WHERE d.v = -1
+----
+5	2
+
+statement ok
+UPDATE d.t SET v = -2 WHERE i = 5
+
+statement ok
+UPDATE e.t SET i = 3
+
+query II reader
+SELECT d.i, e.i FROM d.t AS d, e.t AS e WHERE d.v = -1
+----
+5	2
+
+statement ok reader
+COMMIT
+
+query II
+SELECT d.i, e.i FROM d.t AS d, e.t AS e WHERE d.v = -2
+----
+5	3
+
+# a transaction that listed the tables of a database keeps it attached
+statement ok
+CREATE TABLE d.u AS SELECT 1 AS i
+
+statement ok reader
+BEGIN
+
+query I reader
+SELECT table_name FROM duckdb_tables() WHERE database_name = 'd' ORDER BY ALL
+----
+t
+u
+
+statement ok
+UPDATE d.t SET v = -3 WHERE i = 5
+
+statement ok
+DETACH d
+
+statement error
+ATTACH '__TEST_DIR__/reader_in_another_database.db' AS d
+----
+Unique file handle conflict
+
+statement ok reader
+COMMIT
+
+statement ok
+ATTACH '__TEST_DIR__/reader_in_another_database.db' AS d
+
+query I
+SELECT i FROM d.t WHERE v = -3
+----
+5

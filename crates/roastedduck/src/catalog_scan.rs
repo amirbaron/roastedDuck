@@ -424,6 +424,9 @@ fn selected_schemas<'a>(
     )?;
     let mut result = Vec::new();
     for catalog in catalogs {
+        if !context.start_transaction(catalog)? {
+            continue;
+        }
         let mut schemas = catalog.scan_schemas(&context.function_client, &context.transaction)?;
         select(
             &mut schemas,
