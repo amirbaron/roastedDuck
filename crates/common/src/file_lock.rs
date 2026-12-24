@@ -313,7 +313,8 @@ fn process_description(pid: libc::pid_t) -> Option<String> {
         None => format!("PID {pid}"),
     };
     if let Some(owner) = owner.and_then(user_name) {
-        description += &format!(" by user {owner}");
+        description += " by user ";
+        description += &owner;
     }
     Some(description)
 }

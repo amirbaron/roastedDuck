@@ -1,6 +1,6 @@
 //! The locks that keep other processes off a database file (`TryAcquireFileLock`).
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, reason = "tests")]
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -138,9 +138,9 @@ fn a_database_attached_by_several_connections_is_locked() {
         let attach = format!("ATTACH IF NOT EXISTS '{}' AS d{round}", file.display());
         connection.query(&attach).unwrap();
         connection
-            .query(&format!("CREATE TABLE d{round}.t AS SELECT 1 i"))
+            .query(format!("CREATE TABLE d{round}.t AS SELECT 1 i"))
             .unwrap();
-        connection.query(&format!("DETACH d{round}")).unwrap();
+        connection.query(format!("DETACH d{round}")).unwrap();
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
@@ -148,14 +148,14 @@ fn a_database_attached_by_several_connections_is_locked() {
                     for _ in 0..20 {
                         // The others may have it, or be detaching it.
                         let _ = connection.query(&attach);
-                        let _ = connection.query(&format!("DETACH d{round}"));
+                        let _ = connection.query(format!("DETACH d{round}"));
                     }
                     let _ = connection.query(&attach);
                 });
             }
         });
         let _ = connection.query(&attach);
-        connection.query(&format!("FROM d{round}.t")).unwrap();
+        connection.query(format!("FROM d{round}.t")).unwrap();
         assert_locked(in_another_process(&file, true, "FROM t"), false);
     }
     std::fs::remove_dir_all(directory).unwrap();
@@ -181,10 +181,10 @@ fn reading_a_locked_file_does_not_use_up_descriptors() {
     let mut read = || {
         for _ in 0..50 {
             connection
-                .query(&format!("ATTACH '{path}' AS b (READ_ONLY)"))
+                .query(format!("ATTACH '{path}' AS b (READ_ONLY)"))
                 .unwrap();
             connection.query("DETACH b").unwrap();
-            connection.query(&format!("FROM read_duckdb('{path}')")).unwrap();
+            connection.query(format!("FROM read_duckdb('{path}')")).unwrap();
         }
     };
     read();
