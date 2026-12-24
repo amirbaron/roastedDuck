@@ -26,13 +26,7 @@ pub fn push_down_sampling(optimizer: &Optimizer, op: &mut LogicalOperator) -> Re
             None
         } else {
             sample_options.seed.get_or_insert_with(|| {
-                u64::from(
-                    optimizer
-                        .context()
-                        .function_client
-                        .random_engine()
-                        .next_random_integer(),
-                )
+                u64::from(optimizer.context().function_client.random_engine().next_seed32())
             });
             Some(sample_options.set_system_row_rate(child.estimate_cardinality())?)
         };

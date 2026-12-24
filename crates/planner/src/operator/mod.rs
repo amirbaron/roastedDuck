@@ -6,7 +6,6 @@
 
 mod cardinality;
 mod copy_to_file;
-pub(crate) use copy_to_file::random_uuid;
 mod debug_plan;
 mod display;
 mod explain;

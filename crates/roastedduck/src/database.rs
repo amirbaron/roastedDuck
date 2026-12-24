@@ -7418,7 +7418,7 @@ fn seed_samples(plan: &mut LogicalOperator, client: &roastedduck_function::Funct
     if let LogicalKind::Sample { sample_options } = &mut plan.kind
         && sample_options.seed.is_none()
     {
-        sample_options.seed = Some(u64::from(client.random_engine().next_random_integer()));
+        sample_options.seed = Some(u64::from(client.random_engine().next_seed32()));
     }
 }
 

@@ -21,17 +21,18 @@ use roastedduck_ast::{
 };
 use roastedduck_catalog::{CatalogEntry, EntryKind, TableEntry};
 use roastedduck_common::{ByteString, Error, Result};
+use roastedduck_function::random::RandomEngine;
 use roastedduck_types::LogicalType;
 
 use super::create_trigger::quoted;
 use crate::binder::expression::expand_star_expression;
 use crate::binder::query_node::bind_node;
-use roastedduck_ast::build;
 use crate::binder::{BindScope, Binder, Binding, BindingAlias, BindingKind, BoundStatement};
 use crate::expression_binder::{ExpressionBinder, ReturningBinder};
 use crate::operator::{ColumnIndex, LogicalKind, LogicalOperator, LogicalTrigger, SharedColumnIds};
-use crate::{ColumnBinding, Expression};
 use crate::prepared::StatementReturnType;
+use crate::{ColumnBinding, Expression};
+use roastedduck_ast::build;
 
 const TRIGGER_BASE_CTE_PREFIX: &str = "__duckdb_trigger_base_";
 const TRIGGER_BODY_CTE_PREFIX: &str = "__duckdb_trigger_body_";
@@ -436,7 +437,7 @@ fn expand_triggers(
             .iter_mut()
             .any(|expression| references_column(expression, &rowid)))
     .then_some(&rowid);
-    let suffix = crate::operator::random_uuid(4);
+    let suffix = RandomEngine::default().uuid_v4().to_string();
     let base_name = ByteString::from(format!("{TRIGGER_BASE_CTE_PREFIX}{suffix}"));
     // The old values of an UPDATE whose AFTER triggers read the OLD TABLE.
     let old_names = if matches!(statement.node.kind, QueryNodeKind::Update(_))
@@ -664,7 +665,7 @@ fn expand_row_triggers(
         return Err(Error::internal("triggers of an entry that is not a table"));
     };
     statement.returning_list().push(build::star());
-    let suffix = crate::operator::random_uuid(4);
+    let suffix = RandomEngine::default().uuid_v4().to_string();
     let base_name = ByteString::from(format!("{TRIGGER_BASE_CTE_PREFIX}{suffix}"));
     let mut outer = build::select_node();
     outer

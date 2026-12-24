@@ -1,9 +1,9 @@
 //! `COPY ... TO` (DuckDB's `LogicalCopyToFile`, `FilenamePattern` and the copy
 //! function return types).
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
+use roastedduck_function::random::RandomEngine;
 use roastedduck_function::{CopyFunction, FunctionData};
 use roastedduck_types::LogicalType;
 
@@ -147,28 +147,6 @@ impl Default for FilenamePattern {
     }
 }
 
-/// A random version 4 UUID in its text form.
-pub(crate) fn random_uuid(version: u8) -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut bytes = [0u8; 16];
-    for chunk in bytes.as_chunks_mut::<8>().0 {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u64(0);
-        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
-    }
-    bytes[6] = (bytes[6] & 0x0f) | (version << 4);
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut result = String::with_capacity(36);
-    for (i, byte) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            result.push('-');
-        }
-        let _ = write!(result, "{byte:02x}");
-    }
-    result
-}
-
 impl roastedduck_serde::Serialize for FileNameSegment {
     fn serialize(
         &self,
@@ -292,8 +270,8 @@ impl FilenamePattern {
         for segment in &self.segments {
             match segment {
                 FileNameSegment::Literal(text) => result += text,
-                FileNameSegment::UuidV4 => result += &random_uuid(4),
-                FileNameSegment::UuidV7 => result += &random_uuid(7),
+                FileNameSegment::UuidV4 => result += &RandomEngine::default().uuid_v4().to_string(),
+                FileNameSegment::UuidV7 => result += &RandomEngine::default().uuid_v7().to_string(),
                 FileNameSegment::Offset => result += &offset.to_string(),
             }
         }

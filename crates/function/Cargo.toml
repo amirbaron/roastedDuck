@@ -10,6 +10,7 @@ rust-version.workspace = true
 debug-fs = []
 
 [dependencies]
+getrandom = "0.4"
 roastedduck-common.workspace = true
 roastedduck-types.workspace = true
 roastedduck-ast.workspace = true
