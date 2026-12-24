@@ -607,8 +607,8 @@ impl Sink for PhysicalHashAggregate {
         Ok(0)
     }
 
-    /// Deduplicates one partition of one `DISTINCT` aggregate's tuples and adds them to a
-    /// fresh table of the groups, whose rows join the threads' (DuckDB's
+    /// Deduplicates partitions of the `DISTINCT` aggregates' tuples and adds them to a table
+    /// of the groups, whose rows join the threads' (DuckDB's
     /// `HashAggregateDistinctFinalizeTask`).
     fn execute_finalize_task(
         &self,
@@ -616,13 +616,25 @@ impl Sink for PhysicalHashAggregate {
         global: &HashAggregateGlobal,
         _: usize,
     ) -> Result<()> {
-        // Every task works through the units until none is left.
+        // Every task works through the units, which are ordered by grouping set, until none is
+        // left.
+        let mut groups: Option<DistinctGroups> = None;
         loop {
             let index = global.next_distinct_unit.fetch_add(1, Ordering::AcqRel);
-            let Some(unit) = global.distinct_units.get(index) else {
+            let unit = global.distinct_units.get(index);
+            if let Some(finished) =
+                groups.take_if(|groups| unit.is_none_or(|unit| unit.set_index != groups.set_index))
+            {
+                finished.combine(global)?;
+            }
+            let Some(unit) = unit else {
                 return Ok(());
             };
-            self.finalize_distinct_unit(ctx, global, unit)?;
+            let groups = match &mut groups {
+                Some(groups) => groups,
+                None => groups.insert(self.distinct_groups(ctx, global, unit.set_index)?),
+            };
+            self.finalize_distinct_unit(ctx, global, unit, groups)?;
             if !unit.unique
                 && let Some(memory) = global.distinct_memory.get(unit.memory)
             {
@@ -632,28 +644,79 @@ impl Sink for PhysicalHashAggregate {
     }
 }
 
+/// The groups of one grouping set a finalize task adds distinct tuples to, filled like the
+/// tables of the sink.
+struct DistinctGroups {
+    set_index: usize,
+    table: RadixSinkTable,
+    /// As [`HashAggregateLocal::abandoned`].
+    abandoned: Option<PartitionedTupleData>,
+}
+
+impl DistinctGroups {
+    fn add_tuples(
+        &mut self,
+        global: &HashAggregateGlobal,
+        tuples: &DataChunk,
+        inputs: &[Vec<Vector>],
+        selections: &[Option<Vec<u32>>],
+    ) -> Result<()> {
+        add_tuples(&mut self.table.table, tuples, inputs, selections)?;
+        let config = &global.configs[self.set_index];
+        self.table.after_add_chunk(config, global.memory.as_ref())?;
+        if let Some(memory) = &global.memory
+            && memory.over_thread_limit(
+                global.external.load(Ordering::Acquire),
+                self.table.table.size_in_bytes(),
+            )
+            && self.table.table.has_rows_to_spill()
+        {
+            let radix_bits = global.set_external(config);
+            abandon_table(&mut self.table.table, &mut self.abandoned, radix_bits)?;
+        }
+        Ok(())
+    }
+
+    /// Hands the groups over to be combined with those of the other tasks.
+    fn combine(mut self, global: &HashAggregateGlobal) -> Result<()> {
+        let data = table_data(&mut self.table.table, self.abandoned.take())?;
+        global.collected.lock().unwrap_or_else(PoisonError::into_inner)[self.set_index].push(data);
+        Ok(())
+    }
+}
+
 impl PhysicalHashAggregate {
-    /// Deduplicates one partition of one `DISTINCT` aggregate's tuples and adds them to a
-    /// fresh table of the groups, whose rows join the threads' (the work of
-    /// `HashAggregateDistinctFinalizeTask` on one partition).
+    fn distinct_groups(
+        &self,
+        ctx: &ExecutionContext,
+        global: &HashAggregateGlobal,
+        set_index: usize,
+    ) -> Result<DistinctGroups> {
+        let config = &global.configs[set_index];
+        let radix_bits = config.radix_bits.load(Ordering::Acquire);
+        let set = &self.grouping_sets[set_index];
+        let table = self.new_table(ctx, set, config.sink_capacity, radix_bits)?;
+        Ok(DistinctGroups {
+            set_index,
+            table: RadixSinkTable::new(config, table),
+            abandoned: None,
+        })
+    }
+
+    /// Deduplicates one partition of one `DISTINCT` aggregate's tuples and adds them to
+    /// `groups` (the work of `HashAggregateDistinctFinalizeTask` on one partition).
     fn finalize_distinct_unit(
         &self,
         ctx: &ExecutionContext,
         global: &HashAggregateGlobal,
         unit: &DistinctUnit,
+        groups: &mut DistinctGroups,
     ) -> Result<()> {
         let data = std::mem::take(&mut *unit.data.lock().unwrap_or_else(PoisonError::into_inner));
         let Some(first) = data.first() else {
             return Ok(());
         };
-        let set = &self.grouping_sets[unit.set_index];
-        let mut table = self.new_table(
-            ctx,
-            set,
-            initial_capacity(),
-            global.configs[unit.set_index].radix_bits.load(Ordering::Acquire),
-        )?;
-        let group_count = set.len();
+        let group_count = self.grouping_sets[unit.set_index].len();
         let selections: Vec<Option<Vec<u32>>> = (0..self.aggregates.len())
             .map(|other| {
                 if other == unit.aggregate {
@@ -669,7 +732,7 @@ impl PhysicalHashAggregate {
             let arguments = columns.split_off(group_count);
             let mut inputs = vec![Vec::new(); self.aggregates.len()];
             inputs[unit.aggregate] = arguments;
-            add_tuples(&mut table, &DataChunk::new(columns, count), &inputs, &selections)
+            groups.add_tuples(global, &DataChunk::new(columns, count), &inputs, &selections)
         };
         if unit.unique {
             // One thread's single table: its tuples are distinct, no need to deduplicate.
@@ -698,10 +761,6 @@ impl PhysicalHashAggregate {
             }
             distinct.finalize_into(&mut emit)?;
         }
-        drop(data);
-        let data = table.take_partitioned_data()?;
-        data.unpin();
-        global.collected.lock().unwrap_or_else(PoisonError::into_inner)[unit.set_index].push(data);
         Ok(())
     }
 }

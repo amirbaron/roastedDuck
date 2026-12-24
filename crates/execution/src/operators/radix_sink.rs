@@ -34,8 +34,8 @@ const REPARTITION_RADIX_BITS: usize = 2;
 /// The blocks a partition takes while a thread fills its table, pessimistically: the rows
 /// stay pinned until the table is over its share of the memory.
 const SINK_PARTITION_BLOCKS: u64 = 4;
-/// The blocks a partition of the rows set aside takes: a row and a heap block, as they are
-/// unpinned after each table.
+/// The blocks a partition of the rows set aside takes at the least: a row and a heap block, as
+/// they are unpinned after each table.
 const SPILL_PARTITION_BLOCKS: u64 = 2;
 /// The most radix bits threads start with (`MAXIMUM_INITIAL_SINK_RADIX_BITS`).
 const MAXIMUM_INITIAL_SINK_RADIX_BITS: usize = 4;
@@ -108,8 +108,9 @@ impl RadixSinkConfig {
             let current_bits = self.radix_bits.load(Ordering::Acquire);
             let bits = memory
                 .map_or(self.maximum_external_radix_bits, |memory| {
+                    // As many as the threads' tables may have: those rows then only change hands.
                     self.maximum_external_radix_bits
-                        .min(memory.radix_bits(1, SPILL_PARTITION_BLOCKS))
+                        .min(memory.radix_bits(1, SINK_PARTITION_BLOCKS))
                 })
                 .max(current_bits);
             if let Some(memory) = memory {
@@ -379,7 +380,7 @@ impl RadixMemory {
     /// repartitions once more when it has grown.
     fn reserve_radix_bits(&self, bits: usize) -> usize {
         if self.radix_bits(self.tables, SINK_PARTITION_BLOCKS) < bits {
-            let partitions = self.threads * self.tables << bits;
+            let partitions = (self.threads * self.tables) << bits;
             let size = partitions * SINK_PARTITION_BLOCKS * self.block_alloc_size;
             let _guard = self.guard();
             self.state.set_remaining_size_and_update_reservation(
