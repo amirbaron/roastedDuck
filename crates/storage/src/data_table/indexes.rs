@@ -953,7 +953,7 @@ impl DataTable {
                     .verify_append(chunk, &delete_arts, Some(&mut manager))?;
             }
         }
-        let data = transaction.data();
+        let data = transaction.snapshot(self.database());
         let mut visible = |row_id: i64| self.row_groups.can_fetch(data, row_id).unwrap_or(false);
         manager.finalize(&mut visible);
         Ok(manager.conflicts())

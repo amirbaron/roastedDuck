@@ -5,17 +5,31 @@
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use crate::transaction::DatabaseId;
+
 /// The locks of a database that transactions writing to it hold shared and checkpoints
 /// take exclusively (DuckDB's `DuckTransactionManager::checkpoint_lock` and
 /// `vacuum_lock`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DatabaseLocks {
+    /// The database they belong to.
+    pub database: DatabaseId,
     /// Held shared by transactions that update rows or change the catalog: a checkpoint
     /// that replaces the in-memory table data needs it exclusively.
     pub checkpoint: Arc<CheckpointLock>,
     /// Held shared by transactions that insert or delete rows, exclusively by a checkpoint
     /// that vacuums, so that no checkpoint moves row ids under them.
     pub vacuum: Arc<CheckpointLock>,
+}
+
+impl DatabaseLocks {
+    pub fn new(database: DatabaseId) -> Self {
+        Self {
+            database,
+            checkpoint: Arc::default(),
+            vacuum: Arc::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

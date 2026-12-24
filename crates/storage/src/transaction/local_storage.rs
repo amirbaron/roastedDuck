@@ -319,7 +319,12 @@ impl LocalTableStorage {
         if bulk {
             self.flush_blocks()?;
             if table.has_indexes() {
-                self.append_to_indexes(transaction.data(), &table, &collection, row_start)?;
+                self.append_to_indexes(
+                    transaction.snapshot(table.database()),
+                    &table,
+                    &collection,
+                    row_start,
+                )?;
             }
             let written = match &commit_state {
                 Some(_) => table.row_groups().optimistically_written(&collection)?,
@@ -335,28 +340,33 @@ impl LocalTableStorage {
             }
         } else {
             if table.has_indexes() {
-                self.append_to_indexes(transaction.data(), &table, &collection, row_start)?;
+                self.append_to_indexes(
+                    transaction.snapshot(table.database()),
+                    &table,
+                    &collection,
+                    row_start,
+                )?;
             }
             // Only publish counts and versions once every column has
             // succeeded. Drop append states before rescanning to free pins.
             let copied = (|| -> Result<()> {
                 let mut append = table.row_groups().initialize_append_with_indexes(
-                    transaction.data(),
+                    transaction.snapshot(table.database()),
                     table.vacuum_index_strategy() == crate::data_table::VacuumIndexStrategy::KeepRowIds,
                 )?;
-                Self::scan_visible(transaction.data(), &collection, |chunk| {
+                Self::scan_visible(transaction.snapshot(table.database()), &collection, |chunk| {
                     table.row_groups().append(chunk, &mut append).map(|_| ())
                 })?;
                 table
                     .row_groups()
-                    .finalize_append(transaction.data(), &mut append)?;
+                    .finalize_append(transaction.snapshot(table.database()), &mut append)?;
                 Ok(())
             })();
             if let Err(error) = copied {
                 table.row_groups().revert_failed_append(row_start)?;
                 if table.has_indexes() {
                     Self::revert_index_rows(
-                        transaction.data(),
+                        transaction.snapshot(table.database()),
                         &table,
                         &collection,
                         row_start,

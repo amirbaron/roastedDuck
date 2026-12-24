@@ -171,6 +171,7 @@ fn delete_then_insert_the_same_key() {
     insert(&t, &tx, &[1, 2]).unwrap();
     manager.commit(&tx).unwrap();
     let reader = manager.begin();
+    reader.snapshot(t.database());
 
     let tx = manager.begin();
     let old = row_id_of(&t, &tx, 1);
@@ -644,10 +645,11 @@ fn finishing_checkpoint_keeps_a_required_row_group() {
     let transaction = Transaction::system();
     let append = |value: i32| {
         let mut state = rows
-            .initialize_append_with_indexes(transaction.data(), true)
+            .initialize_append_with_indexes(transaction.snapshot(rows.io().database()), true)
             .unwrap();
         rows.append(&chunk(&[(Some(value), "x")]), &mut state).unwrap();
-        rows.finalize_append(transaction.data(), &mut state).unwrap();
+        rows.finalize_append(transaction.snapshot(rows.io().database()), &mut state)
+            .unwrap();
         rows.row_group_count()
     };
     assert_eq!(append(1), 1);

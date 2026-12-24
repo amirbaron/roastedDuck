@@ -297,6 +297,7 @@ fn deleted_candidates_survive_old_readers_until_cleanup() {
     insert(&table, &create, &[4, 5]);
     manager.commit(&create).unwrap();
     let old_reader = manager.begin();
+    old_reader.snapshot(table.database());
     let writer = manager.begin();
     table.delete(&writer, &[0]).unwrap();
     manager.commit(&writer).unwrap();
@@ -446,6 +447,10 @@ fn failed_later_delete_restores_secondary_rows_with_and_without_old_readers() {
         insert(&later, &seed, &[8]);
         manager.commit(&seed).unwrap();
         let old_reader = retain_old_rows.then(|| manager.begin());
+        if let Some(reader) = &old_reader {
+            reader.snapshot(first.database());
+            reader.snapshot(later.database());
+        }
         let writer = manager.begin();
         first.delete(&writer, &[0]).unwrap();
         later.delete(&writer, &[0]).unwrap();

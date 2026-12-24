@@ -30,12 +30,16 @@ use crate::table::{
     ScanOptions, StorageIndex, TableAppendState, TableScanState,
 };
 use crate::table_filter::TableFilterSet;
-use crate::transaction::{LocalStorage, LocalTableStorage, Transaction, TransactionData};
+use crate::transaction::{
+    DatabaseId, LocalStorage, LocalTableStorage, Transaction, TransactionData, UpdateContext,
+};
 use crate::{DEFAULT_ROW_GROUP_SIZE, MAX_ROW_ID};
 
 /// Where a table's blocks live (DuckDB's `TableIOManager`).
 #[derive(Debug)]
 pub struct TableIoManager {
+    /// The database the tables belong to.
+    database: std::sync::OnceLock<DatabaseId>,
     /// Only the connection's private catalog, distinct from a normal
     /// in-memory attachment.
     pub(crate) temporary: bool,
@@ -77,6 +81,7 @@ impl TableIoManager {
         row_group_size: u64,
     ) -> Self {
         Self {
+            database: std::sync::OnceLock::new(),
             temporary: false,
             buffer_manager,
             block_manager,
@@ -89,6 +94,20 @@ impl TableIoManager {
             vacuum_rebuild_index_threshold: AtomicU64::new(0),
             vacuum_lock: std::sync::OnceLock::new(),
             scheduler: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The database the tables belong to: a transaction sees them as of its start there.
+    pub fn database(&self) -> DatabaseId {
+        *self.database.get_or_init(DatabaseId::unique)
+    }
+
+    /// Sets the database the tables belong to, before any of them is used.
+    pub fn set_database(&self, database: DatabaseId) -> Result<()> {
+        if *self.database.get_or_init(|| database) == database {
+            Ok(())
+        } else {
+            Err(Error::internal("the tables belong to another database"))
         }
     }
 
@@ -494,6 +513,11 @@ impl DataTable {
         &self.info
     }
 
+    /// The database the table belongs to.
+    pub fn database(&self) -> DatabaseId {
+        self.info.io.database()
+    }
+
     pub fn io(&self) -> &Arc<TableIoManager> {
         self.info.io()
     }
@@ -713,7 +737,7 @@ impl DataTable {
         state: &mut TableScanState,
     ) -> Result<()> {
         Self::prepare_chunk(result, &state.column_ids, &self.row_groups);
-        let options = ScanOptions::new(transaction.data());
+        let options = ScanOptions::new(transaction.snapshot(self.database()));
         if RowGroupCollection::scan(
             options,
             &mut state.table_state,
@@ -768,7 +792,7 @@ impl DataTable {
         order: Option<&RowGroupOrderOptions>,
     ) -> Result<ParallelTableScanState> {
         let state = ParallelTableScanState::default();
-        let order = order.map(|options| (options, transaction.data()));
+        let order = order.map(|options| (options, transaction.snapshot(self.database())));
         self.row_groups.initialize_parallel_scan(&state.scan_state, order)?;
         if let Some(local) = transaction.local_storage().storage(self) {
             local
@@ -803,7 +827,7 @@ impl DataTable {
     ) -> Result<bool> {
         let numbering = state
             .numbered
-            .then(|| (transaction.data(), &parallel.visible_rows));
+            .then(|| (transaction.snapshot(self.database()), &parallel.visible_rows));
         if self.row_groups.assign_parallel_scan(
             numbering,
             &parallel.scan_state,
@@ -842,7 +866,7 @@ impl DataTable {
         state: &mut TableScanState,
     ) -> Result<bool> {
         Self::prepare_chunk(result, &state.column_ids, &self.row_groups);
-        let options = ScanOptions::new(transaction.data());
+        let options = ScanOptions::new(transaction.snapshot(self.database()));
         let collection_state = if state.table_state.row_group.is_some() {
             &mut state.table_state
         } else {
@@ -869,7 +893,7 @@ impl DataTable {
         let (local_ids, table_ids): (Vec<i64>, Vec<i64>) =
             row_ids.iter().partition(|&&id| id as u64 >= MAX_ROW_ID);
         self.row_groups.fetch(
-            transaction.data(),
+            transaction.snapshot(self.database()),
             result,
             column_ids,
             &table_ids,
@@ -881,7 +905,7 @@ impl DataTable {
             let mut local_chunk = DataChunk::default();
             Self::prepare_chunk(&mut local_chunk, column_ids, &self.row_groups);
             local.collection().fetch(
-                transaction.data(),
+                transaction.snapshot(self.database()),
                 &mut local_chunk,
                 column_ids,
                 &local_ids,
@@ -990,7 +1014,9 @@ impl DataTable {
     ) -> Result<LocalAppendState> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        let append = storage.collection().initialize_append(transaction.data())?;
+        let append = storage
+            .collection()
+            .initialize_append(transaction.snapshot(self.database()))?;
         Ok(LocalAppendState {
             storage,
             local_storage: transaction.local_storage_arc(),
@@ -1248,7 +1274,9 @@ impl DataTable {
                 deleted += transaction.local_storage().delete(self, ids)?;
             } else {
                 let mut records = Vec::new();
-                let result = self.row_groups.delete(transaction.data(), ids, &mut records);
+                let result = self
+                    .row_groups
+                    .delete(transaction.snapshot(self.database()), ids, &mut records);
                 // A failed explicit transaction retains these writes until ROLLBACK.
                 transaction.push_deletes(self, records);
                 deleted += result?;
@@ -1299,9 +1327,13 @@ impl DataTable {
                 slice(&global)
             };
             let mut records = Vec::new();
-            let result = self
-                .row_groups
-                .update(transaction, &ids, column_ids, &chunk, &mut records);
+            let result = self.row_groups.update(
+                UpdateContext::of(transaction, self.database()),
+                &ids,
+                column_ids,
+                &chunk,
+                &mut records,
+            );
             transaction.push_updates(self, records);
             result?;
         }
@@ -1330,9 +1362,13 @@ impl DataTable {
             ));
         }
         let mut records = Vec::new();
-        let result =
-            self.row_groups
-                .update_column(transaction, row_ids, column_path, values, &mut records);
+        let result = self.row_groups.update_column(
+            UpdateContext::of(transaction, self.database()),
+            row_ids,
+            column_path,
+            values,
+            &mut records,
+        );
         transaction.push_updates(self, records);
         result
     }

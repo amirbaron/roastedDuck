@@ -289,6 +289,7 @@ fn real_table_commit_delete_and_snapshot_cleanup_drive_the_graph() -> Result<()>
     )?;
     manager.commit(&create)?;
     let old = manager.begin();
+    old.snapshot(table.database());
     let delete = manager.begin();
     table.delete(&delete, &[0])?;
     manager.commit(&delete)?;
@@ -344,6 +345,7 @@ fn index_built_after_delete_classifies_old_visible_rows_for_later_cleanup() -> R
     )?;
     manager.commit(&seed)?;
     let old_reader = manager.begin();
+    old_reader.snapshot(table.database());
     let delete = manager.begin();
     table.delete(&delete, &[0])?;
     manager.commit(&delete)?;
@@ -514,6 +516,7 @@ fn delete_commit_waits_for_index_publication_after_build_classification() -> Res
     )?;
     manager.commit(&seed)?;
     let old_reader = manager.begin();
+    old_reader.snapshot(table.database());
     let (started_tx, started_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
     let build_table = Arc::clone(&table);

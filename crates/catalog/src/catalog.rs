@@ -119,6 +119,7 @@ impl Catalog {
         let name = CatalogName::with_oid_allocator(name.into(), allocator);
         let provisional_oid = if registered { 0 } else { name.next_oid() };
         let catalog = Self {
+            locks: roastedduck_storage::checkpoint_lock::DatabaseLocks::new(name.database()),
             backend: OnceLock::new(),
             schemas: Arc::new(CatalogSet::new(&name, SchemaKey::default())),
             name,
@@ -131,7 +132,6 @@ impl Catalog {
             default_entries: Arc::default(),
             storage: OnceLock::new(),
             registering_extension: std::sync::Mutex::default(),
-            locks: roastedduck_storage::checkpoint_lock::DatabaseLocks::default(),
         };
         if registered && !catalog.name().eq_ignore_ascii_case(b"system") {
             catalog.finalize_registration();
@@ -466,6 +466,7 @@ impl Catalog {
 
     /// Sets where the database's tables keep their data (once).
     pub fn set_io(&self, io: Arc<roastedduck_storage::TableIoManager>) -> Result<()> {
+        io.set_database(self.name.database())?;
         self.io
             .set(io)
             .map_err(|_| Error::internal("the storage of a catalog is set once"))

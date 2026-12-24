@@ -262,7 +262,9 @@ fn remote_transactions_are_owned_reused_and_finished_outside_native_lock() -> Re
     transaction.modify_database(
         "writer",
         None,
-        &roastedduck_storage::checkpoint_lock::DatabaseLocks::default(),
+        &roastedduck_storage::checkpoint_lock::DatabaseLocks::new(
+            roastedduck_storage::transaction::DatabaseId::unique(),
+        ),
         false,
         false,
     )?;

@@ -136,9 +136,10 @@ pub fn partitions(optimizer: &Optimizer, get: &LogicalGet) -> Result<Vec<Partiti
         return Ok(Vec::new());
     };
     let transaction = &optimizer.context().transaction;
-    let mut stats = storage.row_groups().partition_stats(transaction.data())?;
+    let snapshot = transaction.snapshot(storage.database());
+    let mut stats = storage.row_groups().partition_stats(snapshot)?;
     if let Some(local) = transaction.local_storage().storage(storage) {
-        stats.extend(local.collection().partition_stats(transaction.data())?);
+        stats.extend(local.collection().partition_stats(snapshot)?);
     }
     Ok(stats
         .into_iter()

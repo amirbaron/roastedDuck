@@ -129,7 +129,7 @@ impl DataTable {
                 PartialBlocks::Shared => OptimisticWriteCollection::new(collection),
             },
             append: None,
-            transaction: transaction.data(),
+            transaction: transaction.snapshot(self.database()),
         })
     }
 
@@ -173,7 +173,7 @@ impl DataTable {
     ) -> Result<()> {
         self.check_main_table("insert into")?;
         let storage = transaction.local_storage().get_or_create(self)?;
-        storage.local_merge(transaction.data(), &collection.row_groups)
+        storage.local_merge(transaction.snapshot(self.database()), &collection.row_groups)
     }
 
     /// Appends the rows of a thread-local collection, whose constraints were verified when

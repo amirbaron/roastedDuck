@@ -261,6 +261,7 @@ fn snapshots_see_old_versions_until_cleanup() {
     manager.commit(&setup).unwrap();
 
     let reader = manager.begin();
+    reader.snapshot(table.database());
     let writer = manager.begin();
     let mut update = Vector::flat(LogicalType::INTEGER, 2);
     update.set_value(0, &Value::integer(10)).unwrap();

@@ -28,7 +28,7 @@ use roastedduck_ast::{CatalogEntryInfo, CatalogType as AstCatalogType, LogicalDe
 use roastedduck_common::{ByteString, Error, ErrorKind, Result};
 use roastedduck_storage::CatalogUndo;
 
-use crate::transaction::{TRANSACTION_ID_START, Transaction};
+use crate::transaction::{DatabaseId, TRANSACTION_ID_START, Transaction, TransactionData};
 
 /// One dependency (DuckDB's `DependencyInfo`, the content of both of its entries).
 #[derive(Clone, Debug)]
@@ -159,23 +159,24 @@ enum Side {
 }
 
 /// One of the dependency manager's two catalog sets of link entries.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct LinkSet {
     side: Side,
     /// Whether the links are between the temporary objects of a connection.
     temporary: bool,
+    database: DatabaseId,
     /// Chains of versions by lower-cased key, newest first.
     chains: Mutex<BTreeMap<ByteString, Vec<Arc<LinkVersion>>>>,
 }
 
 /// We wrote this version, or it was committed before we started.
-fn visible(transaction: &Transaction, timestamp: u64) -> bool {
+fn visible(transaction: TransactionData, timestamp: u64) -> bool {
     timestamp == transaction.transaction_id || timestamp < transaction.start_time
 }
 
 /// Another transaction wrote this version and it is not part of our snapshot
 /// (`CatalogSet::HasConflict`).
-fn conflicts(transaction: &Transaction, timestamp: u64) -> bool {
+fn conflicts(transaction: TransactionData, timestamp: u64) -> bool {
     let other_active = timestamp >= TRANSACTION_ID_START && timestamp != transaction.transaction_id;
     let committed_after_start = timestamp < TRANSACTION_ID_START && timestamp > transaction.start_time;
     other_active || committed_after_start
@@ -184,7 +185,10 @@ fn conflicts(transaction: &Transaction, timestamp: u64) -> bool {
 /// The version `transaction` uses (`GetEntryForTransaction`): the newest it sees, else the
 /// chain's oldest, which is the tombstone a transaction started it with, or the committed
 /// link once older versions were cleaned up.
-fn version_for<'a>(transaction: &Transaction, chain: &'a [Arc<LinkVersion>]) -> Option<&'a Arc<LinkVersion>> {
+fn version_for<'a>(
+    transaction: TransactionData,
+    chain: &'a [Arc<LinkVersion>],
+) -> Option<&'a Arc<LinkVersion>> {
     let (root, newer) = chain.split_last()?;
     Some(
         newer
@@ -205,10 +209,11 @@ fn conflict_error(action: &str, version: &LinkVersion) -> Error {
 }
 
 impl LinkSet {
-    fn new(side: Side, temporary: bool) -> Self {
+    fn new(side: Side, temporary: bool, database: DatabaseId) -> Self {
         Self {
             side,
             temporary,
+            database,
             chains: Mutex::default(),
         }
     }
@@ -235,9 +240,10 @@ impl LinkSet {
 
     /// The link filed under `owner` to `other` that `transaction` sees (`GetEntry`).
     fn get(&self, transaction: &Transaction, owner: &[u8], other: &[u8]) -> Option<Link> {
+        let snapshot = transaction.snapshot(self.database);
         let chains = self.lock();
         let chain = chains.get(&key(owner, other).to_ascii_lowercase())?;
-        version_for(transaction, chain)?.link.clone()
+        version_for(snapshot, chain)?.link.clone()
     }
 
     /// Adds `link` in `transaction` (`CreateEntry`). A chain another transaction wrote to
@@ -247,6 +253,7 @@ impl LinkSet {
         let lower = name.to_ascii_lowercase();
         let version = LinkVersion::new(transaction.transaction_id, name.clone(), Some(link));
         {
+            let snapshot = transaction.snapshot(self.database);
             let mut chains = self.lock();
             match chains.get_mut(&lower) {
                 None => {
@@ -255,7 +262,7 @@ impl LinkSet {
                 }
                 Some(chain) => {
                     let head = &chain[0];
-                    if conflicts(transaction, head.timestamp()) {
+                    if conflicts(snapshot, head.timestamp()) {
                         return Err(conflict_error("create", head));
                     }
                     if head.link.is_some() {
@@ -287,12 +294,13 @@ impl LinkSet {
         let lower = key(owner, other).to_ascii_lowercase();
         let version;
         {
+            let snapshot = transaction.snapshot(self.database);
             let mut chains = self.lock();
             let Some(chain) = chains.get_mut(&lower) else {
                 return Ok(());
             };
             let head = &chain[0];
-            if conflicts(transaction, head.timestamp()) {
+            if conflicts(snapshot, head.timestamp()) {
                 return Err(conflict_error("alter", head));
             }
             if head.link.is_none() {
@@ -312,7 +320,8 @@ impl LinkSet {
     /// The links filed under `owner` that `transaction` sees, in key order
     /// (`DependencyCatalogSet::Scan`).
     fn scan(&self, transaction: &Transaction, owner: &[u8]) -> Vec<Link> {
-        self.scan_versions(owner, |chain| version_for(transaction, chain))
+        let snapshot = transaction.snapshot(self.database);
+        self.scan_versions(owner, |chain| version_for(snapshot, chain))
             .into_iter()
             .filter_map(|version| version.link.clone())
             .collect()
@@ -432,17 +441,17 @@ pub struct DependencyManager {
 
 impl Default for DependencyManager {
     fn default() -> Self {
-        Self::new(false)
+        Self::new(false, DatabaseId::unique())
     }
 }
 
 impl DependencyManager {
-    /// The dependency manager of a catalog, which may be that of a connection's `temporary`
-    /// objects.
-    pub(crate) fn new(temporary: bool) -> Self {
+    /// The dependency manager of the catalog of `database`, which may be that of a
+    /// connection's `temporary` objects.
+    pub(crate) fn new(temporary: bool, database: DatabaseId) -> Self {
         Self {
-            subjects: Arc::new(LinkSet::new(Side::Dependent, temporary)),
-            dependents: Arc::new(LinkSet::new(Side::Subject, temporary)),
+            subjects: Arc::new(LinkSet::new(Side::Dependent, temporary, database)),
+            dependents: Arc::new(LinkSet::new(Side::Subject, temporary, database)),
         }
     }
 
@@ -538,17 +547,17 @@ impl DependencyManager {
         Ok(())
     }
 
-    /// `VerifyCommitDrop` of a transaction that started at `start_time` and drops
-    /// `object` (named `name` in the error): no link to it may have been committed since
-    /// (CASCADE drops the links it knew of in the same transaction, so they are not in the
+    /// `VerifyCommitDrop` of `transaction`, which drops `object` (named `name` in the
+    /// error): no link to it may have been committed since the transaction started (CASCADE drops the links it knew of in the same transaction, so they are not in the
     /// committed view yet), nor may it have come to own another entry since.
     pub(crate) fn verify_commit_drop(
         &self,
-        start_time: u64,
+        transaction: &Transaction,
         object: &CatalogEntryInfo,
         name: &[u8],
     ) -> Result<()> {
         let mangled = mangle(object);
+        let start_time = transaction.snapshot(self.subjects.database).start_time;
         let created_since = |version: &Arc<LinkVersion>| version.timestamp() >= start_time;
         let dependent_since = self.dependents.scan_committed(&mangled).iter().any(created_since);
         let owned_since = self
@@ -611,6 +620,7 @@ mod tests {
         let x = info(AstCatalogType::TypeEntry, "main", "mood");
         let d = info(AstCatalogType::TableEntry, "main", "t2");
         let t2 = manager.begin();
+        t2.snapshot(links.subjects.database);
         let t1 = manager.begin();
         links
             .create_dependency(
@@ -621,17 +631,17 @@ mod tests {
         manager.commit(&t1).unwrap();
         let t3 = manager.begin();
         links.cleanup(&t3, &d).unwrap();
-        let error = links.verify_commit_drop(t2.start_time, &x, b"mood").unwrap_err();
+        let error = links.verify_commit_drop(&t2, &x, b"mood").unwrap_err();
         assert!(
             error.to_string().contains("Could not commit DROP of \"mood\""),
             "{error}"
         );
         manager.rollback(&t3);
-        assert!(links.verify_commit_drop(t2.start_time, &x, b"mood").is_err());
+        assert!(links.verify_commit_drop(&t2, &x, b"mood").is_err());
         manager.rollback(&t2);
         // A transaction that started after the link sees it, and may drop X with it.
         let t4 = manager.begin();
-        assert!(links.verify_commit_drop(t4.start_time, &x, b"mood").is_ok());
+        assert!(links.verify_commit_drop(&t4, &x, b"mood").is_ok());
         manager.rollback(&t4);
     }
 

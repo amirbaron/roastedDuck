@@ -10,7 +10,7 @@ use roastedduck_common::{Result, STANDARD_VECTOR_SIZE};
 use crate::data_table::DataTable;
 use crate::index::IndexRemovalType;
 use crate::table::{DeleteRecord, DeletedRows, UpdateRegistration};
-use crate::transaction::{NOT_DELETED_ID, TransactionData};
+use crate::transaction::{NOT_DELETED_ID, Transaction};
 use crate::wal::{StorageCommitState, WalBatch};
 
 /// A catalog change in the undo log; implemented by the catalog for its version records
@@ -38,11 +38,11 @@ pub trait CatalogUndo: Send + Sync + fmt::Debug {
         let _ = transaction_id;
     }
 
-    /// Fails the commit of a transaction that started at `start_time` if the change
-    /// conflicts with what other transactions committed since (DuckDB's
-    /// `DependencyManager::VerifyCommitDrop` / `VerifyExistence`).
-    fn verify_commit(&self, start_time: u64) -> Result<()> {
-        let _ = start_time;
+    /// Fails the commit of `transaction` if the change conflicts with what other
+    /// transactions committed since (DuckDB's `DependencyManager::VerifyCommitDrop` /
+    /// `VerifyExistence`).
+    fn verify_commit(&self, transaction: &Transaction) -> Result<()> {
+        let _ = transaction;
         Ok(())
     }
 
@@ -207,7 +207,7 @@ impl UndoBuffer {
     pub fn write_to_wal(
         &self,
         batch: &mut WalBatch,
-        transaction: TransactionData,
+        transaction: &Transaction,
         commit_state: &StorageCommitState,
     ) -> Result<()> {
         for entry in &self.entries {
@@ -266,7 +266,7 @@ impl UndoBuffer {
     /// blocks the WAL refers to from now on, then the other rows.
     fn write_append(
         batch: &mut WalBatch,
-        transaction: TransactionData,
+        transaction: &Transaction,
         commit_state: &StorageCommitState,
         table: &Arc<DataTable>,
         mut start_row: u64,
@@ -291,7 +291,12 @@ impl UndoBuffer {
         if count == 0 {
             return Ok(());
         }
-        table.scan_table_segment(transaction, start_row, count, |chunk| batch.insert(chunk))
+        table.scan_table_segment(
+            transaction.snapshot(table.database()),
+            start_row,
+            count,
+            |chunk| batch.insert(chunk),
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -345,10 +350,10 @@ impl UndoBuffer {
 
     /// Checks every catalog change before anything is committed (see
     /// [`CatalogUndo::verify_commit`]).
-    pub fn verify_commit(&self, start_time: u64) -> Result<()> {
+    pub fn verify_commit(&self, transaction: &Transaction) -> Result<()> {
         for entry in &self.entries {
             if let UndoEntry::Catalog(change) = entry {
-                change.verify_commit(start_time)?;
+                change.verify_commit(transaction)?;
             }
         }
         Ok(())
@@ -356,12 +361,7 @@ impl UndoBuffer {
 
     /// Remember how far the commit ran, including when it succeeds but
     /// the subsequent WAL flush fails.
-    pub fn commit(
-        &mut self,
-        commit_id: u64,
-        transaction: TransactionData,
-        others_active: bool,
-    ) -> Result<()> {
+    pub fn commit(&mut self, commit_id: u64, transaction: &Transaction, others_active: bool) -> Result<()> {
         let removal = if others_active {
             IndexRemovalType::MainIndex
         } else {
@@ -385,7 +385,7 @@ impl UndoBuffer {
     fn commit_entry(
         entry: &UndoEntry,
         commit_id: u64,
-        transaction: TransactionData,
+        transaction: &Transaction,
         removal: IndexRemovalType,
     ) -> Result<()> {
         match entry {
@@ -395,11 +395,11 @@ impl UndoBuffer {
                 start_row,
                 count,
             } => {
-                table.check_main_table_for_commit(transaction)?;
+                table.check_main_table_for_commit(transaction.snapshot(table.database()))?;
                 table.commit_append(commit_id, *start_row, *count);
             }
             UndoEntry::Delete { table, record } => {
-                table.check_main_table_for_commit(transaction)?;
+                table.check_main_table_for_commit(transaction.snapshot(table.database()))?;
                 record
                     .version_info
                     .commit_delete(record.vector_index, commit_id, &record.rows);
@@ -415,7 +415,7 @@ impl UndoBuffer {
             UndoEntry::Update {
                 table, registration, ..
             } => {
-                table.check_main_table_for_commit(transaction)?;
+                table.check_main_table_for_commit(transaction.snapshot(table.database()))?;
                 registration.version.set(commit_id);
             }
             UndoEntry::Sequence(_) => {}

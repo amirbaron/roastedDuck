@@ -7,7 +7,7 @@ use std::sync::Arc;
 use roastedduck_common::Result;
 use roastedduck_storage::CatalogUndo;
 pub use roastedduck_storage::transaction::{
-    MAX_TRANSACTION_ID, TRANSACTION_ID_START, Transaction, TransactionManager,
+    DatabaseId, MAX_TRANSACTION_ID, TRANSACTION_ID_START, Transaction, TransactionData, TransactionManager,
 };
 use roastedduck_storage::wal::WalBatch;
 
@@ -199,7 +199,6 @@ pub(crate) enum CommitCheck {
         trigger: roastedduck_common::ByteString,
         table: roastedduck_common::ByteString,
         tables: Arc<CatalogSet>,
-        transaction_id: u64,
     },
 }
 
@@ -212,14 +211,14 @@ impl CatalogUndo for CommitCheck {
 
     fn rollback(&self) {}
 
-    fn verify_commit(&self, start_time: u64) -> Result<()> {
+    fn verify_commit(&self, transaction: &Transaction) -> Result<()> {
         match self {
             Self::Dropped {
                 manager,
                 object,
                 name,
             } => {
-                manager.verify_commit_drop(start_time, object, name)?;
+                manager.verify_commit_drop(transaction, object, name)?;
             }
             Self::DependencyExists {
                 dependent,
@@ -254,16 +253,16 @@ impl CatalogUndo for CommitCheck {
                 trigger,
                 table,
                 tables,
-                transaction_id,
             } => {
+                let snapshot = transaction.snapshot(tables.database());
                 let Some(timestamp) = tables.head_timestamp(table) else {
                     return Ok(());
                 };
-                let reason = if timestamp >= TRANSACTION_ID_START && timestamp != *transaction_id {
+                let reason = if timestamp >= TRANSACTION_ID_START && timestamp != snapshot.transaction_id {
                     // An uncommitted alter is in flight: this trigger would commit first and
                     // be stale once it does.
                     "is being altered by a concurrent transaction"
-                } else if timestamp < TRANSACTION_ID_START && timestamp > start_time {
+                } else if timestamp < TRANSACTION_ID_START && timestamp > snapshot.start_time {
                     // A concurrent alter committed while this trigger was bound.
                     "was altered by a concurrent transaction"
                 } else {

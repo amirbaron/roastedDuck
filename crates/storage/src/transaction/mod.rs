@@ -5,6 +5,11 @@
 //! written by the transaction itself (`id == transaction_id`). Uncommitted versions carry
 //! transaction ids, which are above every timestamp.
 //!
+//! DuckDB has a transaction manager per attached database, and a `MetaTransaction` starts
+//! a transaction in each of them when it first looks into the database. Here one manager
+//! serves all databases, and a transaction has a start time per database
+//! ([`Transaction::snapshot`]).
+//!
 //! A commit first flushes the transaction-local storage into the tables (which can fail,
 //! e.g. on a constraint violation, and then rolls back), then stamps every undo entry
 //! with the commit id. Committed undo logs are kept until no running transaction can
@@ -70,8 +75,31 @@ impl TransactionData {
     }
 }
 
-/// The database a transaction writes to: its name, its WAL and the address of its locks.
-type ModifiedDatabase = (roastedduck_common::ByteString, Option<Arc<WriteAheadLog>>, usize);
+/// Tells the databases of a process apart. A database that takes the name of a detached one
+/// has another id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DatabaseId(u64);
+
+impl DatabaseId {
+    /// The `system` database of every instance.
+    pub const SYSTEM: Self = Self(0);
+
+    /// An id no other database has.
+    pub fn unique() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// The start time of a transaction in each database it looked into.
+type StartTimes = Mutex<Vec<(DatabaseId, u64)>>;
+
+/// The database a transaction writes to: its name, its WAL and its id.
+type ModifiedDatabase = (
+    roastedduck_common::ByteString,
+    Option<Arc<WriteAheadLog>>,
+    DatabaseId,
+);
 
 /// A write carries its visibility snapshot and, for an update to
 /// committed rows, the transaction that owns the undo allocation.
@@ -87,10 +115,11 @@ impl From<TransactionData> for UpdateContext<'_> {
     }
 }
 
-impl<'a> From<&'a Transaction> for UpdateContext<'a> {
-    fn from(owner: &'a Transaction) -> Self {
+impl<'a> UpdateContext<'a> {
+    /// `owner` writes to `database`.
+    pub(crate) fn of(owner: &'a Transaction, database: DatabaseId) -> Self {
         Self {
-            data: owner.data(),
+            data: owner.snapshot(database),
             owner: Some(owner),
         }
     }
@@ -100,45 +129,87 @@ impl<'a> From<&'a Transaction> for UpdateContext<'a> {
 #[derive(Debug)]
 pub struct Transaction {
     participants: participant::Participants,
-    /// Commit timestamps below this are visible.
-    pub start_time: u64,
     /// Versions written by this transaction carry this id until commit.
     pub transaction_id: u64,
     commit_id: AtomicU64,
     undo: Mutex<UndoBuffer>,
     local_storage: Arc<LocalStorage>,
-    /// The attached database the transaction writes to, its WAL and the address of its
-    /// locks, which tells it apart from a database attached under its name since
-    /// (`MetaTransaction::modified_database`).
+    /// The attached database the transaction writes to (`MetaTransaction::modified_database`).
     modified_database: Mutex<Option<ModifiedDatabase>>,
-    /// The attached databases the transaction looked into (DuckDB's `MetaTransaction`
-    /// has a transaction of each), by lower-cased name; shared with the manager's list of
-    /// running transactions.
-    accessed_databases: Arc<Mutex<Vec<roastedduck_common::ByteString>>>,
+    /// Commit timestamps below the start time in a database are visible there. Shared with
+    /// the manager's list of running transactions.
+    start_times: Arc<StartTimes>,
+    /// The start time in databases the transaction looks into while it ends, 0 before: the
+    /// manager, which gives out the others, is locked then.
+    final_start_time: AtomicU64,
     /// The shared hold of the written database's checkpoint lock, until the transaction
     /// ends (`DuckTransaction::write_lock`).
     checkpoint_guard: Mutex<Option<crate::checkpoint_lock::SharedCheckpointGuard>>,
     /// The shared hold of the vacuum lock of a transaction that inserts or deletes rows.
     vacuum_guard: Mutex<Option<crate::checkpoint_lock::SharedCheckpointGuard>>,
-    /// Visibility bounds shared with the manager that started this transaction.
-    visibility: Option<Arc<VisibilityBounds>>,
+    /// What the manager that started this transaction shares with it.
+    manager: Option<Arc<SharedState>>,
 }
 
 impl Transaction {
-    fn new(start_time: u64, transaction_id: u64) -> Self {
+    fn new(transaction_id: u64) -> Self {
         Self {
             participants: participant::Participants::default(),
-            start_time,
             transaction_id,
             commit_id: AtomicU64::new(0),
             undo: Mutex::default(),
             local_storage: Arc::default(),
             modified_database: Mutex::new(None),
-            accessed_databases: Arc::default(),
+            start_times: Arc::default(),
+            final_start_time: AtomicU64::new(0),
             checkpoint_guard: Mutex::new(None),
             vacuum_guard: Mutex::new(None),
-            visibility: None,
+            manager: None,
         }
+    }
+
+    /// The transaction in `database` (`MetaTransaction::GetTransaction`), which starts now
+    /// if this is the first time the transaction looks into it: what others committed there
+    /// before is visible.
+    ///
+    /// The first call for a database locks the manager. A commit holds that lock while it
+    /// takes the locks of tables and catalog sets, so take the snapshot before those.
+    pub fn snapshot(&self, database: DatabaseId) -> TransactionData {
+        TransactionData::new(self.transaction_id, self.start_time(database))
+    }
+
+    fn start_time(&self, database: DatabaseId) -> u64 {
+        let Some(manager) = &self.manager else {
+            return MAX_TRANSACTION_ID;
+        };
+        let started = |times: &[(DatabaseId, u64)]| {
+            times
+                .iter()
+                .find(|(started, _)| *started == database)
+                .map(|(_, start)| *start)
+        };
+        if let Some(start) = started(&self.start_times()) {
+            return start;
+        }
+        let end = self.final_start_time.load(Ordering::Acquire);
+        if end != 0 {
+            return end;
+        }
+        let mut state = manager.lock();
+        let mut times = self.start_times();
+        // Another thread of the transaction may have been faster.
+        if let Some(start) = started(&times) {
+            return start;
+        }
+        let start = state.current_start_timestamp;
+        state.current_start_timestamp += 1;
+        times.push((database, start));
+        manager.visibility.start.fetch_min(start, Ordering::AcqRel);
+        start
+    }
+
+    fn start_times(&self) -> MutexGuard<'_, Vec<(DatabaseId, u64)>> {
+        self.start_times.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The number of the transaction, counted from the first one of the database instance
@@ -150,8 +221,8 @@ impl Transaction {
     /// Include our own changes and all commits through the start of this
     /// rewrite. A new physical column cannot inherit the old update chains.
     pub(crate) fn rewrite_snapshot(&self) -> TransactionData {
-        let bound = self.visibility.as_ref().map_or(self.start_time, |bounds| {
-            bounds.last_commit.load(Ordering::Acquire) + 1
+        let bound = self.manager.as_ref().map_or(MAX_TRANSACTION_ID, |manager| {
+            manager.visibility.last_commit.load(Ordering::Acquire) + 1
         });
         TransactionData::new(self.transaction_id, bound)
     }
@@ -161,10 +232,10 @@ impl Transaction {
     /// `TABLE_SCAN_OMIT_PERMANENTLY_DELETED`); the latest committed rows without a
     /// transaction manager.
     pub fn oldest_active_snapshot(&self) -> TransactionData {
-        match &self.visibility {
-            Some(lowest) => TransactionData::new(
-                lowest.id.load(Ordering::Acquire),
-                lowest.start.load(Ordering::Acquire),
+        match &self.manager {
+            Some(manager) => TransactionData::new(
+                manager.visibility.id.load(Ordering::Acquire),
+                manager.visibility.start.load(Ordering::Acquire),
             ),
             None => TransactionData::latest_committed(),
         }
@@ -226,18 +297,17 @@ impl Transaction {
         vacuum_lock: bool,
     ) -> Result<()> {
         let name = name.as_ref();
-        // The database is told apart by its locks, not its name: another database may have
-        // taken the name of the one the transaction writes to.
-        let identity = std::ptr::from_ref(locks) as usize;
+        self.snapshot(locks.database);
         let mut modified = self
             .modified_database
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match &*modified {
             None => {
-                *modified = Some((name.into(), wal.cloned(), identity));
+                *modified = Some((name.into(), wal.cloned(), locks.database));
             }
-            Some((_, _, current)) if *current == identity => {}
+            // Another database may have taken the name of the one the transaction writes to.
+            Some((_, _, current)) if *current == locks.database => {}
             Some((current, _, _)) => Err(Error::new_bytes(
                 roastedduck_common::ErrorKind::Transaction,
                 roastedduck_common::byte_format!(
@@ -265,36 +335,6 @@ impl Transaction {
         Ok(())
     }
 
-    /// Records that the transaction looked into database `name`
-    /// (`MetaTransaction::GetTransaction`).
-    pub fn access_database(&self, name: impl AsRef<[u8]>) {
-        let name = name.as_ref();
-        let mut accessed = self
-            .accessed_databases
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !accessed
-            .iter()
-            .any(|accessed| accessed.eq_ignore_ascii_case(name))
-        {
-            accessed.push(name.to_ascii_lowercase().into());
-        }
-    }
-
-    /// Whether the transaction looked into or wrote to database `name`
-    /// (`MetaTransaction::TryGetTransaction`).
-    pub fn has_accessed_database(&self, name: impl AsRef<[u8]>) -> bool {
-        let name = name.as_ref();
-        self.accessed_databases
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .any(|accessed| accessed.eq_ignore_ascii_case(name))
-            || self
-                .modified_database()
-                .is_some_and(|modified| modified.eq_ignore_ascii_case(name))
-    }
-
     /// The database the transaction writes to (`MetaTransaction::ModifiedDatabase`).
     pub fn modified_database(&self) -> Option<roastedduck_common::ByteString> {
         self.modified_database
@@ -302,6 +342,15 @@ impl Transaction {
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|(name, _, _)| name.clone())
+    }
+
+    /// The id of [`Transaction::modified_database`].
+    fn modified_database_id(&self) -> Option<DatabaseId> {
+        self.modified_database
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, _, id)| *id)
     }
 
     /// The WAL the transaction's commit is logged to.
@@ -315,12 +364,7 @@ impl Transaction {
 
     /// A read-only view used for internal lookups: sees every committed version.
     pub fn system() -> Self {
-        Self::new(TRANSACTION_ID_START - 1, MAX_TRANSACTION_ID)
-    }
-
-    /// The transaction's identity for version checks.
-    pub fn data(&self) -> TransactionData {
-        TransactionData::new(self.transaction_id, self.start_time)
+        Self::new(TRANSACTION_ID_START - 1)
     }
 
     /// One engine-owned remote transaction per attached catalog. The factory runs
@@ -330,7 +374,6 @@ impl Transaction {
         name: &[u8],
         create: impl FnOnce() -> Result<Arc<dyn TransactionParticipant>>,
     ) -> Result<Arc<dyn TransactionParticipant>> {
-        self.access_database(name);
         self.participants.get_or_create(name, create)
     }
 
@@ -458,27 +501,28 @@ struct CommittedUndo {
     blocks_temporary_checkpoint: bool,
     /// The database the transaction wrote to; every attached database has its own
     /// recently committed transactions in DuckDB. `None` blocks every checkpoint.
-    database: Option<roastedduck_common::ByteString>,
+    database: Option<DatabaseId>,
 }
 
 /// A running transaction as its manager sees it.
 #[derive(Debug)]
 struct ActiveTransaction {
     id: u64,
-    start: u64,
-    /// The databases it looked into (its `accessed_databases`): in DuckDB it runs in the
-    /// transaction manager of each of them only.
-    databases: Arc<Mutex<Vec<roastedduck_common::ByteString>>>,
+    /// Its `start_times`: in DuckDB it runs in the transaction manager of the databases it
+    /// looked into only.
+    start_times: Arc<StartTimes>,
 }
 
 impl ActiveTransaction {
-    fn accessed(&self, database: impl AsRef<[u8]>) -> bool {
-        let database = database.as_ref();
-        self.databases
+    /// When it started in `database`, or its first start in any database.
+    fn start(&self, database: Option<DatabaseId>) -> Option<u64> {
+        self.start_times
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|accessed| accessed.eq_ignore_ascii_case(database))
+            .filter(|(started, _)| database.is_none_or(|database| database == *started))
+            .map(|(_, start)| *start)
+            .min()
     }
 }
 
@@ -491,6 +535,32 @@ struct ManagerState {
     active: Vec<ActiveTransaction>,
     /// Ordered by commit id.
     recently_committed: VecDeque<CommittedUndo>,
+}
+
+impl ManagerState {
+    /// The start time of the oldest running transaction in `database` (or in any), without
+    /// the transaction `except`; [`TRANSACTION_ID_START`] if none runs there.
+    fn lowest_start(&self, database: Option<DatabaseId>, except: u64) -> u64 {
+        self.active
+            .iter()
+            .filter(|active| active.id != except)
+            .filter_map(|active| active.start(database))
+            .min()
+            .unwrap_or(TRANSACTION_ID_START)
+    }
+}
+
+/// What a manager and its transactions share.
+#[derive(Debug)]
+struct SharedState {
+    state: Mutex<ManagerState>,
+    visibility: VisibilityBounds,
+}
+
+impl SharedState {
+    fn lock(&self) -> MutexGuard<'_, ManagerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Whether a database instance or an attached database can still be used (DuckDB's
@@ -522,8 +592,7 @@ impl ValidChecker {
 pub struct TransactionManager {
     validity: Arc<ValidChecker>,
     force_flush_append_failure: AtomicBool,
-    state: Mutex<ManagerState>,
-    visibility: Arc<VisibilityBounds>,
+    shared: Arc<SharedState>,
     /// Commits and rollbacks cleaning up undo logs no transaction needs any more. DuckDB
     /// keeps a transaction, and with it its locks, until it is cleaned up; here its
     /// versions (update chains) are still in place while this is non-zero.
@@ -550,16 +619,18 @@ impl Default for TransactionManager {
         Self {
             validity: Arc::default(),
             force_flush_append_failure: AtomicBool::new(false),
-            state: Mutex::new(ManagerState {
-                current_start_timestamp: 2,
-                current_transaction_id: TRANSACTION_ID_START,
-                active: Vec::new(),
-                recently_committed: VecDeque::new(),
-            }),
-            visibility: Arc::new(VisibilityBounds {
-                start: AtomicU64::new(MAX_TRANSACTION_ID),
-                id: AtomicU64::new(TRANSACTION_ID_START),
-                last_commit: AtomicU64::new(0),
+            shared: Arc::new(SharedState {
+                state: Mutex::new(ManagerState {
+                    current_start_timestamp: 2,
+                    current_transaction_id: TRANSACTION_ID_START,
+                    active: Vec::new(),
+                    recently_committed: VecDeque::new(),
+                }),
+                visibility: VisibilityBounds {
+                    start: AtomicU64::new(MAX_TRANSACTION_ID),
+                    id: AtomicU64::new(TRANSACTION_ID_START),
+                    last_commit: AtomicU64::new(0),
+                },
             }),
             cleanups: AtomicUsize::new(0),
             force_commit_failure: AtomicBool::new(false),
@@ -570,7 +641,11 @@ impl Default for TransactionManager {
 
 impl TransactionManager {
     fn lock(&self) -> MutexGuard<'_, ManagerState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared.lock()
+    }
+
+    fn visibility(&self) -> &VisibilityBounds {
+        &self.shared.visibility
     }
 
     /// Logs the undo log of `transaction` to `wal`, whose lock the caller holds, and
@@ -609,11 +684,11 @@ impl TransactionManager {
         )?;
         drop(commit_timer);
         let mut undo = transaction.undo();
-        undo.verify_commit(transaction.start_time)?;
+        undo.verify_commit(transaction)?;
         if !undo.is_empty() {
             let force_failure = self.forces_commit_failure(transaction);
             let stamp = |undo: &mut UndoBuffer| -> Result<()> {
-                undo.commit(commit_id, transaction.data(), others_active)?;
+                undo.commit(commit_id, transaction, others_active)?;
                 if force_failure {
                     return Err(forced_commit_failure());
                 }
@@ -627,7 +702,7 @@ impl TransactionManager {
                     wal.block_manager().file_sync()?;
                 }
                 guard.write_transaction(|batch| {
-                    undo.write_to_wal(batch, transaction.data(), &commit_state)?;
+                    undo.write_to_wal(batch, transaction, &commit_state)?;
                     timer.end();
                     stamp(&mut undo)?;
                     timer = start_timer(metric::STORAGE_WRITE_TO_WAL_LATENCY);
@@ -639,7 +714,7 @@ impl TransactionManager {
             }
             undo.finalize_commit(commit_id);
         }
-        self.visibility.last_commit.store(commit_id, Ordering::Release);
+        self.visibility().last_commit.store(commit_id, Ordering::Release);
         Ok(())
     }
 
@@ -676,40 +751,37 @@ impl TransactionManager {
         })
     }
 
-    /// Starts a transaction (`StartTransaction`).
+    /// Begins a transaction, which starts in each database when it first looks into it
+    /// ([`Transaction::snapshot`]).
     pub fn begin(&self) -> Transaction {
         let mut state = self.lock();
-        let start_time = state.current_start_timestamp;
-        state.current_start_timestamp += 1;
         let transaction_id = state.current_transaction_id;
         state.current_transaction_id += 1;
         if state.active.is_empty() {
-            self.visibility.start.store(start_time, Ordering::Release);
-            self.visibility.id.store(transaction_id, Ordering::Release);
+            self.visibility().id.store(transaction_id, Ordering::Release);
         }
-        let mut transaction = Transaction::new(start_time, transaction_id);
+        let mut transaction = Transaction::new(transaction_id);
         state.active.push(ActiveTransaction {
             id: transaction_id,
-            start: start_time,
-            databases: Arc::clone(&transaction.accessed_databases),
+            start_times: Arc::clone(&transaction.start_times),
         });
-        transaction.visibility = Some(Arc::clone(&self.visibility));
+        transaction.manager = Some(Arc::clone(&self.shared));
         transaction
     }
 
     /// The start time of the oldest running transaction (`LowestActiveStart`).
     pub fn lowest_active_start(&self) -> u64 {
-        self.visibility.start.load(Ordering::Acquire)
+        self.visibility().start.load(Ordering::Acquire)
     }
 
     /// The id of the oldest running transaction (`LowestActiveId`).
     pub fn lowest_active_id(&self) -> u64 {
-        self.visibility.id.load(Ordering::Acquire)
+        self.visibility().id.load(Ordering::Acquire)
     }
 
     /// The commit id of the last successful commit.
     pub fn last_commit(&self) -> u64 {
-        self.visibility.last_commit.load(Ordering::Acquire)
+        self.visibility().last_commit.load(Ordering::Acquire)
     }
 
     /// Whether undo logs of committed transactions are being cleaned up: their update
@@ -732,31 +804,17 @@ impl TransactionManager {
     }
 
     /// Whether a committed transaction that updated rows or changed the catalog of
-    /// `database` is kept for a running transaction other than `except` (by id), which in
+    /// `database` (a connection's temporary one if `temporary`) is kept for a running transaction other than `except` (by id), which in
     /// DuckDB holds the checkpoint lock shared until it is cleaned up
     /// (`recently_committed_transactions`).
-    pub fn retains_changes(&self, except: u64, database: impl AsRef<[u8]>) -> bool {
-        let database = database.as_ref();
+    pub fn retains_changes(&self, except: u64, database: DatabaseId, temporary: bool) -> bool {
         let state = self.lock();
-        // DuckDB keeps a transaction manager per database: only the transactions that
-        // looked into `database` run in its manager.
-        let lowest_start = state
-            .active
-            .iter()
-            .filter(|active| active.id != except && active.accessed(database))
-            .map(|active| active.start)
-            .min()
-            .unwrap_or(TRANSACTION_ID_START);
-        let temporary = database.eq_ignore_ascii_case(b"temp");
+        let lowest_start = state.lowest_start(Some(database), except);
         state.recently_committed.iter().any(|committed| {
             let blocks = if temporary {
                 committed.blocks_temporary_checkpoint
             } else {
-                committed.blocks_checkpoint
-                    && committed
-                        .database
-                        .as_deref()
-                        .is_none_or(|written| written.eq_ignore_ascii_case(database))
+                committed.blocks_checkpoint && committed.database.is_none_or(|written| written == database)
             };
             blocks && committed.commit_id >= lowest_start
         })
@@ -790,8 +848,11 @@ impl TransactionManager {
         let commit_id = state.current_start_timestamp;
         state.current_start_timestamp += 1;
         transaction.commit_id.store(commit_id, Ordering::Release);
+        transaction.final_start_time.store(commit_id, Ordering::Release);
         // Deleted rows stay in a side index while other transactions may still see them.
-        let others_active = state.active.len() > 1;
+        let others_active = state
+            .lowest_start(transaction.modified_database_id(), transaction.transaction_id)
+            != TRANSACTION_ID_START;
         let mut checkpoint = checkpoint.filter(|_| {
             let properties = transaction.undo().properties();
             !(others_active && (properties.has_updates || properties.has_dropped_entries))
@@ -819,7 +880,7 @@ impl TransactionManager {
                             || properties.has_catalog_changes
                             || (properties.has_index_deletes && transaction.holds_checkpoint_lock()),
                         blocks_temporary_checkpoint: properties.has_temporary_changes,
-                        database: transaction.modified_database(),
+                        database: transaction.modified_database_id(),
                     });
                 }
                 Ok(())
@@ -877,6 +938,9 @@ impl TransactionManager {
     pub fn rollback(&self, transaction: &Transaction) {
         let _ = transaction.rollback_participants();
         let mut state = self.lock();
+        transaction
+            .final_start_time
+            .store(state.current_start_timestamp, Ordering::Release);
         let undo = std::mem::take(&mut *transaction.undo());
         // Rollback can require reading a spilled update page. If that
         // fails the shared data must not reach a checkpoint.
@@ -907,20 +971,15 @@ impl TransactionManager {
     fn remove_transaction(&self, state: &mut ManagerState, transaction_id: u64) -> Vec<CleanupTask> {
         self.cleanups.fetch_add(1, Ordering::AcqRel);
         state.active.retain(|active| active.id != transaction_id);
-        let lowest_start = state
-            .active
-            .iter()
-            .map(|active| active.start)
-            .min()
-            .unwrap_or(TRANSACTION_ID_START);
+        let lowest_start = state.lowest_start(None, transaction_id);
         let lowest_id = state
             .active
             .iter()
             .map(|active| active.id)
             .min()
             .unwrap_or(MAX_TRANSACTION_ID);
-        self.visibility.start.store(lowest_start, Ordering::Release);
-        self.visibility.id.store(lowest_id, Ordering::Release);
+        self.visibility().start.store(lowest_start, Ordering::Release);
+        self.visibility().id.store(lowest_id, Ordering::Release);
         let mut cleanup = Vec::new();
         while state
             .recently_committed
@@ -957,15 +1016,36 @@ mod tests {
     #[test]
     fn timestamps_and_ids_follow_duckdb() {
         let manager = TransactionManager::default();
+        let database = DatabaseId::unique();
         let t1 = manager.begin();
-        assert_eq!((t1.start_time, t1.transaction_id), (2, TRANSACTION_ID_START));
+        assert_eq!(
+            t1.snapshot(database),
+            TransactionData::new(TRANSACTION_ID_START, 2)
+        );
         let t2 = manager.begin();
-        assert_eq!(t2.start_time, 3);
+        assert_eq!(t2.snapshot(database).start_time, 3);
         manager.commit(&t1).unwrap();
         assert_eq!(t1.commit_id(), 4);
         assert_eq!(manager.lowest_active_start(), 3);
         manager.rollback(&t2);
         assert_eq!(manager.active_count(), 0);
         assert_eq!(manager.lowest_active_start(), TRANSACTION_ID_START);
+    }
+
+    #[test]
+    fn a_transaction_starts_in_each_database_when_it_looks_into_it() {
+        let manager = TransactionManager::default();
+        let (first, second) = (DatabaseId::unique(), DatabaseId::unique());
+        let reader = manager.begin();
+        // Nothing holds back clean-ups before the first look.
+        assert!(manager.lowest_active_start() >= TRANSACTION_ID_START);
+        let start = reader.snapshot(first).start_time;
+        let writer = manager.begin();
+        writer.snapshot(second);
+        manager.commit(&writer).unwrap();
+        assert!(reader.snapshot(second).start_time > writer.commit_id());
+        assert_eq!(reader.snapshot(first).start_time, start);
+        assert_eq!(manager.lowest_active_start(), start);
+        manager.commit(&reader).unwrap();
     }
 }

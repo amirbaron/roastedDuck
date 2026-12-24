@@ -149,7 +149,6 @@ impl Catalog {
                 trigger: name.clone(),
                 table: table_name.clone(),
                 tables: Arc::clone(&contents.tables),
-                transaction_id: transaction.transaction_id,
             }));
         }
         Ok(true)
