@@ -278,9 +278,11 @@ impl ArrowArrayStreamWrapper {
     }
 
     /// The next array of the stream; a released one marks the end
-    /// (`ArrowArrayStreamWrapper::GetNextChunk`).
+    /// (`ArrowArrayStreamWrapper::GetNextChunk`). It stays where the producer wrote it.
     pub fn get_next_chunk(&mut self) -> Result<Arc<ArrowArrayWrapper>> {
-        let mut current_chunk = ArrowArrayWrapper::default();
+        let mut current_chunk = Arc::new(ArrowArrayWrapper::default());
+        let array = Arc::get_mut(&mut current_chunk)
+            .ok_or_else(|| Error::internal("arrow_scan: a new array is shared"))?;
         let get_next = self
             .arrow_array_stream
             .get_next
@@ -289,7 +291,7 @@ impl ArrowArrayStreamWrapper {
         if unsafe {
             get_next(
                 &raw mut self.arrow_array_stream,
-                &raw mut current_chunk.arrow_array,
+                &raw mut array.arrow_array,
             )
         } != 0
         {
@@ -298,7 +300,7 @@ impl ArrowArrayStreamWrapper {
                 self.get_error()
             )));
         }
-        Ok(Arc::new(current_chunk))
+        Ok(current_chunk)
     }
 
     /// The stream's last error (`ArrowArrayStreamWrapper::GetError`).

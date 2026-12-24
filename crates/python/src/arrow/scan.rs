@@ -399,7 +399,7 @@ impl GlobalState {
         }
         route_release(&mut schema.arrow_schema, route);
         let wrap = wrap_schema(&mut schema.arrow_schema);
-        let single = single.map(|array| if wrap { wrap_array(array) } else { array });
+        let single = single.map(|array| if wrap { wrap_array(Arc::new(array)) } else { array });
         let columns = Self::check_columns(data, &schema, &requested, projected)?;
 
         let verify = data
@@ -514,9 +514,7 @@ impl GlobalState {
                     };
                     pull.batches = Batches::Stream(stream);
                     if self.wrap {
-                        let values = Arc::into_inner(array)
-                            .ok_or_else(|| Error::internal("A pulled batch is in use already"))?;
-                        Arc::new(wrap_array(values))
+                        Arc::new(wrap_array(array))
                     } else {
                         array
                     }

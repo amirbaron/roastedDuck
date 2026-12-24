@@ -74,7 +74,7 @@ impl ArrowStrings {
             total += length;
             strings.starts.push(total);
             // SAFETY: pyarrow follows the C data interface, and the array is of the type above.
-            let batch = wrap_array(array);
+            let batch = wrap_array(Arc::new(array));
             unsafe { importer.check(&batch.arrow_array) }?;
             strings.chunks.push(Arc::new(batch));
         }

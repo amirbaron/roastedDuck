@@ -481,8 +481,14 @@ pub fn wrap_schema(schema: &mut ArrowSchema) -> bool {
     true
 }
 
-/// Turns an array of plain values into a batch of one column.
-pub fn wrap_array(array: ArrowArrayWrapper) -> ArrowArrayWrapper {
+/// Turns an array of plain values into a batch of one column. The array stays where the
+/// producer wrote it.
+pub fn wrap_array(array: Arc<ArrowArrayWrapper>) -> ArrowArrayWrapper {
+    struct Wrapped {
+        _values: Arc<ArrowArrayWrapper>,
+        /// Points at the values, as the interface wants an array of pointers.
+        children: [*const ArrowArray; 1],
+    }
     /// A batch without a validity bitmap still declares the buffer.
     struct NoBuffers([*const c_void; 1]);
     // SAFETY: never written.
@@ -492,25 +498,25 @@ pub fn wrap_array(array: ArrowArrayWrapper) -> ArrowArrayWrapper {
     unsafe extern "C" fn release(array: *mut ArrowArray) {
         // SAFETY: called once by the owner of the array made below.
         unsafe {
-            drop(Box::from_raw(
-                (*array).private_data.cast::<Wrapping<ArrowArrayWrapper>>(),
-            ));
+            drop(Box::from_raw((*array).private_data.cast::<Wrapped>()));
             (*array).release = None;
         }
     }
-    const { assert!(size_of::<ArrowArrayWrapper>() == size_of::<ArrowArray>()) };
 
     let length = array.arrow_array.length;
-    let wrapping = wrap(array);
+    let wrapped = Box::into_raw(Box::new(Wrapped {
+        children: [&raw const array.arrow_array],
+        _values: array,
+    }));
     let mut batch = ArrowArray::empty();
     batch.length = length;
     batch.n_buffers = 1;
     batch.buffers = NO_BUFFERS.0.as_ptr().cast_mut();
     batch.n_children = 1;
-    // SAFETY: just allocated; the wrapper only holds the array.
-    batch.children = unsafe { (&raw mut (*wrapping).children) }.cast();
+    // SAFETY: just allocated; the consumer of a batch does not change its children.
+    batch.children = unsafe { (&raw mut (*wrapped).children) }.cast();
     batch.release = Some(release);
-    batch.private_data = wrapping.cast();
+    batch.private_data = wrapped.cast();
     ArrowArrayWrapper { arrow_array: batch }
 }
 
