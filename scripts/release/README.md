@@ -32,8 +32,18 @@ artifacts; acceptance booleans alone cannot authorize publication.
 
 ## Freeze and promote
 
-Complete Apple simulator and final relocation requirements against the frozen
-images. Preserve raw failures and explicit platform exceptions.
+The Apple package is made on a Mac with the signing identity, from the candidate's commit:
+
+1. `build_apple_slices.py` builds and signs the library for macOS, the iOS simulator and iOS.
+2. `qualify_apple.py` packages them as a Swift SDK, and runs the 133 cases, the encryption checks and the
+   exchange of files with DuckDB on macOS and in a booted simulator.
+3. `package_apple_release.py` packs the SDK with its receipts. Extract the archive and run
+   `scripts/swift-tests/consumer.py` on it.
+4. `assemble_release.py` downloads the candidate run's artifacts, verifies them and the Apple archive, and
+   writes the files of the GitHub release with `launch-acceptance.json` and `SHA256SUMS`. It publishes nothing.
+
+Preserve raw failures and explicit platform exceptions. `launch-acceptance.json` lists the jobs that failed in
+earlier attempts of the run.
 
 Publish a GitHub release containing the exact tested distributions, checksums,
 producer manifest and an evidence-backed `launch-acceptance.json`. That manifest
