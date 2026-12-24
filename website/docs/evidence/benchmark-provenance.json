@@ -1,9 +1,9 @@
 {
-  "candidate": "4ff6ec3a",
+  "candidate": "2a8a9e0a",
   "version": "2.0.1",
   "reference": "DuckDB 2.0.1 (8d78114e90)",
-  "recorded_at": "2026-12-24T06:29:52.956044+00:00",
-  "summary_sha256": "e0cbee0c39bcab22bb5b2af1a107f97fcb28685745e924685a6dc37855d2a3bb",
+  "recorded_at": "2026-12-24T08:29:24.355693+00:00",
+  "summary_sha256": "4b0acc81429d763637c530f920668655ba1d95ac1828bf6be94dbc54d5e6cb40",
   "query_configurations": 130,
   "warmups": 1,
   "timed_repetitions": 3,
@@ -24,11 +24,12 @@
     }
   },
   "engine_images": {
-    "rust": "cbc10ec3da4f0aa8f3a53bcecaf1e8337b0de8ac63d10da636b820e91a5d6482",
+    "rust": "a5162210caa569e4ea17c5085b2b2eafad3a61819065b3d166f6486387b890ae",
     "cpp": "996eb86c3f859e825ccbb5d40291d9d7c2212ed658cfe74182bea1a16fcb486d"
   },
   "notes": [
     "The candidate is the commit of the engine. Both libraries were built on the same computer.",
+    "The Parquet, heavy and slow cases on the page were measured with the commit 4ff6ec3a.",
     "The results of 1.5.6 are in the repository's history, at the tag v1.5.6.post6."
   ]
 }

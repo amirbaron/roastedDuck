@@ -12,10 +12,10 @@ per engine, and both engines returned the same results. These are not audited TP
 
 | Suite / threads | Time, roastedDuck / DuckDB | Peak memory, roastedDuck / DuckDB | Total time, roastedDuck / DuckDB |
 | --- | --- | --- | --- |
-| TPC-H SF10 / 1 | 1.107 | 0.234 | 1.049 |
-| TPC-H SF10 / 14 | 1.210 | 0.298 | 1.165 |
-| ClickBench / 1 | 1.051 | 0.406 | 1.078 |
-| ClickBench / 14 | 1.091 | 0.448 | 1.081 |
+| TPC-H SF10 / 1 | 1.106 | 0.238 | 1.050 |
+| TPC-H SF10 / 14 | 1.224 | 0.300 | 1.176 |
+| ClickBench / 1 | 1.065 | 0.409 | 1.086 |
+| ClickBench / 14 | 1.089 | 0.451 | 1.106 |
 
 A time above 1 means slower, and memory below 1 means less. The first two columns are geometric means
 over the queries, with the best of the three times. The last one compares the sums of the best times.
@@ -36,16 +36,16 @@ values without Python's share.
 
 ## Where the averages mislead
 
-- **Slowest queries.** ClickBench query 19, which looks up one user, takes 53 instead of 19 ms with one
-  thread (2.87×). The next ones are ClickBench 19 (1.68×) and 38 (1.65×) and TPC-H 5 (1.49×), each with 14
+- **Slowest queries.** ClickBench query 19, which looks up one user, takes 54 instead of 19 ms with one
+  thread (2.87×). The next ones are ClickBench 19 (1.68×) and 38 (1.58×) and TPC-H 19 (1.50×), each with 14
   threads and below 0.1 s.
-- **Largest loss of time.** ClickBench query 28 takes 34.5 instead of 30.8 s with one thread.
-- **Largest peak.** It hardly shrinks with one thread: 13.9 GB instead of 15.6 GB in ClickBench. With 14
+- **Largest loss of time.** ClickBench query 28 takes 34.7 instead of 30.9 s with one thread.
+- **Largest peak.** It hardly shrinks with one thread: 13.9 GB instead of 15.4 GB in ClickBench. With 14
   threads it is 8.0 instead of 11.7 GB.
 - **More memory.** The smallest ClickBench queries take up to 8 MB more than in DuckDB.
 - **Faster queries.** roastedDuck is faster in 28 of the 130 configurations.
 
-Of the 130 configurations, 57 are marked in the data because they take over 1.25 times as long, or
+Of the 130 configurations, 63 are marked in the data because they take over 1.25 times as long, or
 save less than 40% of the memory.
 
 ### Writing Parquet with little memory

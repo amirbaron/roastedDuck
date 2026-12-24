@@ -76,10 +76,10 @@ Macs and other clients are not supported.
 
 ## The memory tradeoff
 
-On an Apple M4 Pro, roastedDuck 2.0.1 needs **55–77% less memory** than DuckDB 2.0.1 for the queries of
-TPC-H SF10 and ClickBench, and takes **5–21% longer**. These are geometric means over the queries of each
+On an Apple M4 Pro, roastedDuck 2.0.1 needs **55–76% less memory** than DuckDB 2.0.1 for the queries of
+TPC-H SF10 and ClickBench, and takes **7–22% longer**. These are geometric means over the queries of each
 suite, with 1 and 14 threads, not a promise for each query: one takes 2.9 times as long, and the
-largest peak in ClickBench with one thread shrinks by only 11%.
+largest peak in ClickBench with one thread shrinks by only 9%.
 
 Much of the difference comes from table data: DuckDB keeps the blocks it has read in memory,
 and roastedDuck reads them again. The [benchmarks](https://amirbaron.github.io/roastedDuck/benchmarks/)

@@ -27,10 +27,10 @@ it is not an official DuckDB release or an endorsed replacement.
 
 ## Less memory on the measured workloads
 
-On an Apple M4 Pro, roastedDuck 2.0.1 needs **55–77% less memory** than DuckDB 2.0.1 for the queries of
-TPC-H SF10 and ClickBench, and takes **5–21% longer**. These are geometric means over the queries of each
+On an Apple M4 Pro, roastedDuck 2.0.1 needs **55–76% less memory** than DuckDB 2.0.1 for the queries of
+TPC-H SF10 and ClickBench, and takes **7–22% longer**. These are geometric means over the queries of each
 suite, with 1 and 14 threads. Single queries differ a lot: one takes 2.9 times as long, and the
-largest peak in ClickBench with one thread shrinks by only 11%.
+largest peak in ClickBench with one thread shrinks by only 9%.
 
 The [benchmarks](benchmarks.md) show the averages, every query and the exceptions. There are no
 measurements for Linux.
