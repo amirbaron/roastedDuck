@@ -1,0 +1,57 @@
+# name: conformance/regressions/alter_beside_checkpoint.test
+# description: Changing the type of a column keeps the other columns while readers load them from a checkpoint
+# group: [regressions]
+
+statement ok
+ATTACH '__TEST_DIR__/alter_beside_checkpoint.db' AS d
+
+statement ok
+CREATE TABLE d.t(i INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO d.t SELECT i, 0 FROM range(3000) r(i)
+
+concurrentloop x 0 4
+
+loop i 0 1000
+
+onlyif x=0
+statement maybe
+ALTER TABLE d.t ALTER v TYPE BIGINT
+----
+
+onlyif x=0
+statement maybe
+ALTER TABLE d.t ALTER v TYPE INTEGER
+----
+
+onlyif x=1
+statement maybe
+FORCE CHECKPOINT d
+----
+
+skipif x<2
+query II
+SELECT count(*), sum(i) FROM d.t
+----
+3000	4498500
+
+endloop
+
+endloop
+
+query III
+SELECT count(*), sum(i), sum(v) FROM d.t
+----
+3000	4498500	0
+
+statement ok
+DETACH d
+
+statement ok
+ATTACH '__TEST_DIR__/alter_beside_checkpoint.db' AS d
+
+query III
+SELECT count(*), sum(i), sum(v) FROM d.t
+----
+3000	4498500	0

@@ -409,6 +409,10 @@ impl RowGroup {
         for source in sources {
             match source {
                 ColumnSource::Kept(index) => {
+                    // `RowGroup::column` builds the column and drops the data under this lock.
+                    let stored = unloaded.data[index]
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
                     columns.push(
                         self.columns[index]
                             .get()
@@ -421,12 +425,7 @@ impl RowGroup {
                             .copied()
                             .unwrap_or_else(MetaBlockPointer::invalid),
                     );
-                    data.push(Mutex::new(
-                        unloaded.data[index]
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .clone(),
-                    ));
+                    data.push(Mutex::new(stored.clone()));
                     statistics.push(unloaded.statistics.get(index).cloned().flatten());
                 }
                 ColumnSource::New(column) => {
