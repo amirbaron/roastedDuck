@@ -702,7 +702,9 @@ pub fn write_checkpoint(
         &mut persisted,
         &mut index_blocks,
     )?;
-    let verify_tables: Vec<Arc<DataTable>> = if storage.checkpoint_config().verify_blocks {
+    // Tables that are not replaced still use the blocks of the checkpoint before.
+    let verify_blocks = storage.checkpoint_config().verify_blocks && replace_in_memory;
+    let verify_tables: Vec<Arc<DataTable>> = if verify_blocks {
         persisted.iter().map(|(table, _)| Arc::clone(table)).collect()
     } else {
         Vec::new()
@@ -713,7 +715,7 @@ pub fn write_checkpoint(
             finish_table_checkpoint(&table, data, replace_in_memory)
         })?;
     }
-    if storage.checkpoint_config().verify_blocks {
+    if verify_blocks {
         verify_checkpoint_blocks(storage, &verify_tables, &index_blocks)?;
     }
     // The file is cut once the replaced row groups let go of the blocks the header freed:
