@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from join_macos_candidate import REPOSITORY, verify_sources, verify_wheel_names
-from observer_protocol import REQUIRED_JOBS, producer_job_names
+from observer_protocol import MAC_JOBS, REQUIRED_JOBS, producer_job_names
 
 
 class MacComponentsTests(unittest.TestCase):
@@ -66,11 +66,16 @@ class MacComponentsTests(unittest.TestCase):
             self.assertEqual(producer_job_names('a' * 40), REQUIRED_JOBS)
         with patch('observer_protocol.subprocess.check_output', return_value='jobs:\n  mac-native:\n  mac-package:\n'):
             self.assertEqual(producer_job_names('a' * 40), REQUIRED_JOBS | {'mac-native', 'mac-package'})
+        workflow = 'jobs:\n' + ''.join(f'  {name}:\n' for name in sorted(MAC_JOBS))
+        with patch('observer_protocol.subprocess.check_output', return_value=workflow):
+            self.assertEqual(producer_job_names('a' * 40), REQUIRED_JOBS | MAC_JOBS)
 
     def test_partial_split_policy_rejected(self):
-        with patch('observer_protocol.subprocess.check_output', return_value='jobs:\n  mac-native:\n'):
-            with self.assertRaises(AssertionError):
-                producer_job_names('a' * 40)
+        for jobs in (['mac-native'], ['mac-harnesses', 'mac-native', 'mac-package']):
+            workflow = 'jobs:\n' + ''.join(f'  {name}:\n' for name in jobs)
+            with patch('observer_protocol.subprocess.check_output', return_value=workflow):
+                with self.assertRaises(AssertionError):
+                    producer_job_names('a' * 40)
 
 
 if __name__ == '__main__':

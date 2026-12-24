@@ -6,10 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
+
+from go_verdicts import read_verdicts
 
 ROOT = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -65,19 +66,11 @@ with (args.out / "tests.log").open("w") as stdout, (args.out / "loader.log").ope
     result = subprocess.run([str(binary), "-test.v=test2json", "-test.parallel=1", "-test.timeout=20m"], cwd=source, env=env,
                             stdout=stdout, stderr=stderr, timeout=1250)
 text = (args.out / "tests.log").read_text()
-started, finished = [], {}
-for line in text.splitlines():
-    line = line.lstrip("\x16 \t")
-    beginning = re.match(r"^=== RUN\s+(.+)$", line)
-    ending = re.match(r"^--- (PASS|FAIL|SKIP): (\S+) \(", line)
-    if beginning:
-        started.append(beginning[1])
-    if ending:
-        assert ending[2] not in finished
-        finished[ending[2]] = ending[1].lower()
-assert result.returncode == 0 and len(finished) == 1007
-assert set(started) == set(finished) and set(top_level) <= set(finished)
-assert all(value == "pass" for value in finished.values())
+started, finished = read_verdicts(text)
+failed = sorted(name for name, verdict in finished.items() if verdict != "pass")
+assert result.returncode == 0 and not failed, (result.returncode, failed)
+assert len(finished) == 1007, len(finished)
+assert started == set(finished) and set(top_level) <= set(finished)
 assert str(args.library) in (args.out / "loader.log").read_text()
 assert sha(args.library) == args.expected_sha256 and sha(binary) == binary_hash
 for name, expected in pin["files"].items():

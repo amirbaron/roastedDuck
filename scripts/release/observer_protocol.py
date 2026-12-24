@@ -16,6 +16,7 @@ REQUIRED_JOBS = {
     "qualify (ubuntu-24.04, linux-amd64)", "qualify (ubuntu-24.04-arm, linux-arm64)",
     "qualify (macos-26, macos-arm64)",
 }
+MAC_JOBS = {"mac-libraries", "mac-harnesses", "mac-native", "mac-package"}
 VERIFICATION_ONLY_PATHS = {
     ".github/workflows/observe-candidate.yml", ".github/workflows/pypi-publish.yml",
     "scripts/release/pip_report.py", "scripts/release/verify_qualification.py",
@@ -54,8 +55,8 @@ def verification_only_changes(candidate, observer):
 
 def producer_job_names(commit):
     workflow = subprocess.check_output(['git', 'show', commit + ':.github/workflows/build-candidate.yml'], cwd=ROOT, text=True)
-    split = {name for name in ('mac-native', 'mac-package') if re.search(r'^  ' + name + r':\s*$', workflow, re.MULTILINE)}
-    assert not split or split == {'mac-native', 'mac-package'}, 'Incomplete split Mac build policy'
+    split = {name for name in MAC_JOBS if re.search(r'^  ' + name + r':\s*$', workflow, re.MULTILINE)}
+    assert split in (set(), {'mac-native', 'mac-package'}, MAC_JOBS), 'Incomplete split Mac build policy'
     return REQUIRED_JOBS | split
 
 
