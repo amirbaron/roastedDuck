@@ -377,44 +377,162 @@ fn overflow_block_not_owned() -> Error {
     )
 }
 
-/// Reads a big string written by [`write_overflow_string`] or a checkpoint; returns a pin
-/// of its bytes and their range (`UncompressedStringStorage::ReadOverflowString`).
-fn read_overflow_string(
-    segment: &ColumnSegment,
-    block_id: i64,
-    offset: i32,
-) -> Result<(SegmentBuffer, usize, usize)> {
-    if block_id < 0 {
-        return Err(invalid_overflow_block());
+/// The big strings read for one vector.
+#[derive(Default)]
+struct OverflowStrings {
+    /// The buffers the strings point into, which the vector keeps alive.
+    pins: Vec<SegmentBuffer>,
+    /// The on-disk block read last. It stays pinned, as the next string is mostly in it too and
+    /// overflow blocks leave the memory once they are unpinned.
+    block: Option<(i64, SegmentBuffer)>,
+    /// How much of the last buffer in `pins` holds strings copied from on-disk blocks.
+    copied: usize,
+}
+
+impl OverflowStrings {
+    /// Reads the string at `block_id`/`offset`, which lives as long as `pins`.
+    fn read(&mut self, segment: &ColumnSegment, block_id: i64, offset: i32) -> Result<StringT> {
+        let (pin, start, length) = self.locate(segment, block_id, offset)?;
+        // SAFETY: published overflow strings are immutable.
+        let bytes = unsafe { pin.bytes(start, length)? };
+        // SAFETY: the caller keeps `pins` alive in the vector it stores the string in.
+        Ok(unsafe { StringT::from_raw(bytes) })
     }
-    if offset < 0 {
-        return Err(overflow_offset_out_of_bounds());
+
+    fn keep_alive_in(&self, result: &mut Vector) {
+        for pin in &self.pins {
+            pin.keep_alive_in(result);
+        }
     }
-    if block_id < MAXIMUM_BLOCK {
-        return read_disk_overflow_string(segment, block_id, offset);
+
+    /// The buffer that holds the string at `block_id`/`offset`, and its range there
+    /// (`UncompressedStringStorage::ReadOverflowString`). [`write_overflow_string`] or a
+    /// checkpoint wrote it.
+    fn locate(
+        &mut self,
+        segment: &ColumnSegment,
+        block_id: i64,
+        offset: i32,
+    ) -> Result<(&SegmentBuffer, usize, usize)> {
+        if block_id < 0 {
+            return Err(invalid_overflow_block());
+        }
+        if offset < 0 {
+            return Err(overflow_offset_out_of_bounds());
+        }
+        if block_id < MAXIMUM_BLOCK {
+            return self.copy_from_disk(segment, block_id, offset);
+        }
+        let (handle, size) = {
+            let state = segment.string_state();
+            let block = state
+                .memory_blocks
+                .iter()
+                .find(|block| block.block.block_id() == block_id)
+                .ok_or_else(overflow_block_not_owned)?;
+            (Arc::clone(&block.block), block.size)
+        };
+        let pin = SegmentBuffer::new(segment.buffer_manager().pin(&handle)?, 0);
+        // `ReadStringWithLength` over the block.
+        // SAFETY: published overflow strings are immutable; the reader only reads a length and
+        // the string's bytes, which were written before the string was published.
+        let length = {
+            let header = unsafe { pin.bytes(0, size.min(pin.len()))? };
+            let mut reader = SegmentReader::new(header, "in-memory overflow string block");
+            reader.set_position(offset as usize)?;
+            let length = reader.read::<u32>()? as usize;
+            reader.check_forward_read(length)?;
+            length
+        };
+        self.copied = pin.len(); // Nothing is copied into this block.
+        Ok((self.pins.push_mut(pin), offset as usize + 4, length))
     }
-    let (handle, size) = {
-        let state = segment.string_state();
-        let block = state
-            .memory_blocks
-            .iter()
-            .find(|block| block.block.block_id() == block_id)
+
+    /// The on-disk overflow block `block_id`.
+    fn pin_block(&mut self, segment: &ColumnSegment, block_id: i64) -> Result<SegmentBuffer> {
+        if let Some((last, pin)) = &self.block
+            && *last == block_id
+        {
+            return Ok(pin.clone());
+        }
+        let block = segment
+            .overflow_block(block_id)
             .ok_or_else(overflow_block_not_owned)?;
-        (Arc::clone(&block.block), block.size)
-    };
-    let pin = SegmentBuffer::new(segment.buffer_manager().pin(&handle)?, 0);
-    // `ReadStringWithLength` over the block.
-    // SAFETY: published overflow strings are immutable; the reader only reads a length and
-    // the string's bytes, which were written before the string was published.
-    let length = {
-        let header = unsafe { pin.bytes(0, size.min(pin.len()))? };
-        let mut reader = SegmentReader::new(header, "in-memory overflow string block");
+        let pin = SegmentBuffer::new(segment.buffer_manager().pin(block)?, 0);
+        self.block = Some((block_id, pin.clone()));
+        Ok(pin)
+    }
+
+    /// Room for a string of `length` bytes that is copied: those after the first share buffers
+    /// of a block, unless they are too long for that.
+    fn reserve(&mut self, segment: &ColumnSegment, length: usize) -> Result<usize> {
+        let fits = self
+            .pins
+            .last()
+            .is_some_and(|buffer| buffer.len() - self.copied >= length);
+        if !fits {
+            let size = if self.pins.is_empty() || length > segment.block_size() / 4 {
+                length.max(1)
+            } else {
+                segment.block_size()
+            };
+            let buffer = segment
+                .buffer_manager()
+                .allocate(MemoryTag::OverflowStrings, size, false)?;
+            self.pins.push(SegmentBuffer::new(buffer, 0));
+            self.copied = 0;
+        }
+        let start = self.copied;
+        self.copied += length;
+        Ok(start)
+    }
+
+    /// Copies a big string from on-disk overflow blocks (`ReadOverflowString` for persistent
+    /// blocks): `[length: u32][bytes]`, continuing in the block whose id is stored in the
+    /// last 8 bytes of a full block.
+    fn copy_from_disk(
+        &mut self,
+        segment: &ColumnSegment,
+        block_id: i64,
+        offset: i32,
+    ) -> Result<(&SegmentBuffer, usize, usize)> {
+        let block_size = segment.block_size();
+        let string_space = block_size - 8;
+        let mut pin = self.pin_block(segment, block_id)?;
+        // SAFETY: on-disk blocks are immutable.
+        let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
+        let mut reader = SegmentReader::new(block, "overflow string block").sub_reader(
+            0,
+            string_space,
+            "overflow string data",
+        )?;
         reader.set_position(offset as usize)?;
         let length = reader.read::<u32>()? as usize;
-        reader.check_forward_read(length)?;
-        length
-    };
-    Ok((pin, offset as usize + 4, length))
+        let mut position = reader.position();
+        let start = self.reserve(segment, length)?;
+        let mut written = 0;
+        while written < length {
+            let to_copy = (length - written).min(string_space - position);
+            if let Some(target) = self.pins.last() {
+                // SAFETY: on-disk blocks are immutable, and no string of the target buffer lies
+                // in the range just reserved.
+                unsafe { target.write(start + written, pin.bytes(position, to_copy)?)? };
+            }
+            written += to_copy;
+            if written < length {
+                // SAFETY: as above.
+                let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
+                let next = SegmentReader::new(block, "overflow string block").get::<i64>(string_space)?;
+                pin = self.pin_block(segment, next)?;
+                position = 0;
+            }
+        }
+        let target = self
+            .pins
+            .last()
+            .ok_or_else(|| Error::internal("no buffer for an overflow string"))?;
+        Ok((target, start, length))
+    }
 }
 
 /// The bytes of a big string stored at `block_id`/`offset`, in memory or on disk.
@@ -423,63 +541,10 @@ pub(crate) fn read_overflow_string_bytes(
     block_id: i64,
     offset: i32,
 ) -> Result<Vec<u8>> {
-    let (pin, start, length) = read_overflow_string(segment, block_id, offset)?;
+    let mut strings = OverflowStrings::default();
+    let (pin, start, length) = strings.locate(segment, block_id, offset)?;
     // SAFETY: published overflow strings are immutable.
     Ok(unsafe { pin.bytes(start, length)? }.to_vec())
-}
-
-/// Reads a big string from on-disk overflow blocks (`ReadOverflowString` for persistent
-/// blocks): `[length: u32][bytes]`, continuing in the block whose id is stored in the
-/// last 8 bytes of a full block. The string is copied into a fresh buffer.
-fn read_disk_overflow_string(
-    segment: &ColumnSegment,
-    block_id: i64,
-    offset: i32,
-) -> Result<(SegmentBuffer, usize, usize)> {
-    let pin_block = |block_id| -> Result<SegmentBuffer> {
-        let block = segment
-            .overflow_block(block_id)
-            .ok_or_else(overflow_block_not_owned)?;
-        Ok(SegmentBuffer::new(segment.buffer_manager().pin(block)?, 0))
-    };
-    let block_size = segment.block_size();
-    let string_space = block_size - 8;
-    let mut pin = pin_block(block_id)?;
-    // SAFETY: on-disk blocks are immutable.
-    let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
-    let mut reader = SegmentReader::new(block, "overflow string block").sub_reader(
-        0,
-        string_space,
-        "overflow string data",
-    )?;
-    reader.set_position(offset as usize)?;
-    let length = reader.read::<u32>()? as usize;
-    let mut position = reader.position();
-    let target = segment
-        .buffer_manager()
-        .allocate(MemoryTag::OverflowStrings, length.max(1), false)?;
-    let target = SegmentBuffer::new(target, 0);
-    let mut written = 0;
-    while written < length {
-        let to_copy = (length - written).min(string_space - position);
-        if to_copy > 0 {
-            // SAFETY: on-disk blocks are immutable; the target buffer is not shared yet.
-            unsafe {
-                let bytes = pin.bytes(position, to_copy)?.to_vec();
-                target.write(written, &bytes)?;
-            }
-            written += to_copy;
-            position += to_copy;
-        }
-        if written < length {
-            // SAFETY: as above.
-            let block = unsafe { pin.bytes(0, block_size.min(pin.len()))? };
-            let next = SegmentReader::new(block, "overflow string block").get::<i64>(string_space)?;
-            pin = pin_block(next)?;
-            position = 0;
-        }
-    }
-    Ok((target, 0, length))
 }
 
 /// The corruption messages of 2.0.1's `string_uncompressed.cpp`.
@@ -779,7 +844,7 @@ fn scan_strings(
         .iter()
         .map(|chunk| i32::from_le_bytes(*chunk));
     let mut previous = if start > 0 { offsets.next().unwrap_or(0) } else { 0 };
-    let mut overflow_pins = Vec::new();
+    let mut overflow = OverflowStrings::default();
     let strings = result
         .values_mut::<StringT>()
         .get_mut(result_offset..result_offset + count)
@@ -805,19 +870,11 @@ fn scan_strings(
             let marker = unsafe { buffer.bytes(position, BIG_STRING_MARKER_SIZE)? };
             let block_id = i64::from_le_bytes(marker[..8].try_into().unwrap_or_default());
             let block_offset = i32::from_le_bytes(marker[8..].try_into().unwrap_or_default());
-            let (pin, string_start, string_length) = read_overflow_string(segment, block_id, block_offset)?;
-            // SAFETY: published overflow strings are immutable and `pin` is kept alive
-            // in the result vector below.
-            let bytes = unsafe { pin.bytes(string_start, string_length)? };
-            // SAFETY: as above.
-            *string = unsafe { StringT::from_raw(bytes) };
-            overflow_pins.push(pin);
+            *string = overflow.read(segment, block_id, block_offset)?;
         }
     }
     buffer.keep_alive_in(result);
-    for pin in &overflow_pins {
-        pin.keep_alive_in(result);
-    }
+    overflow.keep_alive_in(result);
     Ok(())
 }
 
@@ -849,21 +906,19 @@ pub(crate) fn select_strings(
         return Ok(());
     }
     let layout = StringSegmentLayout::read(persistent_bytes(buffer)?, segment)?;
-    let mut overflow_pins = Vec::new();
+    let mut overflow = OverflowStrings::default();
     let mut strings = Vec::with_capacity(selected.len());
     for &position in selected {
         let row = start + (position as usize - result_offset);
         layout.validate_range(row, 1)?;
-        strings.push(persistent_string(segment, &layout, row, &mut overflow_pins)?);
+        strings.push(persistent_string(segment, &layout, row, &mut overflow)?);
     }
     let values = result.values_mut::<StringT>();
     for (&position, string) in selected.iter().zip(strings) {
         values[position as usize] = string;
     }
     buffer.keep_alive_in(result);
-    for pin in &overflow_pins {
-        pin.keep_alive_in(result);
-    }
+    overflow.keep_alive_in(result);
     Ok(())
 }
 
@@ -879,10 +934,10 @@ fn scan_persistent_strings(
 ) -> Result<()> {
     let layout = StringSegmentLayout::read(persistent_bytes(buffer)?, segment)?;
     layout.validate_range(start, count)?;
-    let mut overflow_pins = Vec::new();
+    let mut overflow = OverflowStrings::default();
     let mut strings = Vec::with_capacity(count);
     for row in start..start + count {
-        strings.push(persistent_string(segment, &layout, row, &mut overflow_pins)?);
+        strings.push(persistent_string(segment, &layout, row, &mut overflow)?);
     }
     let values = result.values_mut::<StringT>();
     values
@@ -890,9 +945,7 @@ fn scan_persistent_strings(
         .ok_or_else(|| Error::internal("scan target vector too small"))?
         .copy_from_slice(&strings);
     buffer.keep_alive_in(result);
-    for pin in &overflow_pins {
-        pin.keep_alive_in(result);
-    }
+    overflow.keep_alive_in(result);
     Ok(())
 }
 
@@ -901,7 +954,7 @@ fn persistent_string(
     segment: &ColumnSegment,
     layout: &StringSegmentLayout<'_>,
     row: usize,
-    overflow_pins: &mut Vec<SegmentBuffer>,
+    overflow_strings: &mut OverflowStrings,
 ) -> Result<StringT> {
     let (bytes, overflow) = layout.entry(row);
     if !overflow {
@@ -910,14 +963,7 @@ fn persistent_string(
     }
     let block_id = i64::from_le_bytes(bytes[..8].try_into().unwrap_or_default());
     let block_offset = i32::from_le_bytes(bytes[8..12].try_into().unwrap_or_default());
-    let (pin, string_start, string_length) = read_overflow_string(segment, block_id, block_offset)?;
-    // SAFETY: published overflow strings are immutable and `pin` is kept alive in the
-    // result vector.
-    let bytes = unsafe { pin.bytes(string_start, string_length)? };
-    // SAFETY: as above.
-    let string = unsafe { StringT::from_raw(bytes) };
-    overflow_pins.push(pin);
-    Ok(string)
+    overflow_strings.read(segment, block_id, block_offset)
 }
 
 /// `FetchRow` of an uncompressed segment: reads row `row` into `result[result_index]`.
@@ -953,13 +999,11 @@ pub(crate) fn fetch_row(
             let current = layout.offset(row);
             let previous = if row > 0 { layout.offset(row - 1) } else { 0 };
             StringSegmentLayout::validate_entry(current, previous, layout.dictionary_size())?;
-            let mut overflow_pins = Vec::new();
-            let string = persistent_string(segment, &layout, row, &mut overflow_pins)?;
+            let mut overflow = OverflowStrings::default();
+            let string = persistent_string(segment, &layout, row, &mut overflow)?;
             result.values_mut::<StringT>()[result_index] = string;
             buffer.keep_alive_in(result);
-            for pin in &overflow_pins {
-                pin.keep_alive_in(result);
-            }
+            overflow.keep_alive_in(result);
             Ok(())
         }
     }
