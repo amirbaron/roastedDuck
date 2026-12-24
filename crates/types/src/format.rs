@@ -30,24 +30,9 @@ pub fn write_i64(value: i64, out: &mut Vec<u8>) {
     out.extend_from_slice(integer_text(value < 0, value.unsigned_abs(), &mut buf));
 }
 
-/// Writes the decimal text of `±magnitude` at the end of `buf` (two digits at a time,
-/// like DuckDB's `NumericHelper::FormatUnsigned`) and returns it.
-pub fn integer_text(negative: bool, mut magnitude: u64, buf: &mut [u8; 21]) -> &[u8] {
-    let mut pos = buf.len();
-    while magnitude >= 100 {
-        let pair = (magnitude % 100) as usize * 2;
-        magnitude /= 100;
-        pos -= 2;
-        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
-    }
-    if magnitude >= 10 {
-        let pair = magnitude as usize * 2;
-        pos -= 2;
-        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
-    } else {
-        pos -= 1;
-        buf[pos] = b'0' + magnitude as u8;
-    }
+/// Writes the decimal text of `±magnitude` at the end of `buf` and returns it.
+pub fn integer_text(negative: bool, magnitude: u64, buf: &mut [u8; 21]) -> &[u8] {
+    let mut pos = write_digits(magnitude, buf);
     if negative {
         pos -= 1;
         buf[pos] = b'-';
@@ -55,19 +40,54 @@ pub fn integer_text(negative: bool, mut magnitude: u64, buf: &mut [u8; 21]) -> &
     &buf[pos..]
 }
 
+/// Writes the decimal digits of `value` at the end of `buf` (two digits at a time, like
+/// DuckDB's `NumericHelper::FormatUnsigned`) and returns where they start.
+#[inline]
+fn write_digits(mut value: u64, buf: &mut [u8]) -> usize {
+    let mut pos = buf.len();
+    while value >= 100 {
+        let pair = (value % 100) as usize * 2;
+        value /= 100;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    }
+    if value >= 10 {
+        let pair = value as usize * 2;
+        pos -= 2;
+        buf[pos..pos + 2].copy_from_slice(&DIGIT_PAIRS[pair..pair + 2]);
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + value as u8;
+    }
+    pos
+}
+
+/// The most digits a 128-bit value has.
+const MAX_DIGITS: usize = 39;
+
+/// Writes the decimal digits of `value` at the end of `buf` and returns them.
+fn wide_integer_text(mut value: u128, buf: &mut [u8; MAX_DIGITS]) -> &[u8] {
+    /// Digits split off at a time: the most that always fit a `u64`.
+    const CHUNK_DIGITS: usize = 19;
+    const CHUNK: u128 = 10u128.pow(CHUNK_DIGITS as u32);
+    let mut end = buf.len();
+    let head = loop {
+        if let Ok(head) = u64::try_from(value) {
+            break head;
+        }
+        let start = end - CHUNK_DIGITS;
+        let written = write_digits((value % CHUNK) as u64, &mut buf[start..end]);
+        buf[start..start + written].fill(b'0');
+        value /= CHUNK;
+        end = start;
+    };
+    let start = write_digits(head, &mut buf[..end]);
+    &buf[start..]
+}
+
 /// Appends the decimal digits of a 128-bit unsigned value.
 pub fn write_u128(value: u128, out: &mut Vec<u8>) {
-    const CHUNK: u128 = 10_000_000_000_000_000_000;
-    if let Ok(small) = u64::try_from(value) {
-        write_u64(small, out);
-        return;
-    }
-    write_u128(value / CHUNK, out);
-    let start = out.len();
-    write_u64((value % CHUNK) as u64, out);
-    // Left-pad the low chunk to 19 digits.
-    let written = out.len() - start;
-    out.splice(start..start, std::iter::repeat_n(b'0', 19 - written));
+    out.extend_from_slice(wide_integer_text(value, &mut [0; MAX_DIGITS]));
 }
 
 /// Appends the decimal digits of a 128-bit signed value.
@@ -196,24 +216,20 @@ pub fn write_decimal(unscaled: i128, width: u8, scale: u8, out: &mut Vec<u8>) {
     if unscaled < 0 {
         out.push(b'-');
     }
-    let magnitude = unscaled.unsigned_abs();
+    let mut buf = [0; MAX_DIGITS];
+    let digits = wide_integer_text(unscaled.unsigned_abs(), &mut buf);
     if scale == 0 {
-        write_u128(magnitude, out);
+        out.extend_from_slice(digits);
         return;
     }
-    let divisor = 10u128.pow(u32::from(scale));
-    let (major, minor) = (magnitude / divisor, magnitude % divisor);
+    let decimals = usize::from(scale);
+    let (major, minor) = digits.split_at(digits.len().saturating_sub(decimals));
     if width > scale {
-        write_u128(major, out);
+        out.extend_from_slice(if major.is_empty() { b"0" } else { major });
     }
     out.push(b'.');
-    let start = out.len();
-    write_u128(minor, out);
-    let written = out.len() - start;
-    out.splice(
-        start..start,
-        std::iter::repeat_n(b'0', usize::from(scale) - written),
-    );
+    out.resize(out.len() + decimals - minor.len(), b'0');
+    out.extend_from_slice(minor);
 }
 
 /// Characters that force quoting of a string inside a nested value's text
@@ -316,6 +332,26 @@ mod tests {
         assert_eq!(render(|out| write_decimal(0, 3, 3, out)), ".000");
         assert_eq!(render(|out| write_decimal(-5, 4, 0, out)), "-5");
         assert_eq!(render(|out| write_decimal(1234, 9, 3, out)), "1.234");
+        assert_eq!(
+            render(|out| write_decimal(0, 38, 37, out)),
+            format!("0.{:037}", 0)
+        );
+        assert_eq!(
+            render(|out| write_decimal(-(10i128.pow(38) - 1), 38, 20, out)),
+            format!("-{}.{}", "9".repeat(18), "9".repeat(20))
+        );
+        assert_eq!(
+            render(|out| write_decimal(10i128.pow(20), 38, 38, out)),
+            format!(".{:038}", 10u128.pow(20))
+        );
+        for value in [
+            u128::from(u64::MAX),
+            u128::from(u64::MAX) + 1,
+            10u128.pow(38),
+            10u128.pow(38) + 7,
+        ] {
+            assert_eq!(render(|out| write_u128(value, out)), value.to_string());
+        }
     }
 
     #[test]
