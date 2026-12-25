@@ -46,6 +46,13 @@ Also fixed:
 
 The [compatibility guide](compatibility.md) lists what differs from DuckDB.
 
+- [Build and qualification of all packages](https://github.com/amirbaron/roastedDuck/actions/runs/51688214891).
+- [Source checks on Linux x86_64 and arm64](https://github.com/amirbaron/roastedDuck/actions/runs/51541075810),
+  with the same engine source.
+
+The signed Apple archive passed 133 Swift tests on macOS and 133 on the iOS Simulator. The library for iOS
+devices was compiled and signed, but not run on a device, and is not notarized.
+
 ## 1.5.6.post6
 
 This release adds offline installation and loading for the bundled Avro and Excel
